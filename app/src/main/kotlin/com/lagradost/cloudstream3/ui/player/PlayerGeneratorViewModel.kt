@@ -270,10 +270,9 @@ class PlayerGeneratorViewModel : ViewModel() {
     private val _currentSubtitleYear = MutableLiveData<Int?>(null)
     val currentSubtitleYear: LiveData<Int?> = _currentSubtitleYear
 
-    /**
-     * Save the Episode ID to prevent starting multiple link loading Jobs when preloading links.
-     */
-    private var currentLoadingEpisodeId: Int? = null
+    /** The episode whose next episode's links were preloaded (or are being preloaded), so the preload runs once per episode */
+    private var preloadedForEpisodeId: Int? = null
+    private var preloadJob: Job? = null
 
     var forceClearCache = false
 
@@ -306,15 +305,19 @@ class PlayerGeneratorViewModel : ViewModel() {
     }
 
     fun preLoadNextLinks() {
-        val id = generator?.getId(episodeIndex)
-        // Do not preload if already loading
-        if (id == currentLoadingEpisodeId) return
+        val id = generator?.getId(episodeIndex) ?: return
+        // desktop: once per episode. The guard was cleared when the preload ended, so it ran again on the next position tick, about every 0.75 s
+        // after 80 % (issue #4)
+        if (id == preloadedForEpisodeId) return
+        // desktop: this episode's sources are still coming in; cancelling them for the next episode lost sources, a later tick tries again
+        if (currentJob?.isActive == true) return
 
         Log.i(TAG, "preLoadNextLinks")
-        currentJob?.cancel()
-        currentLoadingEpisodeId = id
+        preloadedForEpisodeId = id
+        preloadJob?.cancel()
 
-        currentJob = viewModelScope.launch {
+        // desktop: its own job, so that isLoadingLinks (this episode's sources) stays false: the preload showed "Looking for subtitles…" (issue #4)
+        preloadJob = viewModelScope.launch {
             try {
                 if (generator?.hasCache == true && generator?.hasNext(episodeIndex) == true) {
                     safeApiCall {
@@ -330,10 +333,6 @@ class PlayerGeneratorViewModel : ViewModel() {
                 }
             } catch (t: Throwable) {
                 logError(t)
-            } finally {
-                if (currentLoadingEpisodeId == id) {
-                    currentLoadingEpisodeId = null
-                }
             }
         }
     }
@@ -420,6 +419,9 @@ class PlayerGeneratorViewModel : ViewModel() {
         Log.i(TAG, "loadLinks with generator=$generator and index=$episodeIndex")
         linksRequestedAt = System.currentTimeMillis()
         currentJob?.cancel()
+        // one load at a time, as when the preload ran as currentJob; the new load may preload again once it passes 80 %
+        preloadJob?.cancel()
+        preloadedForEpisodeId = null
         val index = episodeIndex
 
         // Clear old data and reset the state

@@ -35,12 +35,24 @@ object HighPerformance {
     var note = "not applied"
         private set
 
+    /**
+     * The SoftMaxHeapSize for a heap target: Shenandoah keeps ShenandoahEvacReserve (5 %, experimental and not readable through the MXBean) of the
+     * MAXIMUM heap free for its own copying and takes it out of SoftMaxHeapSize. A fixed 512 MB left ~14 MB of room on a 32 GB PC (8 GB max heap,
+     * 402 MB reserve), under the 10 % minimum, and the collector ran back-to-back while idle: 641 cycles in 10 s, ~20 % CPU (issue #3; the light
+     * look's 320 MB did the same on a 16 GB PC). The target plus the reserve: 5 cycles in 10 s.
+     */
+    private fun softMax(target: Long): Long {
+        val max = Runtime.getRuntime().maxMemory()
+        return (target + max / 100 * 5).coerceAtMost(max)
+    }
+
     /** The light look at start: a smaller heap target (the app's live data is 60-150 MB; the rest of a 512 MB heap is room for garbage) */
     fun applyLight() {
         runCatching {
+            val want = softMax(LIGHT_SOFT_MAX)
             ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean::class.java)
-                .setVMOption("SoftMaxHeapSize", LIGHT_SOFT_MAX.coerceAtMost(Runtime.getRuntime().maxMemory()).toString())
-            note = "light: heap target ${LIGHT_SOFT_MAX / (1024 * 1024)} MB"
+                .setVMOption("SoftMaxHeapSize", want.toString())
+            note = "light: heap target ${LIGHT_SOFT_MAX / (1024 * 1024)} MB (soft max ${want / (1024 * 1024)} MB)"
         }.onFailure { note = "light: heap target unchanged (${it.message})" }
     }
 
@@ -48,10 +60,10 @@ object HighPerformance {
         val parts = ArrayList<String>()
         runCatching {
             val bean = ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean::class.java)
-            val max = Runtime.getRuntime().maxMemory()
-            val want = (if (on) SMOOTH_SOFT_MAX else NORMAL_SOFT_MAX).coerceAtMost(max)
+            val target = if (on) SMOOTH_SOFT_MAX else NORMAL_SOFT_MAX
+            val want = softMax(target)
             bean.setVMOption("SoftMaxHeapSize", want.toString())
-            parts += "heap target ${want / (1024 * 1024)} MB"
+            parts += "heap target ${target / (1024 * 1024)} MB (soft max ${want / (1024 * 1024)} MB)"
         }.onFailure { parts += "heap target unchanged (${it.message})" }
         if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
             runCatching {
