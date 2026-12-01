@@ -39,7 +39,8 @@ object LogBuffer {
         val time = synchronized(format) { format.format(Date()) }
         val tid = Thread.currentThread().threadId()
         val prefix = "$time ${pid.toString().padStart(5)} ${tid.toString().padStart(5)} ${priorityChar(priority)} ${tag ?: "null"}: "
-        val text = msg ?: "null"
+        // masked before it is kept anywhere: the buffer, app.log and the console all go into bug reports
+        val text = LogMask.mask(msg ?: "null")
         for (part in text.split('\n')) {
             val line = prefix + part
             lines.addLast(line)

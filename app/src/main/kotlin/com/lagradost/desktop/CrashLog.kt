@@ -19,7 +19,8 @@ object CrashLog {
         if (file.isFile && file.length() > MAX_BYTES) trim(file)
         java.io.FileOutputStream(file, true).use { out ->
             if (file.length() > 0) out.write(SEPARATOR.toByteArray())
-            out.write(report.toByteArray())
+            // an exception's message often holds the address that failed, keys and all; crash.log is offered for bug reports
+            out.write(com.lagradost.desktop.runtime.LogMask.mask(report).toByteArray())
         }
     }
 

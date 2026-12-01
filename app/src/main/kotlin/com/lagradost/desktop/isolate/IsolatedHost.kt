@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.web.WebCookies
 import com.lagradost.nicehttp.requestCreator
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -54,11 +55,37 @@ object IsolatedHost {
 
     private fun noteOutput(line: String) = synchronized(recentOutput) { recentOutput.addLast(line.take(300)); while (recentOutput.size > 40) recentOutput.removeFirst() }
 
+    /** The thread that reads the sandbox's standard error, and its temporary folder (where the Java runtime writes hs_err_<pid>.log when it crashes) */
+    @Volatile private var outputReader: Thread? = null
+    @Volatile private var workerTmp: File? = null
+    /** [stop] was asked for: the end that follows is not a crash */
+    @Volatile private var stopping = false
+
+    /** Lines of the sandbox's standard error that mean it is going down: logged as errors so that Copy diagnostics (warnings and errors only) has them */
+    private val fatalOutput = Regex("^(Exception in thread|Error occurred during initialization|Error: )|OutOfMemoryError|StackOverflowError|^#\\s+(A fatal error|EXCEPTION_|SIGSEGV)")
+
     private fun diagnose(child: AppContainerLauncher.Isolated): String {
         child.waitFor(2_000)
+        // what it printed last is read by another thread: given a moment to arrive
+        outputReader?.join(250)
         val code = child.exitCode()
         val said = synchronized(recentOutput) { recentOutput.toList().takeLast(6).joinToString(" | ") }
         return "the sandbox program ended" + (code?.let { " (exit code 0x" + Integer.toHexString(it).uppercase() + ")" } ?: "") + (if (said.isNotBlank()) ": $said" else "")
+    }
+
+    /**
+     * The sandbox ended by itself. It was destroyed at once before, which cut off what it was still printing about why, and its exit code and the
+     * Java runtime's crash file were never looked at: an extension that took it down left only "the sandbox ended: the pipe is closed".
+     */
+    private fun reportEnd(child: AppContainerLauncher.Isolated, reason: String) {
+        if (stopping) { child.destroy(); return }
+        Thread({
+            val why = diagnose(child)
+            val crash = workerTmp?.let { File(it, "hs_err_${child.pid}.log") }?.takeIf { it.isFile }
+                ?.let { f -> runCatching { f.useLines { lines -> lines.filter { it.startsWith("# ") && it.length > 3 }.take(6).joinToString(" | ") } }.getOrNull() }
+            Log.w(TAG, "the sandbox ended ($reason): $why" + (crash?.takeIf { it.isNotBlank() }?.let { "; crash report: $it" } ?: ""))
+            child.destroy()
+        }, "worker-end").apply { isDaemon = true }.start()
     }
 
     fun running(): Boolean = peer?.isClosed == false && process?.isAlive() == true
@@ -87,35 +114,62 @@ object IsolatedHost {
 
     // ---- start-up ------------------------------------------------------------------------------------------------------------------------------
 
+    /**
+     * Starts are not done in the coroutine of whoever asked: a search that was given up (a new letter typed, the page left) cancelled the start half way.
+     * The cancellation was taken for a failed start: the process policies were dropped for the rest of the session, a second program was started,
+     * every extension got "the sandbox could not start" for 15 s, and a sandbox whose extensions had not been loaded again was handed out.
+     * The start now runs on its own; whoever asks only waits for it, and giving up the wait leaves it running for the next one.
+     */
+    private val startScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private var starting: kotlinx.coroutines.Deferred<RpcPeer?>? = null
+
     /** The sandbox process, started (or started again after it ended). Null when it cannot be started here: the extensions then run in the app. */
     private suspend fun ensureRunning(): RpcPeer? {
         peer?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
-        return startLock.withLock {
-            peer?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return@withLock it }
-            // a start that just failed is not repeated for every extension that loads (twenty of them made twenty processes that died the same way): it is tried again after a pause
-            if (failedStarts > 0 && System.currentTimeMillis() - lastFailedStart < pauseAfterFailure()) return@withLock null
-            val started = runCatching { start() }.onFailure {
-                failedStarts++
-                lastFailedStart = System.currentTimeMillis()
-                lastError = it.message ?: it.javaClass.simpleName
-                Log.e(TAG, "the sandbox did not start ($failedStarts): ${it.message}")
-            }.getOrNull() ?: return@withLock null
-            failedStarts = 0
-            lastError = null
-            // after a restart the extensions that were in it are loaded again
-            val specs = synchronized(loaded) { loaded.values.toList() }
-            for (spec in specs) runCatching { started.call("loadPlugin", loadBody(spec), 120_000) }.onFailure { Log.w(TAG, "${spec.internalName} did not load again: $it") }
-            // it died while the extensions were loaded again (one of them takes it down): a failed start, so the pause applies; before, every request
-            // started it twice more at once, for ever
-            if (started.isClosed) {
-                failedStarts++
-                lastFailedStart = System.currentTimeMillis()
-                lastError = "the sandbox stopped while its extensions were loaded again"
-                Log.e(TAG, "the sandbox ended while reloading its extensions ($failedStarts)")
-                return@withLock null
-            }
-            started
+        val start = synchronized(this) {
+            starting?.takeIf { it.isActive } ?: startScope.async { startLock.withLock { startAndReload() } }.also { starting = it }
         }
+        return start.await()
+    }
+
+    private suspend fun startAndReload(): RpcPeer? {
+        peer?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
+        // a start that just failed is not repeated for every extension that loads (twenty of them made twenty processes that died the same way): it is tried again after a pause
+        if (failedStarts > 0 && System.currentTimeMillis() - lastFailedStart < pauseAfterFailure()) return null
+        val started = try {
+            start()
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            failedStarts++
+            lastFailedStart = System.currentTimeMillis()
+            lastError = t.message ?: t.javaClass.simpleName
+            Log.e(TAG, "the sandbox did not start ($failedStarts): ${t.message}")
+            return null
+        }
+        failedStarts = 0
+        lastError = null
+        // after a restart the extensions that were in it are loaded again
+        val specs = synchronized(loaded) { loaded.values.toList() }
+        for (spec in specs) {
+            try {
+                started.call("loadPlugin", loadBody(spec), 120_000)
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                Log.w(TAG, "${spec.internalName} did not load again: $t")
+            }
+        }
+        // it died while the extensions were loaded again (one of them takes it down): a failed start, so the pause applies; before, every request
+        // started it twice more at once, for ever
+        if (started.isClosed) {
+            failedStarts++
+            lastFailedStart = System.currentTimeMillis()
+            lastError = "the sandbox stopped while its extensions were loaded again"
+            Log.e(TAG, "the sandbox ended while reloading its extensions ($failedStarts)")
+            return null
+        }
+        return started
     }
 
     /** A Windows that starts the program with the extra process policies and then lets it die (some do): it is started without them from then on */
@@ -125,7 +179,8 @@ object IsolatedHost {
         try {
             return startOnce(!policiesBroken)
         } catch (t: Throwable) {
-            if (policiesBroken) throw t
+            // a start that was called off says nothing about the policies
+            if (policiesBroken || t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "the sandbox did not start with the process policies (${t.message}): trying without")
             policiesBroken = true
             return startOnce(false)
@@ -133,15 +188,25 @@ object IsolatedHost {
     }
 
     private suspend fun startOnce(policies: Boolean): RpcPeer {
+        stopping = false
         val (child, rpc) = launch(workerRoot, policies)
         process = child
-        rpc.onClosed = { reason -> Log.w(TAG, "the sandbox ended: $reason"); child.destroy(); if (peer === rpc) peer = null; RemoteBrowserHost.closeFor(null) }
+        rpc.onClosed = { reason ->
+            if (peer === rpc) peer = null
+            RemoteBrowserHost.closeFor(null)
+            reportEnd(child, reason)
+        }
         peer = rpc
         settingsHash = 0
         lastSentSettings = null
         try {
             rpc.call("ping", null, 60_000)
             syncSettings(rpc)
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            runCatching { rpc.close("the start was called off") }
+            runCatching { child.destroy() }
+            if (peer === rpc) peer = null
+            throw c
         } catch (t: Throwable) {
             val why = diagnose(child)
             runCatching { rpc.close("it did not answer") }
@@ -159,6 +224,10 @@ object IsolatedHost {
         val workerRoot = root
         val data = File(workerRoot, "worker").also { it.mkdirs() }
         val tmp = File(data, "tmp").also { it.mkdirs() }
+        workerTmp = tmp
+        // crash files of the Java runtime are kept for a week (each is ~100 KB and they were never removed)
+        val weekAgo = System.currentTimeMillis() - 7 * 24 * 3600_000L
+        tmp.listFiles { f -> f.name.startsWith("hs_err_") && f.lastModified() < weekAgo }?.forEach { runCatching { it.delete() } }
         val container = AppContainerLauncher.container(CONTAINER)
         // what the program may use: the Java runtime and the app's own files (read), and its own folder (write)
         val javaHome = File(System.getProperty("java.home"))
@@ -242,7 +311,14 @@ object IsolatedHost {
         if (cds == null) WorkerCds.trainLater(workerRoot, javaHome, javaExe, classpath, env, ::options)
         else Log.i(TAG, "the sandbox starts with its start-up archive (${cds.name})")
         val child = AppContainerLauncher.launch(container, "\"${javaExe.absolutePath}\" @\"${argFile.absolutePath}\"", data, env, MEMORY_LIMIT, policies)
-        Thread({ child.stderr.bufferedReader().forEachLine { noteOutput(it); Log.i("worker", it.take(500)) } }, "worker-log").apply { isDaemon = true }.start()
+        outputReader = Thread({
+            runCatching {
+                child.stderr.bufferedReader().forEachLine {
+                    noteOutput(it)
+                    if (fatalOutput.containsMatchIn(it)) Log.e("worker", it.take(500)) else Log.i("worker", it.take(500))
+                }
+            }
+        }, "worker-log").apply { isDaemon = true; start() }
 
         val rpc = RpcPeer("host", child.stdout, child.stdin) { serve(it) }
         rpc.start()
@@ -250,6 +326,7 @@ object IsolatedHost {
     }
 
     fun stop() {
+        stopping = true
         peer?.close("the app stops it")
         process?.destroy()
         peer = null

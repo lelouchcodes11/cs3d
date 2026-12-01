@@ -4,6 +4,10 @@ on:
   # manual only (Actions tab > CI > Run workflow): a Windows build on every push used up the monthly Actions minutes
   workflow_dispatch:
 
+# it only builds and tests: no write access to the repository for the job's token
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: windows-latest

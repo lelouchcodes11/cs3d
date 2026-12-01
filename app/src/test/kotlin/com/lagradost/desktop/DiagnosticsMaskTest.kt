@@ -52,4 +52,28 @@ class DiagnosticsMaskTest {
         val plain = "11-19 17:56:13.215 I MpvPlayer: timing: first frame 2407 ms after loadfile"
         assertEquals(plain, Diagnostics.mask(plain))
     }
+
+    @Test
+    fun masksSignInCodesAndCookieHeaders() {
+        val redirect = Diagnostics.mask("opened cloudstreamapp://anilist?code=def50200a1b2c3&state=x")
+        assertFalse(redirect.contains("def50200a1b2c3"), redirect)
+        assertTrue(redirect.contains("?code=…&state=x"), redirect)
+        // not an address: stays as it is
+        assertEquals("the sandbox program ended (exit code=1)", Diagnostics.mask("the sandbox program ended (exit code=1)"))
+
+        val cookie = Diagnostics.mask("--> GET https://site.example/x\nCookie: cf_clearance=abc123; PHPSESSID=zz9")
+        assertFalse(cookie.contains("abc123"), cookie)
+        assertFalse(cookie.contains("zz9"), cookie)
+        assertTrue(cookie.contains("Cookie: …"), cookie)
+        val apiKey = Diagnostics.mask("X-Api-Key: 0123456789abcdef")
+        assertEquals("X-Api-Key: …", apiKey)
+    }
+
+    @Test
+    fun everyLogLineIsMaskedBeforeItIsKept() {
+        com.lagradost.desktop.runtime.LogBuffer.add(4, "MaskTest", "loading https://example.com/a.m3u8?token=SHOULD_NOT_STAY")
+        val kept = com.lagradost.desktop.runtime.LogBuffer.snapshot().filter { it.contains("MaskTest") }
+        assertTrue(kept.isNotEmpty())
+        assertFalse(kept.any { it.contains("SHOULD_NOT_STAY") }, kept.joinToString("\n"))
+    }
 }

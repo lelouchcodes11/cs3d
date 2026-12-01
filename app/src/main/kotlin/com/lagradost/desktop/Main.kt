@@ -156,14 +156,6 @@ fun main(args: Array<String>) {
     // the normal target too: the launcher's fixed -XX:SoftMaxHeapSize=512m left the collector no room on a PC with 32 GB or more (see HighPerformance.softMax)
     if (highPc) com.lagradost.desktop.platform.HighPerformance.apply(true) else if (lightPc) com.lagradost.desktop.platform.HighPerformance.applyLight()
     else com.lagradost.desktop.platform.HighPerformance.apply(false)
-    // Coil keeps the decoded pictures up to a quarter of the JVM's largest heap (a gigabyte on a 16 GB PC) and the heap grows to hold them; on a PC with little
-    // free memory that is paging, which looks like the window hanging. 160 MB holds the pictures of several screens (64 MB on a weak PC).
-    runCatching {
-        coil3.SingletonImageLoader.setSafe { context ->
-            coil3.ImageLoader.Builder(context).memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes((if (lightPc) 64L else if (highPc) 512L else 160L) * 1024 * 1024).build() }
-                .components { add(com.lagradost.desktop.ui.components.ImageQuality.upgrade); add(com.lagradost.desktop.ui.components.ImageQuality.decoder) }.build()
-        }
-    }
     com.lagradost.desktop.platform.StartupProfile.startSamplerIfRequested()
     com.lagradost.desktop.platform.StartupProfile.mark("application initialised")
     // upstream CloudStreamApp is the SingletonImageLoader.Factory, so the loader exists before any activity

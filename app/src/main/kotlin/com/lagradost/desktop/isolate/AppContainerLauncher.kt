@@ -138,7 +138,8 @@ object AppContainerLauncher {
     fun hasAccess(container: Container, path: File, write: Boolean): Boolean {
         if (!path.exists()) return false
         val full = path.absolutePath
-        val name = WString(if (full.length > 240 && !full.startsWith("\\\\")) "\\?\\" + full else full)
+        // the long form is \\?\ as in [grant]; this one had lost a backslash, so a path that long was never found granted and was granted again at every start
+        val name = WString(if (full.length > 240 && !full.startsWith("\\\\")) "\\\\?\\" + full else full)
         val dacl = PointerByReference()
         val descriptor = PointerByReference()
         if (adv.GetNamedSecurityInfoW(name, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null, null, dacl, null, descriptor) != 0) return false
@@ -195,24 +196,46 @@ object AppContainerLauncher {
     class Isolated(private val process: Pointer, private val job: Pointer?, val pid: Int, val stdin: OutputStream, val stdout: InputStream, val stderr: InputStream) {
         private val closed = AtomicBoolean()
 
-        fun isAlive(): Boolean {
-            val code = IntByReference()
-            return kernel.GetExitCodeProcess(process, code) && code.value == 259
+        /**
+         * The process handle is only used while it is open: [isAlive] and [exitCode] were asked after [destroy] had closed it, and Windows hands a freed
+         * handle value to the next thing opened, so the answer could be about another process (or a file). Questions share the lock, [destroy] has it alone.
+         */
+        private val handleLock = java.util.concurrent.locks.ReentrantReadWriteLock()
+
+        private inline fun <T> whileOpen(otherwise: T, block: () -> T): T {
+            val read = handleLock.readLock()
+            read.lock()
+            try {
+                return if (closed.get()) otherwise else block()
+            } finally {
+                read.unlock()
+            }
         }
 
-        fun exitCode(): Int? = IntByReference().let { c -> if (kernel.GetExitCodeProcess(process, c) && c.value != 259) c.value else null }
+        fun isAlive(): Boolean = whileOpen(false) {
+            val code = IntByReference()
+            kernel.GetExitCodeProcess(process, code) && code.value == 259
+        }
 
-        fun waitFor(millis: Long): Boolean = kernel.WaitForSingleObject(process, millis.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()) == 0
+        fun exitCode(): Int? = whileOpen(null) { IntByReference().let { c -> if (kernel.GetExitCodeProcess(process, c) && c.value != 259) c.value else null } }
+
+        fun waitFor(millis: Long): Boolean = whileOpen(true) { kernel.WaitForSingleObject(process, millis.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()) == 0 }
 
         /** Ends the program (and closes the pipes); the job's handle goes with it */
         fun destroy() {
-            if (!closed.compareAndSet(false, true)) return
-            runCatching { kernel.TerminateProcess(process, 1) }
-            runCatching { stdin.close() }
-            runCatching { stdout.close() }
-            runCatching { stderr.close() }
-            runCatching { kernel.CloseHandle(process) }
-            job?.let { runCatching { kernel.CloseHandle(it) } }
+            val write = handleLock.writeLock()
+            write.lock()
+            try {
+                if (!closed.compareAndSet(false, true)) return
+                runCatching { kernel.TerminateProcess(process, 1) }
+                runCatching { stdin.close() }
+                runCatching { stdout.close() }
+                runCatching { stderr.close() }
+                runCatching { kernel.CloseHandle(process) }
+                job?.let { runCatching { kernel.CloseHandle(it) } }
+            } finally {
+                write.unlock()
+            }
         }
     }
 
@@ -224,17 +247,46 @@ object AppContainerLauncher {
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (len == 0) return 0
-            val buffer = if (off == 0) b else ByteArray(len)
-            val n = IntByReference()
-            if (!kernel.ReadFile(handle, buffer, minOf(len, buffer.size), n, null) || n.value == 0) return -1
-            if (buffer !== b) System.arraycopy(buffer, 0, b, off, n.value)
-            return n.value
+            synchronized(state) {
+                if (closeAsked) return -1
+                reading = true
+            }
+            try {
+                val buffer = if (off == 0) b else ByteArray(len)
+                val n = IntByReference()
+                while (true) {
+                    // the end of the pipe is a failed read (ERROR_BROKEN_PIPE once the sandbox's side is closed). A read that succeeds with nothing (the
+                    // other side wrote zero bytes) is not the end: taken for one, it made the app give up a sandbox that was running fine
+                    if (!kernel.ReadFile(handle, buffer, minOf(len, buffer.size), n, null)) return -1
+                    if (n.value > 0) break
+                    if (synchronized(state) { closeAsked }) return -1
+                }
+                if (buffer !== b) System.arraycopy(buffer, 0, b, off, n.value)
+                return n.value
+            } finally {
+                synchronized(state) {
+                    reading = false
+                    if (closeAsked) closeHandleOnce()
+                }
+            }
         }
 
         // once only: the pipe is closed by the RPC peer and again by destroy(); Windows reuses a freed handle value, so a second CloseHandle could close
-        // an unrelated file or socket opened in between
-        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-        override fun close() { if (closed.compareAndSet(false, true)) kernel.CloseHandle(handle) }
+        // an unrelated file or socket opened in between. For the same reason it is not closed under a read that is still waiting on it (the reading
+        // thread read on, from whatever got that value next): the read that is going on closes it when it returns (the program's end breaks the pipe)
+        private val state = Object()
+        private var reading = false
+        private var closeAsked = false
+        private var handleClosed = false
+
+        private fun closeHandleOnce() {
+            if (!handleClosed) { handleClosed = true; kernel.CloseHandle(handle) }
+        }
+
+        override fun close() = synchronized(state) {
+            closeAsked = true
+            if (!reading) closeHandleOnce()
+        }
     }
 
     private class PipeOut(private val handle: Pointer) : OutputStream() {
