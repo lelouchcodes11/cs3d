@@ -192,26 +192,29 @@ class SyncViewModel : ViewModel() {
     }
 
     // desktop: [includeUnlisted] as for [autoStarted]: an episode count on its own does not put a title on the user's lists
-    fun modifyMaxEpisode(episodeNum: Int, includeUnlisted: Boolean = false) {
+    fun modifyMaxEpisode(episodeNum: Int, includeUnlisted: Boolean = false, seasonEpisode: Int? = null, seasonLength: Int? = null) {
         Log.i(TAG, "modifyMaxEpisode = $episodeNum")
-        submit(com.lagradost.desktop.core.SyncRetry.MAX_EPISODE, episodeNum, includeUnlisted)
+        submit(com.lagradost.desktop.core.SyncRetry.MAX_EPISODE, episodeNum, includeUnlisted, seasonEpisode = seasonEpisode, seasonLength = seasonLength)
     }
 
     // desktop: what playback tells the trackers goes through SyncRetry: a change that cannot be sent (service down, network gone as the episode
     // ended) is tried again later instead of being lost
-    private fun submit(kind: String, episode: Int = 0, includeUnlisted: Boolean = false) = ioSafe {
+    private fun submit(kind: String, episode: Int = 0, includeUnlisted: Boolean = false, movie: Boolean = false, seasonEpisode: Int? = null, seasonLength: Int? = null) = ioSafe {
         val total = (metadata.value as? Resource.Success)?.value?.totalEpisodes
         syncs.toList().amap { (prefix, id) ->
-            com.lagradost.desktop.core.SyncRetry.submit(com.lagradost.desktop.core.SyncRetry.Op(prefix, id, kind, episode, includeUnlisted, total))
+            com.lagradost.desktop.core.SyncRetry.submit(
+                com.lagradost.desktop.core.SyncRetry.Op(prefix, id, kind, episode, includeUnlisted, total, movie = movie, seasonEpisode = seasonEpisode, seasonLength = seasonLength)
+            )
         }
     }
 
     // desktop: the list status follows playback. Watching when a title on a list (Planning, On hold, Dropped) is started, Completed when the last
     // episode is done. A title that is already Watching / Completed / Re-watching is left alone. A title on no list is only added when
     // [includeUnlisted] (Settings > Player > Add every title I play): playing something once must not fill the user's lists.
-    fun autoStarted(includeUnlisted: Boolean = false) = submit(com.lagradost.desktop.core.SyncRetry.STARTED, 0, includeUnlisted)
+    fun autoStarted(includeUnlisted: Boolean = false, movie: Boolean = false) = submit(com.lagradost.desktop.core.SyncRetry.STARTED, 0, includeUnlisted, movie)
 
-    fun autoFinished(episode: Int, includeUnlisted: Boolean = false) = submit(com.lagradost.desktop.core.SyncRetry.FINISHED, episode, includeUnlisted)
+    fun autoFinished(episode: Int, includeUnlisted: Boolean = false, movie: Boolean = false, seasonEpisode: Int? = null, seasonLength: Int? = null) =
+        submit(com.lagradost.desktop.core.SyncRetry.FINISHED, episode, includeUnlisted, movie, seasonEpisode, seasonLength)
 
     /// modifies the current sync data, return null if you don't want to change it
     private fun modifyData(update: ((SyncAPI.AbstractSyncStatus) -> (SyncAPI.AbstractSyncStatus?))) =

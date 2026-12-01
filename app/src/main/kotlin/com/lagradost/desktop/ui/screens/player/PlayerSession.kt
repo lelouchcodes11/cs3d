@@ -1105,10 +1105,46 @@ class PlayerSession(
         rewatchNoted = com.lagradost.desktop.stats.WatchLog.progress(key, episodeId, position.toFloat() / duration, rewatchNoted)
     }
 
+    /** The content time that really played of the current episode (ticks at playing speed; a seek is not playing) and where it began */
+    private var playedEpisodeId = Int.MIN_VALUE
+    private var playedMs = 0L
+    private var playedLastPos = -1L
+    private var playedFromPos = 0L
+
+    private fun notePlayed(position: Long, episodeId: Int) {
+        if (episodeId != playedEpisodeId) {
+            playedEpisodeId = episodeId; playedMs = 0L; playedLastPos = -1L; playedFromPos = position
+        }
+        val delta = position - playedLastPos
+        if (playedLastPos >= 0 && delta in 1..2500L) playedMs += delta
+        playedLastPos = position
+    }
+
+    /**
+     * Whether this episode was watched, before the trackers are told: they were told on the position alone, so a jump to 90 % to look at the
+     * end, or a broken stream of 30 s that ran to its end, counted as watched (and could complete the show). Five minutes (or a quarter of a short
+     * episode) must have played; a resume from 40 % or more needs a minute, the rest was watched before. A video far shorter than the episode's
+     * runtime (under 45 %) is not the episode.
+     */
+    private fun watchedEnough(duration: Long, meta: ResultEpisode): Boolean {
+        val runtimeMs = meta.runTime?.takeIf { it in 1..600 }?.let { it * 60_000L }
+        if (runtimeMs != null && duration < runtimeMs * 45 / 100) return false
+        if (playedMs >= minOf(5 * 60_000L, duration / 4)) return true
+        return playedFromPos >= duration * 2 / 5 && playedMs >= 60_000L
+    }
+
+    /** The episode's place in its season on the page, and how many episodes that season has (SyncRetry.episodeFor) */
+    private fun seasonPlace(meta: ResultEpisode): Pair<Int?, Int?> {
+        if (meta.season == null) return null to null
+        val inSeason = runCatching { vm.generator?.videos?.count { (it as? ResultEpisode)?.season == meta.season } }.getOrNull()?.takeIf { it > 0 }
+        return meta.episode to inSeason
+    }
+
     private fun positionChanged(position: Long, duration: Long) {
         val meta = currentMeta as? ResultEpisode
         if (meta?.tvType?.isLiveStream() == true || meta?.tvType == TvType.NSFW) return
         if (duration <= 0L) return
+        meta?.let { notePlayed(position, it.id) }
         // the next episode of a season pack: its first parts are fetched ahead in the last three minutes
         if (playingTorrent && duration - position in 1..180_000) TorrentEngine.prefetchNextEpisode()
         if (!requestedStamps) {
@@ -1120,24 +1156,29 @@ class PlayerSession(
         logWatch(position, duration, meta)
         maybeStartThumbs(position, duration, meta)
         // the tracker's list status: Watching when the title starts, Completed when its last episode is done
+        val watched = meta != null && percentage >= UPDATE_SYNC_PROGRESS_PERCENTAGE && watchedEnough(duration, meta)
+        val movie = meta?.tvType?.isMovieType() == true
+        // counted over the page's episodes: only when a tracker is to be told
+        val place by lazy { meta?.let { seasonPlace(it) } ?: (null to null) }
         if (meta != null && prefs.getBoolean(ctx.getString(R.string.auto_status_sync_key), true)) {
             val everyTitle = prefs.getBoolean(ctx.getString(R.string.auto_status_sync_all_key), false)
             if (!statusStartedSent && position > 20_000L) {
                 statusStartedSent = true
-                sync.autoStarted(everyTitle)
+                sync.autoStarted(everyTitle, movie)
             }
-            if (!statusFinishedSent && percentage >= UPDATE_SYNC_PROGRESS_PERCENTAGE) {
+            if (!statusFinishedSent && watched) {
                 statusFinishedSent = true
-                sync.autoFinished(meta.totalEpisodeIndex ?: meta.episode, everyTitle)
+                sync.autoFinished(meta.totalEpisodeIndex ?: meta.episode, everyTitle, movie, place.first, place.second)
             }
         }
         // the number the tracker gets is the one remembered: remembering the episode of the season (12) and sending the count over all seasons
         // (13 for S2 E1) skipped every episode of season 2 up to E12 when the next-episode button went on from S1 E12
         val syncEpisode = meta?.let { it.totalEpisodeIndex ?: it.episode }
-        if (meta != null && syncEpisode != null && percentage >= UPDATE_SYNC_PROGRESS_PERCENTAGE && (maxEpisodeSet ?: -1) < syncEpisode) {
+        if (meta != null && syncEpisode != null && watched && (maxEpisodeSet ?: -1) < syncEpisode) {
             if (prefs.getBoolean(ctx.getString(R.string.episode_sync_enabled_key), true)) {
                 maxEpisodeSet = syncEpisode
-                sync.modifyMaxEpisode(syncEpisode, includeUnlisted = prefs.getBoolean(ctx.getString(R.string.auto_status_sync_key), true) && prefs.getBoolean(ctx.getString(R.string.auto_status_sync_all_key), false))
+                sync.modifyMaxEpisode(syncEpisode, includeUnlisted = prefs.getBoolean(ctx.getString(R.string.auto_status_sync_key), true) && prefs.getBoolean(ctx.getString(R.string.auto_status_sync_all_key), false),
+                    seasonEpisode = place.first, seasonLength = place.second)
             }
         }
         if (percentage >= PRELOAD_NEXT_EPISODE_PERCENTAGE) vm.preLoadNextLinks()

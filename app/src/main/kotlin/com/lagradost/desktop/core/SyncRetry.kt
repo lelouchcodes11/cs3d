@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -43,7 +44,28 @@ object SyncRetry {
         /** The account it was made for: another account (profile switch, sign-out) does not get it */
         val user: Int? = null,
         val at: Long = System.currentTimeMillis(),
+        /** A film: it has no episodes to count, finishing it completes it */
+        val movie: Boolean = false,
+        /** The episode within its season and the number of episodes of that season on the page (see [episodeFor]) */
+        val seasonEpisode: Int? = null,
+        val seasonLength: Int? = null,
     )
+
+    /**
+     * The episode to give a tracker entry of [max] episodes. [Op.episode] is counted over all seasons (13 for S2 E1), which is right for an entry
+     * that holds the whole show. Past the end of the entry it was cut to the entry's length: for the entry of season 2 alone (12 episodes) that
+     * made S2 E1 "12 watched" and completed it. An entry exactly as long as the season being played is taken for that season's own entry, and
+     * gets the episode of the season; otherwise the old cut stands (an entry of season 1 is done once a later season plays).
+     */
+    internal fun episodeFor(op: Op, max: Int?): Int {
+        if (max == null || op.episode <= max) return op.episode
+        val inSeason = op.seasonEpisode
+        if (inSeason != null && op.seasonLength == max && inSeason in 1..max) return inSeason
+        return max
+    }
+
+    /** Simkl keeps films under Plan to watch, Completed and Dropped only: Watching is refused for them */
+    private fun watchingAllowed(op: Op) = !(op.movie && op.prefix == "simkl")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
@@ -59,26 +81,29 @@ object SyncRetry {
             // never more than the title has: the count over all seasons (13 for S2 E1) on a tracker entry of one 12-episode season was
             // refused, and the refused change was tried again every few minutes for a week
             val max = (status.maxEpisodes ?: op.total)?.takeIf { it > 0 }
-            val episode = if (max != null) minOf(op.episode, max) else op.episode
+            val episode = episodeFor(op, max)
             when {
                 watched == null || episode <= watched -> null
                 // a title on no list: MyAnimeList and Simkl put it under Watching, AniList was sent a removal that failed and was tried again
                 // for a week. Only with "add every title I play" (as the start of playback does)
-                status.status == SyncWatchType.NONE -> if (op.includeUnlisted) status.also { it.watchedEpisodes = episode; it.status = SyncWatchType.WATCHING } else null
+                status.status == SyncWatchType.NONE -> if (op.includeUnlisted && watchingAllowed(op)) status.also { it.watchedEpisodes = episode; it.status = SyncWatchType.WATCHING } else null
                 else -> status.also { it.watchedEpisodes = episode }
             }
         }
         // Watching when a title on a list (Planning, On hold, Dropped) is started; one on no list only when [includeUnlisted]
-        STARTED -> when (status.status) {
+        STARTED -> if (!watchingAllowed(op)) null else when (status.status) {
             SyncWatchType.NONE -> if (op.includeUnlisted) status.also { it.status = SyncWatchType.WATCHING } else null
             SyncWatchType.PLANTOWATCH, SyncWatchType.ONHOLD, SyncWatchType.DROPPED -> status.also { it.status = SyncWatchType.WATCHING }
             else -> null
         }
         FINISHED -> {
-            val max = status.maxEpisodes ?: op.total
+            val max = (status.maxEpisodes ?: op.total)?.takeIf { it > 0 }
             when {
                 status.status == SyncWatchType.NONE && !op.includeUnlisted -> null
-                max == null || max <= 0 || op.episode < max || status.status == SyncWatchType.COMPLETED -> null
+                status.status == SyncWatchType.COMPLETED -> null
+                // a film on a tracker that counts no episodes for it (Simkl): it was never completed
+                max == null -> if (op.movie) status.also { it.status = SyncWatchType.COMPLETED } else null
+                episodeFor(op, max) < max -> null
                 else -> status.also { it.watchedEpisodes = max; it.status = SyncWatchType.COMPLETED }
             }
         }
@@ -92,8 +117,19 @@ object SyncRetry {
         if (!send(withUser)) keep(withUser)
     }
 
+    /**
+     * One change at a time per tracker entry. Each change reads the entry and sends it back whole (AniList, MAL and Kitsu are always sent the status,
+     * the score and the episodes): at 90 % of the last episode "watched up to" and "finished" went out together, both read Watching, and when
+     * "watched up to" was written last it put the entry back to Watching after "finished" had completed it.
+     */
+    private val entryLocks = HashMap<String, kotlinx.coroutines.sync.Mutex>()
+
+    private fun lockOf(op: Op) = synchronized(entryLocks) { entryLocks.getOrPut(op.prefix + "|" + op.id) { kotlinx.coroutines.sync.Mutex() } }
+
     /** true: done (or nothing to do, or no longer possible); false: the tracker could not be reached */
-    private suspend fun send(op: Op): Boolean {
+    private suspend fun send(op: Op): Boolean = lockOf(op).withLock { sendNow(op) }
+
+    private suspend fun sendNow(op: Op): Boolean {
         val repo = AccountManager.syncApis.firstOrNull { it.idPrefix == op.prefix } ?: return true
         val user = repo.authUser() ?: return true
         if (op.user != null && op.user != user.id) return true
@@ -151,6 +187,7 @@ object SyncRetry {
                     list += Op(
                         o.getString("prefix"), o.getString("id"), o.getString("kind"), o.optInt("episode"), o.optBoolean("includeUnlisted"),
                         o.optInt("total", -1).takeIf { it >= 0 }, o.optInt("user", Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }, o.optLong("at"),
+                        o.optBoolean("movie"), o.optInt("seasonEpisode", -1).takeIf { it >= 0 }, o.optInt("seasonLength", -1).takeIf { it >= 0 },
                     )
                 }
             }
@@ -165,7 +202,11 @@ object SyncRetry {
         val a = JSONArray()
         for (op in list) a.put(
             JSONObject().put("prefix", op.prefix).put("id", op.id).put("kind", op.kind).put("episode", op.episode)
-                .put("includeUnlisted", op.includeUnlisted).put("at", op.at).apply { op.total?.let { put("total", it) }; op.user?.let { put("user", it) } }
+                .put("includeUnlisted", op.includeUnlisted).put("at", op.at).apply {
+                    op.total?.let { put("total", it) }; op.user?.let { put("user", it) }
+                    if (op.movie) put("movie", true)
+                    op.seasonEpisode?.let { put("seasonEpisode", it) }; op.seasonLength?.let { put("seasonLength", it) }
+                }
         )
         runCatching { f.writeTextAtomic(a.toString()) }.onFailure { Log.w(TAG, "pending changes not saved: $it") }
     }
