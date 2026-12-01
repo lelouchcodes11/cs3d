@@ -3,6 +3,10 @@ package com.lagradost.desktop.stats
 import com.lagradost.desktop.core.writeTextAtomic
 import android.util.Log
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 
@@ -13,10 +17,17 @@ import java.io.File
 object ResumeExtras {
     private const val TAG = "ResumeExtras"
     private val lock = Any()
+    private val writeLock = Any()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val thumbs = LinkedHashMap<Int, String>()
     private val sources = LinkedHashMap<Int, String>()
     private var loaded = false
+    private var dirty = false
     private val file: File get() = File(AndroidRuntime.dataDir, "resume_extras.json")
+
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "resume-extras-flush"))
+    }
 
     private fun ensure() {
         if (loaded) return
@@ -37,33 +48,43 @@ object ResumeExtras {
 
     fun setThumb(episodeId: Int?, url: String?) {
         if (episodeId == null || url.isNullOrBlank()) return
-        synchronized(lock) {
+        val changed = synchronized(lock) {
             ensure()
             if (thumbs[episodeId] == url) return
             thumbs[episodeId] = url
             while (thumbs.size > 300) thumbs.remove(thumbs.keys.first())
-            save()
+            dirty = true
+            true
         }
+        if (changed) scope.launch { flush() }
     }
 
     fun setSource(parentId: Int?, name: String?) {
         if (parentId == null || name.isNullOrBlank()) return
-        synchronized(lock) {
+        val changed = synchronized(lock) {
             ensure()
             if (sources[parentId] == name) return
             sources.remove(parentId)
             sources[parentId] = name
             while (sources.size > 300) sources.remove(sources.keys.first())
-            save()
+            dirty = true
+            true
         }
+        if (changed) scope.launch { flush() }
     }
 
-    private fun save() {
-        runCatching {
-            val root = JSONObject()
-            root.put("thumbs", JSONObject().also { o -> thumbs.forEach { (k, v) -> o.put(k.toString(), v) } })
-            root.put("sources", JSONObject().also { o -> sources.forEach { (k, v) -> o.put(k.toString(), v) } })
-            file.writeTextAtomic(root.toString())
-        }.onFailure { Log.w(TAG, "save: $it") }
+    // serialize disk writes off the UI thread (playback used to block on writeTextAtomic at every episode start)
+    private fun flush() {
+        synchronized(writeLock) {
+            val text = synchronized(lock) {
+                if (!dirty) return
+                dirty = false
+                val root = JSONObject()
+                root.put("thumbs", JSONObject().also { o -> thumbs.forEach { (k, v) -> o.put(k.toString(), v) } })
+                root.put("sources", JSONObject().also { o -> sources.forEach { (k, v) -> o.put(k.toString(), v) } })
+                root.toString()
+            }
+            runCatching { file.writeTextAtomic(text) }.onFailure { Log.w(TAG, "save: $it") }
+        }
     }
 }

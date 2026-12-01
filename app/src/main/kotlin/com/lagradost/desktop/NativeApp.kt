@@ -304,19 +304,21 @@ object NativeKeys {
         when (e.key) {
             Key.Tab, Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> InputMode.keyboard = true
         }
+        val modalOpen = Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty()
         return when {
-            // Esc closes the top dialog, else leaves full screen (whatever has the keyboard focus)
-            e.key == Key.Escape && ShellState.homeSearchOpen -> { ShellState.homeSearchOpen = false; true }
-            e.key == Key.Escape -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() || run {
+            // Esc closes the top dialog first, then home search, else leaves full screen (whatever has the keyboard focus)
+            e.key == Key.Escape -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() ||
+                (ShellState.homeSearchOpen && run { ShellState.homeSearchOpen = false; true }) || run {
                 val host = com.lagradost.desktop.runtime.AndroidRuntime.host
                 if (host.isFullscreen()) { host.setFullscreen(false); true } else false
             } || playerKey(e)
             // Enter presses the main button of the top dialog, as in Windows (it did nothing); not while the keyboard moves the focus (Tab):
             // then the focused button takes it
             (e.key == Key.Enter || e.key == Key.NumPadEnter) && !InputMode.keyboard && Overlays.onEnter() -> true
-            e.isAltPressed && e.key == Key.DirectionLeft -> Navigator.back()
-            // Ctrl+F too, as in a browser (not on the video page, where F is full screen)
-            e.isCtrlPressed && (e.key == Key.K || e.key == Key.E || (e.key == Key.F && Navigator.current.route !is com.lagradost.desktop.core.Route.Player)) -> {
+            // Alt+Left must not navigate the page behind an open modal dialog
+            !modalOpen && e.isAltPressed && e.key == Key.DirectionLeft -> Navigator.back()
+            // Ctrl+F too, as in a browser (not on the video page, where F is full screen, and not while a modal dialog is open)
+            !modalOpen && e.isCtrlPressed && (e.key == Key.K || e.key == Key.E || (e.key == Key.F && Navigator.current.route !is com.lagradost.desktop.core.Route.Player)) -> {
                 // the floating bar look has no search box in its bar: on Home the one of the extension shown there opens
                 if (Navigator.current.route is com.lagradost.desktop.core.Route.Home && (com.lagradost.desktop.ui.fluent.Appearance.navPosition == com.lagradost.desktop.ui.fluent.NavPosition.Floating || com.lagradost.desktop.ui.fluent.Skins.spec != null)) ShellState.homeSearchOpen = true
                 runCatching { ShellState.searchFocus.requestFocus() }

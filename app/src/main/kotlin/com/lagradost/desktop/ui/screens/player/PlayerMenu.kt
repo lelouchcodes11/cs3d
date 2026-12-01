@@ -114,7 +114,27 @@ private val ROW_HEIGHT = 40.dp
 
 /** The menu card; [onPage] null closes it. [maxHeight]: the room above the controls */
 @Composable
-internal fun PlayerMenu(s: PlayerSession, page: MenuPage, onPage: (MenuPage?) -> Unit, maxHeight: Dp, modifier: Modifier = Modifier, fromTop: Boolean = false, originX: Float = 1f) {
+internal fun PlayerMenu(
+    s: PlayerSession,
+    page: MenuPage,
+    onPage: (MenuPage?) -> Unit,
+    maxHeight: Dp,
+    modifier: Modifier = Modifier,
+    fromTop: Boolean = false,
+    originX: Float = 1f,
+    onSearchOpen: (Boolean) -> Unit = {},
+    onDelayEditing: (Boolean) -> Unit = {},
+) {
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            onSearchOpen(false)
+            onDelayEditing(false)
+        }
+    }
+    LaunchedEffect(page) {
+        if (page != MenuPage.Sources) onSearchOpen(false)
+        if (page != MenuPage.SubtitleTiming && page != MenuPage.AudioDelay) onDelayEditing(false)
+    }
     val shape = RoundedCornerShape(18.dp)
     // it comes up out of the button that opened it: a little scale, a soft slide, a fade
     val appear = remember { Animatable(if (Appearance.motion == Motion.Off) 1f else 0f) }
@@ -151,13 +171,13 @@ internal fun PlayerMenu(s: PlayerSession, page: MenuPage, onPage: (MenuPage?) ->
                 }
                 when (p) {
                     MenuPage.Root -> RootPage(s, onPage)
-                    MenuPage.Sources -> SourcesPage(s, onPage)
+                    MenuPage.Sources -> SourcesPage(s, onPage) { if (page == MenuPage.Sources) onSearchOpen(it) }
                     MenuPage.Quality -> QualityPage(s)
                     MenuPage.Audio -> AudioPage(s)
                     MenuPage.Tracks -> TracksPage(s)
                     MenuPage.Subtitles -> SubtitlesPage(s, onPage)
-                    MenuPage.SubtitleTiming -> SubtitleTimingPage(s)
-                    MenuPage.AudioDelay -> AudioDelayPage(s)
+                    MenuPage.SubtitleTiming -> SubtitleTimingPage(s) { if (page == MenuPage.SubtitleTiming) onDelayEditing(it) }
+                    MenuPage.AudioDelay -> AudioDelayPage(s) { if (page == MenuPage.AudioDelay) onDelayEditing(it) }
                     MenuPage.SecondSubtitle -> SecondSubtitlePage(s)
                     MenuPage.Speed -> ChoicePage(speeds.map { speedLabel(it) }, speeds.indexOf(s.speed)) { s.changeSpeed(speeds[it]) }
                     MenuPage.Picture -> ChoicePage(Resize.entries.map { it.label }, Resize.entries.indexOf(s.resize)) { s.changeResize(Resize.entries[it]) }
@@ -253,7 +273,7 @@ private fun tier(w: Int?, h: Int?): String? {
 }
 
 @Composable
-private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
+private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchOpen: (Boolean) -> Unit) {
     val all = s.sources()
     val usable = all.filter { it.usable || it.current }
     val hidden = all.size - usable.size
@@ -277,13 +297,17 @@ private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
         words.all { it in hay }
     }
     val state = rememberLazyListState(initialFirstVisibleItemIndex = (sources.indexOfFirst { it.current } - 2).coerceAtLeast(0))
+    val showSearch = all.size > 4
+    // let the native overlay window become focusable while the search box is present so clicking it can focus it
+    LaunchedEffect(showSearch) { onSearchOpen(showSearch) }
+    var boxFocused by remember { mutableStateOf(false) }
     // the controls window takes the keyboard while the box has it (it does not otherwise: the keys belong to the player)
-    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { s.typing = false } }
+    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { if (boxFocused) s.typing = false } }
     Column {
-        if (all.size > 4) Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+        if (showSearch) Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
             com.lagradost.desktop.ui.fluent.TextBox(
                 query, { query = it }, Modifier.fillMaxWidth(), placeholder = "Search ${all.size} sources", leadingIcon = Icons.Search,
-                onFocusChange = { s.typing = it }, height = 32.dp, pill = true,
+                onFocusChange = { boxFocused = it; s.typing = it }, height = 32.dp, pill = true,
             )
         }
         // sort: the usual chips of the menu, only the orders that mean something for what was found
@@ -545,7 +569,7 @@ private fun SubtitlesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
 
 /** Delay (steps of 100 ms) and the saved size, applied while they change */
 @Composable
-private fun SubtitleTimingPage(s: PlayerSession) {
+private fun SubtitleTimingPage(s: PlayerSession, onDelayEditing: (Boolean) -> Unit) {
     val size = com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value.fixedTextSize ?: com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE
     Column(Modifier.verticalScrollIfNeeded().padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column {
@@ -553,7 +577,7 @@ private fun SubtitleTimingPage(s: PlayerSession) {
             FText("Later: the text comes after the voice", style = Fluent.type.caption, color = MenuColors.tertiary)
             Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 StepButton("−") { s.setSubtitleDelay(s.subtitleDelayMs - 100) }
-                DelayValue(s, s.subtitleDelayMs, Modifier.weight(1f)) { s.setSubtitleDelay(it) }
+                DelayValue(s, s.subtitleDelayMs, Modifier.weight(1f), onDelayEditing) { s.setSubtitleDelay(it) }
                 StepButton("+") { s.setSubtitleDelay(s.subtitleDelayMs + 100) }
             }
         }
@@ -684,14 +708,14 @@ private fun HeaderAction(text: String, onClick: () -> Unit) {
 
 /** Audio delay (steps of 50 ms, or typed): for a sound that is ahead of or behind the picture (Bluetooth headphones, a badly made file) */
 @Composable
-private fun AudioDelayPage(s: PlayerSession) {
+private fun AudioDelayPage(s: PlayerSession, onDelayEditing: (Boolean) -> Unit) {
     Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column {
             FText("Delay", color = MenuColors.text)
             FText("Later: the sound comes after the picture", style = Fluent.type.caption, color = MenuColors.tertiary)
             Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 StepButton("−") { s.setAudioDelay(s.audioDelayMs - 50) }
-                DelayValue(s, s.audioDelayMs, Modifier.weight(1f)) { s.setAudioDelay(it) }
+                DelayValue(s, s.audioDelayMs, Modifier.weight(1f), onDelayEditing) { s.setAudioDelay(it) }
                 StepButton("+") { s.setAudioDelay(s.audioDelayMs + 50) }
             }
             FText("Click the number to type it", Modifier.padding(top = 4.dp), style = Fluent.type.caption, color = MenuColors.tertiary)
@@ -710,7 +734,7 @@ internal fun parseDelay(text: String): Long? {
 
 /** The delay as text; a click turns it into a box to type a value in (Enter keeps it, Esc leaves it) */
 @Composable
-private fun DelayValue(s: PlayerSession, ms: Long, modifier: Modifier, onSet: (Long) -> Unit) {
+private fun DelayValue(s: PlayerSession, ms: Long, modifier: Modifier, onEditingChange: (Boolean) -> Unit, onSet: (Long) -> Unit) {
     var editing by remember { mutableStateOf(false) }
     val shown = "${if (ms > 0) "+" else ""}$ms ms"
     if (!editing) {
@@ -719,7 +743,11 @@ private fun DelayValue(s: PlayerSession, ms: Long, modifier: Modifier, onSet: (L
         val shape = RoundedCornerShape(8.dp)
         Box(
             modifier.padding(horizontal = 8.dp).height(34.dp).clip(shape).background(if (hovered) Color(0x1FFFFFFF) else Color.Transparent, shape)
-                .fluentClickable(source, true, shape, Role.Button) { editing = true },
+                .fluentClickable(source, true, shape, Role.Button) {
+                    // tell the player before TextBox composes and requests focus so the native overlay window is already focusable
+                    onEditingChange(true)
+                    editing = true
+                },
             contentAlignment = Alignment.Center,
         ) { FText(shown, style = Fluent.type.bodyStrong.copy(fontFeatureSettings = "tnum"), color = MenuColors.text, maxLines = 1) }
         return
@@ -727,14 +755,35 @@ private fun DelayValue(s: PlayerSession, ms: Long, modifier: Modifier, onSet: (L
     var text by remember { mutableStateOf(ms.toString()) }
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     var hadFocus by remember { mutableStateOf(false) }
+    var closed by remember { mutableStateOf(false) }
     fun close(keep: Boolean) {
+        if (closed) return
+        closed = true
         if (keep) parseDelay(text)?.let(onSet)
         editing = false
         s.typing = false
+        onEditingChange(false)
     }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) {
+        // in the native GPU player, wait until the overlay window becomes focusable and active before focusing the field
+        val w = NativeVideo.overlayWindow
+        if (w != null) {
+            var tries = 0
+            while (!w.focusableWindowState && tries++ < 5) androidx.compose.runtime.withFrameNanos {}
+            if (w.focusableWindowState && !w.isFocused) {
+                runCatching { w.requestFocus() }
+                kotlinx.coroutines.delay(20)
+            }
+        }
+        runCatching { focus.requestFocus() }
+    }
     // the controls window takes the keyboard while the box has it (otherwise the keys belong to the player)
-    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { s.typing = false } }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            s.typing = false
+            if (editing) onEditingChange(false)
+        }
+    }
     Box(modifier.padding(horizontal = 8.dp)) {
         com.lagradost.desktop.ui.fluent.TextBox(
             text, { v -> text = v.filter { it.isDigit() || it in "-+.,msMS " }.take(12) }, Modifier.fillMaxWidth(),
@@ -745,7 +794,7 @@ private fun DelayValue(s: PlayerSession, ms: Long, modifier: Modifier, onSet: (L
             },
             onFocusChange = { f ->
                 s.typing = f
-                if (f) hadFocus = true else if (hadFocus && editing) close(true)
+                if (f) hadFocus = true else if (hadFocus && editing && !closed) close(true)
             },
         )
     }

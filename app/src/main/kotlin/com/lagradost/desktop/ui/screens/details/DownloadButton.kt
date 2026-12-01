@@ -78,8 +78,9 @@ internal fun rememberDownloadState(id: Int): MutableState<DlState> {
         }
     }
     DisposableEffect(id) {
+        // the downloader calls these from worker threads: serialize state read-modify-writes on the UI thread so updates do not race
         val status: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = { (changed, type) ->
-            if (changed == id) {
+            if (changed == id) java.awt.EventQueue.invokeLater {
                 state.value = when (type) {
                     VideoDownloadManager.DownloadType.IsDone -> DlState(DlKind.Done)
                     VideoDownloadManager.DownloadType.IsDownloading, VideoDownloadManager.DownloadType.IsPending -> state.value.let { DlState(DlKind.Running, it.fraction, false, it.done, it.total) }
@@ -90,7 +91,11 @@ internal fun rememberDownloadState(id: Int): MutableState<DlState> {
             }
         }
         val progress: (Triple<Int, Long, Long>) -> Unit = { (changed, done, total) ->
-            if (changed == id && total > 0 && state.value.kind != DlKind.Done) state.value = DlState(DlKind.Running, (done.toFloat() / total).coerceIn(0f, 1f), state.value.paused, done, total)
+            if (changed == id && total > 0) java.awt.EventQueue.invokeLater {
+                if (state.value.kind != DlKind.Done) {
+                    state.value = DlState(DlKind.Running, (done.toFloat() / total).coerceIn(0f, 1f), state.value.paused, done, total)
+                }
+            }
         }
         VideoDownloadManager.downloadStatusEvent += status
         VideoDownloadManager.downloadProgressEvent += progress

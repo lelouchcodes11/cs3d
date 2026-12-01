@@ -223,6 +223,9 @@ object TorrentEngine {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var installJob: Job? = null
+    private val installLock = Any()
+    private var installing = false
+    private val installListeners = ArrayList<(Boolean) -> Unit>()
 
     private val http: OkHttpClient by lazy { OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS).build() }
     private val json = "application/json; charset=utf-8".toMediaType()
@@ -230,27 +233,51 @@ object TorrentEngine {
     /** Downloads TorrServer (about 60 MB) into the data folder; [onDone] once it is there or failed. Safe to call again while it runs. */
     fun install(onDone: (Boolean) -> Unit = {}) {
         load()
-        if (installJob?.isActive == true) return
-        installError = null
-        installJob = scope.launch {
-            val ok = try {
-                downloadBinary()
-                true
-            } catch (c: kotlinx.coroutines.CancellationException) {
-                // Cancel in the download dialog: not a failure (Settings said "The last download failed: StandaloneCoroutine was cancelled")
-                runCatching { File(dir, "TorrServer.exe.part").delete() }
-                installProgress = null
-                throw c
-            } catch (t: Throwable) {
-                Log.w(TAG, "install failed: ${t.message}")
-                // a download that stopped half way is not left in the data folder
-                runCatching { File(dir, "TorrServer.exe.part").delete() }
-                installError = t.message ?: t.javaClass.simpleName
-                false
-            } finally {
-                installProgress = null
+        synchronized(installLock) {
+            // keep every caller's callback when a download is already running (e.g. started in Settings, then awaited by TorrentConsent)
+            installListeners += onDone
+            if (installing) return
+            installing = true
+            installError = null
+            val job = scope.launch {
+                var ok = false
+                try {
+                    downloadBinary()
+                    ok = true
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    // Cancel in the download dialog: not a failure (Settings said "The last download failed: StandaloneCoroutine was cancelled")
+                    runCatching { File(dir, "TorrServer.exe.part").delete() }
+                    installProgress = null
+                    throw c
+                } catch (t: Throwable) {
+                    Log.w(TAG, "install failed: ${t.message}")
+                    // a download that stopped half way is not left in the data folder
+                    runCatching { File(dir, "TorrServer.exe.part").delete() }
+                    installError = t.message ?: t.javaClass.simpleName
+                } finally {
+                    installProgress = null
+                    val listeners = synchronized(installLock) {
+                        installing = false
+                        installListeners.toList().also { installListeners.clear() }
+                    }
+                    listeners.forEach { runCatching { it(ok) } }
+                }
             }
-            onDone(ok)
+            installJob = job
+            job.invokeOnCompletion {
+                // also reset state if the job is cancelled before its coroutine body enters try/finally
+                val remaining = synchronized(installLock) {
+                    if (installJob !== job) emptyList()
+                    else {
+                        installing = false
+                        installListeners.toList().also { installListeners.clear() }
+                    }
+                }
+                if (remaining.isNotEmpty()) {
+                    installProgress = null
+                    remaining.forEach { runCatching { it(false) } }
+                }
+            }
         }
     }
 

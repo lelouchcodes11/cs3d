@@ -55,20 +55,26 @@ object StremioAddons {
 
     @Volatile private var loaded = false
     private val lock = Mutex()
+    private val listLock = Any()
+    private var editSeq = 0L
+    private val refreshStamp = HashMap<String, Long>()
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
 
-    fun enabled(): List<StremioAddon> = load().let { addons }.filter { it.enabled && it.manifest != null }
+    fun enabled(): List<StremioAddon> {
+        load()
+        return synchronized(listLock) { addons.filter { it.enabled && it.manifest != null } }
+    }
     fun streamAddons(): List<StremioAddon> = enabled().filter { it.manifest!!.providesStreams }
     fun subtitleAddons(): List<StremioAddon> = enabled().filter { it.manifest!!.providesSubtitles }
     fun metaAddons(): List<StremioAddon> = enabled().filter { it.manifest!!.providesMeta }
-    fun find(manifestUrl: String): StremioAddon? = addons.firstOrNull { it.manifestUrl == manifestUrl }
+    fun find(manifestUrl: String): StremioAddon? = synchronized(listLock) { addons.firstOrNull { it.manifestUrl == manifestUrl } }
 
     // ------------------------------------------------------------------ storage
 
     fun load() {
         if (loaded) return
-        synchronized(this) {
+        synchronized(listLock) {
             if (loaded) return
             runCatching {
                 val p = prefs()
@@ -105,66 +111,105 @@ object StremioAddons {
     suspend fun add(input: String): Result<StremioAddon> {
         load()
         val url = StremioClient.normalizeManifestUrl(input)
-        addons.firstOrNull { it.manifestUrl == url }?.let { return Result.failure(IllegalStateException("${it.name} is already added")) }
+        synchronized(listLock) {
+            addons.firstOrNull { it.manifestUrl == url }?.let { return Result.failure(IllegalStateException("${it.name} is already added")) }
+        }
         val manifest = StremioClient.manifest(url) ?: return Result.failure(IllegalStateException("That address did not answer with an add-on manifest"))
         val addon = StremioAddon(url, manifest, true)
-        addons.add(addon)
-        save()
+        synchronized(listLock) {
+            // Check again after the fetch so a double click or concurrent add cannot append the same add-on twice
+            addons.firstOrNull { it.manifestUrl == url }?.let { return Result.failure(IllegalStateException("${it.name} is already added")) }
+            addons.add(addon)
+            refreshStamp[url] = ++editSeq
+            save()
+        }
         syncProviders()
         return Result.success(addon)
     }
 
     fun remove(manifestUrl: String) {
-        addons.removeAll { it.manifestUrl == manifestUrl }
-        save()
-        ioSafe { syncProviders() }
+        load()
+        val changed = synchronized(listLock) {
+            addons.removeAll { it.manifestUrl == manifestUrl }.also {
+                if (it) {
+                    refreshStamp[manifestUrl] = ++editSeq
+                    save()
+                }
+            }
+        }
+        if (changed) ioSafe { syncProviders() }
     }
 
     fun setEnabled(manifestUrl: String, enabled: Boolean) {
-        val i = addons.indexOfFirst { it.manifestUrl == manifestUrl }
-        if (i < 0) return
-        addons[i] = addons[i].copy(enabled = enabled)
-        save()
-        ioSafe { syncProviders() }
+        load()
+        val changed = synchronized(listLock) {
+            val i = addons.indexOfFirst { it.manifestUrl == manifestUrl }
+            if (i < 0) return@synchronized false
+            addons[i] = addons[i].copy(enabled = enabled)
+            save()
+            true
+        }
+        if (changed) ioSafe { syncProviders() }
     }
 
     fun move(manifestUrl: String, delta: Int) {
-        val i = addons.indexOfFirst { it.manifestUrl == manifestUrl }
-        val j = i + delta
-        if (i < 0 || j !in addons.indices) return
-        val a = addons.removeAt(i)
-        addons.add(j, a)
-        save()
+        load()
+        synchronized(listLock) {
+            val i = addons.indexOfFirst { it.manifestUrl == manifestUrl }
+            val j = i + delta
+            if (i < 0 || j !in addons.indices) return
+            val a = addons.removeAt(i)
+            addons.add(j, a)
+            save()
+        }
+    }
+
+    private fun applyRefreshLocked(url: String, manifest: StremioManifest?, startSeq: Long): Boolean {
+        // Apply to the current entry at its current index unless a newer refresh or add already landed
+        if ((refreshStamp[url] ?: 0L) > startSeq) return false
+        val i = addons.indexOfFirst { it.manifestUrl == url }
+        if (i < 0) return false
+        val current = addons[i]
+        addons[i] = if (manifest != null) current.copy(manifest = manifest, error = null) else current.copy(error = "Did not answer")
+        refreshStamp[url] = startSeq
+        return true
     }
 
     /** Reads the manifest again (an add-on changes its catalogs and its version) */
     /** Reads the add-on's manifest again; false when it did not answer (the card says so, see [StremioAddon.error]) */
     suspend fun refresh(manifestUrl: String): Boolean {
-        val i = addons.indexOfFirst { it.manifestUrl == manifestUrl }
-        if (i < 0) return false
+        load()
+        val startSeq = synchronized(listLock) {
+            if (addons.none { it.manifestUrl == manifestUrl }) return false
+            ++editSeq
+        }
         val manifest = StremioClient.manifest(manifestUrl)
-        val i2 = addons.indexOfFirst { it.manifestUrl == manifestUrl }
-        if (i2 < 0) return false
-        addons[i2] = if (manifest != null) addons[i2].copy(manifest = manifest, error = null) else addons[i2].copy(error = "Did not answer")
-        save()
-        syncProviders()
+        val updated = synchronized(listLock) {
+            if (addons.none { it.manifestUrl == manifestUrl }) return false
+            applyRefreshLocked(manifestUrl, manifest, startSeq).also { if (it) save() }
+        }
+        if (updated) syncProviders()
         return manifest != null
     }
 
     suspend fun refreshAll(onlyEnabled: Boolean = false) {
         load()
-        val targets = addons.toList().filter { !onlyEnabled || it.enabled || it.manifest == null }
+        val (targets, startSeq) = synchronized(listLock) {
+            addons.filter { !onlyEnabled || it.enabled || it.manifest == null } to ++editSeq
+        }
         if (targets.isEmpty()) return
         val results = coroutineScope {
             targets.map { a -> async { a.manifestUrl to StremioClient.manifest(a.manifestUrl) } }.awaitAll()
         }
-        for ((url, manifest) in results) {
-            val i = addons.indexOfFirst { it.manifestUrl == url }
-            if (i < 0) continue
-            addons[i] = if (manifest != null) addons[i].copy(manifest = manifest, error = null) else addons[i].copy(error = "Did not answer")
+        val changed = synchronized(listLock) {
+            var any = false
+            for ((url, manifest) in results) {
+                if (applyRefreshLocked(url, manifest, startSeq)) any = true
+            }
+            if (any) save()
+            any
         }
-        save()
-        syncProviders()
+        if (changed) syncProviders()
     }
 
     // ------------------------------------------------------------------ providers
@@ -173,9 +218,10 @@ object StremioAddons {
     suspend fun syncProviders() {
         load()
         lock.withLock {
+            val snapshot = synchronized(listLock) { addons.toList() }
             allProviders.withLock {
                 try {
-                    val wanted = addons.filter { it.enabled && it.manifest != null && (it.manifest.providesCatalogs || it.manifest.providesMeta) }
+                    val wanted = snapshot.filter { it.enabled && it.manifest != null && (it.manifest.providesCatalogs || it.manifest.providesMeta) }
                     val names = HashSet<String>()
                     val keep = HashSet<String>()
                     for (a in wanted) {
@@ -205,7 +251,8 @@ object StremioAddons {
             load()
             syncProviders()
             val last = prefs().getLong(PREF + "_checked", 0L)
-            if (System.currentTimeMillis() - last > 24 * 3_600_000L || addons.any { it.enabled && it.manifest == null }) {
+            val missingManifest = synchronized(listLock) { addons.any { it.enabled && it.manifest == null } }
+            if (System.currentTimeMillis() - last > 24 * 3_600_000L || missingManifest) {
                 prefs().edit().putLong(PREF + "_checked", System.currentTimeMillis()).apply()
                 refreshAll(onlyEnabled = true)
             }

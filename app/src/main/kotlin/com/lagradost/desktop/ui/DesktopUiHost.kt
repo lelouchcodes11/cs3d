@@ -165,25 +165,25 @@ class DesktopUiHost : UiHost {
                 data.contains("127.0.0.1:${com.lagradost.desktop.net.OAuthCallback.PORT}/") ||
                 data.contains("[::1]:${com.lagradost.desktop.net.OAuthCallback.PORT}/")
             )
-            when {
-                isLoopbackAuth -> {
-                    var handled = false
-                    EventQueue.invokeAndWait {
-                        handled = MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
-                    }
-                    if (handled) return true
+            fun handleOnEdt(): Boolean {
+                // invokeAndWait throws Error if startActivity is already called on the AWT dispatch thread
+                if (EventQueue.isDispatchThread()) return MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
+                var handled = false
+                EventQueue.invokeAndWait {
+                    handled = MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
                 }
+                return handled
+            }
+            when {
+                isLoopbackAuth -> if (handleOnEdt()) return true
                 scheme == "http" || scheme == "https" || scheme == "mailto" -> return openUrl(data)
                 scheme == null -> {}
                 else -> {
                     // cloudstreamapp://, cloudstreamrepo://, csshare: ... deep links into the app
-                    var handled = false
-                    EventQueue.invokeAndWait {
-                        handled = MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
-                    }
-                    if (handled) return true
+                    if (handleOnEdt()) return true
                     if (scheme == "file") {
-                        val file = File(intent.data!!.path!!)
+                        val path = intent.data?.path ?: return false
+                        val file = File(path)
                         // a program, a script or a shortcut is run when it is opened: an extension may only ask for passive files (media, subtitles, pictures, documents)
                         if (extension != null && !com.lagradost.desktop.sandbox.SafeOpen.isPassive(file)) com.lagradost.desktop.sandbox.PluginSandbox.refuse(extension, "open the file ${file.name}")
                         return DesktopPlatform.openFile(file)

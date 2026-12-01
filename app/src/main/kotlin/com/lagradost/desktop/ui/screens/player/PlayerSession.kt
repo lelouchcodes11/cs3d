@@ -814,6 +814,7 @@ class PlayerSession(
     private fun torrentLine(p: com.lagradost.desktop.torrent.TorrentProgress): String = p.phase + if (p.percent > 0 && p.phase.startsWith("Buffer")) " · ${p.percent} %" else ""
 
     private fun releaseForReload() {
+        stopThumbs()
         flushProgress()
         player.release()
         durationMs = 0L
@@ -824,6 +825,19 @@ class PlayerSession(
         subtitleStatus = null
         lookingGaveUp = false
         announcedSubtitle = null
+        // subtitle checks and timers of the episode left behind kept running, holding subtitleGate permits, keeping wantedUnchecked above 0,
+        // and firing afterSubtitleCheck() into the new episode
+        subtitleEpoch.incrementAndGet()
+        subtitleCheckJob?.cancel()
+        subtitleCheckJob = null
+        choosingTimer?.cancel()
+        choosingTimer = null
+        durationTimer?.cancel()
+        durationTimer = null
+        wantedUnchecked.set(0)
+        subtitleSeen.clear()
+        subtitleChecks.clear()
+        otherSubtitlesWanted = kotlinx.coroutines.CompletableDeferred()
         fallbackLink = null
         selectedLink = null
         playerActive = false
@@ -1287,11 +1301,13 @@ class PlayerSession(
 
     /** Online subtitles of the wanted language that are being looked at or wait for it: the automatic choice waits until this is 0 (or a time limit) */
     private val wantedUnchecked = java.util.concurrent.atomic.AtomicInteger(0)
+    private var subtitleCheckJob: Job? = null
+    private val subtitleEpoch = java.util.concurrent.atomic.AtomicInteger(0)
     private var choosingTimer: kotlinx.coroutines.Job? = null
     private var durationTimer: kotlinx.coroutines.Job? = null
 
     /** Looks at the online subtitles that arrived, a few at a time, those of the wanted language first; the list and the automatic choice use what is found */
-    private val otherSubtitlesWanted = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private var otherSubtitlesWanted = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /** The Subtitles menu is open: the files of the other languages are looked at as well now (the working ones first in the list, the dead ones left out) */
     fun subtitleMenuOpened() {
@@ -1302,33 +1318,46 @@ class PlayerSession(
         val lang = preferredSubLang?.takeIf { it.isNotEmpty() }
         val pending = vm.state.subtitles.toList().filter { it.origin == SubtitleOrigin.URL && !subtitleChecks.containsKey(it.getId()) }
             .sortedBy { if (lang != null && it.matchesLanguageCode(lang)) 0 else 1 }
-        if (pending.isNotEmpty() && subtitlesFirstSeenAt == 0L) subtitlesFirstSeenAt = System.currentTimeMillis()
+        if (pending.isEmpty() || released) return
+        if (subtitlesFirstSeenAt == 0L) subtitlesFirstSeenAt = System.currentTimeMillis()
+        val job = subtitleCheckJob?.takeIf { it.isActive } ?: SupervisorJob(scope.coroutineContext[Job]).also { subtitleCheckJob = it }
+        val epoch = subtitleEpoch.get()
+        val otherWanted = otherSubtitlesWanted
         for (sub in pending) {
             val id = sub.getId()
             if (!subtitleSeen.add(id)) continue
             val wantedLanguage = lang != null && sub.matchesLanguageCode(lang)
             if (wantedLanguage) wantedUnchecked.incrementAndGet()
-            scope.launch(Dispatchers.IO) {
+            scope.launch(job + Dispatchers.IO) {
                 try {
                     // the files of other languages (hundreds from some extensions) only use the line when the wanted language is done
                     // and only once the viewer has opened the Subtitles menu: looking at all of them for every video was hundreds of downloads behind
                     // the playing video for a list nobody opened (owner's log: 429 files in two minutes, the sites answering "Too Many Requests")
                     if (!wantedLanguage) {
-                        otherSubtitlesWanted.await()
-                        while (wantedUnchecked.get() > 0 && !released) kotlinx.coroutines.delay(300)
+                        otherWanted.await()
+                        while (wantedUnchecked.get() > 0 && isActive && !released) kotlinx.coroutines.delay(300)
                     }
-                    if (released) return@launch
+                    if (!isActive || released) return@launch
                     subtitleGate.withPermit {
+                        if (!isActive || released) return@withPermit
                         val check = runCatching { player.checkSubtitle(sub) }.getOrNull() ?: return@withPermit
                         kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
-                            subtitleChecks[id] = check
-                            listsVersion++
+                            if (isActive && epoch == subtitleEpoch.get() && !released) {
+                                subtitleChecks[id] = check
+                                listsVersion++
+                            }
                         }
                     }
                 } finally {
-                    if (wantedLanguage) wantedUnchecked.decrementAndGet()
-                    // the files that arrived are looked at: now the choice is made (once); later arrivals change it only for a clear gain
-                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) { afterSubtitleCheck() }
+                    // a cancelled check (episode changed or sources reloaded) must not push wantedUnchecked below 0 or call afterSubtitleCheck() into the new episode
+                    if (isActive) {
+                        kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                            if (isActive && epoch == subtitleEpoch.get() && !released) {
+                                if (wantedLanguage) wantedUnchecked.updateAndGet { (it - 1).coerceAtLeast(0) }
+                                afterSubtitleCheck()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1879,7 +1908,8 @@ class PlayerSession(
 
     fun setAudioDelay(ms: Long) {
         audioDelayMs = ms
-        com.lagradost.desktop.player.MpvPlayer.active?.setMpvProperty("audio-delay", "%.3f".format(java.util.Locale.ROOT, ms / 1000.0))
+        // queued, not waited for: synchronous property writes block the UI thread while mpv is busy opening or buffering
+        player.setMpvPropertyAsync("audio-delay", "%.3f".format(java.util.Locale.ROOT, ms / 1000.0))
     }
 
     fun setSubtitleDelay(ms: Long) {
@@ -2115,7 +2145,7 @@ class PlayerSession(
 
     /** A file whose server ignores byte ranges (HubCloud "10Gbps" links answer every request with the whole file): mpv can not jump in it */
     private fun refuseSeek(): Boolean {
-        if (player.liveStream || player.getMpvPropertyString("seekable") != "no") return false
+        if (player.liveStream || player.isSeekable) return false
         Toasts.show("This source can't skip: its server only sends the video from the start. Pick another mirror of it (Pixeldrain, FSL, Instant) to skip.", false)
         return true
     }
@@ -2441,8 +2471,8 @@ class PlayerSession(
     fun cycleResize() = changeResize(Resize.entries[(resize.ordinal + 1) % Resize.entries.size])
 
     private fun applyResize() {
-        player.setMpvProperty("keepaspect", if (resize.keepAspect) "yes" else "no")
-        player.setMpvProperty("panscan", resize.panscan.toString())
+        player.setMpvPropertyAsync("keepaspect", if (resize.keepAspect) "yes" else "no")
+        player.setMpvPropertyAsync("panscan", resize.panscan.toString())
         applyCrop()
     }
 

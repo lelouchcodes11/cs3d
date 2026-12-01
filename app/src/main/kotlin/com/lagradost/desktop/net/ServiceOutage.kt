@@ -93,13 +93,19 @@ object ServiceOutage : Interceptor {
         latest[service] = message
         // written on the UI thread: the pages read these in composition
         java.awt.EventQueue.invokeLater {
+            // a newer recovery on another thread may have cleared latest before this ran
+            if (latest[service] != message) return@invokeLater
             val old = notes[service]
             if (old == null || old.message != message) notes[service] = Note(message)
         }
     }
 
     private fun forget(service: String) {
-        latest.remove(service)
-        if (notes.containsKey(service)) java.awt.EventQueue.invokeLater { notes.remove(service) }
+        // do not inspect Compose state on the OkHttp thread or skip clearing a note whose record() is still queued on the EDT
+        if (latest.remove(service) != null) {
+            java.awt.EventQueue.invokeLater {
+                if (latest[service] == null) notes.remove(service)
+            }
+        }
     }
 }

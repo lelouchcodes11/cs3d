@@ -249,6 +249,10 @@ open class MpvPlayer : IPlayer {
     @Volatile
     private var isBuffering: Boolean = false
     private var isSeeking = false
+    /** Whether the current stream supports seeking, observed off the UI thread so seek keys never block on mpv's core */
+    @Volatile
+    var isSeekable: Boolean = true
+        private set
 
     /** The playlist server address of the playing HLS stream (whole-file subtitle renditions are asked for there), "" otherwise */
     @Volatile private var hlsAddress = ""
@@ -496,6 +500,7 @@ open class MpvPlayer : IPlayer {
         mpv.mpv_observe_property(ctx, 12, "vid", Mpv.MPV_FORMAT_STRING)
         // a seek in progress shows the loading ring at once (paused-for-cache only comes once the buffer has run dry, often seconds later)
         mpv.mpv_observe_property(ctx, 13, "seeking", Mpv.MPV_FORMAT_FLAG)
+        mpv.mpv_observe_property(ctx, 14, "seekable", Mpv.MPV_FORMAT_FLAG)
 
         startEventLoop(ctx)
         postEvent(PlayerAttachedEvent(exoPlayer))
@@ -543,6 +548,7 @@ open class MpvPlayer : IPlayer {
                         loadsAtStart = loadsRequested.get()
                         fileLoaded = false
                         isSeeking = false
+                        isSeekable = true
                         firstFrameLogged = false
                         isEnded = false
                         fileGeneration++
@@ -568,6 +574,7 @@ open class MpvPlayer : IPlayer {
                         // the second subtitle belongs to the file it was chosen for (track ids are per file)
                         secondarySubtitle = null
                         liveStream = detectLive()
+                        isSeekable = getMpvPropertyString("seekable") != "no"
                         // the pause mpv puts on itself at the end of the failed source (keep-open) can land after our "play" for this one
                         ensurePlaying()
                         mainHandler.postDelayed({ ensurePlaying() }, 600)
@@ -616,7 +623,7 @@ open class MpvPlayer : IPlayer {
                                 onDemand[failed.url] = NO_FILES
                                 Log.i(TAG, "the files of the on-demand DASH manifest did not play ($message), trying the manifest")
                                 mainHandler.post {
-                                    currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
+                                    if (!isReleased && currentLink === failed) currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
                                 }
                             } else if (failed != null && !proxyTried && (isHls(failed) || isDash(failed)) && !(wrapper && useProxy) && !(lastHttpStatus in GONE_STATUS && !manifestRead) && !(useProxy && !manifestRead && isHls(failed) && HlsProxy.upstreamStatus(hlsAddress) in UPSTREAM_HARD_FAIL)) {
                                 // (not after "not found" / "gone" or a confirmed upstream 5xx/429 before any manifest was read: the site itself answered that way)
@@ -625,14 +632,14 @@ open class MpvPlayer : IPlayer {
                                 useProxy = !useProxy
                                 Log.i(TAG, "playback failed ($message), trying again ${if (useProxy) "through" else "without"} the playlist server")
                                 mainHandler.post {
-                                    currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
+                                    if (!isReleased && currentLink === failed) currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
                                 }
                             } else if (failed != null && !rangeTried && !isHls(failed) && !useRangeProxy && isPlainFile(failed) && lastHttpStatus in RANGE_RETRY_STATUS) {
                                 rangeTried = true
                                 useRangeProxy = true
                                 Log.i(TAG, "opening failed (HTTP $lastHttpStatus), trying again through the range server")
                                 mainHandler.post {
-                                    currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
+                                    if (!isReleased && currentLink === failed) currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
                                 }
                             } else {
                                 // what the site answered, in words (the screen said only "loading failed")
@@ -781,6 +788,9 @@ open class MpvPlayer : IPlayer {
             "demuxer-cache-time" -> {
                 if (data != null && format == Mpv.MPV_FORMAT_DOUBLE) bufferedPositionMs = (data.getDouble(0) * 1000).toLong()
             }
+            "seekable" -> {
+                if (data != null && format == Mpv.MPV_FORMAT_FLAG) isSeekable = data.getInt(0) != 0
+            }
         }
     }
 
@@ -912,6 +922,8 @@ open class MpvPlayer : IPlayer {
 
     /** When the viewer last jumped: the buffering that follows a jump is not a slow connection (see noteStall) */
     @Volatile private var lastSeekAt = 0L
+    // live seeks read mpv properties (seekable, duration, demuxer-cache-state) before clamping the target: a single worker keeps them off the UI thread and in order
+    private val seekExecutor = idlePool(1, "MpvPlayer-Seek")
 
     override fun seekTime(time: Long, source: PlayerEventSource) {
         lastSeekAt = System.currentTimeMillis()
@@ -922,10 +934,29 @@ open class MpvPlayer : IPlayer {
 
     override fun seekTo(time: Long, source: PlayerEventSource) {
         lastSeekAt = System.currentTimeMillis()
-        if (liveStream && dvr != null && com.lagradost.desktop.ui.fluent.Appearance.liveWindow) return dvrSeek(time / 1000.0)
-        val target = if (liveStream) liveTarget(time / 1000.0) else time / 1000.0
+        if (liveStream) {
+            enqueueLiveSeek(fileGeneration, loadsRequested.get()) { time / 1000.0 }
+            return
+        }
         // sent without waiting: arrow keys pressed while the stream buffers froze the window for as long as the core was busy
-        mpvCommandAsync("seek", String.format(java.util.Locale.ROOT, "%.3f", target), "absolute")
+        mpvCommandAsync("seek", String.format(java.util.Locale.ROOT, "%.3f", time / 1000.0), "absolute")
+    }
+
+    private fun enqueueLiveSeek(gen: Int, load: Int, wanted: () -> Double?) {
+        seekExecutor.execute {
+            try {
+                if (handle == null || isReleased || gen != fileGeneration || load != loadsRequested.get() || !liveStream) return@execute
+                val seconds = wanted() ?: return@execute
+                if (dvr != null && com.lagradost.desktop.ui.fluent.Appearance.liveWindow) {
+                    dvrSeek(seconds, gen, load)
+                } else {
+                    val target = liveTarget(seconds)
+                    mpvCommandAsync("seek", String.format(java.util.Locale.ROOT, "%.3f", target), "absolute")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "live seek: ${t.message}")
+            }
+        }
     }
 
     // ---- live streams ------------------------------------------------------------------------------------------------
@@ -983,8 +1014,9 @@ open class MpvPlayer : IPlayer {
                 return (edge - (d.listed - DVR_START_MARGIN_S)) to edge
             }
         }
-        liveWindowSliding = address != null && HlsProxy.isLive(address) && com.lagradost.desktop.ui.fluent.Appearance.liveWindow && getMpvPropertyString("seekable") == "yes"
-        if (com.lagradost.desktop.ui.fluent.Appearance.liveWindow && address != null && HlsProxy.isLive(address) && getMpvPropertyString("seekable") == "yes") {
+        val hlsSeekable = address != null && HlsProxy.isLive(address) && com.lagradost.desktop.ui.fluent.Appearance.liveWindow && getMpvPropertyString("seekable") == "yes"
+        liveWindowSliding = hlsSeekable
+        if (hlsSeekable) {
             // the player's duration is only as far as it has read: a channel opened behind its live edge reports a minute where the live edge is minutes on,
             // so the end is also taken from the playlists themselves (the later of the two)
             val end = listOfNotNull(getMpvPropertyString("duration")?.toDoubleOrNull(), HlsProxy.liveEndSeconds(address)).maxOrNull()
@@ -1055,23 +1087,26 @@ open class MpvPlayer : IPlayer {
     }
 
     /** A seek in a live DASH channel to [wanted] (the player's clock): inside what the player holds it is a seek, outside it the stream is opened at that point */
-    private fun dvrSeek(wanted: Double) {
+    private fun dvrSeek(wanted: Double, gen: Int, load: Int) {
         val d = dvr ?: return
         val target = liveTarget(wanted)
         val pos = currentPositionMs / 1000.0
         val range = liveRange()
         if (range != null && target >= range.first + 0.5 && target <= range.second - 1.0) {
-            mpvCommand("seek", String.format(java.util.Locale.ROOT, "%.3f", target), "absolute")
+            mpvCommandAsync("seek", String.format(java.util.Locale.ROOT, "%.3f", target), "absolute")
             return
         }
         // the manifest gives no picture closer to its start than this (and none closer than 15 s to its edge)
         val behindWanted = (dvrBehind(d) + (pos - target)).coerceIn(15.0, maxOf(15.0, d.listed - DVR_START_MARGIN_S))
         Log.i(TAG, "live DVR: ${"%.0f".format(behindWanted)} s behind live is not in the player's memory: opening the channel there")
-        val link = currentLink
-        val ctx = currentContext
-        if (link == null || ctx == null) return
-        liveStartBehindS = behindWanted
-        mainHandler.post { loadPlayer(ctx, true, link, currentUri, null, activeSubtitles, preferredSubtitle, !userPaused, false) }
+        mainHandler.post {
+            if (isReleased || gen != fileGeneration || load != loadsRequested.get() || !liveStream) return@post
+            val link = currentLink
+            val ctx = currentContext
+            if (link == null || ctx == null) return@post
+            liveStartBehindS = behindWanted
+            loadPlayer(ctx, true, link, currentUri, null, activeSubtitles, preferredSubtitle, !userPaused, false)
+        }
     }
 
     /** The segment length (s) a live HLS channel declares: its player starts about three of them behind the live edge, so that is "live" for it */
@@ -1095,8 +1130,8 @@ open class MpvPlayer : IPlayer {
     /** Live: back to the newest picture (as close to the live point as the buffer allows) */
     fun goLive() {
         if (!liveStream) return
-        val range = liveWindow() ?: return
-        seekTo((range.second * 1000).toLong(), PlayerEventSource.UI)
+        lastSeekAt = System.currentTimeMillis()
+        enqueueLiveSeek(fileGeneration, loadsRequested.get()) { liveWindow()?.second }
     }
 
     // a live channel that waits for data for this long is opened again at the live point (a stuck demuxer never recovers)
@@ -1159,7 +1194,7 @@ open class MpvPlayer : IPlayer {
             Log.i(TAG, "buffering: opened again in ${lower.value.height ?: "?"}p (it played ${current.height ?: "?"}p)")
             com.lagradost.desktop.ui.Toasts.show("Slow connection: switching to a lower quality", false)
             val at = if (HlsProxy.isLive(hlsAddress)) null else currentPositionMs.takeIf { it > 0 }
-            mainHandler.post { loadPlayer(ctx, true, link, currentUri, at, activeSubtitles, preferredSubtitle, !userPaused, false) }
+            mainHandler.post { if (!isReleased && currentLink === link) loadPlayer(ctx, true, link, currentUri, at, activeSubtitles, preferredSubtitle, !userPaused, false) }
             return true
         }
         if (!liveStream || !isDash(link) || qualityLocked || videoChosen || now - lastQualityStep < 60_000) return false
@@ -1172,7 +1207,7 @@ open class MpvPlayer : IPlayer {
         synchronized(stallLog) { stallLog.clear() }
         Log.i(TAG, "buffering: the channel is opened again with video up to ${next / 1000} kbit/s (it played up to ${current / 1000})")
         com.lagradost.desktop.ui.Toasts.show("Slow connection: switching to a lower quality", false)
-        mainHandler.post { loadPlayer(ctx, true, link, currentUri, null, activeSubtitles, preferredSubtitle, !userPaused, false) }
+        mainHandler.post { if (!isReleased && currentLink === link) loadPlayer(ctx, true, link, currentUri, null, activeSubtitles, preferredSubtitle, !userPaused, false) }
         return true
     }
 
@@ -1236,6 +1271,8 @@ open class MpvPlayer : IPlayer {
         // a DASH manifest is looked at first, off this thread: an on-demand one (one file per quality) is played as its files, which
         // can be seeked; ffmpeg's DASH reader cannot seek in them (OnDemandDash)
         val generation = ++loadGeneration
+        // count this load right away so a stale END_FILE from the previous file cannot fail the new source while a DASH probe or license fetch runs
+        if (link != null || data != null) loadsRequested.incrementAndGet()
         if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink && link.url.startsWith("http", ignoreCase = true) &&
             !link.url.contains("127.0.0.1") && !onDemand.containsKey(link.url)
         ) {
@@ -1453,7 +1490,6 @@ open class MpvPlayer : IPlayer {
             val soundFile = onDemandFiles?.audio ?: link?.audioTracks?.firstOrNull()?.url?.takeIf { it.startsWith("http", ignoreCase = true) }
             val sidAtOpen = openWithSid?.also { openWithSid = null }
             val options = listOfNotNull(audioId?.let { "aid=$it" }, sidAtOpen?.let { "sid=$it" }, soundFile?.let { "audio-files-append=%${it.toByteArray().size}%$it" }, if (forceHls) "demuxer=lavf" else null)
-            loadsRequested.incrementAndGet()
             if (options.isNotEmpty()) mpvCommandAsync("loadfile", url, "replace", "-1", options.joinToString(",")) else mpvCommandAsync("loadfile", url, "replace")
             setMpvPropertyAsync("pause", if (autoPlay == true) "no" else "yes")
             isPaused = autoPlay != true
@@ -2218,7 +2254,7 @@ open class MpvPlayer : IPlayer {
             if (link != null && ctx != null) {
                 dashExact[link.url] = bw
                 dashCap.remove(link.url)
-                mainHandler.post { loadPlayer(ctx, true, link, currentUri, null, activeSubtitles, preferredSubtitle, !userPaused, false) }
+                mainHandler.post { if (!isReleased && currentLink === link) loadPlayer(ctx, true, link, currentUri, null, activeSubtitles, preferredSubtitle, !userPaused, false) }
             }
             return
         }
@@ -2232,17 +2268,18 @@ open class MpvPlayer : IPlayer {
             val ctx = currentContext
             // a film goes on where it was; a channel at its live edge
             val at = if (HlsProxy.isLive(hlsAddress)) null else currentPositionMs
-            if (link != null && ctx != null) mainHandler.post { loadPlayer(ctx, true, link, currentUri, at, activeSubtitles, preferredSubtitle, !userPaused, false) }
+            if (link != null && ctx != null) mainHandler.post { if (!isReleased && currentLink === link) loadPlayer(ctx, true, link, currentUri, at, activeSubtitles, preferredSubtitle, !userPaused, false) }
             return
         }
         // a quality of an HLS master (see readTracks): mpv switches to that variant's streams in place
         if (id.startsWith("edition:")) {
             videoChosen = true
-            setMpvProperty("edition", id.substringAfter(':'))
+            // queued without waiting: switching quality while the stream buffers froze the window
+            setMpvPropertyAsync("edition", id.substringAfter(':'))
             mainHandler.postDelayed({ refreshTracks() }, 500)
         } else {
             qualityLocked = true
-            setMpvProperty("vid", id)
+            setMpvPropertyAsync("vid", id)
         }
     }
 
@@ -2282,7 +2319,7 @@ open class MpvPlayer : IPlayer {
             // later opens of this stream (another quality, a reload) keep the language picked now
             renditions?.first?.getOrNull(n)?.language?.let { hlsAudioLanguage = it }
             val at = if (HlsProxy.isLive(hlsAddress)) null else currentPositionMs.takeIf { it > 0 }
-            if (link != null && ctx != null) mainHandler.post { loadPlayer(ctx, true, link, currentUri, at, activeSubtitles, preferredSubtitle, !userPaused, false) }
+            if (link != null && ctx != null) mainHandler.post { if (!isReleased && currentLink === link) loadPlayer(ctx, true, link, currentUri, at, activeSubtitles, preferredSubtitle, !userPaused, false) }
             return
         }
         if (id != null && link != null && ctx != null && fileLoaded && link.type == com.lagradost.cloudstream3.utils.ExtractorLinkType.DASH) {
@@ -2294,9 +2331,10 @@ open class MpvPlayer : IPlayer {
             val live = liveStream
             loadPlayer(ctx, true, link, currentUri, if (live) null else currentPositionMs.takeIf { it > 0 }, activeSubtitles, preferredSubtitle, !userPaused, false)
         } else if (id != null) {
-            setMpvProperty("aid", id)
+            // queued without waiting: switching audio while the stream buffers froze the window
+            setMpvPropertyAsync("aid", id)
         } else if (trackLanguage != null) {
-            setMpvProperty("alang", trackLanguage)
+            setMpvPropertyAsync("alang", trackLanguage)
         }
     }
 

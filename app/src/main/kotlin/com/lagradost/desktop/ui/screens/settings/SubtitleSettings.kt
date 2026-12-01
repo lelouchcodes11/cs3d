@@ -13,6 +13,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +67,10 @@ fun SubtitleStyleEditor(modifier: Modifier = Modifier, initial: SaveCaptionStyle
     LegacyContent {
         val context = LocalContext.current
         var style by subtitleStyleState
+        // extract bundled fonts off the UI thread ahead of time so picking one does not stall
+        LaunchedEffect(Unit) {
+            withContext(Dispatchers.IO) { SubtitleStyler.prepareFonts() }
+        }
         // saved when it changes, sent to mpv a moment after the last change (a slider drag is many changes)
         LaunchedEffect(style) {
             context.saveStyle(style)
@@ -134,7 +140,11 @@ fun SubtitlePreview(style: SaveCaptionStyle, modifier: Modifier = Modifier) {
             horizontalAlignment = horizontal,
         ) {
             val text = "Subtitles look like this.\nSecond line of text."
-            val family = remember(style.font, style.typefaceFilePath) { previewFont(style) }
+            // resolve and load the font off the UI thread (first use extracts bundled fonts and parses font tables); draw with the default font until ready
+            val family by produceState<FontFamily?>(null, style.font, style.typefaceFilePath) {
+                value = null
+                if (style.font != null) value = withContext(Dispatchers.IO) { previewFont(style) }
+            }
             val size = ((style.fixedTextSize ?: com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE) * 0.62f).sp
             val align = when (horizontal) { Alignment.Start -> TextAlign.Start; Alignment.End -> TextAlign.End; else -> TextAlign.Center }
             val base = TextStyle(
@@ -160,26 +170,53 @@ fun SubtitlePreview(style: SaveCaptionStyle, modifier: Modifier = Modifier) {
 }
 
 
+private data class ScannedFonts(
+    val windows: Map<String, String> = emptyMap(),
+    val own: Map<String, String> = emptyMap(),
+)
+
 /**
  * The font row of the subtitle look: the default, the packaged fonts, fonts of Windows (no file to look for) and a font file of one's own,
  * all in one list. Like every other row it changes the saved style, so a font chosen while a video plays stays for every video.
  * Keys: "" default, "b:<SubtitleFont>" packaged, "w:<path>" a Windows font, "f:<path>" the user's file, "pick" asks for a file.
  */
+@Composable
 private fun fontChoice(title: String, normal: String, style: SaveCaptionStyle): Preference.PreferenceItem.ListPreference<String> {
-    val packaged = SubtitleFont.entries.filter { it != SubtitleFont.Custom }.associate { "b:${it.name}" to it.label }
-    val windows = SubtitleStyler.windowsFonts.associate { (label, file) -> "w:${file.absolutePath}" to "$label (Windows)" }
+    val packaged = remember { SubtitleFont.entries.filter { it != SubtitleFont.Custom }.associate { "b:${it.name}" to it.label } }
+    var fontScanVersion by remember { mutableStateOf(0) }
+    // scan Windows and saved user fonts off the UI thread, and refresh only when a font is added or removed (not on every slider drag)
+    val scanned by produceState<ScannedFonts?>(null, fontScanVersion) {
+        value = withContext(Dispatchers.IO) {
+            val windows = SubtitleStyler.windowsFonts.associate { (label, file) -> "w:${file.absolutePath}" to "$label (Windows)" }
+            val own = savedFonts().associate { "f:${it.absolutePath}" to "${fontLabel(it)} (your font)" }
+            ScannedFonts(windows, own)
+        }
+    }
+    val windows = scanned?.windows.orEmpty()
+    val savedOwn = scanned?.own.orEmpty()
+    val customPath = style.typefaceFilePath?.takeIf { style.font == SubtitleFont.Custom }
+    // every font file added once stays in the list (kept in the data folder), and so does the one in use if it lives elsewhere
+    val extraOwn by produceState<Pair<String, String>?>(null, customPath, scanned) {
+        value = if (scanned != null && customPath != null && "w:$customPath" !in windows && "f:$customPath" !in savedOwn) {
+            withContext(Dispatchers.IO) {
+                val file = java.io.File(customPath)
+                val key = "f:${file.absolutePath}"
+                if (key in savedOwn || "w:${file.absolutePath}" in windows) null
+                else key to "${fontLabel(file)} (your font)"
+            }
+        } else null
+    }
+    val entries = remember(normal, packaged, windows, savedOwn, extraOwn) {
+        linkedMapOf("" to normal) + packaged + windows + savedOwn + listOfNotNull(extraOwn).toMap() + ("pick" to "Font file…")
+    }
+    val store = remember { com.mihon.common.preference.StatePreferenceStore(subtitleStyleState) }
     fun keyOf(s: SaveCaptionStyle): String = when {
         s.font == null -> ""
         s.font == SubtitleFont.Custom -> s.typefaceFilePath?.let { if ("w:$it" in windows) "w:$it" else "f:$it" } ?: ""
         else -> "b:${s.font.name}"
     }
-    // every font file added once stays in the list (kept in the data folder), and so does the one in use if it lives elsewhere
-    val files = savedFonts() + listOfNotNull(keyOf(style).takeIf { it.startsWith("f:") }?.let { java.io.File(it.removePrefix("f:")) })
-    val own = files.distinctBy { it.absolutePath }.associate { "f:${it.absolutePath}" to "${fontLabel(it)} (your font)" }
-    val entries = linkedMapOf("" to normal) + packaged + windows + own + ("pick" to "Font file…")
-    val store = com.mihon.common.preference.StatePreferenceStore(subtitleStyleState)
-    return Preference.PreferenceItem.ListPreference(
-        preference = store.field(
+    val preference = remember(windows) {
+        store.field(
             get = { keyOf(this) },
             set = { key ->
                 when {
@@ -189,12 +226,18 @@ private fun fontChoice(title: String, normal: String, style: SaveCaptionStyle): 
                     else -> this
                 }
             },
-        ),
+        )
+    }
+    return Preference.PreferenceItem.ListPreference(
+        preference = preference,
         entries = entries,
         title = title,
         onValueChanged = { key ->
             if (key == "pick") {
-                pickFontFile()?.let { path -> subtitleStyleState.value = subtitleStyleState.value.copy(font = SubtitleFont.Custom, typefaceFilePath = path) }
+                pickFontFile()?.let { path ->
+                    subtitleStyleState.value = subtitleStyleState.value.copy(font = SubtitleFont.Custom, typefaceFilePath = path)
+                    fontScanVersion++
+                }
                 false
             } else true
         },
@@ -220,24 +263,38 @@ private fun fontLabel(file: java.io.File): String = fontLabels.getOrPut("${file.
  * A font file chosen in the Windows file dialog, copied into [fontsFolder] (the original may move) and added to the list for good;
  * null when cancelled. The same file again is not copied twice; another file of the same name gets a name of its own.
  */
-private fun pickFontFile(): String? {
+private suspend fun pickFontFile(): String? {
     val dialog = java.awt.FileDialog(com.lagradost.desktop.ui.DesktopUiHost.window, "Choose a font file", java.awt.FileDialog.LOAD)
     dialog.setFilenameFilter { _, n -> isFontFile(n) }
     dialog.isVisible = true
     val file = dialog.file?.let { java.io.File(dialog.directory, it) }?.takeIf { it.isFile } ?: return null
-    return runCatching {
-        val dir = fontsFolder.also { it.mkdirs() }
-        if (file.absoluteFile.parentFile == dir.absoluteFile) return@runCatching file.absolutePath
-        val bytes = file.readBytes()
-        val base = file.nameWithoutExtension
-        val ext = file.extension.lowercase().ifBlank { "ttf" }
-        // the same font already there, or the first free name (a file the player holds open is never overwritten)
-        val copy = generateSequence(1) { it + 1 }.map { n -> java.io.File(dir, if (n == 1) "$base.$ext" else "$base-$n.$ext") }
-            .first { !it.exists() || (it.length() == bytes.size.toLong() && it.readBytes().contentEquals(bytes)) }
-        if (!copy.exists()) copy.writeBytes(bytes)
-        copy.absolutePath
-    }.getOrElse { file.absolutePath }
+    return withContext(Dispatchers.IO) { copyPickedFont(file) }
 }
+
+private fun copyPickedFont(file: java.io.File): String = runCatching {
+    val dir = fontsFolder.also { it.mkdirs() }
+    if (file.absoluteFile.parentFile == dir.absoluteFile) return@runCatching file.absolutePath
+    val base = file.nameWithoutExtension
+    val ext = file.extension.lowercase().ifBlank { "ttf" }
+    val size = file.length()
+    // the same font already there, or the first free name (a file the player holds open is never overwritten); stream so multi-MB CJK fonts do not buffer whole in memory
+    val copy = generateSequence(1) { it + 1 }.map { n -> java.io.File(dir, if (n == 1) "$base.$ext" else "$base-$n.$ext") }
+        .first { !it.exists() || (it.length() == size && java.nio.file.Files.mismatch(it.toPath(), file.toPath()) == -1L) }
+    if (!copy.exists()) {
+        val tmp = java.io.File(dir, "${copy.name}.${System.nanoTime()}.tmp")
+        try {
+            file.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+            if (!tmp.renameTo(copy)) {
+                tmp.copyTo(copy, overwrite = false)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+    copy.absolutePath
+}.getOrElse { file.absolutePath }
 private fun previewFont(style: SaveCaptionStyle): FontFamily? = runCatching {
     val file = SubtitleStyler.fontFileOf(style) ?: return@runCatching null
     FontFamily(androidx.compose.ui.text.platform.Font(file))

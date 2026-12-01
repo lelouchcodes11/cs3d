@@ -12,8 +12,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.dp
@@ -393,6 +395,35 @@ fun NativeOverlayWindow(focusable: Boolean, content: @Composable () -> Unit) {
     val size = state.size
     DialogWindow(
         visible = placed && overlayTest != "hidden",
+        // the overlay window takes OS focus for dialogs (Search subtitles, Subtitle style, Keyboard shortcuts) and menu text boxes:
+        // forward keys here too so shortcut recording, Esc/Enter in dialogs and player shortcuts keep working
+        onPreviewKeyEvent = preview@{ e ->
+            KeyRecorder.listener?.let { return@preview it(e) }
+            com.lagradost.desktop.ui.fluent.InputMode.lastInputAt = System.currentTimeMillis()
+            if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty()) {
+                return@preview com.lagradost.desktop.NativeKeys.onPreviewKey(e)
+            }
+            if (e.key == Key.Escape) return@preview false
+            if (e.type == KeyEventType.KeyUp) {
+                val r = PlayerKeys.handler?.invoke(e) == true
+                PlayerKeys.observe(e)
+                r
+            } else {
+                PlayerKeys.observe(e)
+                if (e.type == KeyEventType.KeyDown) {
+                    if (e.key == Key.F11) {
+                        val host = com.lagradost.desktop.runtime.AndroidRuntime.host
+                        host.setFullscreen(!host.isFullscreen())
+                        true
+                    } else PlayerKeys.handler?.invoke(e) == true
+                } else false
+            }
+        },
+        onKeyEvent = { e ->
+            if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() && e.key == Key.Escape) {
+                PlayerKeys.handler?.invoke(e) == true
+            } else false
+        },
         // one window kept for every video (see OverlayPool), not a new one per video
         create = { OverlayPool.acquire(owner).also { applyBounds(it, position, size) } },
         dispose = { OverlayPool.release(it) },

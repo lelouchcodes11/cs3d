@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,8 +58,13 @@ import kotlinx.coroutines.withContext
 @Composable
 fun StremioPage() {
     val c = Fluent.colors
-    StremioAddons.load()
-    TorrentEngine.load()
+    // load saved add-on manifests and torrent preferences off the UI thread instead of during composition
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            StremioAddons.load()
+            TorrentEngine.load()
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         FText("Add-ons", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
         AddAddonCard()
@@ -219,7 +225,9 @@ private fun TorrentCards() {
     SettingsCard("Only encrypted connections", "Some internet providers slow plain torrent traffic down. Some peers do not support encryption, so fewer are found.") {
         ToggleSwitch(TorrentEngine.encrypt, { TorrentEngine.chooseEncrypt(it) })
     }
-    var used by remember { mutableStateOf(TorrentEngine.diskUseMb()) }
+    var used by remember { mutableStateOf(0L) }
+    // walking the torrent cache directory on composition blocked the UI thread
+    LaunchedEffect(Unit) { used = withContext(Dispatchers.IO) { TorrentEngine.diskUseMb() } }
     SettingsCard("Downloaded parts", "What the engine keeps of the torrents you played: $used MB. It is deleted when a torrent is closed; this removes what a crash left behind.") {
         Button("Clear", { TorrentEngine.clearCache(); used = 0; Toasts.show("Torrent cache cleared", false) }, icon = Icons.Delete, enabled = used > 0)
     }

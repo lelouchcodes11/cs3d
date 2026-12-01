@@ -96,12 +96,13 @@ object IptvPlaylists {
     val playlists = mutableStateListOf<IptvPlaylist>()
     @Volatile private var loaded = false
     private val lock = Mutex()
+    private val listLock = Any()
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
 
     fun load() {
         if (loaded) return
-        synchronized(this) {
+        synchronized(listLock) {
             if (loaded) return
             runCatching {
                 val a = JSONArray(prefs().getString(PREF, "[]"))
@@ -115,7 +116,7 @@ object IptvPlaylists {
         prefs().edit().putString(PREF, JSONArray(playlists.map { it.toJson() }).toString()).apply()
     }
 
-    fun find(id: String): IptvPlaylist? = playlists.firstOrNull { it.id == id }
+    fun find(id: String): IptvPlaylist? = synchronized(listLock) { playlists.firstOrNull { it.id == id } }
 
     /**
      * Adds what was pasted: an M3U address or file, or an Xtream link (`http://host:port/get.php?username=..&password=..`, the form IPTV services
@@ -132,16 +133,30 @@ object IptvPlaylists {
             if (u.isNullOrBlank() || p.isNullOrBlank()) null else Triple(m.groupValues[1], u, p)
         }
         val url = xtream?.first ?: text
-        if (playlists.any { it.url == url && it.user == xtream?.second }) return Result.failure(IllegalStateException("This playlist is already added"))
-        var name = wantedName?.trim()?.ifBlank { null } ?: defaultName(url, xtream != null)
-        var n = 2
-        val base = name
-        while (playlists.any { it.name == name } || apis.any { it.name == name }) name = "$base ($n)".also { n++ }
-        val p = IptvPlaylist(java.util.UUID.randomUUID().toString().take(8), name, url, xtream?.second, xtream?.third)
-        val channels = runCatching { Channels.fetch(p) }.getOrElse { return Result.failure(IllegalStateException("That address did not give a playlist: ${it.message}")) }
-        if (channels.isEmpty()) return Result.failure(IllegalStateException("That playlist has no channels"))
-        playlists.add(p)
-        save()
+        synchronized(listLock) {
+            if (playlists.any { it.url == url && it.user == xtream?.second }) return Result.failure(IllegalStateException("This playlist is already added"))
+        }
+        val base = wantedName?.trim()?.ifBlank { null } ?: defaultName(url, xtream != null)
+        val probe = IptvPlaylist(java.util.UUID.randomUUID().toString().take(8), base, url, xtream?.second, xtream?.third)
+        val channels = runCatching { Channels.fetch(probe) }.getOrElse { return Result.failure(IllegalStateException("That address did not give a playlist: ${it.message}")) }
+        if (channels.isEmpty()) {
+            Channels.forget(probe.id)
+            return Result.failure(IllegalStateException("That playlist has no channels"))
+        }
+        val p = synchronized(listLock) {
+            // Check again after the fetch so a double click or concurrent add cannot append the same playlist twice
+            if (playlists.any { it.url == url && it.user == xtream?.second }) {
+                Channels.forget(probe.id)
+                return Result.failure(IllegalStateException("This playlist is already added"))
+            }
+            var name = base
+            var n = 2
+            while (playlists.any { it.name == name } || apis.any { it.name == name }) name = "$base ($n)".also { n++ }
+            val added = if (name == probe.name) probe else probe.copy(name = name)
+            playlists.add(added)
+            save()
+            added
+        }
         syncProviders()
         return Result.success(p to channels.size)
     }
@@ -167,27 +182,34 @@ object IptvPlaylists {
     }
 
     fun remove(id: String) {
-        playlists.removeAll { it.id == id }
+        load()
+        val changed = synchronized(listLock) {
+            playlists.removeAll { it.id == id }.also { if (it) save() }
+        }
         Channels.forget(id)
-        save()
-        ioSafe { syncProviders() }
+        if (changed) ioSafe { syncProviders() }
     }
 
     fun setEnabled(id: String, enabled: Boolean) {
-        val i = playlists.indexOfFirst { it.id == id }
-        if (i < 0) return
-        playlists[i] = playlists[i].copy(enabled = enabled)
-        save()
-        ioSafe { syncProviders() }
+        load()
+        val changed = synchronized(listLock) {
+            val i = playlists.indexOfFirst { it.id == id }
+            if (i < 0) return@synchronized false
+            playlists[i] = playlists[i].copy(enabled = enabled)
+            save()
+            true
+        }
+        if (changed) ioSafe { syncProviders() }
     }
 
     /** The playlists that are on, as providers in the engine (again after every change and every load of the extensions) */
     suspend fun syncProviders() {
         load()
         lock.withLock {
+            val snapshot = synchronized(listLock) { playlists.toList() }
             allProviders.withLock {
                 try {
-                    val wanted = playlists.filter { it.enabled }
+                    val wanted = snapshot.filter { it.enabled }
                     for (p in wanted) {
                         val existing = allProviders.firstOrNull { it is IptvApi && it.playlistId == p.id }
                         if (existing != null && existing.name == p.name) continue

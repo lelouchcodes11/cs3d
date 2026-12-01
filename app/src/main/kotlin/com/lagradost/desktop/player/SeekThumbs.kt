@@ -36,6 +36,8 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
     @Volatile private var frameH = 0
 
     @Volatile private var closed = false
+    private val ctxLock = Any()
+    private var ctxRef: com.sun.jna.Pointer? = null
     private var thread: Thread? = null
 
     fun start() {
@@ -48,6 +50,16 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
     fun close() {
         closed = true
         frames.clear()
+        // abort any active mpv read/seek right away so the background instance does not linger after leaving the episode
+        synchronized(ctxLock) {
+            ctxRef?.let { ctx ->
+                runCatching {
+                    val mpv = Mpv.INSTANCE
+                    mpv.mpv_command_async(ctx, 0L, arrayOf("stop", null))
+                    mpv.mpv_wakeup(ctx)
+                }
+            }
+        }
     }
 
     /** The part of a frame worth showing (left, top, right, bottom in pixels of the frame), null while all of it is */
@@ -107,6 +119,13 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
         dir.mkdirs()
         Log.i(TAG, "start: $count previews of ${durationMs / 1000} s, ${source.url.take(80)}")
         val ctx = mpv.mpv_create() ?: return
+        synchronized(ctxLock) {
+            if (closed) {
+                runCatching { mpv.mpv_terminate_destroy(ctx) }
+                return
+            }
+            ctxRef = ctx
+        }
         try {
             fun opt(k: String, v: String) { mpv.mpv_set_option_string(ctx, k, v) }
             opt("config", "no"); opt("load-scripts", "no"); opt("terminal", "no"); opt("osc", "no"); opt("input-default-bindings", "no"); opt("ytdl", "no")
@@ -173,12 +192,14 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
                 Thread.sleep(30)
                 val bytes = runCatching { file.readBytes() }.getOrNull()
                 dir.listFiles()?.forEach { it.delete() }
-                if (bytes != null && bytes.isNotEmpty()) {
+                if (bytes != null && bytes.isNotEmpty() && !closed) {
                     runCatching { noteContent(bytes) }
                     runCatching { org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()?.let {
-                        frames[i] = it
-                        ready++
-                        if (frames.size % 8 == 1) Log.i(TAG, "${frames.size} of $count previews")
+                        if (!closed) {
+                            frames[i] = it
+                            ready++
+                            if (frames.size % 8 == 1) Log.i(TAG, "${frames.size} of $count previews")
+                        }
                     }
                     failures = 0
                 }
@@ -187,7 +208,9 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
             }
             Log.i(TAG, "previews done: ${frames.size} of $count")
         } finally {
+            synchronized(ctxLock) { ctxRef = null }
             runCatching { mpv.mpv_terminate_destroy(ctx) }
+            if (closed) frames.clear()
         }
     }
 

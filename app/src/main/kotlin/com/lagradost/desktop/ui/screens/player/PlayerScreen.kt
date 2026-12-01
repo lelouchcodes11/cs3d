@@ -76,6 +76,7 @@ import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -276,6 +277,9 @@ private fun PlayerContent(s: PlayerSession) {
     var lastActivity by remember { mutableLongStateOf(System.currentTimeMillis()) }
     // the player menu (PlayerMenu.kt): the page it shows, null when it is closed
     var menuPage by remember { mutableStateOf<MenuPage?>(null) }
+    // menu text fields that need the native overlay window focusable (Sources search, inline delay editor)
+    var sourcesSearchOpen by remember { mutableStateOf(false) }
+    var delayEditing by remember { mutableStateOf(false) }
     // dev: /player?menu=Sources opens that page of the menu (the dev server's clicks go to the main window, not to the controls window)
     LaunchedEffect(PlayerDev.menu) { PlayerDev.menu?.let { name -> menuPage = MenuPage.entries.firstOrNull { it.name.equals(name, true) }; PlayerDev.menu = null } }
     // the menu comes up from the pills at the top, or from the buttons at the bottom
@@ -411,7 +415,7 @@ private fun PlayerContent(s: PlayerSession) {
     LaunchedEffect(Unit) {
         while (true) {
             delay(500)
-            if (!rootFocused && com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() && !s.typing) runCatching { focus.requestFocus() }
+            if (!rootFocused && com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() && !s.typing && !delayEditing && !(native && menuPage != null && !pip && sourcesSearchOpen)) runCatching { focus.requestFocus() }
         }
     }
 
@@ -517,8 +521,9 @@ private fun PlayerContent(s: PlayerSession) {
     fun onKey(e: KeyEvent): Boolean {
         // a dialog (subtitle style, search, the shortcuts list) has the keys while it is open
         if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty()) return false
-        // a text box of the menu (subtitle delay, source search) has the keys: "150" typed there jumped the video to 10 %, 50 %, 0 % (the window sees keys first)
-        if (s.typing && e.key != Key.Escape) return false
+        // a text box of the menu (subtitle delay, source search) has the keys: "150" typed there jumped the video to 10 %, 50 %, 0 % (the window sees keys first);
+        // while DelayValue is editing, let Esc reach the editor instead of closing the whole menu
+        if (delayEditing || (s.typing && e.key != Key.Escape)) return false
         // Ctrl (or Shift, Alt) pressed and let go on its own (PlayerKeys.loneModifier says whether another key came in between)
         if (KeyCombo.isModifier(e.key)) {
             if (e.type == KeyEventType.KeyUp) PlayerKeys.takeLoneModifier(e)?.let { lone -> PlayerKeymap.actionFor(lone)?.let { return runAction(it) } }
@@ -693,10 +698,12 @@ private fun PlayerContent(s: PlayerSession) {
                                 shownAt = position
                                 if (ownsHover) pointerDown = true
                                 if (ownsHover && com.lagradost.desktop.platform.WinChrome.pip) com.lagradost.desktop.platform.WinChrome.pipDragBegin()
+                                val holdOverlayFocus = native && (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || s.typing || (menuPage != null && !pip && (sourcesSearchOpen || delayEditing)))
                                 // the controls window over the picture does not activate by itself: the keys must come to this app
-                                if (ownsHover && native) com.lagradost.desktop.platform.WinChrome.activateMainWindow()
+                                // (except while the overlay window needs focus for a dialog or a menu text field)
+                                if (ownsHover && native && !holdOverlayFocus) com.lagradost.desktop.platform.WinChrome.activateMainWindow()
                                 poke(if (ownsHover) position else null)
-                                runCatching { focus.requestFocus() }
+                                if (!holdOverlayFocus) runCatching { focus.requestFocus() }
                             }
                             // the pointer left the window: nothing is hovered any more
                             PointerEventType.Exit -> if (ownsHover) { hoveringControls = false; shownAt = null; if (!e.buttons.isPrimaryPressed) pointerDown = false }
@@ -776,6 +783,8 @@ private fun PlayerContent(s: PlayerSession) {
                 },
                 fromTop = below,
                 originX = if (menuStart != null && anchorX != null) ((anchorX - menuStart) / 360.dp).coerceIn(0f, 1f) else 1f,
+                onSearchOpen = { sourcesSearchOpen = it },
+                onDelayEditing = { delayEditing = it },
             )
         }
         LaunchedEffect(pip) { if (pip) menuPage = null }
@@ -814,9 +823,20 @@ private fun PlayerContent(s: PlayerSession) {
         if (native && !NativeVideo.overlayPainted && s.loadingText != null && s.failure == null && !s.closing) LoadingOverlay(s)
         if (native) NativeVideoHost(Modifier.fillMaxSize()) else VideoSurface(s, Modifier.fillMaxSize().then(tapGestures))
         if (native) {
-            val dialogsOpen = com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || s.typing
+            val menuTextInUse = menuPage != null && !pip && (sourcesSearchOpen || delayEditing)
+            val dialogsOpen = com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || s.typing || menuTextInUse
             NativeOverlayWindow(focusable = dialogsOpen) {
-                Box(Modifier.fillMaxSize().then(pointerWatch(true))) {
+                Box(
+                    Modifier.fillMaxSize()
+                        .onKeyEvent { e ->
+                            // while the overlay window has focus (e.g. Sources search), Esc closes the menu unless DelayValue is cancelling its own edit
+                            if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() && !delayEditing && menuPage != null && e.type == KeyEventType.KeyDown && e.key == Key.Escape) {
+                                menuPage = null
+                                true
+                            } else false
+                        }
+                        .then(pointerWatch(true)),
+                ) {
                     // the picture's layer under the controls (taps play and pause, a double tap is full screen); nearly invisible, not transparent:
                     // a fully transparent pixel of a window lets the pointer through to the video below
                     Box(

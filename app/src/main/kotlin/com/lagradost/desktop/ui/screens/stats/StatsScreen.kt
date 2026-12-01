@@ -52,6 +52,9 @@ import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.fluent.PageHeader
 import com.lagradost.desktop.ui.fluent.smoothWheel
 import com.lagradost.desktop.ui.shell.TopBarHeight
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
@@ -125,7 +128,16 @@ private fun compute(): Totals {
 @Composable
 fun StatsScreen() {
     var version by remember { mutableStateOf(0) }
-    val t by produceState<Totals?>(null, version) { value = runCatching { compute() }.getOrNull() }
+    val t by produceState<Totals?>(null, version) {
+        // WatchLog.snapshot() and DataStoreHelper.getAllViewPositions() read disk/DataStore: keep them off the UI thread
+        value = try {
+            withContext(Dispatchers.IO) { compute() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
     val state = rememberLazyListState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val data = t

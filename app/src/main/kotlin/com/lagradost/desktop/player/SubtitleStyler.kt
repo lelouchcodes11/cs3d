@@ -65,12 +65,13 @@ object SubtitleStyler {
     }
 
     /** The font file the style draws with (for previews): a packaged font, a Windows font or the user's own file */
-    fun fontFileOf(style: SaveCaptionStyle): File? {
-        prepareFonts()
-        return when {
-            style.font == SubtitleFont.Custom -> style.typefaceFilePath?.let(::File)?.takeIf { it.isFile }
-            style.font != null -> bundledFiles[style.font]
-            else -> null
+    fun fontFileOf(style: SaveCaptionStyle): File? = when {
+        style.font == null -> null
+        style.font == SubtitleFont.Custom -> style.typefaceFilePath?.let(::File)?.takeIf { it.isFile }
+        else -> bundledFiles[style.font] ?: run {
+            // extract only when this packaged font is not ready yet; null and Custom styles need none of them
+            prepareFonts()
+            bundledFiles[style.font]
         }
     }
 
@@ -136,11 +137,32 @@ object SubtitleStyler {
      * Returns the copy and whether it is new to the player.
      */
     private fun customCopy(file: File): Pair<File, Boolean>? = runCatching {
-        val bytes = file.readBytes()
-        val hash = java.security.MessageDigest.getInstance("SHA-1").digest(bytes).joinToString("") { "%02x".format(it) }.take(12)
+        // stream the digest and copy in chunks so multi-MB font collections are not buffered whole in memory
+        val digest = java.security.MessageDigest.getInstance("SHA-1")
+        val buf = ByteArray(8192)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) digest.update(buf, 0, n)
+            }
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it) }.take(12)
         val copy = File(fontsDir, "custom-$hash.${file.extension.ifBlank { "ttf" }.lowercase()}")
         val created = !copy.isFile
-        if (created) copy.writeBytes(bytes)
+        if (created) {
+            val tmp = File(fontsDir, "${copy.name}.${System.nanoTime()}.tmp")
+            try {
+                file.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                if (!tmp.renameTo(copy)) {
+                    if (!copy.isFile) tmp.copyTo(copy, overwrite = false)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
+            }
+        }
         fontsDir.listFiles()?.filter { it.name.startsWith("custom") && it != copy }?.forEach { it.delete() }
         copy to created
     }.onFailure { Log.w(TAG, "custom font ${file.name}: ${it.message}") }.getOrNull()
