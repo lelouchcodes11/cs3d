@@ -122,9 +122,9 @@ object SingleInstanceIpc {
                                             line = readLineBounded(reader, 8192)
                                         }
                                         writer.println("OK")
-                                        if (args.isNotEmpty()) {
-                                            onArgsReceived(args)
-                                        }
+                                        // also with no arguments: the app started again from its icon (one window only, or eleven open) exited
+                                        // here and the running window was never brought up
+                                        onArgsReceived(args)
                                     } else {
                                         writer.println("ERR")
                                     }

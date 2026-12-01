@@ -58,6 +58,10 @@ object DesktopLifecycle {
     var windowActive by androidx.compose.runtime.mutableStateOf(true)
         private set
 
+    /** Whether the callbacks were last told "paused", and the "resumed" that waits for the end of the gap */
+    private var toldPaused = false
+    private var pendingResume: javax.swing.Timer? = null
+
     /** The main window gained or lost the keyboard focus (called on the UI thread) */
     fun windowFocus(gained: Boolean) {
         windowActive = gained
@@ -66,9 +70,21 @@ object DesktopLifecycle {
         val app = AndroidRuntime.applicationContext as? Application ?: return
         if (gained) {
             val now = System.currentTimeMillis()
-            if (now - lastResumeAt < RESUME_GAP_MS) return
+            val wait = RESUME_GAP_MS - (now - lastResumeAt)
+            if (wait > 0) {
+                // not told at every Alt+Tab; but callbacks that were told "paused" were left paused for as long as the window kept the focus
+                // (Alt+Tab away and back within the gap): they hear "resumed" once the gap is over, if the window is still the active one
+                if (toldPaused && pendingResume == null) {
+                    pendingResume = javax.swing.Timer(wait.toInt().coerceAtLeast(1)) { pendingResume = null; if (windowActive) windowFocus(true) }
+                        .apply { isRepeats = false; start() }
+                }
+                return
+            }
+            pendingResume?.stop()
+            pendingResume = null
             lastResumeAt = now
-        }
+            toldPaused = false
+        } else toldPaused = true
         val callbacks = app.lifecycleCallbacks()
         if (callbacks.isNotEmpty()) Log.i(TAG, "window ${if (gained) "gained" else "lost"} the focus: ${callbacks.size} lifecycle callback(s) told")
         for (callback in callbacks) {

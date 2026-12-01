@@ -426,9 +426,23 @@ internal object Guide {
         val digits = t.takeWhile { it in '0'..'9' }.take(14)
         if (digits.length < 12) return@runCatching 0L
         val local = java.time.LocalDateTime.parse(digits.padEnd(14, '0'), java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
-        val zone = t.drop(digits.length).trim().takeIf { it.isNotEmpty() }?.let { java.time.ZoneOffset.of(it.take(3) + ":" + it.drop(3).take(2)) } ?: java.time.ZoneOffset.UTC
+        val zone = t.drop(digits.length).trim().takeIf { it.isNotEmpty() }?.let(::offset) ?: java.time.ZoneOffset.UTC
         local.toInstant(zone).toEpochMilli()
     }.getOrDefault(0L)
+
+    /**
+     * "+0100", "+01:00", "+01", "Z", "UTC". Only "+HHMM" was read: a guide written with "+05:30" or "Z" gave every programme the time 0, and all
+     * of them were dropped as long over
+     */
+    private fun offset(z: String): java.time.ZoneOffset {
+        val s = z.uppercase()
+        if (s == "Z" || s == "UTC" || s == "GMT") return java.time.ZoneOffset.UTC
+        val sign = when (s.firstOrNull()) { '-' -> -1; '+' -> 1; else -> return java.time.ZoneOffset.UTC }
+        val d = s.drop(1).filter { it in '0'..'9' }
+        val hours = d.take(2).toIntOrNull() ?: 0
+        val minutes = d.drop(2).take(2).toIntOrNull() ?: 0
+        return java.time.ZoneOffset.ofHoursMinutes(sign * hours, sign * minutes)
+    }
 }
 
 /** One playlist as a provider of the app */

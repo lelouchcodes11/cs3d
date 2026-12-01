@@ -152,7 +152,10 @@ private fun AddonCard(a: StremioAddon) {
             if (m?.configurable == true) FText("This add-on has settings of its own (for example a debrid service): configure it on its page, then add the address it gives you.", style = Fluent.type.caption, color = c.textTertiary, maxLines = 3)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
                 if (m?.configurable == true) Button("Configure", { DesktopPlatform.openExternalBrowser(StremioClient.baseOf(a.manifestUrl) + "/configure") }, kind = ButtonKind.Subtle, icon = Icons.OpenInNewWindow, height = 30.dp)
-                Button("Refresh", { scope.launch(Dispatchers.IO) { StremioAddons.refresh(a.manifestUrl); Toasts.show("${a.name} refreshed", false) } }, kind = ButtonKind.Subtle, icon = Icons.Refresh, height = 30.dp)
+                Button("Refresh", {
+                    // it said "refreshed" also when the add-on did not answer
+                    scope.launch(Dispatchers.IO) { if (StremioAddons.refresh(a.manifestUrl)) Toasts.show("${a.name} refreshed", false) else Toasts.show("${a.name} did not answer", true) }
+                }, kind = ButtonKind.Subtle, icon = Icons.Refresh, height = 30.dp)
                 Button("Remove", {
                     Overlays.show(
                         Overlays.Dialog(title = "Remove ${a.name}?", primary = "Remove", close = "Keep", onPrimary = { StremioAddons.remove(a.manifestUrl) }) {

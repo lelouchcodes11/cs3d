@@ -143,6 +143,13 @@ fun DetailsScreen(entry: Entry, route: Route.Details) {
     val sync = remember(entry.id) { entry.vms.get<SyncViewModel>() }
 
     LaunchedEffect(entry.id) {
+        // back on this page (from the player, a cast or person page): it is still loaded. It was cleared when the page left the screen and loaded
+        // again from the site on return (the loading page, the scroll place, tab and season lost); now only what playing changed is read again
+        if (vm.page.value is Resource.Success) {
+            vm.reloadEpisodes()
+            sync.updateUserData()
+            return@LaunchedEffect
+        }
         val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
         val fillers = prefs.getBoolean(ctx.getString(R.string.show_fillers_key), false)
         val dub = if (ctx.getApiDubstatusSettings().contains(DubStatus.Dubbed)) DubStatus.Dubbed else DubStatus.Subbed
@@ -154,7 +161,8 @@ fun DetailsScreen(entry: Entry, route: Route.Details) {
     DisposableEffect(entry.id) {
         val listener = { _: Int? -> sync.updateUserData(); vm.reloadEpisodes() }
         ResultFragment.updateUIEvent += listener
-        onDispose { ResultFragment.updateUIEvent -= listener; vm.clear() }
+        // the page's data stays while the page is in the history (it is dropped with it: Entry.vms is cleared when the page is let go)
+        onDispose { ResultFragment.updateUIEvent -= listener }
     }
 
     val page by vm.page.observeAsState()
@@ -547,7 +555,14 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
                         }
                     }
                     item(key = "ep-tools") {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // wraps: with sub/dub, ranges and sort all shown, one row in a half-screen window squeezed the count to nothing and pushed the
+                        // last pickers out of reach past the right edge
+                        @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                        androidx.compose.foundation.layout.FlowRow(
+                            Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
                             // how many episodes there are: beside the tabs it covered the last of them in a window that was not maximised
                             // (the season packs an extension lists among the episodes are not counted as episodes)
                             val packCount = shownEpisodes.count { isSeasonPack(it) }
@@ -952,22 +967,31 @@ private fun ActionRow(
  * The trailer in the app's own player. The extension's own trailer addresses come first, then TMDB's YouTube one; each is tried until one gives a
  * picture (the library's extractor, then YouTube's own player service). Only when none does, the first page opens in the browser.
  */
+/** The trailer being looked for: a second click started a second search, and both opened a player */
+@Volatile private var trailerJob: kotlinx.coroutines.Job? = null
+
 private fun playTrailer(urls: List<String>) {
+    if (trailerJob?.isActive == true) return
+    // the page it was asked on: a search takes up to a minute, and its result took over whatever page the viewer had gone to meanwhile
+    val from = Navigator.current
     Toasts.show("Loading the trailer…", false)
-    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+    trailerJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
         for (url in urls.take(4)) {
             val found = java.util.Collections.synchronizedList(ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>())
             kotlinx.coroutines.withTimeoutOrNull(12_000) { runCatching { com.lagradost.cloudstream3.utils.loadExtractor(url, null, {}, { found.add(it) }) } }
             // the library's extractor breaks whenever YouTube changes something: the same streams are asked for the way YouTube's phone app does
             if (found.isEmpty() && com.lagradost.desktop.net.YouTubeStreams.isYouTube(url)) kotlinx.coroutines.withTimeoutOrNull(15_000) { found.addAll(com.lagradost.desktop.net.YouTubeStreams.links(url)) }
-            if (found.isEmpty()) continue
+            // a copy under its lock: an extractor that outlived the timeout still adds to the list
+            val links = synchronized(found) { found.toList() }
+            if (links.isEmpty()) continue
+            if (Navigator.current !== from) return@launch
             // up to 1080p (a 4K AV1 trailer asks a lot of the PC), H.264 first at each height
-            val fit = found.filter { it.quality in 1..1080 }.ifEmpty { found }
+            val fit = links.filter { it.quality in 1..1080 }.ifEmpty { links }
             val best = fit.sortedWith(compareByDescending<com.lagradost.cloudstream3.utils.ExtractorLink> { it.quality }.thenByDescending { it.name.contains("H264") }).take(6)
             Navigator.go(Route.Player(com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator(best, emptyList()), 0, null))
             return@launch
         }
-        urls.firstOrNull()?.let { DesktopPlatform.openExternalBrowser(it) }
+        if (Navigator.current === from) urls.firstOrNull()?.let { DesktopPlatform.openExternalBrowser(it) }
     }
 }
 
@@ -978,6 +1002,18 @@ private fun watchLabel(w: WatchType?): String =
 
 /** Enlarged more than this to cover the artwork, an extension's wide picture is soft: TMDB's is shown instead when there is one */
 private const val SOFT_BACKDROP_SCALE = 1.8f
+
+/**
+ * The headers an episode still is fetched with: the show's own (Referer, cookies) when the still comes from the same host as the show's poster.
+ * Stills were fetched without any, and a site whose images need its Referer gave a grid of empty cards under a poster that loaded. Another
+ * host (TMDB stills) does not get the site's headers.
+ */
+private fun stillHeaders(still: String?, poster: String?, headers: Map<String, String>?): Map<String, String>? {
+    if (headers.isNullOrEmpty() || still == null || poster == null) return null
+    fun host(u: String) = runCatching { java.net.URI(u.trim()).host?.lowercase() }.getOrNull()
+    val h = host(still) ?: return null
+    return headers.takeIf { h == host(poster) }
+}
 
 /** One episode: a 16:9 still with its number, progress and a play disc on hover; title, length and synopsis under it */
 @Composable
@@ -1050,8 +1086,8 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
                     FText(ep.episode.toString(), Modifier.align(Alignment.Center), style = Fluent.type.display.copy(fontSize = 56.sp, lineHeight = 60.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Black), color = Color(0xCCFFFFFF), maxLines = 1)
                 } else if (covered) {
                     // the still of an episode you have not reached, as a soft smear (decoded tiny and stretched: a real blur filter on every covered card is redrawn on each frame)
-                    com.lagradost.desktop.ui.components.SoftImage(ep.poster, null, Modifier.fillMaxSize(), tiny = true)
-                } else RemoteImage(ep.poster, null, ep.name, Modifier.fillMaxSize(), ContentScale.Crop)
+                    com.lagradost.desktop.ui.components.SoftImage(ep.poster, stillHeaders(ep.poster, fallback, fallbackHeaders), Modifier.fillMaxSize(), tiny = true)
+                } else RemoteImage(ep.poster, stillHeaders(ep.poster, fallback, fallbackHeaders), ep.name, Modifier.fillMaxSize(), ContentScale.Crop)
                 if (covered) {
                     Box(Modifier.matchParentSize().background(Color(0x66000000)))
                     Row(

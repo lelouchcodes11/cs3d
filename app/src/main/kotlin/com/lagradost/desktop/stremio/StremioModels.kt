@@ -51,11 +51,14 @@ class StremioManifest(
 
     /** Does this add-on answer [resource] requests for an item of [type] with [itemId] (a "tt..." IMDb id, "kitsu:12" ...)? */
     fun provides(resource: String, type: String, itemId: String): Boolean {
-        val r = resources.firstOrNull { it.name == resource } ?: return false
-        val types = r.types ?: this.types
-        if (types.isNotEmpty() && type !in types) return false
-        val prefixes = r.idPrefixes ?: idPrefixes
-        return prefixes.isEmpty() || prefixes.any { itemId.startsWith(it) }
+        // every entry of that name: a manifest may list "stream" twice (movies with "tt", series with "kitsu:"), and only the first one was read
+        return resources.any { r ->
+            if (r.name != resource) return@any false
+            val types = r.types ?: this.types
+            if (types.isNotEmpty() && type !in types) return@any false
+            val prefixes = r.idPrefixes ?: idPrefixes
+            prefixes.isEmpty() || prefixes.any { itemId.startsWith(it) }
+        }
     }
 
     companion object {

@@ -764,7 +764,8 @@ object HlsProxy {
         Thread(r, "HlsProxy-fetch").apply { isDaemon = true }
     }.apply { allowCoreThreadTimeOut(true) }
 
-    private fun fetch(url: String, id: String, headers: Map<String, String>, forPlayer: Boolean): java.util.concurrent.CompletableFuture<Fetched> {
+    /** [runner]: where the fetch runs; [pool] unless the caller is itself one of its threads and waits for the result (see the master probe in [rewrite]) */
+    private fun fetch(url: String, id: String, headers: Map<String, String>, forPlayer: Boolean, runner: java.util.concurrent.Executor = pool): java.util.concurrent.CompletableFuture<Fetched> {
         if (cache.size > 300) cache.clear()
         val key = "$id|$url"
         val now = System.currentTimeMillis()
@@ -784,7 +785,7 @@ object HlsProxy {
         val future = java.util.concurrent.CompletableFuture<Fetched>()
         val entry = CacheEntry(future, now).also { it.consumed = forPlayer }
         cache[key] = entry
-        pool.execute {
+        runner.execute {
             try {
                 val (code, bytes, finalUrl) = getHedged(url, headers, interceptorsById[id], id)
                 if (code !in 200..299) {
@@ -969,10 +970,15 @@ object HlsProxy {
         // a live master: one quality for the player (see trimmedById). Whether it is live is read from the quality it would play.
         if (master && variants.size > 1 && System.getProperty("cloudstream.livetrim") != "off") {
             val list = variantsById[id].orEmpty()
-            val key = playlistUrl.substringBefore('?')
+            // the same channel opened again has a new token (the choice must carry over), but the query also names the video in a wrapper address
+            // (…/parse?url=<video>): cut at the "?", every video of such a wrapper got the quality once picked for another for the rest of the session.
+            // Only signing and expiry values are left out (the same rule that compares subtitle addresses).
+            val key = SubtitleAddress.canonical(playlistUrl)
             val pick = chosenByMaster[key]?.takeIf { it in variants.indices } ?: bestFor(list)?.takeIf { it in variants.indices }
             if (pick != null) {
-                val probing = fetch(variants[pick], id, headers, forPlayer = false)
+                // not on [pool]: this rewrite runs on one of its eight threads and waits for the probe; with eight masters opening at once (channels
+                // zapped through) every thread waited for a probe queued behind them, and each master lost its 4 s and its trim
+                val probing = fetch(variants[pick], id, headers, forPlayer = false, runner = sidePool)
                 // the audio and subtitle playlists are needed either way: they load while the quality is looked at (they came after it, the player
                 // then waited for the audio playlist: 0.8 s of a 6 s start of RUV)
                 for (url in audio + subtitles) fetch(url, id, headers, forPlayer = false)

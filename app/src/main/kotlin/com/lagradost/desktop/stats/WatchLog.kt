@@ -172,8 +172,17 @@ object WatchLog {
         scope.launch { flush() }
     }
 
+    /**
+     * Snapshot and write go together, one save at a time: the snapshot was taken under [lock] and written after it, so a save started earlier
+     * (every 30 s) could land after a newer one (end of playback, exit) and put older numbers back; and a write in flight brought back the file
+     * that [reset] had just deleted. Always [writeLock] before [lock].
+     */
+    private val writeLock = Any()
+
     /** Writes what is not written yet (at the end of playback) */
-    fun flush() {
+    fun flush() = synchronized(writeLock) { flushLocked() }
+
+    private fun flushLocked() {
         val text = synchronized(lock) {
             if (!dirty) return
             dirty = false
@@ -196,7 +205,7 @@ object WatchLog {
         lastSave = System.currentTimeMillis()
     }
 
-    fun reset() {
+    fun reset() = synchronized(writeLock) {
         synchronized(lock) {
             titles.clear(); days.clear(); dirty = false; loaded = true
         }

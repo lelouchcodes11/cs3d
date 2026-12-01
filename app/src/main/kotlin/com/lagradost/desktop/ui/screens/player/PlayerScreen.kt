@@ -1231,7 +1231,7 @@ private fun LoadingOverlay(s: PlayerSession) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                 when {
                     // a source is starting: it can be skipped instead of waiting for it to give up
-                    s.startingSource -> if (s.hasNextMirror) Button("Try next source", { s.nextMirror() }, kind = ButtonKind.Accent, icon = Icons.Next)
+                    s.startingSource -> if (s.hasNextMirror) Button("Try next source", { s.skipStartingSource() }, kind = ButtonKind.Accent, icon = Icons.Next)
                     s.waitingForMoreSources -> Button("Stop looking", { s.skipLoading() }, icon = Icons.Refresh)
                     s.canSkipLoading -> Button("Play now", { s.skipLoading() }, kind = ButtonKind.Accent, icon = Icons.Play)
                 }

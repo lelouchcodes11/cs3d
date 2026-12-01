@@ -160,7 +160,10 @@ fun SearchScreen(route: Route.Search) {
             vm.clearSearch()
         }
     }
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
     LaunchedEffect(route.nonce) {
+        // built off-screen by the warm-up: the real Search page's text and results are left as they are
+        if (warming) return@LaunchedEffect
         ShellState.searchText = query
         vm.updateHistory()
         // coming back to this page (Back from a title that was opened from it) shows the results it already has: the search is not made again
@@ -533,7 +536,8 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
     var text by remember { mutableStateOf("") }
     // Ctrl+K reaches this box too: the one in the top bar is not shown on this page
     val focus = ShellState.searchFocus
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    LaunchedEffect(Unit) { if (!warming) runCatching { focus.requestFocus() } }
     val filters = remember { com.lagradost.desktop.ui.screens.explore.ExploreFilters() }
     val rows = remember(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage, com.lagradost.desktop.tmdb.Tmdb.region, com.lagradost.desktop.tmdb.Tmdb.enabled) { com.lagradost.desktop.ui.screens.explore.ExploreClient.rows(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage) }
     // the wheel glides here as on every other page (it jumped a step per notch on this one)

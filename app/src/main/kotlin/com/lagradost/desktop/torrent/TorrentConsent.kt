@@ -75,6 +75,8 @@ object TorrentConsent {
         TorrentEngine.install { ok ->
             // the dialog below closes itself when the file is there; on a failure it stays so the reason can be read
             if (ok) { finished = true; java.awt.EventQueue.invokeLater { onReady() } }
+            // a failure is also told once (this was checked right after the dialog opened, before the download had even begun: never)
+            else if (TorrentEngine.installError != null) java.awt.EventQueue.invokeLater { Toasts.show("The torrent engine could not be downloaded", true) }
         }
         Overlays.show(
             Overlays.Dialog(
@@ -99,7 +101,5 @@ object TorrentConsent {
                 }
             },
         )
-        // a failure of the download is told once, and closes nothing (the dialog shows it); a cancel declines
-        if (TorrentEngine.installError != null) Toasts.show("The torrent engine could not be downloaded", true)
     }
 }

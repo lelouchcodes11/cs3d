@@ -153,6 +153,9 @@ object NetProxy {
     }
 
     private fun handle(client: Socket) {
+        // the connection to the site, closed on every way out: an I/O error between opening it and piping (the player gave up while the tunnel
+        // was being set up) left it open. Closing it twice (the pipe closes it too) is harmless.
+        var opened: Socket? = null
         client.use {
             try {
                 client.tcpNoDelay = true
@@ -173,6 +176,7 @@ object NetProxy {
                         Log.w(TAG, "$host:$port: ${t.javaClass.simpleName} ${t.message}")
                         out.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".toByteArray()); return
                     }
+                    opened = upstream
                     out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
                     out.flush()
                     val first = readFirstFlight(client, input)
@@ -188,6 +192,7 @@ object NetProxy {
                         Log.w(TAG, "$host:$port: ${t.javaClass.simpleName} ${t.message}")
                         out.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".toByteArray()); return
                     }
+                    opened = upstream
                     val path = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
                     val rewritten = StringBuilder("$method $path ${request[2]}\r\n")
                     for (line in lines.drop(1)) {
@@ -203,6 +208,8 @@ object NetProxy {
                 // the player closed the connection (seeking, stopping): nothing to report
             } catch (t: Throwable) {
                 Log.w(TAG, "request failed: ${t.message}")
+            } finally {
+                runCatching { opened?.close() }
             }
         }
     }

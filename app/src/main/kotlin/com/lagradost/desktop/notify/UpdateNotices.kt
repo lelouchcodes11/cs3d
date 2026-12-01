@@ -211,7 +211,13 @@ object UpdateNotices {
 
     // ------------------------------------------------------------------ storage
 
-    private fun save() {
+    /**
+     * One save at a time, the list read inside it: the checks save from background threads while marking read saves on the UI thread, and a save
+     * that had read the list earlier could write last (a new notice lost, or read ones unread again after a restart)
+     */
+    private val saveLock = Any()
+
+    private fun save() = synchronized(saveLock) {
         runCatching {
             val arr = JSONArray()
             for (n in items.toList()) arr.put(JSONObject().apply {

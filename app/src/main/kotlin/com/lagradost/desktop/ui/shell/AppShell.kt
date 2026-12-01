@@ -543,15 +543,23 @@ private fun ScreenWarmup() {
     }
     if (step < 0) return
     Box(Modifier.requiredSize(1100.dp, 700.dp).graphicsLayer { translationX = -30000f }.drawWithContent { }) {
-        when (step) {
-            0 -> LibraryScreen()
-            1 -> ExtensionsScreen()
-            2 -> SettingsScreen(Route.Settings())
-            3 -> DownloadsScreen()
-            4 -> SearchScreen(Route.Search())
+        androidx.compose.runtime.CompositionLocalProvider(LocalWarmup provides true) {
+            when (step) {
+                0 -> LibraryScreen()
+                1 -> ExtensionsScreen()
+                2 -> SettingsScreen(Route.Settings())
+                3 -> DownloadsScreen()
+                4 -> SearchScreen(Route.Search())
+            }
         }
     }
 }
+
+/**
+ * True for a page built off-screen by the warm-up: it must not act as the page in front. The Search page built that way took the keyboard focus
+ * into its hidden box while Home was in front (typed keys went nowhere) and cleared the search text and the remembered results.
+ */
+val LocalWarmup = androidx.compose.runtime.staticCompositionLocalOf { false }
 
 @Composable
 private fun Page(entry: Entry) {

@@ -181,6 +181,8 @@ fun main(args: Array<String>) {
         EventQueue.invokeLater {
             DesktopUiHost.window?.let { w ->
                 w.isVisible = true
+                // a minimised window stayed on the taskbar
+                if (w is java.awt.Frame && (w.extendedState and java.awt.Frame.ICONIFIED) != 0) w.extendedState = w.extendedState and java.awt.Frame.ICONIFIED.inv()
                 w.toFront()
                 w.requestFocus()
             }

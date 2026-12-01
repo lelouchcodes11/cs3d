@@ -232,7 +232,9 @@ object Navigator {
     fun goTab(tab: Tab) {
         EventQueue.invokeLater {
             flushEntering()
-            val root = stack.indexOfLast { it.route == tab.route }
+            // by the kind of page, not equality: a search page carries its query and a nonce, so Search > title > Search never found the search
+            // page and put a second, empty one on top of the title (the same for a Settings page opened on a section)
+            val root = stack.indexOfLast { it.route::class == tab.route::class }
             val inside = root >= 0 && root < stack.lastIndex && stack.last().route !is Route.Player &&
                 stack.subList(root + 1, stack.size).none { val t = it.route.tab(); t != null && t != tab }
             if (inside) {

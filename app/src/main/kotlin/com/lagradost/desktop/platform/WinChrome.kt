@@ -332,9 +332,12 @@ object WinChrome {
     /** Puts the proc made by [make] in front of the window's own one; `prev()` is the proc it replaced */
     private fun subclass(api: User32Ex, hwnd: WinDef.HWND, make: (() -> Pointer) -> WndProc) {
         val prev = arrayOfNulls<Pointer>(1)
+        // the proc in place now, known before ours goes in: Windows calls ours on its own thread from the moment it is set, and a message that came
+        // before the line below had stored the old one found prev[0] null (a NullPointerException out of a native callback)
+        api.GetWindowLongPtrW(hwnd, GWLP_WNDPROC).takeIf { it != 0L }?.let { prev[0] = Pointer(it) }
         val proc = make { prev[0]!! }
         procs += proc
-        prev[0] = api.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc)
+        api.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc)?.let { prev[0] = it }
         subclassed += Pointer.nativeValue(hwnd.pointer)
     }
 

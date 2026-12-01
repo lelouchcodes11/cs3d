@@ -332,7 +332,8 @@ open class MpvPlayer : IPlayer {
     fun togglePause(): Boolean {
         val pause = !(userPaused || isPaused)
         userPaused = pause
-        setMpvProperty("pause", if (pause) "yes" else "no")
+        // queued, not waited for: Space while mpv's core sat on a slow network read froze the window until it was free
+        setMpvPropertyAsync("pause", if (pause) "yes" else "no")
         return !pause
     }
 
@@ -539,6 +540,7 @@ open class MpvPlayer : IPlayer {
                         handlePropertyChange(propName, prop.format, prop.data)
                     }
                     Mpv.MPV_EVENT_START_FILE -> {
+                        loadsAtStart = loadsRequested.get()
                         fileLoaded = false
                         isSeeking = false
                         firstFrameLogged = false
@@ -599,6 +601,10 @@ open class MpvPlayer : IPlayer {
                         }
                     }
                     Mpv.MPV_EVENT_END_FILE -> {
+                        // the end of a file that a newer load already replaced (mpv reports START_FILE of an entry before its END_FILE, so a load
+                        // asked for after this file started is a newer one): its failure or end belonged to the old source, and was applied to the
+                        // new one (a healthy new source skipped as failed, or "ended" right after it was chosen)
+                        if (loadsRequested.get() != loadsAtStart) continue
                         val end = event.getEndFile()
                         if (end != null && end.reason == Mpv.MPV_END_FILE_REASON_ERROR) {
                             // ExoPlayer reports a failed source as a PlaybackException; the player UI then tries the next link
@@ -744,7 +750,8 @@ open class MpvPlayer : IPlayer {
                         updateStatus()
                         return
                     }
-                    if (eof && !isEnded) {
+                    // (as END_FILE: not the end of a file that a newer load replaced)
+                    if (eof && !isEnded && loadsRequested.get() == loadsAtStart) {
                         isEnded = true
                         isPlaying = false
                         postEvent(VideoEndedEvent())
@@ -909,7 +916,8 @@ open class MpvPlayer : IPlayer {
     override fun seekTime(time: Long, source: PlayerEventSource) {
         lastSeekAt = System.currentTimeMillis()
         if (liveStream) return seekTo(currentPositionMs + time, source)
-        mpvCommand("seek", (time / 1000.0).toString(), "relative")
+        // queued like an absolute seek ([seekTo]): an arrow key on a buffering stream froze the window
+        mpvCommandAsync("seek", (time / 1000.0).toString(), "relative")
     }
 
     override fun seekTo(time: Long, source: PlayerEventSource) {
@@ -1445,6 +1453,7 @@ open class MpvPlayer : IPlayer {
             val soundFile = onDemandFiles?.audio ?: link?.audioTracks?.firstOrNull()?.url?.takeIf { it.startsWith("http", ignoreCase = true) }
             val sidAtOpen = openWithSid?.also { openWithSid = null }
             val options = listOfNotNull(audioId?.let { "aid=$it" }, sidAtOpen?.let { "sid=$it" }, soundFile?.let { "audio-files-append=%${it.toByteArray().size}%$it" }, if (forceHls) "demuxer=lavf" else null)
+            loadsRequested.incrementAndGet()
             if (options.isNotEmpty()) mpvCommandAsync("loadfile", url, "replace", "-1", options.joinToString(",")) else mpvCommandAsync("loadfile", url, "replace")
             setMpvPropertyAsync("pause", if (autoPlay == true) "no" else "yes")
             isPaused = autoPlay != true
@@ -1972,16 +1981,14 @@ open class MpvPlayer : IPlayer {
     override fun handleEvent(event: CSPlayerEvent, source: PlayerEventSource) {
         when (event) {
             // the "pause" property observer updates the state and emits Play/Pause and Status events
-            CSPlayerEvent.Play -> { userPaused = false; setMpvProperty("pause", "no") }
-            CSPlayerEvent.Pause -> { userPaused = true; setMpvProperty("pause", "yes") }
+            CSPlayerEvent.Play -> { userPaused = false; setMpvPropertyAsync("pause", "no") }
+            CSPlayerEvent.Pause -> { userPaused = true; setMpvPropertyAsync("pause", "yes") }
             CSPlayerEvent.PlayPauseToggle -> togglePause()
             CSPlayerEvent.SeekForward -> seekTime(10000L, source)
             CSPlayerEvent.SeekBack -> seekTime(-10000L, source)
             CSPlayerEvent.Restart -> seekTo(0L, source)
-            CSPlayerEvent.ToggleMute -> {
-                val mute = getMpvPropertyString("mute") == "yes"
-                setMpvProperty("mute", if (mute) "no" else "yes")
-            }
+            // mpv flips it itself, queued: reading the current value first waited for a busy core on the UI thread
+            CSPlayerEvent.ToggleMute -> mpvCommandAsync("cycle", "mute")
             CSPlayerEvent.NextEpisode -> postEvent(EpisodeSeekEvent(1, source))
             CSPlayerEvent.PrevEpisode -> postEvent(EpisodeSeekEvent(-1, source))
             CSPlayerEvent.SkipCurrentChapter -> {
@@ -2048,6 +2055,8 @@ open class MpvPlayer : IPlayer {
             try {
                 // the event loop polls this core; it must be gone before the core is destroyed
                 loop?.let { if (it !== Thread.currentThread()) it.join(1000) }
+                // so must a detach still waiting on it (the page's video area went away in the same pass): it called into a freed core
+                detachThread?.let { if (it !== Thread.currentThread()) it.join(5000) }
                 // the render context goes before the core (render.h)
                 if (render != null) mpv.mpv_render_context_free(render)
                 // never on the UI thread: this call waits for mpv's core, which can be stuck on a network read for seconds
@@ -2069,9 +2078,17 @@ open class MpvPlayer : IPlayer {
     /** Detaches the native window (wid=0) so mpv's Direct3D 11 swapchain releases the Canvas HWND */
     fun detachNativeWindow() {
         val ctx = handle ?: return
-        // the call waits for the core: not on the UI thread
-        if (native) Thread({ runCatching { mpv.mpv_set_property_string(ctx, "wid", "0") } }, "MpvPlayer-Detach").apply { isDaemon = true; start() }
+        // a release under way detaches the window itself before it destroys the core
+        if (!native || isReleased) return
+        // the call waits for the core: not on the UI thread. Kept, so that the destroy waits for it (see release)
+        detachThread = Thread({ runCatching { mpv.mpv_set_property_string(ctx, "wid", "0") } }, "MpvPlayer-Detach").apply { isDaemon = true; start() }
     }
+
+    @Volatile private var detachThread: Thread? = null
+
+    /** Loads asked of mpv, and how many had been asked when the file now open started (see MPV_EVENT_END_FILE) */
+    private val loadsRequested = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var loadsAtStart = 0
 
     override fun isActive(): Boolean = handle != null && !isReleased
 

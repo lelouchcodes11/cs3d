@@ -350,6 +350,8 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
     Overlays.show(
         Overlays.Dialog(
             title = "Edit profile", primary = "Save", close = "Cancel", width = 740.dp,
+            // the icon search in the body takes Enter: it saved and closed the whole editor before an icon could be picked
+            enterPresses = false,
             // every profile can be deleted from here, after a confirmation, while another one is left
             secondary = if (canDeleteProfiles()) "Delete profile" else null,
             onSecondary = { confirmDeleteProfile(account, onSaved) },

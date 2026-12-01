@@ -141,6 +141,9 @@ internal object VBlankClock {
     fun atOrAfter(t: Long): Long {
         val base = lastVBlankNs
         val period = periodNs
+        // the clock thread can end between a caller's [available] and this read (a move to another screen, 4 s unused): its finally sets the
+        // period to 0, and the division below threw "/ by zero" on the UI thread (frame statistics) or the render thread. No grid: t itself.
+        if (period <= 0L || base == 0L) return t
         val n = Math.floorDiv(t - base + period - 1, period)
         return base + n * period
     }
@@ -234,6 +237,8 @@ internal object FramePacer {
             return
         }
         val period = VBlankClock.periodNs
+        // the grid went away since [available] (see VBlankClock.atOrAfter): as when it is not known
+        if (period <= 0L) { slot = 0L; waitUntil(targetNs); return }
         val relock = slot == 0L || Math.abs(targetNs - lastTarget) > RELOCK_NS
         // mpv's target times jitter by about a millisecond (audio clock corrections, reading two clocks). A film whose rate nearly divides the
         // refresh rate (29.97 fps on 60 Hz) drifts across a refresh boundary every ~17 s, and while it is near it the jitter made frames flip

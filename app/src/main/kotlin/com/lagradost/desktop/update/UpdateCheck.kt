@@ -344,7 +344,11 @@ object UpdateCheck {
             }
         }
         if (result !is Status.Failed) runCatching { prefs.edit().putLong(KEY_CHECKED, System.currentTimeMillis()).apply() }
-        status = result
+        // the answer is only the new state if nothing happened meanwhile: "Update" clicked during the check started a download, and the answer that
+        // came after it replaced "Downloading" (its progress gone, and a second download could be started onto the same file)
+        if (status !is Status.Checking) return result
+        // a known update is not hidden by a check that failed (offline at the 6-hourly check)
+        status = if (result is Status.Failed && before is Status.Available) before else result
         return result
     }
 
@@ -471,7 +475,8 @@ object UpdateCheck {
             DesktopPlatform.openExternalBrowser(release.pageUrl)
             return
         }
-        if (status is Status.Downloading || status is Status.Installing) return
+        // (and not while a download runs whatever the status says: a second one wrote the same file)
+        if (status is Status.Downloading || status is Status.Installing || downloadJob?.isActive == true) return
         downloadError = null
         dismissedTag = null
         downloadJob = scope.launch {

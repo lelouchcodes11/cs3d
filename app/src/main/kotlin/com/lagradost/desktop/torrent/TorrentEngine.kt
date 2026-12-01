@@ -236,6 +236,11 @@ object TorrentEngine {
             val ok = try {
                 downloadBinary()
                 true
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                // Cancel in the download dialog: not a failure (Settings said "The last download failed: StandaloneCoroutine was cancelled")
+                runCatching { File(dir, "TorrServer.exe.part").delete() }
+                installProgress = null
+                throw c
             } catch (t: Throwable) {
                 Log.w(TAG, "install failed: ${t.message}")
                 // a download that stopped half way is not left in the data folder

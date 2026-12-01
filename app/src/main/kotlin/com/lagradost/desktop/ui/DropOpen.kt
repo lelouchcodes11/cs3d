@@ -155,7 +155,8 @@ object DropOpen {
         if (isPlayable(text)) {
             val name = runCatching { java.net.URI(text).path?.substringAfterLast('/')?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } }.getOrNull()
                 ?: if (text.startsWith("magnet:", true)) "Torrent" else "Link"
-            play(java.net.URLDecoder.decode(name, "UTF-8"), text, emptyList())
+            // URI.path is decoded already: a second decode threw on a name with "%" in it (100%25_Show.mp4 -> "100%_Show") and made "+" a space
+            play(name, text, emptyList())
             return true
         }
         return false

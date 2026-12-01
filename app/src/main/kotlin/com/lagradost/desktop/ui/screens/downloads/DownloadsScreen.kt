@@ -102,10 +102,11 @@ fun DownloadsScreen() {
     LaunchedEffect(Unit) { vm.updateHeaderList(ctx) }
     val changes = remember { mutableStateOf(0) }
     DisposableEffect(Unit) {
+        // the downloader calls these from its worker threads, several at once: counted on the UI thread (increments were lost)
         val status: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = { (_, type) ->
-            if (type == VideoDownloadManager.DownloadType.IsDone || type == VideoDownloadManager.DownloadType.IsStopped || type == VideoDownloadManager.DownloadType.IsFailed) changes.value++
+            if (type == VideoDownloadManager.DownloadType.IsDone || type == VideoDownloadManager.DownloadType.IsStopped || type == VideoDownloadManager.DownloadType.IsFailed) java.awt.EventQueue.invokeLater { changes.value++ }
         }
-        val deleted: (Int) -> Unit = { changes.value++ }
+        val deleted: (Int) -> Unit = { java.awt.EventQueue.invokeLater { changes.value++ } }
         VideoDownloadManager.downloadStatusEvent += status
         VideoDownloadManager.downloadDeleteEvent += deleted
         onDispose { VideoDownloadManager.downloadStatusEvent -= status; VideoDownloadManager.downloadDeleteEvent -= deleted }
@@ -210,8 +211,11 @@ private fun DownloadRow(item: VisualDownloadCached, onOpenFolder: (VisualDownloa
             if (running.isNotEmpty()) {
                 add(if (live.paused) MenuItem("Resume", Icons.Play) { resumeAll(running) } else MenuItem("Pause", Icons.Pause) { pauseAll(running) })
                 add(MenuItem("Cancel the download", Icons.Close, destructive = true) { askCancel(title, running) })
-            } else episode?.let { ep ->
-                add(MenuItem("Delete", Icons.Delete, destructive = true) { DownloadButtonSetup.handleDownloadClick(DownloadClickEvent(DOWNLOAD_ACTION_DELETE_FILE, ep)) })
+            } else if (episode != null) {
+                add(MenuItem("Delete", Icons.Delete, destructive = true) { DownloadButtonSetup.handleDownloadClick(DownloadClickEvent(DOWNLOAD_ACTION_DELETE_FILE, episode)) })
+            } else if (episodes.isNotEmpty()) {
+                // a series row stands for no single episode: it had no Delete at all (failed episodes without a file could not be removed)
+                add(MenuItem("Delete all episodes", Icons.Delete, destructive = true) { askDeleteAll(title, episodes) })
             }
         }
     }
@@ -257,7 +261,8 @@ private fun DownloadRow(item: VisualDownloadCached, onOpenFolder: (VisualDownloa
                 }
                 live.failed > 0 -> {
                     IconButton(Icons.Refresh, { retryAll(episodes) }, tooltip = "Try again", kind = ButtonKind.Standard, size = 36.dp)
-                    episode?.let { ep -> IconButton(Icons.Delete, { DownloadButtonSetup.handleDownloadClick(DownloadClickEvent(DOWNLOAD_ACTION_DELETE_FILE, ep)) }, tooltip = "Delete", kind = ButtonKind.Standard, size = 36.dp) }
+                    if (episode != null) IconButton(Icons.Delete, { DownloadButtonSetup.handleDownloadClick(DownloadClickEvent(DOWNLOAD_ACTION_DELETE_FILE, episode)) }, tooltip = "Delete", kind = ButtonKind.Standard, size = 36.dp)
+                    else if (episodes.isNotEmpty()) IconButton(Icons.Delete, { askDeleteAll(title, episodes) }, tooltip = "Delete all episodes", kind = ButtonKind.Standard, size = 36.dp)
                 }
                 else -> {
                     if (item is VisualDownloadCached.Child) IconButton(Icons.Delete, { DownloadButtonSetup.handleDownloadClick(DownloadClickEvent(DOWNLOAD_ACTION_DELETE_FILE, item.data)) }, tooltip = "Delete", kind = ButtonKind.Standard, size = 36.dp)
@@ -325,16 +330,18 @@ private fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>):
     val rates = remember(ids) { mutableStateMapOf<Int, Float>() }
     val samples = remember(ids) { java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() }
     DisposableEffect(ids) {
+        // the downloader calls these from its worker threads (one per download, at once): the read-modify-writes of the row's state are done on the
+        // UI thread, one after the other (a state or a speed could be lost between two of them)
         val status: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = { (id, type) ->
-            if (id in ids) {
+            if (id in ids) java.awt.EventQueue.invokeLater {
                 states[id] = evOf(id, type, states[id])
                 // paused, ended or failed: the speed it had says nothing any more
                 if (type != VideoDownloadManager.DownloadType.IsDownloading) { rates.remove(id); samples.remove(id) }
             }
         }
-        val progress: (Triple<Int, Long, Long>) -> Unit = { (id, done, total) ->
-            if (id in ids && total > 0) states[id]?.let { states[id] = it.copy(fraction = (done.toFloat() / total).coerceIn(0f, 1f), done = done, total = total) }
-            if (id in ids) {
+        val progress: (Triple<Int, Long, Long>) -> Unit = { (id, done, total) -> if (id in ids) java.awt.EventQueue.invokeLater {
+            if (total > 0) states[id]?.let { states[id] = it.copy(fraction = (done.toFloat() / total).coerceIn(0f, 1f), done = done, total = total) }
+            run {
                 val now = System.nanoTime()
                 val last = samples[id]
                 if (last == null || done < last.second) samples[id] = now to done
@@ -344,7 +351,7 @@ private fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>):
                     samples[id] = now to done
                 }
             }
-        }
+        } }
         VideoDownloadManager.downloadStatusEvent += status
         VideoDownloadManager.downloadProgressEvent += progress
         onDispose {
@@ -375,6 +382,18 @@ private fun resumeAll(episodes: List<DownloadObjects.DownloadEpisodeCached>) {
 
 private fun retryAll(episodes: List<DownloadObjects.DownloadEpisodeCached>) {
     for (e in episodes) if (VideoDownloadManager.downloadStatus[e.id] == VideoDownloadManager.DownloadType.IsFailed) DownloadButtonSetup.handleDownloadClick(DownloadClickEvent(DOWNLOAD_ACTION_RESUME_DOWNLOAD, e))
+}
+
+/** A series row: every episode of it, after a confirmation */
+private fun askDeleteAll(title: String, episodes: List<DownloadObjects.DownloadEpisodeCached>) {
+    val ctx = DesktopBootstrap.activity
+    val ids = episodes.map { it.id }
+    Overlays.show(
+        Overlays.Dialog(
+            title = "Delete all episodes?", primary = "Delete", close = "Keep them", width = 420.dp,
+            onPrimary = { VideoDownloadManager.deleteFilesAndUpdateSettings(ctx, ids.toSet(), MainScope()) },
+        ) { FText("“$title”: the ${ids.size} downloaded episode${if (ids.size == 1) "" else "s"} and their files are deleted.", color = Fluent.colors.textSecondary) },
+    )
 }
 
 /** Cancel asks first: the part that is downloaded is deleted with it */

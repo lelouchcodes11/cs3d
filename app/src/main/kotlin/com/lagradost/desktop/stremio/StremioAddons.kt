@@ -138,15 +138,17 @@ object StremioAddons {
     }
 
     /** Reads the manifest again (an add-on changes its catalogs and its version) */
-    suspend fun refresh(manifestUrl: String) {
+    /** Reads the add-on's manifest again; false when it did not answer (the card says so, see [StremioAddon.error]) */
+    suspend fun refresh(manifestUrl: String): Boolean {
         val i = addons.indexOfFirst { it.manifestUrl == manifestUrl }
-        if (i < 0) return
+        if (i < 0) return false
         val manifest = StremioClient.manifest(manifestUrl)
         val i2 = addons.indexOfFirst { it.manifestUrl == manifestUrl }
-        if (i2 < 0) return
+        if (i2 < 0) return false
         addons[i2] = if (manifest != null) addons[i2].copy(manifest = manifest, error = null) else addons[i2].copy(error = "Did not answer")
         save()
         syncProviders()
+        return manifest != null
     }
 
     suspend fun refreshAll(onlyEnabled: Boolean = false) {

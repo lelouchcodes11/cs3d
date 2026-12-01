@@ -518,7 +518,8 @@ class PlayerSession(
                 // desktop: is anything coming in at all (mpv's download rate)? A dead connection gets its first reload after DEAD_LINK_MS instead of the
                 // 14-45 s below, which are for servers that are slow but sending: one hung HLS connection held a film 20 s on a still screen, and the reload
                 // played it 3.7 s later. Anything over 1 KB/s is a server still sending, and the limits below stay as they are.
-                val speed = if (waiting && !playingTorrent) player.getMpvPropertyString("cache-speed")?.toDoubleOrNull() else null
+                // read off the UI thread: the read waits for mpv's core, and this runs exactly when mpv may be stuck on a network read
+                val speed = if (waiting && !playingTorrent) withContext(Dispatchers.IO) { player.getMpvPropertyString("cache-speed") }?.toDoubleOrNull() else null
                 if (speed == null || speed > 1024.0) noDataSince = 0L else if (noDataSince == 0L) noDataSince = now
                 // a torrent that is coming in is not stalled while it starts: the player first reads the end of the file (an mkv's index), which comes from
                 // the peers at their pace, so neither position nor buffer moves (a 322-seeder release was left 14 s after the hand-over, just as it came in).
@@ -830,6 +831,19 @@ class PlayerSession(
         canSkipLoading = false
         autoPlayAt = 0L
         firstUsableAt = 0L
+        // "from the start" is for the next episode only: when it found no links and another episode was picked (or the sources were reloaded), the
+        // flag stayed and that episode lost its saved place
+        isNextEpisode = false
+        // a torrent that was still opening for the episode left behind: its job went on, its peers and progress stayed on the new episode's
+        // loading screen, and torrentBusy kept errors and stalls of the new sources unseen until a plain source was loaded. The engine itself
+        // stays: the next episode of a season pack is fetched ahead in it
+        torrentJob?.cancel()
+        torrentJob = null
+        torrentBusy = false
+        playingTorrent = false
+        torrentStatus = null
+        torrentHandedAt = 0
+        resolvedTorrent = null
         vm.modifyState { setError(emptyList()) }
     }
 
@@ -847,6 +861,12 @@ class PlayerSession(
     fun nextMirror(reason: String? = null) {
         val next = nextLink()
         if (next == null) noLinksFound() else loadLink(next.link, true, reason)
+    }
+
+    /** "Try next source" on the loading screen: the one given up on counts as failed, or the list came round to it again after the last one */
+    fun skipStartingSource() {
+        selectedLink?.let { skipped -> vm.modifyState { addError(skipped) } }
+        nextMirror()
     }
 
     // a stream that ends long before its end: tried again where it broke off once, then the next source
@@ -2005,8 +2025,8 @@ class PlayerSession(
 
     fun nextEpisode() {
         if (!hasNext) return
-        isNextEpisode = true
         releaseForReload()
+        isNextEpisode = true
         vm.loadLinksNext()
         episodeVersion++
     }
@@ -2069,7 +2089,13 @@ class PlayerSession(
     }
 
     /** @return true when the video plays now, false when it was paused by this call */
-    fun togglePlay(): Boolean { viewerMovedLive = true; return player.togglePause() }
+    fun togglePlay(): Boolean {
+        // while a source starts (or the page shows a failure) there is nothing to pause: Space or the media key paused mpv before it played,
+        // the loading screen waits for "playing" to go, and the stall watcher took the paused start for a dead source and went through them all
+        if (loadingText != null || failure != null) return true
+        viewerMovedLive = true
+        return player.togglePause()
+    }
 
     /** What the main button shows: a pause button while the video plays or is only waiting for data (buffering, seeking), a play button when it is paused */
     /** T: the writing on the picture (game windows, signs, letters) is read and shown translated over it; a second press puts it away */
@@ -2422,6 +2448,10 @@ class PlayerSession(
 
     /** The video-crop mpv has now ("" = none) */
     private var cropSet = ""
+    /** The video's own size, read once per preview set (the source): it was read from mpv on the UI thread at every tick */
+    private var cropVideo: Pair<Int, Int>? = null
+    private var cropVideoFor: Any? = null
+    private var cropReading = false
 
     /**
      * Crop black bars: the picture area the seek previews found (SeekThumbs.content, merged over every preview, so a dark scene does not count as a bar)
@@ -2429,19 +2459,36 @@ class PlayerSession(
      * Called again on every tick while the mode is on: the area only grows as more previews come in, and is set when it changed.
      */
     private fun applyCrop() {
-        val want = if (resize == Resize.Crop) cropRect() ?: "" else ""
-        if (want == cropSet) return
-        cropSet = want
-        // an empty value is mpv's default: no crop (checked with the bundled libmpv 0.41)
-        player.setMpvProperty("video-crop", want)
+        val thumbs = seekThumbs
+        val box = thumbs?.content()
+        val frame = thumbs?.frameSize()
+        if (resize != Resize.Crop || box == null || frame == null) return setCrop("")
+        val video = cropVideo?.takeIf { cropVideoFor === thumbs }
+        if (video != null) return setCrop(cropRect(box, frame, video) ?: "")
+        // the video's size waits for mpv's core: read on a background thread, once
+        if (cropReading) return
+        cropReading = true
+        scope.launch {
+            val size = withContext(Dispatchers.IO) {
+                val w = player.getMpvPropertyString("video-params/w")?.toIntOrNull()?.takeIf { it > 0 }
+                val h = player.getMpvPropertyString("video-params/h")?.toIntOrNull()?.takeIf { it > 0 }
+                if (w != null && h != null) w to h else null
+            }
+            cropReading = false
+            if (size != null && seekThumbs === thumbs) { cropVideo = size; cropVideoFor = thumbs; applyCrop() }
+        }
     }
 
-    private fun cropRect(): String? {
-        val thumbs = seekThumbs ?: return null
-        val box = thumbs.content() ?: return null
-        val (fw, fh) = thumbs.frameSize() ?: return null
-        val vw = player.getMpvPropertyString("video-params/w")?.toIntOrNull()?.takeIf { it > 0 } ?: return null
-        val vh = player.getMpvPropertyString("video-params/h")?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+    private fun setCrop(want: String) {
+        if (want == cropSet) return
+        cropSet = want
+        // an empty value is mpv's default: no crop (checked with the bundled libmpv 0.41); queued, not waited for
+        player.setMpvPropertyAsync("video-crop", want)
+    }
+
+    private fun cropRect(box: IntArray, frame: Pair<Int, Int>, video: Pair<Int, Int>): String? {
+        val (fw, fh) = frame
+        val (vw, vh) = video
         // outwards, to even pixels: a thin dark line left over is better than a cut into the picture
         fun even(v: Int) = v - (v and 1)
         val left = even(box[0] * vw / fw)

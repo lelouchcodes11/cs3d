@@ -77,7 +77,8 @@ internal fun showProfileGate(forStartup: Boolean) {
                                 onRemove = if (managing && accounts.size > 1) ({ confirmDeleteProfile(account) { refresh() } }) else null,
                             )
                         }
-                        if (!adding) GateAdd(onClick = { adding = true })
+                        // a new profile would be a way out of a kids profile: a grown-up's PIN first (as on the other profile picker)
+                        if (!adding) GateAdd(onClick = { com.lagradost.desktop.core.Kids.guard { adding = true } })
                     }
                     if (adding) Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         TextBox(name, { name = it.take(24) }, Modifier.width(300.dp), placeholder = "Profile name", leadingIcon = Icons.Person)
