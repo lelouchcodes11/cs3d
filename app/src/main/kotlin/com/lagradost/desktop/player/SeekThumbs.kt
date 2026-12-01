@@ -61,6 +61,9 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
         return box
     }
 
+    /** The size of the preview frames [content] is measured in, null before the first one */
+    fun frameSize(): Pair<Int, Int>? = if (frameW > 0 && frameH > 0) frameW to frameH else null
+
     /** Looks for black bars in [bytes] (a small JPEG) and widens the known picture area by what this frame shows */
     private fun noteContent(bytes: ByteArray) {
         val img = runCatching { javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(bytes)) }.getOrNull() ?: return
@@ -144,6 +147,18 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
                 command("seek", String.format(java.util.Locale.ROOT, "%.2f", at), "absolute+keyframes")
                 if (!waitFor(mpv, ctx, Mpv.MPV_EVENT_PLAYBACK_RESTART, 15_000)) {
                     if (++failures >= 4) return
+                    continue
+                }
+                // where it really landed: a stream that cannot seek (some proxied HLS, a torrent not yet downloaded there) restarts somewhere else, and
+                // the same scene filled slot after slot (and told the black-bar search about the wrong frames). A frame far from its time is not kept.
+                val landed = mpv.mpv_get_property_string(ctx, "time-pos")?.let { p -> try { p.getString(0, "UTF-8") } finally { mpv.mpv_free(p) } }?.toDoubleOrNull()
+                val spacing = durationMs / 1000.0 / (count - 1).coerceAtLeast(1)
+                // keyframes of some encodes are 10 s and more apart: only a landing much further off than that, or than the slots are apart, is wrong
+                if (landed != null && kotlin.math.abs(landed - at) > maxOf(20.0, spacing)) {
+                    // its frame is written a moment after the restart: let it come, then drop it, so it does not end up in the next slot
+                    Thread.sleep(200)
+                    dir.listFiles()?.forEach { it.delete() }
+                    if (++failures >= 6) return
                     continue
                 }
                 // the frame is written a moment after the restart

@@ -5,6 +5,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -38,13 +39,111 @@ import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.fluent.TextBox
+import com.lagradost.desktop.ui.fluent.Tooltip
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.fluent.smoothWheel
 
+/** Small feature tags parsed from a source's name: dynamic range, video codec, REMUX, audio, channels, and resolution fallback */
+internal object SourceTags {
+    const val DOLBY_VISION = "DV"
+
+    // strip URLs and path-like tokens first so segments such as /hdr/ or /dv/ do not turn into tags
+    private val urlOrPath = Regex(
+        """https?://\S+|(?:^|(?<=\s))/\S+|(?<![A-Za-z0-9])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|tv|me|co|cc|to|ru|uk|de|fr|info|xyz|app|dev|site|stream|watch|invalid|local)/\S*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val res4k = Regex("""(?<![A-Za-z0-9])(?:2160p|4k)(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val res1440 = Regex("""(?<![A-Za-z0-9])1440p(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val res1080 = Regex("""(?<![A-Za-z0-9])1080p(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val res720 = Regex("""(?<![A-Za-z0-9])720p(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val res480 = Regex("""(?<![A-Za-z0-9])480p(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+
+    private val dv = Regex("""(?<![A-Za-z0-9])(?:dolby[\s._-]?vision|dovi|dv)(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val hdr10Plus = Regex("""(?<![A-Za-z0-9])hdr\s*10(?:\+|[\s._-]?plus)(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val hdr10 = Regex("""(?<![A-Za-z0-9])hdr\s*10(?![A-Za-z0-9+])""", RegexOption.IGNORE_CASE)
+    private val hdr = Regex("""(?<![A-Za-z0-9])hdr(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+
+    private val hevc = Regex("""(?<![A-Za-z0-9])(?:hevc|h[.-]?265|x265)(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val av1 = Regex("""(?<![A-Za-z0-9])av1(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+    private val h264 = Regex("""(?<![A-Za-z0-9])(?:avc|h[.-]?264|x264)(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+
+    private val remux = Regex("""(?<![A-Za-z0-9])remux(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+
+    private val atmos = Regex("""(?<![A-Za-z0-9])atmos(?=(?:[^A-Za-z0-9]|$|[57]\.1(?![0-9])))""", RegexOption.IGNORE_CASE)
+    private val trueHd = Regex("""(?<![A-Za-z0-9])true[\s._-]?hd(?=(?:[^A-Za-z0-9]|$|[57]\.1(?![0-9])))""", RegexOption.IGNORE_CASE)
+    private val dtsHd = Regex("""(?<![A-Za-z0-9])dts[\s._-]?hd(?:[\s._-]?ma|[\s._-]?hra?)?(?=(?:[^A-Za-z0-9]|$|[57]\.1(?![0-9])))""", RegexOption.IGNORE_CASE)
+    private val dts = Regex("""(?<![A-Za-z0-9])dts(?=(?:[^A-Za-z0-9]|$|[57]\.1(?![0-9])))""", RegexOption.IGNORE_CASE)
+
+    // allow a codec prefix like DDP5.1, while rejecting file sizes ("5.1 GB") and dotted versions ("5.1.2")
+    private val ch71 = Regex("""(?<!\d)7\.1(?:ch)?(?![A-Za-z0-9])(?!\.\d)(?!\s*[KMGT]i?B(?![A-Za-z0-9]))""", RegexOption.IGNORE_CASE)
+    private val ch51 = Regex("""(?<!\d)5\.1(?:ch)?(?![A-Za-z0-9])(?!\.\d)(?!\s*[KMGT]i?B(?![A-Za-z0-9]))""", RegexOption.IGNORE_CASE)
+
+    private fun clean(text: String): String = urlOrPath.replace(text, " ")
+
+    /** Resolution read from the source name when the link itself has no known quality */
+    fun resolution(name: String): String? = resolutionOfClean(clean(name))
+
+    private fun resolutionOfClean(text: String): String? = when {
+        res4k.containsMatchIn(text) -> "4K"
+        res1440.containsMatchIn(text) -> "1440p"
+        res1080.containsMatchIn(text) -> "1080p"
+        res720.containsMatchIn(text) -> "720p"
+        res480.containsMatchIn(text) -> "480p"
+        else -> null
+    }
+
+    /** Quality label to show: link.quality when known, otherwise the resolution parsed from the name */
+    fun qualityLabel(quality: Int, name: String): String {
+        val known = if (quality == Qualities.Unknown.value || quality == 0) "" else Qualities.getStringByInt(quality)
+        return known.ifBlank { resolution(name).orEmpty() }
+    }
+
+    /** Tags parsed from a source name in stable order: resolution (when included), range, codec, REMUX, audio, channels */
+    fun of(name: String, includeResolution: Boolean = true): List<String> {
+        if (name.isBlank()) return emptyList()
+        val text = clean(name)
+        val out = ArrayList<String>(6)
+
+        if (includeResolution) resolutionOfClean(text)?.let(out::add)
+
+        if (dv.containsMatchIn(text)) out.add(DOLBY_VISION)
+        when {
+            hdr10Plus.containsMatchIn(text) -> out.add("HDR10+")
+            hdr10.containsMatchIn(text) -> out.add("HDR10")
+            hdr.containsMatchIn(text) -> out.add("HDR")
+        }
+
+        when {
+            hevc.containsMatchIn(text) -> out.add("HEVC")
+            av1.containsMatchIn(text) -> out.add("AV1")
+            h264.containsMatchIn(text) -> out.add("H.264")
+        }
+
+        if (remux.containsMatchIn(text)) out.add("REMUX")
+
+        if (atmos.containsMatchIn(text)) out.add("Atmos")
+        if (trueHd.containsMatchIn(text)) out.add("TrueHD")
+        when {
+            dtsHd.containsMatchIn(text) -> out.add("DTS-HD")
+            dts.containsMatchIn(text) -> out.add("DTS")
+        }
+
+        when {
+            ch71.containsMatchIn(text) -> out.add("7.1")
+            ch51.containsMatchIn(text) -> out.add("5.1")
+        }
+
+        return out
+    }
+}
+
 /** One source of the list: what the extension called it and everything that can be read from the link, ready to show */
 private class LinkRow(val index: Int, val link: ExtractorLink) {
-    val quality: String = Qualities.getStringByInt(link.quality).takeIf { it != "Auto" }.orEmpty()
+    private val tagText: String = link.name + " " + link.source
+    val quality: String = SourceTags.qualityLabel(link.quality, tagText)
+    val tags: List<String> = SourceTags.of(tagText, includeResolution = false)
     val type: String = when (link.type) {
         ExtractorLinkType.M3U8 -> "HLS stream"
         ExtractorLinkType.DASH -> "DASH stream"
@@ -58,7 +157,7 @@ private class LinkRow(val index: Int, val link: ExtractorLink) {
     val sizeText: String? = sizeGb?.let { if (it >= 1.0) "%.1f GB".format(it) else "%d MB".format((it * 1024).toInt()) }
 
     /** The text the search looks in */
-    val haystack: String = (link.name + " " + link.source + " " + quality + " " + type + " " + (host ?: "")).lowercase()
+    val haystack: String = (tagText + " " + quality + " " + tags.joinToString(" ") + " " + type + " " + (host ?: "")).lowercase()
 
     /** Under the name: the site it comes from (when the name does not say it), the kind of file, the size, the seeders, the host */
     val detail: String = listOfNotNull(
@@ -132,6 +231,22 @@ private fun SourcePickerBody(links: List<ExtractorLink>, onPick: (Int) -> Unit) 
     }
 }
 
+private const val DV_TOOLTIP = "Dolby Vision: colours may look off on non-DV displays"
+
+@Composable
+private fun TagPill(text: String, emphasized: Boolean = false, tooltip: String? = null) {
+    val c = Fluent.colors
+    val pill = @Composable {
+        Box(
+            Modifier.background(c.control, RoundedCornerShape(50))
+                .padding(horizontal = if (emphasized) 10.dp else 8.dp, vertical = if (emphasized) 3.dp else 2.dp),
+        ) {
+            FText(text, style = Fluent.type.caption, color = if (emphasized) c.text else c.textSecondary, maxLines = 1, softWrap = false)
+        }
+    }
+    if (tooltip != null) Tooltip(tooltip) { pill() } else pill()
+}
+
 @Composable
 private fun SourceRow(row: LinkRow, onClick: () -> Unit) {
     val c = Fluent.colors
@@ -146,14 +261,22 @@ private fun SourceRow(row: LinkRow, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             FText(row.link.name.ifBlank { row.link.source }, style = Fluent.type.bodyStrong, maxLines = 2)
             if (row.detail.isNotBlank()) FText(row.detail, style = Fluent.type.caption, color = c.textSecondary, maxLines = 2)
-        }
-        if (row.quality.isNotBlank()) {
-            Box(Modifier.background(c.control, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 3.dp)) {
-                FText(row.quality, style = Fluent.type.caption, color = c.text, maxLines = 1, softWrap = false)
+            if (row.tags.isNotEmpty()) {
+                FlowRow(
+                    Modifier.padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    row.tags.forEach { tag ->
+                        // Dolby Vision often plays with wrong colours on PC monitors that do not support it
+                        TagPill(tag, tooltip = if (tag == SourceTags.DOLBY_VISION) DV_TOOLTIP else null)
+                    }
+                }
             }
         }
+        if (row.quality.isNotBlank()) TagPill(row.quality, emphasized = true)
     }
 }

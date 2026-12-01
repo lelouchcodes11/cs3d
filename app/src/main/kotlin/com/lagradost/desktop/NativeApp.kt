@@ -1,7 +1,10 @@
 package com.lagradost.desktop
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +20,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.layout.boundsInWindow
@@ -229,8 +236,26 @@ fun ApplicationScope.NativeWindow() {
                     // clipped: the ambient artwork behind the pages is drawn larger than the window and spilled over the title bar (a colour fade in it)
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                         com.lagradost.desktop.ui.fluent.ScaledContent {
-                            com.lagradost.desktop.ui.StartupReveal {
-                                AppShell()
+                            val pageFocus = remember { FocusRequester() }
+                            var pageHasFocus by remember { mutableStateOf(false) }
+                            val dialogOpen = Overlays.dialogs.isNotEmpty()
+                            var hadDialog by remember { mutableStateOf(false) }
+                            LaunchedEffect(dialogOpen) {
+                                // when the last dialog closes, put keyboard focus back on the page control that had it before
+                                if (!dialogOpen && hadDialog && !pageHasFocus) runCatching { pageFocus.restoreFocusedChild() }
+                                hadDialog = dialogOpen
+                            }
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .focusRequester(pageFocus)
+                                    .onFocusChanged { pageHasFocus = it.hasFocus }
+                                    .focusRestorer()
+                                    .focusGroup(),
+                            ) {
+                                com.lagradost.desktop.ui.StartupReveal {
+                                    AppShell()
+                                }
                             }
                             // a profile with a PIN that nobody unlocked yet: its pages stay hidden (under the PIN pad and the profile picker)
                             com.lagradost.desktop.ui.shell.LockCover()
@@ -314,7 +339,7 @@ object NativeKeys {
      */
     fun onKey(e: KeyEvent): Boolean {
         if (e.type != KeyEventType.KeyDown || e.isAltPressed || e.isCtrlPressed) return false
-        if (Navigator.current.route is com.lagradost.desktop.core.Route.Player) return false
+        if (Navigator.current.route is com.lagradost.desktop.core.Route.Player && Overlays.dialogs.isEmpty()) return false
         val direction = when (e.key) {
             Key.DirectionLeft -> androidx.compose.ui.focus.FocusDirection.Left
             Key.DirectionRight -> androidx.compose.ui.focus.FocusDirection.Right
@@ -324,6 +349,8 @@ object NativeKeys {
         }
         val fm = focusManager ?: return false
         if (runCatching { fm.moveFocus(direction) }.getOrDefault(false)) return true
+        // while a dialog is open, Compose's moveFocus above stays inside its focus group; skip the top-bar Tab-order walk
+        if (Overlays.dialogs.isNotEmpty()) return true
         // Down from the top bar found nothing (Compose's search does not leave it): the focus goes along the Tab order until it is below (or above) where it was
         val down = direction == androidx.compose.ui.focus.FocusDirection.Down
         if (!down && direction != androidx.compose.ui.focus.FocusDirection.Up) return false

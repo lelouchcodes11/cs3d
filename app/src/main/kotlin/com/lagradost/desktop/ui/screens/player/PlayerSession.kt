@@ -88,6 +88,8 @@ enum class Resize(val label: String, val keepAspect: Boolean, val panscan: Doubl
     Fit("Fit", true, 0.0),
     Fill("Stretch", false, 0.0),
     Zoom("Zoom to fill", true, 1.0),
+    /** A film with its black bars in the picture itself (2.39:1 inside 16:9): the bars are cut off, so a wide screen is filled by the film */
+    Crop("Crop black bars", true, 0.0),
 }
 
 /**
@@ -1155,6 +1157,7 @@ class PlayerSession(
         saveProgress(position, duration)
         logWatch(position, duration, meta)
         maybeStartThumbs(position, duration, meta)
+        if (resize == Resize.Crop) applyCrop()
         // the tracker's list status: Watching when the title starts, Completed when its last episode is done
         val watched = meta != null && percentage >= UPDATE_SYNC_PROGRESS_PERCENTAGE && watchedEnough(duration, meta)
         val movie = meta?.tvType?.isMovieType() == true
@@ -1537,7 +1540,19 @@ class PlayerSession(
         // within a name the files that work come first, and of those the ones with the timing most files share (the sort by name keeps the order of the names)
         val typical = typicalTiming()
         list.sortedWith(compareBy<SubtitleData>({ it.originalName }, { checkRank(it) }, { (timingPenalty(it, typical) / 5).toInt() }, { it.nameSuffix }))
-    }.distinctBy { if (it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) it.getId() else it.url.trim() }
+    }.distinctBy(::sameFileKey)
+
+    /**
+     * What makes two entries the same file. The exact address alone let the same file through twice when two extractors signed it differently or
+     * wrapped it in a proxy: the address is compared without that (SubtitleAddress). A file that was fetched and measured is also the same as one of
+     * the same language with the same cues (count, first and last time) from another host.
+     */
+    private fun sameFileKey(sub: SubtitleData): String {
+        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return "embedded|" + sub.getId()
+        val lang = sub.languageCode?.lowercase()?.substringBefore('-').orEmpty()
+        subtitleChecks[sub.getId()]?.takeIf { it.usable && it.cues > 0 && it.firstCueMs >= 0 }?.let { return "cues|$lang|${it.cues}|${it.firstCueMs}|${it.lastCueMs}" }
+        return "address|$lang|" + com.lagradost.desktop.player.SubtitleAddress.canonical(sub.url)
+    }
     /** What mpv really shows (the list and the picture agree) */
     fun currentSubtitle(): SubtitleData? = player.getCurrentPreferredSubtitle()
 
@@ -2402,6 +2417,41 @@ class PlayerSession(
     private fun applyResize() {
         player.setMpvProperty("keepaspect", if (resize.keepAspect) "yes" else "no")
         player.setMpvProperty("panscan", resize.panscan.toString())
+        applyCrop()
+    }
+
+    /** The video-crop mpv has now ("" = none) */
+    private var cropSet = ""
+
+    /**
+     * Crop black bars: the picture area the seek previews found (SeekThumbs.content, merged over every preview, so a dark scene does not count as a bar)
+     * scaled to the video's own size and given to mpv's video-crop (the decoder keeps working on the whole frame, hardware decoding included).
+     * Called again on every tick while the mode is on: the area only grows as more previews come in, and is set when it changed.
+     */
+    private fun applyCrop() {
+        val want = if (resize == Resize.Crop) cropRect() ?: "" else ""
+        if (want == cropSet) return
+        cropSet = want
+        // an empty value is mpv's default: no crop (checked with the bundled libmpv 0.41)
+        player.setMpvProperty("video-crop", want)
+    }
+
+    private fun cropRect(): String? {
+        val thumbs = seekThumbs ?: return null
+        val box = thumbs.content() ?: return null
+        val (fw, fh) = thumbs.frameSize() ?: return null
+        val vw = player.getMpvPropertyString("video-params/w")?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val vh = player.getMpvPropertyString("video-params/h")?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+        // outwards, to even pixels: a thin dark line left over is better than a cut into the picture
+        fun even(v: Int) = v - (v and 1)
+        val left = even(box[0] * vw / fw)
+        val top = even(box[1] * vh / fh)
+        val right = minOf(vw, even((box[2] * vw + fw - 1) / fw + 1))
+        val bottom = minOf(vh, even((box[3] * vh + fh - 1) / fh + 1))
+        val w = right - left
+        val h = bottom - top
+        if (w < vw / 3 || h < vh / 3) return null
+        return "${w}x${h}+$left+$top"
     }
 
     // ------------------------------------------------------------------ lifecycle

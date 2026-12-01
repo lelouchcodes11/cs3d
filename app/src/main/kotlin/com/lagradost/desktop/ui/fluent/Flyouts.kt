@@ -8,6 +8,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -32,18 +33,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -67,6 +72,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.foundation.layout.PaddingValues
 
 
@@ -466,6 +472,7 @@ object Overlays {
 fun DialogLayer() {
     val top = Overlays.dialogs.lastOrNull()
     val c = Fluent.colors
+    val focusManager = LocalFocusManager.current
     AnimatedVisibility(top != null, enter = fadeIn(FluentMotion.tweenIn(FluentMotion.BASE)), exit = fadeOut(FluentMotion.tweenOut(110))) {
         // keep the last dialog drawn while the exit animation runs
         val shown = remember(top) { top }
@@ -491,8 +498,40 @@ fun DialogLayer() {
         ) {
             val windowWidth = maxWidth
             val windowHeight = maxHeight
-            if (shown != null && shown.fullscreen) Box(Modifier.fillMaxSize().graphicsLayer { alpha = appear.value }) { shown.body { Overlays.dismiss(shown) } }
-            else if (shown != null) Box(Modifier.graphicsLayer { val a = appear.value; alpha = a; val s = 0.97f + 0.03f * a; scaleX = s; scaleY = s }.pointerInput(Unit) { awaitPointerEventScope { while (true) { val e = awaitPointerEvent(); if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press) e.changes.forEach { it.consume() } } } }) { ContentDialogCard(shown, windowWidth, windowHeight) }
+            if (shown != null) {
+                key(shown) {
+                    val dialogFocus = remember { FocusRequester() }
+                    var hasFocus by remember { mutableStateOf(false) }
+                    LaunchedEffect(shown) {
+                        // wait a frame so layout is ready and a dialog body that focuses its own field keeps it
+                        withFrameNanos {}
+                        if (!hasFocus && !runCatching { dialogFocus.requestFocus() }.getOrDefault(false)) {
+                            // nothing in the dialog can take focus: clear whatever behind the scrim had it
+                            runCatching { focusManager.clearFocus() }
+                        }
+                    }
+                    // keep Tab, Shift+Tab and arrow-key focus inside the open dialog instead of reaching page controls behind the scrim
+                    val focusTrap = Modifier
+                        .focusRequester(dialogFocus)
+                        .onFocusChanged { hasFocus = it.hasFocus }
+                        .focusProperties { onExit = { cancelFocusChange() } }
+                        .focusGroup()
+                    if (shown.fullscreen) {
+                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = appear.value }.then(focusTrap)) {
+                            shown.body { Overlays.dismiss(shown) }
+                        }
+                    } else {
+                        Box(
+                            Modifier
+                                .graphicsLayer { val a = appear.value; alpha = a; val s = 0.97f + 0.03f * a; scaleX = s; scaleY = s }
+                                .then(focusTrap)
+                                .pointerInput(Unit) { awaitPointerEventScope { while (true) { val e = awaitPointerEvent(); if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press) e.changes.forEach { it.consume() } } } },
+                        ) {
+                            ContentDialogCard(shown, windowWidth, windowHeight)
+                        }
+                    }
+                }
+            }
         }
     }
 }
