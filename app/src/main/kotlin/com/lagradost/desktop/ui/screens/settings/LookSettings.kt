@@ -26,7 +26,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -153,6 +157,7 @@ fun GroupBuilder.layoutItems() {
 /** Settings > Appearance > Background: what is behind the pages */
 @Composable
 fun GroupBuilder.backgroundItems() {
+    val scope = rememberCoroutineScope()
     fun changed() = Appearance.save()
     card(
         "Backdrop",
@@ -168,7 +173,7 @@ fun GroupBuilder.backgroundItems() {
     card("Wallpaper", if (Appearance.wallpaper.isBlank()) "A picture of your own behind every page, dimmed so the text stays readable." else java.io.File(Appearance.wallpaper).name, "picture image background") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (Appearance.wallpaper.isNotBlank()) Button("Remove", { Appearance.wallpaper = ""; changed() }, kind = ButtonKind.Subtle)
-            Button("Choose picture…", { pickWallpaper()?.let { Appearance.wallpaper = it; changed() } }, kind = ButtonKind.Standard, icon = Icons.Folder)
+            Button("Choose picture…", { scope.launch { pickWallpaper()?.let { Appearance.wallpaper = it; changed() } } }, kind = ButtonKind.Standard, icon = Icons.Folder)
         }
     }
     if (Appearance.wallpaper.isNotBlank()) card("Wallpaper dimming", "How much of the page colour covers the picture: ${(Appearance.wallpaperDim * 100).toInt()} %") {
@@ -877,18 +882,21 @@ private fun ButtonColorSwatchGrid(
 }
 
 /** A picture chosen in the Windows file dialog, copied into the data folder (the original may move); null when cancelled */
-private fun pickWallpaper(): String? {
+private suspend fun pickWallpaper(): String? {
     val dialog = java.awt.FileDialog(com.lagradost.desktop.ui.DesktopUiHost.window, "Choose a wallpaper", java.awt.FileDialog.LOAD)
     dialog.setFilenameFilter { _, n -> n.lowercase().substringAfterLast('.') in setOf("png", "jpg", "jpeg", "webp", "bmp") }
     dialog.isVisible = true
     val file = dialog.file?.let { java.io.File(dialog.directory, it) }?.takeIf { it.isFile } ?: return null
-    return runCatching {
-        val dir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files").also { it.mkdirs() }
-        // the picture that is already the wallpaper (a copy in this folder) is kept as it is
-        if (file.absoluteFile.parentFile == dir.absoluteFile && file.name.startsWith("wallpaper.")) return@runCatching file.absolutePath
-        val copy = java.io.File(dir, "wallpaper." + file.extension.lowercase().ifBlank { "png" })
-        file.copyTo(copy, overwrite = true)
-        dir.listFiles { f -> f.name.startsWith("wallpaper.") && f != copy }?.forEach { it.delete() }
-        copy.absolutePath
-    }.getOrElse { file.absolutePath }
+    // copy the chosen image off the UI thread so large files or slow drives do not freeze the window
+    return withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files").also { it.mkdirs() }
+            // the picture that is already the wallpaper (a copy in this folder) is kept as it is
+            if (file.absoluteFile.parentFile == dir.absoluteFile && file.name.startsWith("wallpaper.")) return@runCatching file.absolutePath
+            val copy = java.io.File(dir, "wallpaper." + file.extension.lowercase().ifBlank { "png" })
+            file.copyTo(copy, overwrite = true)
+            dir.listFiles { f -> f.name.startsWith("wallpaper.") && f != copy }?.forEach { it.delete() }
+            copy.absolutePath
+        }.getOrElse { file.absolutePath }
+    }
 }

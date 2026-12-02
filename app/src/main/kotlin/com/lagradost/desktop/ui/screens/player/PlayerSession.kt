@@ -816,8 +816,27 @@ class PlayerSession(
     private fun releaseForReload() {
         stopThumbs()
         flushProgress()
+        SubtitleSync.cancel()
         player.release()
         durationMs = 0L
+        positionMs = 0L
+        bufferedMs = 0L
+        // clear previous playback error and state so reloading sources or switching episodes shows the loading screen instead of the old failure
+        failure = null
+        status = CSPlayerLoading.IsBuffering
+        picture = false
+        sourceIndex = -1
+        sourceName = null
+        resolution = null
+        activeStamp = null
+        requestedStamps = false
+        seekTarget = -1L
+        live = false
+        liveStartMs = 0L
+        liveEndMs = 0L
+        liveBehindMs = 0L
+        liveTicks = 0
+        barEdgeMs = 0L
         subtitlesFirstSeenAt = 0L
         selectedSubtitle = null
         subtitleChosenByUser = false
@@ -2538,7 +2557,10 @@ class PlayerSession(
         if (released) return
         released = true
         if (volumeSaveJob != null) saveVolume()
-        if (active === this) active = null
+        if (active === this) {
+            SubtitleSync.cancel()
+            active = null
+        }
         flushProgress()
         removers.forEach { it() }
         removers.clear()

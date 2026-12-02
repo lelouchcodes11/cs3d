@@ -136,6 +136,9 @@ private val blankCursor = PointerIcon(
     Toolkit.getDefaultToolkit().createCustomCursor(BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB), Point(0, 0), "blank"),
 )
 
+internal fun hasPlayerModalDialog(): Boolean =
+    com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty()
+
 internal fun fmt(ms: Long): String {
     val total = (ms / 1000).coerceAtLeast(0)
     val h = total / 3600
@@ -407,15 +410,15 @@ private fun PlayerContent(s: PlayerSession) {
     LaunchedEffect(Unit) { focus.requestFocus() }
     // the window changes size and may lose the keyboard focus when it enters or leaves full screen
     LaunchedEffect(fullscreen, pip) { delay(250); runCatching { focus.requestFocus() } }
-    // the keyboard comes back to the player when a dialog (tracks, sources, search) closes
-    val dialogCount = com.lagradost.desktop.ui.fluent.Overlays.dialogs.size
+    // the keyboard comes back to the player when a dialog (tracks, sources, search, source priority) closes
+    val dialogCount = com.lagradost.desktop.ui.fluent.Overlays.dialogs.size + com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.size
     LaunchedEffect(dialogCount) { if (dialogCount == 0) { delay(100); runCatching { focus.requestFocus() } } }
     LaunchedEffect(menuPage == null, showEpisodes) { runCatching { focus.requestFocus() } }
     // whatever took the focus away (a button that left with the controls, a closed popup), it comes back
     LaunchedEffect(Unit) {
         while (true) {
             delay(500)
-            if (!rootFocused && com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() && !s.typing && !delayEditing && !(native && menuPage != null && !pip && sourcesSearchOpen)) runCatching { focus.requestFocus() }
+            if (!rootFocused && !hasPlayerModalDialog() && !s.typing && !delayEditing && !(native && menuPage != null && !pip && sourcesSearchOpen)) runCatching { focus.requestFocus() }
         }
     }
 
@@ -519,8 +522,8 @@ private fun PlayerContent(s: PlayerSession) {
     }
 
     fun onKey(e: KeyEvent): Boolean {
-        // a dialog (subtitle style, search, the shortcuts list) has the keys while it is open
-        if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty()) return false
+        // a dialog (subtitle style, search, the shortcuts list, source priority) has the keys while it is open
+        if (hasPlayerModalDialog()) return false
         // a text box of the menu (subtitle delay, source search) has the keys: "150" typed there jumped the video to 10 %, 50 %, 0 % (the window sees keys first);
         // while DelayValue is editing, let Esc reach the editor instead of closing the whole menu
         if (delayEditing || (s.typing && e.key != Key.Escape)) return false
@@ -570,7 +573,7 @@ private fun PlayerContent(s: PlayerSession) {
     DisposableEffect(Unit) {
         com.lagradost.desktop.platform.WindowsTouch.holdListener = { start, sx, sy ->
             if (!start) s.endBoost()
-            else if (s.showsPause && !s.live && !pip && menuPage == null && !showEpisodes && com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty()) {
+            else if (s.showsPause && !s.live && !pip && menuPage == null && !showEpisodes && !hasPlayerModalDialog()) {
                 val origin = (NativeVideo.overlayWindow ?: com.lagradost.desktop.ui.DesktopUiHost.window)?.let { runCatching { it.locationOnScreen }.getOrNull() }
                 val local = origin?.let { androidx.compose.ui.geometry.Offset((sx - it.x).toFloat(), (sy - it.y).toFloat()) }
                 val onControls = local != null && (topBounds?.contains(local) == true || bottomBounds?.contains(local) == true)
@@ -624,7 +627,7 @@ private fun PlayerContent(s: PlayerSession) {
     val touchTaps = Modifier.playerTouchTaps(
         enabled = {
             !com.lagradost.desktop.platform.WinChrome.pip && !s.closing && s.loadingText == null && s.failure == null &&
-                menuPage == null && !showEpisodes && com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty()
+                menuPage == null && !showEpisodes && !hasPlayerModalDialog()
         },
         suppressTap = { holdSuppressesClick[0].also { holdSuppressesClick[0] = false } },
         onSingleTap = { s.togglePlay() },
@@ -698,7 +701,7 @@ private fun PlayerContent(s: PlayerSession) {
                                 shownAt = position
                                 if (ownsHover) pointerDown = true
                                 if (ownsHover && com.lagradost.desktop.platform.WinChrome.pip) com.lagradost.desktop.platform.WinChrome.pipDragBegin()
-                                val holdOverlayFocus = native && (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || s.typing || (menuPage != null && !pip && (sourcesSearchOpen || delayEditing)))
+                                val holdOverlayFocus = native && (hasPlayerModalDialog() || s.typing || (menuPage != null && !pip && (sourcesSearchOpen || delayEditing)))
                                 // the controls window over the picture does not activate by itself: the keys must come to this app
                                 // (except while the overlay window needs focus for a dialog or a menu text field)
                                 if (ownsHover && native && !holdOverlayFocus) com.lagradost.desktop.platform.WinChrome.activateMainWindow()
@@ -711,7 +714,7 @@ private fun PlayerContent(s: PlayerSession) {
                                 val dy = e.changes.firstOrNull()?.scrollDelta?.y ?: 0f
                                 // the wheel scrolls an open menu, the episode list, a dialog or the source list of the loading / failure screen, never the volume under it
                                 val screenUp = s.loadingText != null || s.failure != null || s.closing
-                                if (dy != 0f && !showEpisodes && menuPage == null && !screenUp && com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty()) s.stepVolume(if (dy < 0) 1 else -1)
+                                if (dy != 0f && !showEpisodes && menuPage == null && !screenUp && !hasPlayerModalDialog()) s.stepVolume(if (dy < 0) 1 else -1)
                             }
                         }
                     }
@@ -824,13 +827,13 @@ private fun PlayerContent(s: PlayerSession) {
         if (native) NativeVideoHost(Modifier.fillMaxSize()) else VideoSurface(s, Modifier.fillMaxSize().then(tapGestures))
         if (native) {
             val menuTextInUse = menuPage != null && !pip && (sourcesSearchOpen || delayEditing)
-            val dialogsOpen = com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || s.typing || menuTextInUse
+            val dialogsOpen = hasPlayerModalDialog() || s.typing || menuTextInUse
             NativeOverlayWindow(focusable = dialogsOpen) {
                 Box(
                     Modifier.fillMaxSize()
                         .onKeyEvent { e ->
                             // while the overlay window has focus (e.g. Sources search), Esc closes the menu unless DelayValue is cancelling its own edit
-                            if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() && !delayEditing && menuPage != null && e.type == KeyEventType.KeyDown && e.key == Key.Escape) {
+                            if (!hasPlayerModalDialog() && !delayEditing && menuPage != null && e.type == KeyEventType.KeyDown && e.key == Key.Escape) {
                                 menuPage = null
                                 true
                             } else false
@@ -1519,26 +1522,7 @@ private fun SeekBar(s: PlayerSession) {
             .hoverable(source)
             .onSizeChanged { width = it.width.toFloat().coerceAtLeast(1f) }
             .pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand)
-            .pointerInput(s.durationMs, s.liveWindowKnown) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val e = awaitPointerEvent()
-                        val x = e.changes.first().position.x
-                        when (e.type) {
-                            PointerEventType.Move, PointerEventType.Enter -> {
-                                hoverX = x
-                                if (e.primaryContactPressed) dragFraction = (x / width).coerceIn(0f, 1f)
-                            }
-                            PointerEventType.Exit -> { hoverX = null }
-                            PointerEventType.Press -> if (e.primaryContactPressed) { dragFraction = (x / width).coerceIn(0f, 1f); e.changes.forEach { it.consume() } }
-                            PointerEventType.Release -> {
-                                dragFraction?.let { f -> s.seekToFraction(f) }
-                                dragFraction = null
-                            }
-                        }
-                    }
-                }
-            }
+            .seekBarPointerInput(s, { width }, { hoverX = it }, { dragFraction }, { dragFraction = it })
             .drawBehind {
                 val h = trackH.toPx()
                 val y = (size.height - h) / 2

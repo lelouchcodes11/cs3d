@@ -479,26 +479,7 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
             .hoverable(source)
             .onSizeChanged { width = it.width.toFloat().coerceAtLeast(1f) }
             .pointerHoverIcon(PointerIcon.Hand)
-            .pointerInput(s.durationMs, s.liveWindowKnown) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val e = awaitPointerEvent()
-                        val x = e.changes.first().position.x
-                        when (e.type) {
-                            PointerEventType.Move, PointerEventType.Enter -> {
-                                hoverX = x
-                                if (e.primaryContactPressed) dragFraction = (x / width).coerceIn(0f, 1f)
-                            }
-                            PointerEventType.Exit -> hoverX = null
-                            PointerEventType.Press -> if (e.primaryContactPressed) { dragFraction = (x / width).coerceIn(0f, 1f); e.changes.forEach { it.consume() } }
-                            PointerEventType.Release -> {
-                                dragFraction?.let { f -> s.seekToFraction(f) }
-                                dragFraction = null
-                            }
-                        }
-                    }
-                }
-            }
+            .seekBarPointerInput(s, { width }, { hoverX = it }, { dragFraction }, { dragFraction = it })
             // everything is drawn here: the position changes four times a second and must not recompose anything
             .drawBehind {
                 val duration = s.durationMs.coerceAtLeast(1)
@@ -538,6 +519,42 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
             val thumb = if (s.live) null else s.seekThumbs?.frameAt(f)
             val crop = if (thumb != null) s.seekThumbs?.content() else null
             SeekBubble(thumb, crop, stamp, label, x, width, Modifier.align(Alignment.TopStart))
+        }
+    }
+}
+
+/** Seek bar hover and drag handling, keyed only on [s] so live duration updates mid-drag never drop the release */
+internal fun Modifier.seekBarPointerInput(
+    s: PlayerSession,
+    width: () -> Float,
+    onHoverX: (Float?) -> Unit,
+    dragFraction: () -> Float?,
+    onDragFraction: (Float?) -> Unit,
+): Modifier = pointerInput(s) {
+    fun commitDrag() {
+        dragFraction()?.let { f -> s.seekToFraction(f) }
+        onDragFraction(null)
+    }
+    awaitPointerEventScope {
+        while (true) {
+            val e = awaitPointerEvent()
+            val x = e.changes.firstOrNull()?.position?.x ?: continue
+            when (e.type) {
+                PointerEventType.Move, PointerEventType.Enter -> {
+                    onHoverX(x)
+                    if (e.primaryContactPressed) onDragFraction((x / width()).coerceIn(0f, 1f))
+                    else if (dragFraction() != null) commitDrag()
+                }
+                PointerEventType.Exit -> {
+                    onHoverX(null)
+                    if (!e.primaryContactPressed && dragFraction() != null) commitDrag()
+                }
+                PointerEventType.Press -> if (e.primaryContactPressed) {
+                    onDragFraction((x / width()).coerceIn(0f, 1f))
+                    e.changes.forEach { it.consume() }
+                }
+                PointerEventType.Release -> commitDrag()
+            }
         }
     }
 }

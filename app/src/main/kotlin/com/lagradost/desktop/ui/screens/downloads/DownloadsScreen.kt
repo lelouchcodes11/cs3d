@@ -121,7 +121,8 @@ fun DownloadsScreen() {
     LaunchedEffect(Unit) {
         while (true) {
             kotlinx.coroutines.delay(4000)
-            if (VideoDownloadManager.downloadStatus.values.any { it == VideoDownloadManager.DownloadType.IsDownloading }) {
+            // downloadStatus is a plain HashMap updated on worker threads; snapshot safely so iteration never throws ConcurrentModificationException
+            if (runCatching { VideoDownloadManager.downloadStatus.toMap().values.any { it == VideoDownloadManager.DownloadType.IsDownloading } }.getOrDefault(false)) {
                 vm.updateHeaderList(ctx)
                 folder?.let { vm.updateChildList(ctx, getFolderName(DOWNLOAD_EPISODE_CACHE, it.data.id.toString())) }
             }

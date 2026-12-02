@@ -285,8 +285,10 @@ object DesktopBootstrap {
         }
 
         // Automatically enable jsdelivr if cant connect to raw.githubusercontent.com
-        if (!worker && act.getKey<Boolean>(act.getString(R.string.jsdelivr_proxy_key)) == null && act.isNetworkAvailable()) {
+        if (!worker && act.getKey<Boolean>(act.getString(R.string.jsdelivr_proxy_key)) == null) {
             main {
+                // probe network reachability off the UI thread (isNetworkAvailable does blocking socket connects)
+                if (!kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { act.isNetworkAvailable() }) return@main
                 // Desktop: one retry, the first launch converts every extension and can starve the 5s check
                 if (act.checkGithubConnectivity() || kotlinx.coroutines.delay(3000).let { act.checkGithubConnectivity() }) {
                     act.setKey(act.getString(R.string.jsdelivr_proxy_key), false)

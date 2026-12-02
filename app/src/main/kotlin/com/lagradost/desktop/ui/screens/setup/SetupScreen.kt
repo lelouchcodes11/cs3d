@@ -182,9 +182,12 @@ private fun ExtensionsStep() {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         FText("Add extensions", style = Fluent.type.title)
         FText("Extensions provide the movies and shows. Add a repository by its address, then install the providers you want.", color = c.textSecondary)
+        val submit = {
+            if (!busy && url.isNotBlank()) addRepo(url, ext, onBusy = { busy = it }, onAdded = { url = "" })
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextBox(url, { url = it }, Modifier.weight(1f), placeholder = "Repository URL or short code", leadingIcon = Icons.Link, onSubmit = { addRepo(url, ext) { busy = it }; url = "" })
-            Button(if (busy) "Adding…" else "Add repository", { addRepo(url, ext) { busy = it }; url = "" }, kind = ButtonKind.Accent, enabled = !busy && url.isNotBlank(), icon = Icons.Add)
+            TextBox(url, { url = it }, Modifier.weight(1f), placeholder = "Repository URL or short code", leadingIcon = Icons.Link, enabled = !busy, onSubmit = submit)
+            Button(if (busy) "Adding…" else "Add repository", submit, kind = ButtonKind.Accent, enabled = !busy && url.isNotBlank(), icon = Icons.Add)
         }
         if (repoList.isNotEmpty()) FText("Repositories: " + repoList.joinToString { it.name }, style = Fluent.type.caption, color = c.textSecondary)
         val items = list?.second.orEmpty()
@@ -201,8 +204,10 @@ private fun ExtensionsStep() {
             if (items.isNotEmpty()) Button("Install all", { repoList.forEach { PluginsViewModel.downloadAll(ctx, it, plugins) } }, icon = Icons.Download)
         }
         val pluginState = androidx.compose.foundation.lazy.rememberLazyListState()
+        // plugins across multiple repos can share a plugin url; deduplicate and include repo + internalName so LazyColumn keys stay unique
+        val uniqueItems = remember(items) { items.distinctBy { "${it.pluginWrapper.repositoryData.url}|${it.pluginWrapper.plugin.internalName}|${it.pluginWrapper.plugin.url}" } }
         LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 340.dp).scrollIndicator(pluginState, Fluent.colors.text.copy(alpha = 0.3f)), state = pluginState, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(items, key = { it.pluginWrapper.plugin.url }) { item ->
+            items(uniqueItems, key = { "${it.pluginWrapper.repositoryData.url}|${it.pluginWrapper.plugin.internalName}|${it.pluginWrapper.plugin.url}" }) { item ->
                 val p = item.pluginWrapper.plugin
                 Row(
                     Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.control)).padding(horizontal = 12.dp, vertical = 8.dp),
@@ -220,10 +225,10 @@ private fun ExtensionsStep() {
     }
 }
 
-private fun addRepo(input: String, ext: ExtensionsViewModel, busy: (Boolean) -> Unit) {
+private fun addRepo(input: String, ext: ExtensionsViewModel, onBusy: (Boolean) -> Unit, onAdded: () -> Unit) {
     val text = input.trim()
     if (text.isEmpty()) return
-    busy(true)
+    onBusy(true)
     ioTask {
         try {
             val parsed = RepositoryManager.parseRepoUrl(text)
@@ -234,8 +239,10 @@ private fun addRepo(input: String, ext: ExtensionsViewModel, busy: (Boolean) -> 
             ext.loadRepositories()
             ext.loadStats()
             Toasts.show("Added “${repository.name}”", false)
+            // clear the input only after adding succeeds, and update Compose state back on the UI thread
+            java.awt.EventQueue.invokeLater { onAdded() }
         } finally {
-            busy(false)
+            java.awt.EventQueue.invokeLater { onBusy(false) }
         }
     }
 }

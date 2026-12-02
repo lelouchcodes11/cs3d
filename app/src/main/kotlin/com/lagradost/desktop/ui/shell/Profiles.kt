@@ -338,9 +338,9 @@ private fun removeOldProfilePictures(keyIndex: Int, inUse: String?) {
 
 /** The "Edit profile" window: name, show icon, animated character, or custom picture. */
 fun showProfileEditor(account: DataStoreHelper.Account, onSaved: () -> Unit = {}) {
-    // a locked profile that is not the open one is only edited with its PIN
+    // a locked profile that is not unlocked yet (still behind the lock cover, or not the open one) is only edited with its PIN
     val pin = account.lockPin
-    if (pin != null && account.keyIndex != DataStoreHelper.selectedKeyIndex) {
+    if (pin != null && (PinLock.covered || account.keyIndex != DataStoreHelper.selectedKeyIndex)) {
         PinLock.ask("PIN for ${account.name}", pin) { if (it != null) openProfileEditor(account, onSaved) }
     } else openProfileEditor(account, onSaved)
 }
@@ -359,6 +359,7 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
             onPrimary = {
                 val updated = account.copy(name = draft.name.trim(), customImage = draft.custom, defaultImageIndex = draft.index, lockPin = draft.pin)
                 updateProfile(updated)
+                if (updated.keyIndex == DataStoreHelper.selectedKeyIndex && updated.lockPin == null) PinLock.covered = false
                 removeOldProfilePictures(account.keyIndex, updated.customImage)
                 ProfileLooks.set(account.keyIndex, draft.asLook())
                 if (draft.startHere) StartProfile.set(account.keyIndex) else if (StartProfile.get() == account.keyIndex) StartProfile.set(null)

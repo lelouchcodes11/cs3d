@@ -40,9 +40,9 @@ object SubtitleSync {
     private const val AHEAD_SECONDS = 150.0
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
     /** The video and subtitle a sync already ran for (the automatic one runs once per pair) */
-    private var doneFor: String? = null
+    @Volatile private var doneFor: String? = null
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
     private var automaticState by mutableStateOf(runCatching { prefs().getBoolean(PREF, false) }.getOrDefault(false))
@@ -76,25 +76,30 @@ object SubtitleSync {
     fun start(s: PlayerSession) {
         job?.cancel()
         val player = MpvPlayer.active ?: run { state = State.Failed("Nothing is playing"); return }
-        val key = key() ?: run { state = State.Failed("Turn on subtitles first"); return }
-        doneFor = key
         state = State.Reading
+        // key() reads mpv properties synchronously; run it off the UI thread so clicking "Sync now" cannot stall the window
         job = scope.launch {
+            val key = key() ?: run { doneFor = null; state = State.Failed("Turn on subtitles first"); return@launch }
+            if (!isActive || s.isReleased) return@launch
+            doneFor = key
             val (shift, why) = runCatching { readAhead(player, s.subtitleDelayMs) }
                 .onFailure { android.util.Log.w("SubtitleSync", "reading ahead failed: ${it.message}") }
                 .getOrElse { null to "Could not read the video ahead" }
-            if (!isActive) return@launch
+            // skip if cancelled, released, or the video/subtitle changed while reading ahead
+            if (!isActive || s.isReleased || key() != key) return@launch
             if (shift == null) { state = State.Failed(why ?: "Could not match the lines to the voices"); return@launch }
             // lines that show `shift` bins after the voice are late by that much: the delay goes down by it
             val ms = shift * BIN_MS.toLong()
             state = State.Done(-ms)
             // and a short note at the top of the picture, as when a subtitle loads
             val note = "Subtitles auto-synced · " + label()
-            java.awt.EventQueue.invokeLater {
-                s.setSubtitleDelay(s.subtitleDelayMs - ms)
-                s.showSubtitleNote(note)
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                if (!s.isReleased && isActive) {
+                    s.setSubtitleDelay(s.subtitleDelayMs - ms)
+                    s.showSubtitleNote(note)
+                    android.util.Log.i("SubtitleSync", "moved the subtitles by ${-ms} ms")
+                }
             }
-            android.util.Log.i("SubtitleSync", "moved the subtitles by ${-ms} ms")
         }
     }
 

@@ -88,12 +88,17 @@ object UpdateNotices {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var started = false
+    private val started = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var dirty = false
+    @Volatile private var pending: List<Notice>? = null
     private val file: File get() = File(AndroidRuntime.dataDir, "notices.json")
 
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "notices-flush"))
+    }
+
     fun start() {
-        if (started) return
-        started = true
+        if (!started.compareAndSet(false, true)) return
         scope.launch {
             load()
             items.filter { !it.read }.takeIf { it.isNotEmpty() }?.let { kotlinx.coroutines.withContext(Dispatchers.Main) { popup = it } }
@@ -195,10 +200,12 @@ object UpdateNotices {
             items.add(0, notice)
             popup = listOf(notice) + popup.filter { it.key != notice.key }
             while (items.size > MAX_KEPT) items.removeAt(items.size - 1)
+            pending = items.toList()
+            dirty = true
             true
         }
         if (!added) return
-        save()
+        scope.launch { flush() }
         // the window in front already shows it (the badge), a tray balloon would only be noise
         val inFront = runCatching { com.lagradost.desktop.ui.DesktopUiHost.window?.isActive == true }.getOrDefault(false)
         if (!inFront) {
@@ -212,21 +219,35 @@ object UpdateNotices {
     // ------------------------------------------------------------------ storage
 
     /**
-     * One save at a time, the list read inside it: the checks save from background threads while marking read saves on the UI thread, and a save
-     * that had read the list earlier could write last (a new notice lost, or read ones unread again after a restart)
+     * One save at a time, off the UI thread: marking read on the UI thread used to block on saveLock and write the file synchronously,
+     * while checks also save from background threads. A shutdown hook flushes any pending write on exit.
      */
     private val saveLock = Any()
 
-    private fun save() = synchronized(saveLock) {
-        runCatching {
-            val arr = JSONArray()
-            for (n in items.toList()) arr.put(JSONObject().apply {
-                put("key", n.key); put("title", n.title); put("text", n.text); put("api", n.apiName); put("url", n.url)
-                put("poster", n.poster ?: JSONObject.NULL); put("time", n.time); put("read", n.read); put("ep", n.episode ?: JSONObject.NULL)
-                n.posterHeaders?.let { h -> put("headers", JSONObject(h)) }
-            })
-            file.writeTextAtomic(arr.toString())
-        }.onFailure { Log.w(TAG, "save: $it") }
+    private fun save() {
+        pending = items.toList()
+        dirty = true
+        scope.launch { flush() }
+    }
+
+    private fun flush() {
+        synchronized(saveLock) {
+            if (!dirty) return
+            dirty = false
+            val list = pending ?: return
+            runCatching {
+                val arr = JSONArray()
+                for (n in list) arr.put(JSONObject().apply {
+                    put("key", n.key); put("title", n.title); put("text", n.text); put("api", n.apiName); put("url", n.url)
+                    put("poster", n.poster ?: JSONObject.NULL); put("time", n.time); put("read", n.read); put("ep", n.episode ?: JSONObject.NULL)
+                    n.posterHeaders?.let { h -> put("headers", JSONObject(h)) }
+                })
+                file.writeTextAtomic(arr.toString())
+            }.onFailure {
+                dirty = true
+                Log.w(TAG, "save: $it")
+            }
+        }
     }
 
     private suspend fun load() {

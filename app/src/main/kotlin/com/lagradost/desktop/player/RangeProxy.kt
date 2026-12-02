@@ -206,16 +206,16 @@ object RangeProxy {
         ex.requestHeaders.getFirst("Range")?.let { header ->
             val m = Regex("bytes=(\\d*)-(\\d*)").find(header)
             if (m != null && entry.ranges) {
-                val a = m.groupValues[1]
-                val b = m.groupValues[2]
+                val a = m.groupValues[1].toLongOrNull()
+                val b = m.groupValues[2].toLongOrNull()
                 when {
-                    a.isNotEmpty() -> { start = a.toLong(); if (b.isNotEmpty()) end = minOf(end, b.toLong()); partial = true }
-                    b.isNotEmpty() && total >= 0 -> { start = maxOf(0, total - b.toLong()); partial = true } // the last n bytes
+                    a != null -> { start = a; if (b != null) end = minOf(end, b); partial = true }
+                    b != null && total >= 0 -> { start = maxOf(0, total - b); partial = true } // the last n bytes
                 }
             }
         }
-        if (total >= 0 && start >= total) {
-            ex.responseHeaders.add("Content-Range", "bytes */$total")
+        if ((total >= 0 && start >= total) || end < start) {
+            ex.responseHeaders.add("Content-Range", "bytes */${if (total >= 0) total else "*"}")
             ex.sendResponseHeaders(416, -1)
             return
         }
@@ -250,60 +250,65 @@ object RangeProxy {
             first?.close()
             return
         }
-        val length = if (total >= 0) end - start + 1 else -1L
-        if (partial) {
-            ex.responseHeaders.add("Content-Range", "bytes $start-$end/${if (total >= 0) total else "*"}")
-            ex.sendResponseHeaders(206, if (length >= 0) length else 0)
-        } else {
-            ex.sendResponseHeaders(200, if (length >= 0) length else 0)
-        }
-        val out = ex.responseBody
-        var position = start
-        var failures = 0
-        var chunkStart = start
         var pending: UpstreamResult? = first
-        while (position <= end && !entry.cancelled) {
-            // after a failure in the middle of a chunk the whole chunk is asked for again, from its own start, and what the player
-            // has got already is skipped: some hosts accept only the ranges they saw before, not "bytes=<odd position>-"
-            val from = if (failures > 0) chunkStart else position
-            if (failures == 0) chunkStart = position
-            val last = if (pending != null) firstLast else if (entry.ranges) minOf(end, from + CHUNK - 1) else end
-            try {
-                val opened = pending ?: upstream(entry, if (entry.ranges) "bytes=$from-$last" else null, fresh = failures > 0)
-                pending = null
-                opened.use { res ->
-                    val r = res.response
-                    if (r.code != 206 && r.code != 200) throw IOException("HTTP ${r.code}")
-                    val body = r.body
-                    val input = body.byteStream()
-                    // a host that ignored the range sends the file from its start
-                    if (r.code == 200 && from > 0) input.skipNBytes(from)
-                    if (position > from) input.skipNBytes(position - from)
-                    // a host that sends less than was asked (206 "bytes 0-1048575/..." for 0-4194303) is not a broken chunk: what it sent is used and the
-                    // next chunk starts after it (asking the same range again got the same short piece, until the retries ran out and the player lost the link)
-                    val served = if (r.code == 206) Regex("""bytes (\d+)-(\d+)/""").find(r.header("Content-Range").orEmpty())?.let { m ->
-                        if (m.groupValues[1].toLongOrNull() == from) m.groupValues[2].toLongOrNull() else null
-                    } else null
-                    val upTo = if (served != null && served >= position) minOf(last, served) else last
-                    val buffer = ByteArray(64 * 1024)
-                    var left = upTo - position + 1
-                    while (left > 0 && !entry.cancelled) {
-                        val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
-                        if (n < 0) break
-                        try { out.write(buffer, 0, n) } catch (e: IOException) { return } // the player went away (seek, stop)
-                        position += n
-                        left -= n
-                        failures = 0
-                    }
-                    if (left > 0 && total >= 0 && position <= upTo && !entry.cancelled) throw IOException("chunk ended early")
-                    if (total < 0 && left > 0) { position = end + 1 } // size unknown: the end of the file
-                }
-            } catch (e: IOException) {
-                if (entry.cancelled) return
-                failures++
-                Log.w(TAG, "continuing at $position after ${e.javaClass.simpleName} ${e.message} (attempt $failures)")
-                if (failures >= RETRIES) return // closing the connection early tells the player
+        try {
+            val length = if (total >= 0) end - start + 1 else -1L
+            if (partial) {
+                ex.responseHeaders.add("Content-Range", "bytes $start-$end/${if (total >= 0) total else "*"}")
+                ex.sendResponseHeaders(206, if (length >= 0) length else 0)
+            } else {
+                ex.sendResponseHeaders(200, if (length >= 0) length else 0)
             }
+            val out = ex.responseBody
+            var position = start
+            var failures = 0
+            var chunkStart = start
+            while (position <= end && !entry.cancelled) {
+                // after a failure in the middle of a chunk the whole chunk is asked for again, from its own start, and what the player
+                // has got already is skipped: some hosts accept only the ranges they saw before, not "bytes=<odd position>-"
+                val from = if (failures > 0) chunkStart else position
+                if (failures == 0) chunkStart = position
+                val last = if (pending != null) firstLast else if (entry.ranges) minOf(end, from + CHUNK - 1) else end
+                try {
+                    val opened = pending ?: upstream(entry, if (entry.ranges) "bytes=$from-$last" else null, fresh = failures > 0)
+                    pending = null
+                    opened.use { res ->
+                        val r = res.response
+                        if (r.code != 206 && r.code != 200) throw IOException("HTTP ${r.code}")
+                        val body = r.body
+                        val input = body.byteStream()
+                        // a host that ignored the range sends the file from its start
+                        if (r.code == 200 && from > 0) input.skipNBytes(from)
+                        if (position > from) input.skipNBytes(position - from)
+                        // a host that sends less than was asked (206 "bytes 0-1048575/..." for 0-4194303) is not a broken chunk: what it sent is used and the
+                        // next chunk starts after it (asking the same range again got the same short piece, until the retries ran out and the player lost the link)
+                        val served = if (r.code == 206) Regex("""bytes (\d+)-(\d+)/""").find(r.header("Content-Range").orEmpty())?.let { m ->
+                            if (m.groupValues[1].toLongOrNull() == from) m.groupValues[2].toLongOrNull() else null
+                        } else null
+                        val upTo = if (served != null && served >= position) minOf(last, served) else last
+                        val buffer = ByteArray(64 * 1024)
+                        var left = upTo - position + 1
+                        while (left > 0 && !entry.cancelled) {
+                            val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                            if (n < 0) break
+                            try { out.write(buffer, 0, n) } catch (e: IOException) { return } // the player went away (seek, stop)
+                            position += n
+                            left -= n
+                            failures = 0
+                        }
+                        if (left > 0 && total >= 0 && position <= upTo && !entry.cancelled) throw IOException("chunk ended early")
+                        if (total < 0 && left > 0) { position = end + 1 } // size unknown: the end of the file
+                    }
+                } catch (e: IOException) {
+                    if (entry.cancelled) return
+                    failures++
+                    Log.w(TAG, "continuing at $position after ${e.javaClass.simpleName} ${e.message} (attempt $failures)")
+                    if (failures >= RETRIES) return // closing the connection early tells the player
+                }
+            }
+        } finally {
+            // close the first-piece response if sendResponseHeaders fails or the loop stops before consuming it
+            pending?.close()
         }
     }
 }

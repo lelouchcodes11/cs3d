@@ -82,14 +82,15 @@ object RemoteBrowserHost {
 
         /** Work on the page's queue, in order with its events */
         fun later(block: () -> Unit) {
-            if (!closed) queue.execute { runCatching(block) }
+            // WebView callbacks can race with close() shutting down the executor; ignore RejectedExecutionException
+            if (!closed && !queue.isShutdown) runCatching { queue.execute { runCatching(block) } }
         }
 
         /** An event for the extension, in the order the page made them */
         fun send(event: String, data: ObjectNode = mapper.createObjectNode()) {
-            if (closed) return
+            if (closed || queue.isShutdown) return
             lastUse = System.currentTimeMillis()
-            queue.execute { ask(event, data, 15_000) }
+            runCatching { queue.execute { ask(event, data, 15_000) } }
         }
 
         /** An event that asks the extension something and waits for the answer (null: no answer) */

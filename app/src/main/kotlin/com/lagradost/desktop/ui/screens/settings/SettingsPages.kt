@@ -274,9 +274,16 @@ internal fun aboutGroups(): List<SettingGroup> {
 @Composable
 private fun GroupBuilder.mpvItem() {
     val version = com.lagradost.desktop.player.ExternalPlayers.mpvVersion.intValue // read: the row follows the choice
-    val chosen = com.lagradost.desktop.player.ExternalPlayers.chosenMpv()
-    val found = androidx.compose.runtime.remember(version) { com.lagradost.desktop.player.ExternalPlayers.mpvPath() }
+    // mpvPath() queries the Windows Registry and stats every PATH folder; resolve it off the UI thread instead of during composition
+    val lookup by androidx.compose.runtime.produceState<Pair<String, java.io.File?>?>(null, version) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.lagradost.desktop.player.ExternalPlayers.chosenMpv() to com.lagradost.desktop.player.ExternalPlayers.mpvPath()
+        }
+    }
+    val chosen = lookup?.first.orEmpty()
+    val found = lookup?.second
     val about = when {
+        lookup == null -> "Looking for mpv.exe…"
         found == null -> "mpv.exe was not found. Install it (mpv.io or winget install mpv) or choose it here."
         chosen.isBlank() -> "Found: ${found.absolutePath}. Pick mpv as the preferred video player, or use Open in mpv in the player's menu."
         else -> "Your choice: ${found.absolutePath}"

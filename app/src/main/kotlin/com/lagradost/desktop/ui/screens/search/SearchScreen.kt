@@ -187,7 +187,8 @@ fun SearchScreen(route: Route.Search) {
     // and the page is still empty, ask again (every extension that loads raises the event, hence the wait)
     var loadedEpoch by remember { mutableStateOf(0) }
     androidx.compose.runtime.DisposableEffect(Unit) {
-        val onLoaded: (Boolean) -> Unit = { loadedEpoch++ }
+        // afterPluginsLoadedEvent fires on background worker threads; bump Compose state on the UI thread
+        val onLoaded: (Boolean) -> Unit = { java.awt.EventQueue.invokeLater { loadedEpoch++ } }
         com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent += onLoaded
         onDispose { com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent -= onLoaded }
     }
@@ -200,10 +201,10 @@ fun SearchScreen(route: Route.Search) {
         DesktopBootstrap.activityOrNull()?.let { runCatching { it.filterProviderByPreferredMedia().flatMap { api -> api.supportedTypes }.distinct().filter { t -> t != TvType.Torrent }.sorted() }.getOrNull() }.orEmpty()
     }
     // rows that were already shown do not fade in again when they scroll back into view
-    // both are kept while the page is in the history, so Back from a title lands where the list was left
-    val kept = SearchPageMemory.nonce == route.nonce
-    val seen = remember(route.nonce) { if (kept) SearchPageMemory.seen else HashSet<String>().also { SearchPageMemory.seen = it } }
-    val listState = remember(route.nonce) { if (kept) SearchPageMemory.listState else androidx.compose.foundation.lazy.LazyListState().also { SearchPageMemory.listState = it } }
+    // both are kept while the page is in the history, so Back from a title lands where the list was left (never clobbered by off-screen warmup)
+    val kept = !warming && SearchPageMemory.nonce == route.nonce
+    val seen = remember(route.nonce) { if (warming) HashSet() else if (kept) SearchPageMemory.seen else HashSet<String>().also { SearchPageMemory.seen = it } }
+    val listState = remember(route.nonce) { if (warming) androidx.compose.foundation.lazy.LazyListState() else if (kept) SearchPageMemory.listState else androidx.compose.foundation.lazy.LazyListState().also { SearchPageMemory.listState = it } }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val cardWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)

@@ -129,6 +129,7 @@ open class MpvPlayer : IPlayer {
     }
 
     private val mpv: Mpv = Mpv.INSTANCE
+    @Volatile
     private var handle: Pointer? = null
 
     /** This core draws into a native window (see [nativeWindow]) */
@@ -163,7 +164,8 @@ open class MpvPlayer : IPlayer {
 
     private val frameRenderer = com.lagradost.desktop.runtime.ui.VideoFrameRenderer { w, h, stride, address ->
         zimgThreadsFor(w.toLong() * h).let { want ->
-            if (want != zimgThreads) { zimgThreads = want; mainHandler.post { setMpvProperty("zimg-threads", want) } }
+            // queued without waiting: posting setMpvProperty to mainHandler ran a synchronous mpv call on the UI thread
+            if (want != zimgThreads) { zimgThreads = want; setMpvPropertyAsync("zimg-threads", want) }
         }
         var targetNs = 0L
         val rendered = synchronized(renderLock) {
@@ -511,7 +513,7 @@ open class MpvPlayer : IPlayer {
 
     private val styleListener: (SaveCaptionStyle) -> Unit = { style -> updateSubtitleStyle(style) }
 
-    private val volumeListener: (Double) -> Unit = { v -> if (handle != null) setMpvProperty("volume", String.format(java.util.Locale.ROOT, "%.1f", v)) }
+    private val volumeListener: (Double) -> Unit = { v -> if (handle != null) setMpvPropertyAsync("volume", String.format(java.util.Locale.ROOT, "%.1f", v)) }
 
     private object DesktopAudioVolume {
         fun format(): String = String.format(java.util.Locale.ROOT, "%.1f", com.lagradost.desktop.runtime.DesktopAudio.volumePercent)
@@ -575,12 +577,13 @@ open class MpvPlayer : IPlayer {
                         secondarySubtitle = null
                         liveStream = detectLive()
                         isSeekable = getMpvPropertyString("seekable") != "no"
-                        // the pause mpv puts on itself at the end of the failed source (keep-open) can land after our "play" for this one
+                        // the pause mpv puts on itself at the end of the failed source (keep-open) can land after our "play" for this one;
+                        // delayed checks run on controlExecutor so synchronous mpv calls never block the UI thread
                         ensurePlaying()
-                        mainHandler.postDelayed({ ensurePlaying() }, 600)
-                        mainHandler.postDelayed({ ensurePlaying() }, 2000)
+                        mainHandler.postDelayed({ controlExecutor.execute { ensurePlaying() } }, 600)
+                        mainHandler.postDelayed({ controlExecutor.execute { ensurePlaying() } }, 2000)
                         if (liveStream) Log.i(TAG, "live stream: seeks stay inside the buffered part")
-                        if (native) mainHandler.postDelayed({ checkNativeOutput() }, 6_000)
+                        if (native) mainHandler.postDelayed({ controlExecutor.execute { checkNativeOutput() } }, 6_000)
                         isBuffering = false
                         isEnded = false
                         Log.i(TAG, "timing: file opened ${System.currentTimeMillis() - loadStartedAt} ms after loadfile")
@@ -718,8 +721,8 @@ open class MpvPlayer : IPlayer {
                         updateStatus()
                     }
                     // a pause nobody asked for soon after a source change (the end of the failed source arriving late): undone,
-                    // at whatever moment it lands (the checks at file-loaded time can be over by then)
-                    if (isPaused && !userPaused && !isEnded && System.currentTimeMillis() - loadStartedAt < 20_000) mainHandler.post { ensurePlaying() }
+                    // at whatever moment it lands (the checks at file-loaded time can be over by then), off the UI thread
+                    if (isPaused && !userPaused && !isEnded && System.currentTimeMillis() - loadStartedAt < 20_000) controlExecutor.execute { ensurePlaying() }
                 }
             }
             "seeking" -> {
@@ -1211,9 +1214,12 @@ open class MpvPlayer : IPlayer {
         return true
     }
 
+    // property checks triggered by timers run here so synchronous mpv calls never block the UI thread or wait behind subtitle downloads
+    private val controlExecutor = idlePool(1, "MpvPlayer-Control")
+
     /** Not paused by the user, the file is open and mpv is paused anyway: play */
     private fun ensurePlaying() {
-        if (userPaused || isEnded || !fileLoaded) return
+        if (userPaused || isEnded || !fileLoaded || isReleased || handle == null) return
         if (getMpvPropertyString("pause") == "yes") {
             Log.i(TAG, "paused by mpv itself after a source change: playing")
             setMpvProperty("pause", "no")
@@ -1517,9 +1523,12 @@ open class MpvPlayer : IPlayer {
         val hasVideo = getMpvPropertyString("vid")?.let { it != "no" && it != "false" } == true
         if (hasVideo && getMpvPropertyString("current-vo").isNullOrBlank()) {
             Log.w(TAG, "native video output did not start: switching to the standard player")
-            com.lagradost.desktop.ui.screens.player.NativeVideo.broken = true
-            com.lagradost.desktop.ui.Toasts.show("The native video player could not start, using the standard one", true)
-            com.lagradost.desktop.ui.screens.player.PlayerSession.active?.restartPlayback()
+            mainHandler.post {
+                if (!native || isReleased) return@post
+                com.lagradost.desktop.ui.screens.player.NativeVideo.broken = true
+                com.lagradost.desktop.ui.Toasts.show("The native video player could not start, using the standard one", true)
+                com.lagradost.desktop.ui.screens.player.PlayerSession.active?.restartPlayback()
+            }
         }
     }
 
@@ -1662,6 +1671,7 @@ open class MpvPlayer : IPlayer {
     private val downloadedSubtitles = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private fun ensureExternal(sub: SubtitleData): Int? {
+        val generation = fileGeneration
         externalTracks[sub.getId()]?.let { known ->
             if (known >= 0) {
                 // the track must still be in mpv's list (it is not after a reload or when mpv dropped it)
@@ -1674,19 +1684,23 @@ open class MpvPlayer : IPlayer {
                 externalTracks.remove(sub.getId())
             }
         }
-        val task = java.util.concurrent.FutureTask<Int?> { addExternal(sub) }
-        val running = pendingAdds.putIfAbsent(sub.getId(), task)
-        if (running != null) return runCatching { running.get(70, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+        // keyed per file generation: joining an older load's in-flight download made the new file inherit its null (stale generation) and fail the subtitle
+        val pendingKey = "$generation|${sub.getId()}"
+        val task = java.util.concurrent.FutureTask<Int?> { addExternal(sub, generation) }
+        val running = pendingAdds.putIfAbsent(pendingKey, task)
+        if (running != null) {
+            val id = runCatching { running.get(70, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+            return if (generation == fileGeneration) id else null
+        }
         try {
             task.run()
         } finally {
-            pendingAdds.remove(sub.getId())
+            pendingAdds.remove(pendingKey, task)
         }
-        return runCatching { task.get() }.getOrNull()
+        return if (generation == fileGeneration) runCatching { task.get() }.getOrNull() else null
     }
 
-    private fun addExternal(sub: SubtitleData): Int? {
-        val generation = fileGeneration
+    private fun addExternal(sub: SubtitleData, generation: Int): Int? {
         var url = com.lagradost.desktop.net.UrlFix.encode(sub.getFixedUrl())
         if (url.isBlank()) return null
         // file: URIs (Java writes file:/C:/...) become plain paths, which is what mpv opens
@@ -1702,10 +1716,11 @@ open class MpvPlayer : IPlayer {
             // nothing usable came: mpv is not given the address (it would fetch it itself, with no limit, and a slow host held the player); the subtitle is reported as dead
             webPage = got.webPage || got.path == null
         }
+        if (generation != fileGeneration) return null // another file is playing now
         var result = if (webPage) -1 else mpvCommandResult(*addArgs(url).toTypedArray())
         Log.i(TAG, "sub-add ${sub.name} (${url.take(160)}): ${if (webPage) "not a usable subtitle" else mpv.mpv_error_string(result)}")
-        if (generation != fileGeneration) return null // another file is playing now
         synchronized(trackMapLock) {
+            if (generation != fileGeneration) return null // another file is playing now
             if (result < 0) { externalTracks[sub.getId()] = -1; externalFailedAt[sub.getId()] = System.currentTimeMillis(); return null }
             val taken = externalTracks.values.toSet()
             val track = tracks().lastOrNull { it.type == "sub" && it.external && it.externalFile == url && it.id !in taken } ?: run {
@@ -2089,8 +2104,8 @@ open class MpvPlayer : IPlayer {
         val started = System.currentTimeMillis()
         Thread({
             try {
-                // the event loop polls this core; it must be gone before the core is destroyed
-                loop?.let { if (it !== Thread.currentThread()) it.join(1000) }
+                // the event loop polls this core; it must exit completely before the core is destroyed (a timed join returned early while FILE_LOADED waited on mpv, freeing ctx under it)
+                loop?.let { if (it !== Thread.currentThread()) it.join() }
                 // so must a detach still waiting on it (the page's video area went away in the same pass): it called into a freed core
                 detachThread?.let { if (it !== Thread.currentThread()) it.join(5000) }
                 // the render context goes before the core (render.h)

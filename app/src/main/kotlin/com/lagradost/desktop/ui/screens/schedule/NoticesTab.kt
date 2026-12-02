@@ -37,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -209,6 +210,7 @@ private fun NoticeCard(n: UpdateNotices.Notice) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
+    var removeFocused by remember { mutableStateOf(false) }
     val lift by animateFloatAsState(if (hovered) 1.01f else 1f, FluentMotion.tweenStd(160), label = "noticeLift")
     val zoom by animateFloatAsState(if (hovered) 1.08f else 1f, FluentMotion.tweenStd(500), label = "noticeZoom")
     val reveal by animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenStd(260), label = "noticeReveal")
@@ -250,7 +252,15 @@ private fun NoticeCard(n: UpdateNotices.Notice) {
             }
             if (!n.read) Box(Modifier.size(9.dp).background(c.accent, CircleShape))
             Box(Modifier.size(34.dp)) {
-                if (hovered) IconButton(Icons.Close, { UpdateNotices.remove(n.key) }, tooltip = "Remove", size = 32.dp, iconSize = 12.dp)
+                // keep the remove button in the composition during keyboard navigation so Tab can reach it without hover
+                if (hovered || removeFocused || com.lagradost.desktop.ui.fluent.InputMode.keyboard) IconButton(
+                    Icons.Close,
+                    { UpdateNotices.remove(n.key) },
+                    modifier = Modifier.onFocusChanged { removeFocused = it.isFocused },
+                    tooltip = "Remove",
+                    size = 32.dp,
+                    iconSize = 12.dp,
+                )
             }
         }
         Box(Modifier.fillMaxSize().hairBorder(edge, shape))

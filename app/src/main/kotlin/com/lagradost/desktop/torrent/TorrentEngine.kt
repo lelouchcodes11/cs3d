@@ -837,11 +837,13 @@ object TorrentEngine {
         progress = null
         val data = link.extractorData?.let { runCatching { JSONObject(it) }.getOrNull() }
         val hash = handover.withLock {
+            // re-read currentHash inside the lock so an overlapping open() still drops a torrent added while it waited
+            val prevInLock = currentHash
             val added = post("/torrents", JSONObject().put("action", "add").put("link", link.url).put("title", link.name.take(80)).put("save_to_db", false), 40)
             val h = added?.let { runCatching { JSONObject(it).optString("hash") }.getOrNull() }?.takeIf { it.isNotBlank() }?.lowercase()
-            val kept = h != null && (h == previous || h == lingering)
+            val kept = h != null && (h == previous || h == prevInLock || h == lingering)
             val ready = h != null && prepared.remove(h) != null
-            listOfNotNull(previous, lingering).distinct().filter { it != h }.forEach { drop(it) }
+            listOfNotNull(previous, prevInLock, lingering).distinct().filter { it != h }.forEach { drop(it) }
             lingering = null
             lingerJob?.cancel()
             if (h == null) throw TorrentException("The torrent engine did not accept this source")

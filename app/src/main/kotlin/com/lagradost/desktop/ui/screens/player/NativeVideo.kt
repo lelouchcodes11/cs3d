@@ -400,7 +400,8 @@ fun NativeOverlayWindow(focusable: Boolean, content: @Composable () -> Unit) {
         onPreviewKeyEvent = preview@{ e ->
             KeyRecorder.listener?.let { return@preview it(e) }
             com.lagradost.desktop.ui.fluent.InputMode.lastInputAt = System.currentTimeMillis()
-            if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty()) {
+            // forward keys for both Compose Overlays and Android dialogs (e.g. QualityProfileDialog) hosted in the overlay window
+            if (hasPlayerModalDialog()) {
                 return@preview com.lagradost.desktop.NativeKeys.onPreviewKey(e)
             }
             if (e.key == Key.Escape) return@preview false
@@ -420,7 +421,7 @@ fun NativeOverlayWindow(focusable: Boolean, content: @Composable () -> Unit) {
             }
         },
         onKeyEvent = { e ->
-            if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() && e.key == Key.Escape) {
+            if (!hasPlayerModalDialog() && e.key == Key.Escape) {
                 PlayerKeys.handler?.invoke(e) == true
             } else false
         },

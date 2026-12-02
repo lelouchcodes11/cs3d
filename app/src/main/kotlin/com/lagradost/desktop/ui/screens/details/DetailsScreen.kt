@@ -984,14 +984,17 @@ private fun playTrailer(urls: List<String>) {
             // a copy under its lock: an extractor that outlived the timeout still adds to the list
             val links = synchronized(found) { found.toList() }
             if (links.isEmpty()) continue
-            if (Navigator.current !== from) return@launch
+            // Navigator.current reads a SnapshotStateList mutated on AWT EventQueue; check it on Main instead of racing from IO
+            val samePage = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { Navigator.current === from }
+            if (!samePage) return@launch
             // up to 1080p (a 4K AV1 trailer asks a lot of the PC), H.264 first at each height
             val fit = links.filter { it.quality in 1..1080 }.ifEmpty { links }
             val best = fit.sortedWith(compareByDescending<com.lagradost.cloudstream3.utils.ExtractorLink> { it.quality }.thenByDescending { it.name.contains("H264") }).take(6)
             Navigator.go(Route.Player(com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator(best, emptyList()), 0, null))
             return@launch
         }
-        if (Navigator.current === from) urls.firstOrNull()?.let { DesktopPlatform.openExternalBrowser(it) }
+        val samePage = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { Navigator.current === from }
+        if (samePage) urls.firstOrNull()?.let { DesktopPlatform.openExternalBrowser(it) }
     }
 }
 
