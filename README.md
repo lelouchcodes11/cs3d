@@ -23,8 +23,11 @@ Runs your CloudStream extensions on the desktop, with a real <code>mpv</code> pl
   <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-3B7BFF"></a>
 </p>
 
+> [!IMPORTANT]
+> 📢 **Telegram new updates channel: new versions, news and fixes first: [t.me/cs3d_official](https://t.me/cs3d_official)**
+
 > [!TIP]
-> **New: CS3D Web, your extensions in the browser.** Browse, search every extension at once and play right in your browser, through the CS3D engine on your computer: **https://cs3d-web.vercel.app**
+> **New: CS3D Web (experimental), your extensions in the browser.** Browse, search every extension at once and play right in your browser, through the CS3D engine on your computer: **https://cs3d-web.vercel.app**
 
 > [!NOTE]
 > **A personal project.** I am not a developer. This app was made entirely for my own needs, using vibe coding (building with AI). It is shared as is: expect bugs, glitches and rough edges. Please report issues: I will fix them, but slowly. Pull requests are welcome.

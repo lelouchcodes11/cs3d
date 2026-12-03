@@ -119,10 +119,7 @@ object SupportPrompt {
                         Box(Modifier.size(40.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
                             Icon(Icons.Globe, size = 20.dp, tint = c.onAccent)
                         }
-                        FText("CS3D Web is here", style = Fluent.type.subtitle.copy(fontWeight = FontWeight.Bold), color = c.onAccent, maxLines = 1)
-                        Box(Modifier.clip(RoundedCornerShape(50)).background(Color.White).padding(horizontal = 9.dp, vertical = 2.dp)) {
-                            FText("NEW", style = Fluent.type.caption.copy(fontWeight = FontWeight.Bold), color = c.accent, maxLines = 1)
-                        }
+                        FText("CS3D Web (experimental)", style = Fluent.type.subtitle.copy(fontWeight = FontWeight.Bold), color = c.onAccent, maxLines = 1)
                     }
                     FText(
                         "Your CloudStream extensions in the browser: browse and search every extension at once, and play right in the page. It runs through the CS3D engine on your computer.",
@@ -138,6 +135,23 @@ object SupportPrompt {
                         },
                     ) { DesktopPlatform.openExternalBrowser(AppInfo.WEB_APP_URL) }
                 }
+                // the Telegram channel, where new versions and news come first: a card of its own in Telegram's colour (it was one small tile among four)
+                LinkTile(
+                    Modifier.fillMaxWidth(), Color(0xFF26A5E4), Color(0xFF3AB0EA), {
+                        Row(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Box(Modifier.size(40.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.22f)), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Notification, size = 20.dp, tint = Color.White)
+                            }
+                            Column(Modifier.weight(1f)) {
+                                FText("Telegram new updates channel", style = Fluent.type.subtitle.copy(fontWeight = FontWeight.Bold), color = Color.White, maxLines = 1)
+                                FText("New versions, news and fixes first · @" + AppInfo.TELEGRAM_URL.substringAfterLast('/'), color = Color.White.copy(alpha = 0.9f), maxLines = 1)
+                            }
+                            Box(Modifier.clip(RoundedCornerShape(50)).background(Color.White).padding(horizontal = 14.dp, vertical = 6.dp)) {
+                                FText("Join", style = Fluent.type.bodyStrong, color = Color(0xFF1C8ACB), maxLines = 1)
+                            }
+                        }
+                    },
+                ) { DesktopPlatform.openExternalBrowser(AppInfo.TELEGRAM_URL) }
                 // then the ask: tiles, one per place (outside India the Razorpay page does not take the card: Buy Me a Coffee does)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     FText("Support CloudStream for Windows", style = Fluent.type.bodyStrong, maxLines = 1)
@@ -147,10 +161,7 @@ object SupportPrompt {
                         SupportTile(Modifier.weight(1f), Icons.FavoriteFilled, Color(0xFFE5484D), "Donate (India)", "UPI and cards") { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_URL) }
                         SupportTile(Modifier.weight(1f), Icons.FavoriteFilled, Color(0xFFF5A524), "Buy Me a Coffee", "International") { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_INTL_URL) }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        SupportTile(Modifier.weight(1f), Icons.Notification, Color(0xFF26A5E4), "Telegram channel", "News and new versions") { DesktopPlatform.openExternalBrowser(AppInfo.TELEGRAM_URL) }
-                        SupportTile(Modifier.weight(1f), Icons.Account, Color(0xFF5865F2), "Discord server", "Chat, help and ideas") { DesktopPlatform.openExternalBrowser(AppInfo.DISCORD_URL) }
-                    }
+                    SupportTile(Modifier.fillMaxWidth(), Icons.Account, Color(0xFF5865F2), "Discord server", "Chat, help and ideas") { DesktopPlatform.openExternalBrowser(AppInfo.DISCORD_URL) }
                 }
             }
         }

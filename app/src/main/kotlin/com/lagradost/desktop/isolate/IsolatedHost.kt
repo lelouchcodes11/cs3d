@@ -38,6 +38,8 @@ object IsolatedHost {
 
     @Volatile private var process: AppContainerLauncher.Isolated? = null
     @Volatile private var peer: RpcPeer? = null
+    // only published after ping, settings sync, and extension reload finish so concurrent callers wait on starting instead of using a half-started sandbox
+    @Volatile private var ready: RpcPeer? = null
     @Volatile private var settingsHash = 0
     @Volatile var lastError: String? = null
         private set
@@ -125,7 +127,7 @@ object IsolatedHost {
 
     /** The sandbox process, started (or started again after it ended). Null when it cannot be started here: the extensions then run in the app. */
     private suspend fun ensureRunning(): RpcPeer? {
-        peer?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
+        ready?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
         val start = synchronized(this) {
             starting?.takeIf { it.isActive } ?: startScope.async { startLock.withLock { startAndReload() } }.also { starting = it }
         }
@@ -133,7 +135,7 @@ object IsolatedHost {
     }
 
     private suspend fun startAndReload(): RpcPeer? {
-        peer?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
+        ready?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
         // a start that just failed is not repeated for every extension that loads (twenty of them made twenty processes that died the same way): it is tried again after a pause
         if (failedStarts > 0 && System.currentTimeMillis() - lastFailedStart < pauseAfterFailure()) return null
         val started = try {
@@ -169,6 +171,7 @@ object IsolatedHost {
             Log.e(TAG, "the sandbox ended while reloading its extensions ($failedStarts)")
             return null
         }
+        ready = started
         return started
     }
 
@@ -193,6 +196,7 @@ object IsolatedHost {
         process = child
         rpc.onClosed = { reason ->
             if (peer === rpc) peer = null
+            if (ready === rpc) ready = null
             RemoteBrowserHost.closeFor(null)
             reportEnd(child, reason)
         }
@@ -206,12 +210,14 @@ object IsolatedHost {
             runCatching { rpc.close("the start was called off") }
             runCatching { child.destroy() }
             if (peer === rpc) peer = null
+            if (ready === rpc) ready = null
             throw c
         } catch (t: Throwable) {
             val why = diagnose(child)
             runCatching { rpc.close("it did not answer") }
             runCatching { child.destroy() }
             if (peer === rpc) peer = null
+            if (ready === rpc) ready = null
             throw IllegalStateException(why, t)
         }
         Log.i(TAG, "the sandbox runs (pid ${child.pid})")
@@ -327,9 +333,12 @@ object IsolatedHost {
 
     fun stop() {
         stopping = true
+        // cancel any in-flight start so it cannot finish after stop() and leave a sandbox running
+        synchronized(this) { starting?.cancel(); starting = null }
         peer?.close("the app stops it")
         process?.destroy()
         peer = null
+        ready = null
         process = null
     }
 

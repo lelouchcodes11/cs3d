@@ -118,14 +118,8 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
         val mpv = Mpv.INSTANCE
         dir.mkdirs()
         Log.i(TAG, "start: $count previews of ${durationMs / 1000} s, ${source.url.take(80)}")
+        if (closed) return
         val ctx = mpv.mpv_create() ?: return
-        synchronized(ctxLock) {
-            if (closed) {
-                runCatching { mpv.mpv_terminate_destroy(ctx) }
-                return
-            }
-            ctxRef = ctx
-        }
         try {
             fun opt(k: String, v: String) { mpv.mpv_set_option_string(ctx, k, v) }
             opt("config", "no"); opt("load-scripts", "no"); opt("terminal", "no"); opt("osc", "no"); opt("input-default-bindings", "no"); opt("ytdl", "no")
@@ -140,6 +134,11 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
             // like the player: the names are resolved the app's way
             if (System.getProperty("cloudstream.noproxy") != "true") (System.getProperty("cloudstream.httpproxy") ?: com.lagradost.desktop.net.NetProxy.address)?.let { opt("http-proxy", it) }
             if (mpv.mpv_initialize(ctx) < 0) return
+            // publish ctx only after mpv_initialize so close() cannot call mpv_command_async concurrently with option setup/init
+            synchronized(ctxLock) {
+                if (closed) return
+                ctxRef = ctx
+            }
             fun command(vararg args: String): Int {
                 val arr = arrayOfNulls<String>(args.size + 1)
                 for (i in args.indices) arr[i] = args[i]

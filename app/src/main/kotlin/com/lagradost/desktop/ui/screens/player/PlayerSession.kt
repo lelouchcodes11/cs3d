@@ -375,7 +375,8 @@ class PlayerSession(
         vm.loadingLinks.watch { live ->
             if (live == null || live.instance != vm.state.instance) return@watch
             when (val loading = live.value) {
-                is Resource.Loading -> releaseForReload()
+                // nextEpisode() sets isNextEpisode right before loadLinksNext(), which posts Resource.Loading asynchronously: keep the flag for that load
+                is Resource.Loading -> releaseForReload(clearNextEpisode = false)
                 is Resource.Success -> {
                     if (waitingForMore) {
                         waitingForMore = false
@@ -813,7 +814,7 @@ class PlayerSession(
     /** One line for the loading screen while a torrent is opened */
     private fun torrentLine(p: com.lagradost.desktop.torrent.TorrentProgress): String = p.phase + if (p.percent > 0 && p.phase.startsWith("Buffer")) " · ${p.percent} %" else ""
 
-    private fun releaseForReload() {
+    private fun releaseForReload(clearNextEpisode: Boolean = true) {
         stopThumbs()
         flushProgress()
         SubtitleSync.cancel()
@@ -866,7 +867,7 @@ class PlayerSession(
         firstUsableAt = 0L
         // "from the start" is for the next episode only: when it found no links and another episode was picked (or the sources were reloaded), the
         // flag stayed and that episode lost its saved place
-        isNextEpisode = false
+        if (clearNextEpisode) isNextEpisode = false
         // a torrent that was still opening for the episode left behind: its job went on, its peers and progress stayed on the new episode's
         // loading screen, and torrentBusy kept errors and stalls of the new sources unseen until a plain source was loaded. The engine itself
         // stays: the next episode of a season pack is fetched ahead in it
@@ -2511,7 +2512,8 @@ class PlayerSession(
         val thumbs = seekThumbs
         val box = thumbs?.content()
         val frame = thumbs?.frameSize()
-        if (resize != Resize.Crop || box == null || frame == null) return setCrop("")
+        // clear any previous crop if thumbnails belong to an earlier source (different resolution, or a torrent with no thumbnails)
+        if (resize != Resize.Crop || box == null || frame == null || thumbsFor != player.thumbSource?.url) return setCrop("")
         val video = cropVideo?.takeIf { cropVideoFor === thumbs }
         if (video != null) return setCrop(cropRect(box, frame, video) ?: "")
         // the video's size waits for mpv's core: read on a background thread, once
