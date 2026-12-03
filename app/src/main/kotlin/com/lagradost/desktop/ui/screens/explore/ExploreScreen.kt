@@ -253,7 +253,14 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
                 repeat(8) { PosterSkeleton(cardWidth) }
             }
             list.isEmpty() -> Row(Modifier.padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                FText("Nothing to show here, or the list could not be loaded.", color = Fluent.colors.textSecondary)
+                // with no internet every row said "Nothing to show here, or the list could not be loaded": it says what it is, and the row
+                // loads again by itself when the connection is back (the check is shared and reused for a few seconds, not one per row)
+                com.lagradost.desktop.net.Online.Watch { attempt++ }
+                FText(
+                    if (com.lagradost.desktop.net.Online.offline) com.lagradost.desktop.net.Online.TITLE + ": the list loads when the connection is back."
+                    else "Nothing to show here, or the list could not be loaded.",
+                    color = Fluent.colors.textSecondary,
+                )
                 Button("Try again", { attempt++ }, kind = ButtonKind.Standard, icon = Icons.Refresh, height = 32.dp)
             }
             row.ranked -> {

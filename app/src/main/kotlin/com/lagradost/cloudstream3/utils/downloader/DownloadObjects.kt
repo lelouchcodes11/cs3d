@@ -215,7 +215,8 @@ object DownloadObjects {
         }
 
         fun delete(): Boolean {
-            return file.delete() == true
+            // (upstream fix) a delete that threw left the download in an invalid state
+            return runCatching { file.delete() }.getOrNull() == true
         }
 
         val resume: Boolean get() = fileLength > 0L

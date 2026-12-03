@@ -288,7 +288,14 @@ fun HomeScreen() {
                         // a source that only needs setting up (Ultima before its sections are chosen) was announced as "could not be reached", with a
                         // "Try again" that could never help: it says what to do and opens its settings page
                         val setup = problems.asksForSettings(res.errorString)
-                        com.lagradost.desktop.ui.fluent.NoticeBar(
+                        // no internet at all: it said "<source> could not be reached", which sent people to look at the source; it says what it is,
+                        // and Home loads again by itself when the connection is back
+                        com.lagradost.desktop.net.Online.Watch { vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) }
+                        if (!setup && com.lagradost.desktop.net.Online.offline) com.lagradost.desktop.ui.fluent.NoticeBar(
+                            com.lagradost.desktop.net.Online.TITLE + ". " + com.lagradost.desktop.net.Online.TEXT,
+                            Modifier.padding(horizontal = gutter).padding(bottom = 22.dp),
+                            action = "Try again", onAction = { vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true) },
+                        ) else com.lagradost.desktop.ui.fluent.NoticeBar(
                             if (setup) "${apiName ?: "This source"} has nothing to show yet. ${res.errorString}"
                             else "${apiName ?: "This source"} could not be reached. ${problems.of(res.errorString).text}",
                             Modifier.padding(horizontal = gutter).padding(bottom = 22.dp),

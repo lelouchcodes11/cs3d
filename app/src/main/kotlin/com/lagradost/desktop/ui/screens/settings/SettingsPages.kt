@@ -61,6 +61,7 @@ internal fun sourcesGroups(): List<SettingGroup> {
         group("Languages and order") {
             pref(general.key("provider_lang_key"), "extension languages providers")
             pref(general.key("prefer_media_type_key_2"), "movies series anime content types")
+            pref(nsfwPreference(), "nsfw adult 18+ explicit providers")
             pref(extensionPriorityPreference(), "providers order sources first")
         },
         group("Extension updates") {
@@ -307,6 +308,21 @@ private fun extensionPriorityPreference(): Preference.PreferenceItem.TextPrefere
         subtitle = com.lagradost.desktop.ui.extensionPrioritySummary(),
         onClick = { com.lagradost.desktop.ui.showExtensionPriorityDialog() },
         icon = painterResource(R.drawable.ic_baseline_filter_list_24),
+    )
+}
+
+/**
+ * Adult content of extensions: the app read this setting at start and in the extension sandbox, but no page offered it, so it could not be
+ * turned on. Read at start: it applies after a restart.
+ */
+@Composable
+private fun nsfwPreference(): Preference.PreferenceItem.SwitchPreference {
+    val settings = rememberAppSettings()
+    return Preference.PreferenceItem.SwitchPreference(
+        preference = settings.provider.enableNsfwOnProviders,
+        title = stringResource(R.string.enable_nsfw_on_providers),
+        subtitle = stringResource(R.string.apply_on_restart),
+        icon = painterResource(R.drawable.outline_18_up_rating_24),
     )
 }
 
