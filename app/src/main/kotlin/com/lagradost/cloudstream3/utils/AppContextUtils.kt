@@ -729,6 +729,8 @@ object AppContextUtils {
         startAction: Int = 0,
         startValue: Int = 0
     ) {
+        // desktop: the native UI opens its own details page (e.g. from MainActivity.handleAppIntentUrl csshare:)
+        if (com.lagradost.desktop.core.NativeUi.loadResult(url, apiName, name, startAction, startValue)) return
         try {
             val settingsManager = PreferenceManager.getDefaultSharedPreferences(this)
             Kitsu.isEnabled =
@@ -761,6 +763,8 @@ object AppContextUtils {
         startAction: Int = 0,
         startValue: Int? = null,
     ) {
+        // desktop: the native UI opens its own details page (e.g. from cloudstreamcontinuewatching://)
+        if (com.lagradost.desktop.core.NativeUi.loadSearchResult(card, startAction, startValue)) return
         this?.runOnUiThread {
             // viewModelStore.clear()
             this.navigate(

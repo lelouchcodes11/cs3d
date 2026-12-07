@@ -138,7 +138,7 @@ fun main(args: Array<String>) {
         val bounds = gc.bounds
         DisplaySync.sync(scale, 1f, (bounds.width * scale).toInt(), (bounds.height * scale).toInt())
     }
-    val isLink = { arg: String -> arg.contains("://") || arg.startsWith("csshare") }
+    val isLink = { arg: String -> arg.contains("://") || com.lagradost.desktop.platform.ShareLinks.isShareOrRedirect(arg) }
     com.lagradost.desktop.platform.StartupProfile.mark("instance checks done")
     EventQueue.invokeAndWait {
         DesktopBootstrap.initApplication()

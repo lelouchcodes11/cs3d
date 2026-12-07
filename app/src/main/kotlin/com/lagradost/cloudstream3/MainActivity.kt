@@ -298,6 +298,10 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                 fun safeURI(uri: String) = safe { URI(uri) }
 
                 if (str != null && this != null) {
+                    // desktop: unwrap https://recloudstream.github.io/csredirect?redirectto=... so pasted/dropped share links open directly
+                    com.lagradost.desktop.platform.ShareLinks.unwrapRedirect(str)?.takeIf { it != str }?.let { unwrapped ->
+                        return handleAppIntentUrl(activity, unwrapped, isWebview, extraArgs)
+                    }
                     if (str.startsWith("https://cs.repo")) {
                         // desktop: "https://cs.repo/?https://..." became "https://https://..." (see RepositoryManager.repoLinkToUrl)
                         val realUrl = com.lagradost.cloudstream3.plugins.RepositoryManager.repoLinkToUrl(str) ?: ("https://" + str.substringAfter("?"))
@@ -391,17 +395,13 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                                 START_ACTION_RESUME_LATEST
                             )
                         }
-                    } else if (str.startsWith(APP_STRING_SHARE)) {
-                        try {
-                            val data = str.substringAfter("$APP_STRING_SHARE:")
-                            val parts = data.split("?", limit = 2)
-                            loadResult(
-                                String(base64DecodeArray(parts[1]), Charsets.UTF_8),
-                                String(base64DecodeArray(parts[0]), Charsets.UTF_8),
-                                ""
-                            )
+                    } else if (str.startsWith(APP_STRING_SHARE, ignoreCase = true)) {
+                        // desktop: parse csshare: links with tolerance for browser/Windows encoding quirks
+                        val target = com.lagradost.desktop.platform.ShareLinks.parse(str)
+                        if (target != null) {
+                            loadResult(target.url, target.apiName, "")
                             return true
-                        } catch (e: Exception) {
+                        } else {
                             showToast("Invalid Uri", Toast.LENGTH_SHORT)
                             return false
                         }

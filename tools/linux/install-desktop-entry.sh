@@ -15,7 +15,7 @@ Exec="$dir/bin/CloudStream" %u
 Icon=$icon
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=x-scheme-handler/cloudstreamrepo;x-scheme-handler/cloudstreamapp;
+MimeType=x-scheme-handler/cloudstreamrepo;x-scheme-handler/cloudstreamapp;x-scheme-handler/cloudstreamsearch;x-scheme-handler/csshare;
 StartupWMClass=CloudStream
 EOF
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" || true

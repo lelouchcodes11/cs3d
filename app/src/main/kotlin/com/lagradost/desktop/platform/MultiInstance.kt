@@ -41,7 +41,9 @@ object MultiInstance {
     /** Is a window of the app other than this one running? (a reset needs the data folder to itself) */
     fun otherWindowsRunning(): Boolean = (1..11).any { it != number && SingleInstanceIpc.isRunning(portOf(it)) }
 
-    private fun isDeepLink(args: Array<String>) = args.any { it.contains("://") || it.startsWith("cloudstream", ignoreCase = true) }
+    internal fun isDeepLink(args: Array<String>) = args.any {
+        it.contains("://") || it.startsWith("cloudstream", ignoreCase = true) || ShareLinks.isShareOrRedirect(it)
+    }
 
     /**
      * Called by the start-up when a first window answers on the IPC port. True: this process is another window now (its IPC port system

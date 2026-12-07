@@ -934,6 +934,10 @@ class PlayerSession(
         // where it broke off; a stream that "ended" right away carries on from where this load started
         val at = if (positionMs >= duration - 1_500L) loadStartMs else positionMs
         android.util.Log.w("NativePlayer", "ended too early at $positionMs of $duration, source ${link.first?.name?.lineSequence()?.firstOrNull()}")
+        // A source that played cleanly for 2+ minutes after an earlier reconnect gets its recovery retry back.
+        if (prematureRetries > 0 && playingSince > 0 && System.currentTimeMillis() - playingSince >= 120_000L) {
+            prematureRetries = 0
+        }
         if (prematureRetries == 0) {
             prematureRetries++
             Toasts.show("The connection was lost, reconnecting…", false)

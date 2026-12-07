@@ -64,6 +64,9 @@ open class MpvPlayer : IPlayer {
         private val RANGE_RETRY_STATUS = setOf(400, 403, 405, 406, 416)
         /** Answers that say the address itself is gone: no point in opening it another way */
         private val GONE_STATUS = setOf(404, 410, 451)
+        /** FFmpeg HTTP reconnect options applied to BOTH stream_lavf (direct MP4/MKV) and demuxer_lavf (HLS/DASH segments) */
+        internal const val HTTP_RECONNECT_OPTS =
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%19%429,500,502,503,504,reconnect_delay_max=5"
         /** Remote server answers (confirmed by HlsProxy, not a local proxy error) where retrying directly without the playlist server only wastes time; 403/503 stay retried in case curl's TLS differs */
         private val UPSTREAM_HARD_FAIL = setOf(404, 410, 429, 451, 500, 502, 504)
 
@@ -1379,11 +1382,13 @@ open class MpvPlayer : IPlayer {
             return
         }
         val kidHex = drm?.kid?.let { clearKeyHex(it) } ?: licensed?.firstOrNull()?.first?.takeIf { it.isNotEmpty() }
+        // Direct HTTP/HTTPS files use stream_lavf (stream-lavf-o); HLS/DASH segments and ClearKey use demuxer_lavf (demuxer-lavf-o).
+        setMpvPropertyAsync("stream-lavf-o", HTTP_RECONNECT_OPTS)
         setMpvPropertyAsync(
             "demuxer-lavf-o",
             buildString {
-                // dropped connections (also of HLS segments) are retried
-                append("reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+                // dropped connections (also of HLS segments) and transient CDN/network errors are retried
+                append(HTTP_RECONNECT_OPTS)
                 if (keyHex != null) {
                     append(",decryption_key=").append(keyHex)
                     append(",cenc_decryption_key=").append(keyHex)

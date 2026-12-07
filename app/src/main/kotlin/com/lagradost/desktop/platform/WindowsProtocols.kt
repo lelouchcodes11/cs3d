@@ -6,11 +6,11 @@ import java.io.File
 
 /**
  * Registers URL protocol associations on Windows in HKCU\Software\Classes
- * (cloudstreamapp://, cloudstreamrepo://, cloudstreamsearch://) as specified in WP10.2 / WP11.
+ * (cloudstreamapp://, cloudstreamrepo://, cloudstreamsearch://, csshare:) as specified in WP10.2 / WP11.
  */
 object WindowsProtocols {
     private const val TAG = "WindowsProtocols"
-    val SCHEMES = listOf("cloudstreamapp", "cloudstreamrepo", "cloudstreamsearch")
+    val SCHEMES = listOf("cloudstreamapp", "cloudstreamrepo", "cloudstreamsearch", "csshare")
 
     /**
      * Registers URL protocol schemes in HKCU\Software\Classes so clicking links in browsers

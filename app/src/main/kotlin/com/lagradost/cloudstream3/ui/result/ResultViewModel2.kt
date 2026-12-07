@@ -2667,7 +2667,9 @@ class ResultViewModel2 : ViewModel() {
                 _page.postValue(
                     Resource.Failure(
                         false,
-                        "The extension of this title is not installed (or it was removed)"
+                        // desktop: name the missing extension so shared links tell the user which one to install
+                        if (apiName.isNotBlank()) "The extension “$apiName” is not installed (or it was removed)"
+                        else "The extension of this title is not installed (or it was removed)"
                     )
                 )
                 return@ioSafe

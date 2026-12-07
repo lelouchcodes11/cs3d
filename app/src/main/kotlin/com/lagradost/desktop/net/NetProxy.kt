@@ -26,7 +26,9 @@ import java.util.concurrent.ConcurrentHashMap
 object NetProxy {
     private const val TAG = "NetProxy"
     private const val CONNECT_TIMEOUT_MS = 9_000
-    private const val IDLE_TIMEOUT_MS = 120_000
+    /** Bidirectional tunnel idle limit: only closes when NEITHER side sends a byte for this long (15 min covers long pauses) */
+    internal var idleTimeoutMs = 15 * 60_000
+    private const val HANDSHAKE_TIMEOUT_MS = 30_000
     private const val DNS_TTL_MS = 60_000L
     private const val FIRST_FLIGHT_WAIT_MS = 1_500
     private const val FIRST_BYTE_TIMEOUT_MS = 8_000
@@ -79,7 +81,7 @@ object NetProxy {
             try {
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
-                socket.soTimeout = IDLE_TIMEOUT_MS
+                socket.soTimeout = idleTimeoutMs
                 return socket
             } catch (t: Throwable) {
                 last = t
@@ -103,7 +105,7 @@ object NetProxy {
         } catch (_: java.net.SocketTimeoutException) {
             ByteArray(0)
         } finally {
-            client.soTimeout = IDLE_TIMEOUT_MS
+            client.soTimeout = idleTimeoutMs
         }
     }
 
@@ -128,7 +130,7 @@ object NetProxy {
                 -1
             }
             if (answer >= 0) {
-                up.soTimeout = IDLE_TIMEOUT_MS
+                up.soTimeout = idleTimeoutMs
                 return up to answer
             }
             up.inetAddress?.let { Quarantine.mark(host, it) }
@@ -159,7 +161,7 @@ object NetProxy {
         client.use {
             try {
                 client.tcpNoDelay = true
-                client.soTimeout = IDLE_TIMEOUT_MS
+                client.soTimeout = HANDSHAKE_TIMEOUT_MS
                 val input = BufferedInputStream(client.getInputStream())
                 val out = client.getOutputStream()
                 val head = readHead(input) ?: return
@@ -215,11 +217,48 @@ object NetProxy {
     }
 
     private fun pipe(client: Socket, clientIn: InputStream, clientOut: OutputStream, up: Socket) {
+        runCatching { client.keepAlive = true }
+        runCatching { up.keepAlive = true }
+        val idleMs = idleTimeoutMs.coerceAtLeast(100)
+        val pollMs = idleMs.coerceAtMost(30_000)
+        runCatching { client.soTimeout = pollMs }
+        runCatching { up.soTimeout = pollMs }
+        val lastActivity = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val idleNs = idleMs * 1_000_000L
+
+        fun copy(src: InputStream, dst: OutputStream) {
+            val buf = ByteArray(64 * 1024)
+            while (!done.get()) {
+                val n = try {
+                    src.read(buf)
+                } catch (_: java.net.SocketTimeoutException) {
+                    // One silent direction (client after GET on a long HTTPS download) must not half-close an active tunnel.
+                    if (System.nanoTime() - lastActivity.get() >= idleNs) return
+                    continue
+                }
+                if (n < 0) return
+                if (n > 0) {
+                    lastActivity.set(System.nanoTime())
+                    dst.write(buf, 0, n)
+                    dst.flush()
+                }
+            }
+        }
+
         val toServer = Thread.ofVirtual().start {
-            try { clientIn.transferTo(up.getOutputStream()) } catch (_: IOException) { }
+            try {
+                copy(clientIn, up.getOutputStream())
+            } catch (_: IOException) {
+            }
             runCatching { up.shutdownOutput() }
         }
-        try { up.getInputStream().transferTo(clientOut) } catch (_: IOException) { }
+        try {
+            copy(up.getInputStream(), clientOut)
+        } catch (_: IOException) {
+        } finally {
+            done.set(true)
+        }
         runCatching { client.shutdownOutput() }
         // the other direction ends with the connection; do not wait for a client that keeps its side open
         runCatching { toServer.join(1_000) }

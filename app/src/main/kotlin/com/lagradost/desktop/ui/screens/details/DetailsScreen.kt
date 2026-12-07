@@ -294,7 +294,13 @@ private fun FailurePage(route: Route.Details, message: String, retry: () -> Unit
             // no internet at all: said as such, and the page loads again by itself when the connection is back
             com.lagradost.desktop.net.Online.Watch(retry)
             val offline = com.lagradost.desktop.net.Online.offline
-            FText(if (offline) com.lagradost.desktop.net.Online.TITLE else "Could not load “${route.name}”", style = Fluent.type.titleLarge.copy(fontSize = 28.sp, lineHeight = 34.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            val errorHeading = when {
+                offline -> com.lagradost.desktop.net.Online.TITLE
+                route.name.isNotBlank() -> "Could not load “${route.name}”"
+                route.apiName.isNotBlank() -> "Could not load from ${route.apiName}"
+                else -> "Could not load this title"
+            }
+            FText(errorHeading, style = Fluent.type.titleLarge.copy(fontSize = 28.sp, lineHeight = 34.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             // the extension's raw exception text ("Unrecognized token ... JsonParser.java 2675") was the whole message: plain words, the original in small print
             val problem = remember(message, offline) {
                 if (offline) com.lagradost.desktop.ui.components.ProblemText.Problem(com.lagradost.desktop.net.Online.TEXT, null)
@@ -822,7 +828,7 @@ private fun Header(
             }
             d.vpnText.str()?.let { FText(it, style = Fluent.type.caption, color = c.caution) }
             Box(Modifier.height(4.dp))
-            ActionRow(vm, d, watch, favorite, subscribed, playEpisode, resumeText, hasTrailer, trailerUrls, links, filmLike)
+            ActionRow(vm, d, route.apiName, watch, favorite, subscribed, playEpisode, resumeText, hasTrailer, trailerUrls, links, filmLike)
         }
     }
 }
@@ -880,6 +886,7 @@ private fun ScoreMark(value: String, source: String?) {
 private fun ActionRow(
     vm: ResultViewModel2,
     d: ResultData,
+    routeApiName: String,
     watch: WatchType?,
     favorite: Boolean?,
     subscribed: Boolean?,
@@ -946,6 +953,14 @@ private fun ActionRow(
                             })
                         }
                         if (url.startsWith("http")) add(MenuItem("Open in browser", Icons.OpenInNewWindow) { DesktopPlatform.openExternalBrowser(url) })
+                        val shareApi = d.apiName.str()?.takeIf { it.isNotBlank() } ?: routeApiName.takeIf { it.isNotBlank() }
+                        if (shareApi != null && url.isNotBlank()) {
+                            add(MenuItem("Copy share link", Icons.Share) {
+                                val shareUrl = com.lagradost.desktop.platform.ShareLinks.buildRedirectUrl(shareApi, url)
+                                java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection(shareUrl), null)
+                                Toasts.show("Share link copied", false)
+                            })
+                        }
                         add(MenuItem("Copy link", Icons.Copy) { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection(url), null); Toasts.show("Link copied", false) })
                         add(MenuItem("Search for “${d.title}”", Icons.Search) { Navigator.search(d.title) })
                         if (com.lagradost.desktop.tmdb.Tmdb.enabled) add(MenuItem("Wrong details? Choose the right title…", Icons.Edit) {

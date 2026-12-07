@@ -62,7 +62,10 @@ object DropOpen {
     private val videoExt = setOf("mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts", "mts", "flv", "wmv", "mpg", "mpeg", "3gp", "ogv", "m3u8", "mpd", "torrent",
         "mp3", "flac", "m4a", "opus", "ogg", "wav")
     private val subtitleExt = setOf("srt", "vtt", "ass", "ssa", "sub", "ttml", "dfxp")
-    private val appLinks = listOf("cloudstreamapp:", "cloudstreamrepo:", "cloudstreamsearch:", "cloudstreamcontinuewatching:", "csshare", "https://cs.repo/")
+    private val appLinks = listOf(
+        "cloudstreamapp:", "cloudstreamrepo:", "cloudstreamsearch:", "cloudstreamcontinuewatching:", "csshare:",
+        "https://cs.repo/", "https://recloudstream.github.io/csredirect", "http://recloudstream.github.io/csredirect",
+    )
 
     /** Lets [window] and everything in it take drops (the drawing surface of a Compose window is a component of its own) */
     fun install(window: java.awt.Window) {
@@ -144,8 +147,10 @@ object DropOpen {
         }
     }
 
+    internal fun isAppLink(text: String): Boolean = appLinks.any { text.trim().startsWith(it, ignoreCase = true) }
+
     /** True when [text] is a link the app opens itself (a video, a magnet, a CloudStream link) rather than words to search for */
-    fun isLink(text: String): Boolean = text.trim().let { s -> !s.contains(' ') && (appLinks.any { s.startsWith(it, ignoreCase = true) } || isPlayable(s)) }
+    fun isLink(text: String): Boolean = text.trim().let { s -> !s.contains(' ') && (isAppLink(s) || isPlayable(s)) }
 
     /** Opens a link (dropped, or pasted into a search box): a CloudStream link as from a browser, anything else plays; false when it is not a link */
     fun openText(raw: String): Boolean {

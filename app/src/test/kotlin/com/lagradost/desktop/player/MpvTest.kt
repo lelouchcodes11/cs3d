@@ -51,4 +51,29 @@ class MpvTest {
             mpv.mpv_terminate_destroy(handle)
         }
     }
+
+    @Test
+    fun testHttpReconnectOptionsAcceptedByLibmpv() {
+        val mpv = Mpv.INSTANCE
+        val handle = mpv.mpv_create()
+        assertNotNull(handle, "mpv_create should return non-null handle")
+
+        try {
+            mpv.mpv_set_option_string(handle, "vo", "null")
+            mpv.mpv_set_option_string(handle, "ao", "null")
+            assertEquals(0, mpv.mpv_initialize(handle), "mpv_initialize should succeed")
+
+            assertEquals(0, mpv.mpv_set_property_string(handle, "stream-lavf-o", MpvPlayer.HTTP_RECONNECT_OPTS), "stream-lavf-o should accept HTTP_RECONNECT_OPTS")
+            assertEquals(0, mpv.mpv_set_property_string(handle, "demuxer-lavf-o", MpvPlayer.HTTP_RECONNECT_OPTS), "demuxer-lavf-o should accept HTTP_RECONNECT_OPTS")
+
+            val readBack = mpv.mpv_get_property_string(handle, "stream-lavf-o")
+            assertNotNull(readBack)
+            val value = readBack.getString(0, "UTF-8")
+            mpv.mpv_free(readBack)
+            kotlin.test.assertTrue(value.contains("reconnect_on_network_error=1"), "read-back: $value")
+            kotlin.test.assertTrue(value.contains("reconnect_on_http_error="), "read-back: $value")
+        } finally {
+            mpv.mpv_terminate_destroy(handle)
+        }
+    }
 }

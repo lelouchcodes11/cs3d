@@ -200,4 +200,74 @@ class HlsSegmentStreamTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun proxiedSegmentRetriesTransientUpstreamError() {
+        val segment = png + ts(30)
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            createContext("/v.m3u8") { ex ->
+                val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.0,\nseg-0.png\n#EXTINF:10.0,\nseg-1.png\n#EXT-X-ENDLIST\n".toByteArray()
+                ex.sendResponseHeaders(200, text.size.toLong()); ex.responseBody.use { it.write(text) }
+            }
+            createContext("/seg-0.png") { ex ->
+                ex.sendResponseHeaders(200, segment.size.toLong()); ex.responseBody.use { it.write(segment) }
+            }
+            createContext("/seg-1.png") { ex ->
+                if (attempts.incrementAndGet() == 1) {
+                    ex.sendResponseHeaders(503, -1); ex.close()
+                } else {
+                    ex.sendResponseHeaders(200, segment.size.toLong()); ex.responseBody.use { it.write(segment) }
+                }
+            }
+            start()
+        }
+        try {
+            val playlist = URI(HlsProxy.wrap("http://127.0.0.1:${server.address.port}/v.m3u8", emptyMap())).toURL().readText()
+            val seg1 = playlist.lineSequence().first { it.contains("/seg?") && it.contains("seg-1.png") }
+            val body = URI(seg1).toURL().openStream().use { it.readBytes() }
+            assertEquals(segment.size - png.size, body.size)
+            assertEquals(0x47.toByte(), body[0])
+            assertEquals(2, attempts.get(), "should retry once after transient 503")
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun rangeSegmentRetriesTransientUpstreamError() {
+        val payload = ts(10)
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            createContext("/v.m3u8") { ex ->
+                val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.0,\nseg-0.png\n#EXTINF:10.0,\nseg-1.png\n#EXT-X-ENDLIST\n".toByteArray()
+                ex.sendResponseHeaders(200, text.size.toLong()); ex.responseBody.use { it.write(text) }
+            }
+            createContext("/seg-0.png") { ex ->
+                ex.sendResponseHeaders(200, payload.size.toLong()); ex.responseBody.use { it.write(payload) }
+            }
+            createContext("/seg-1.png") { ex ->
+                if (attempts.incrementAndGet() == 1) {
+                    ex.sendResponseHeaders(502, -1); ex.close()
+                } else {
+                    ex.responseHeaders.add("Content-Range", "bytes 0-${payload.size - 1}/${payload.size}")
+                    ex.sendResponseHeaders(206, payload.size.toLong()); ex.responseBody.use { it.write(payload) }
+                }
+            }
+            start()
+        }
+        try {
+            val playlist = URI(HlsProxy.wrap("http://127.0.0.1:${server.address.port}/v.m3u8", emptyMap())).toURL().readText()
+            val seg1 = playlist.lineSequence().first { it.contains("/seg?") && it.contains("seg-1.png") }
+            val conn = URI(seg1).toURL().openConnection().apply { setRequestProperty("Range", "bytes=0-${payload.size - 1}") }
+            val body = conn.getInputStream().use { it.readBytes() }
+            assertEquals(payload.size, body.size)
+            assertEquals(0x47.toByte(), body[0])
+            assertEquals(2, attempts.get(), "should retry once after transient 502 on ranged segment")
+        } finally {
+            server.stop(0)
+        }
+    }
 }

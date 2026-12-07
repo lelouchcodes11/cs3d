@@ -282,29 +282,55 @@ object HlsProxy {
         return "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(url, "UTF-8")}"
     }
 
+    private const val SEGMENT_RETRIES = 3
+    private val TRANSIENT_SEGMENT_STATUS = setOf(429, 500, 502, 503, 504)
+
     /** Starts fetching a segment (see [Incoming]): no time limit for all of it (a slow server's big segment is still coming), only for each read */
     private fun download(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor?, id: String): Incoming {
         val incoming = Incoming(System.currentTimeMillis())
         sidePool.execute {
             var call: okhttp3.Call? = null
             try {
-                val client = com.lagradost.cloudstream3.app.baseClient.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-                    .apply { interceptor?.let { addInterceptor(it) } }.build()
-                call = client.newCall(requestFor(url, headers))
-                incoming.call = call
-                if (incoming.cancelled) call.cancel()
-                activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
-                call.execute().use { r ->
-                    val ok = r.code in 200..299
-                    incoming.answered(r.code, if (ok) r.body.contentLength() else -1L)
-                    if (ok) {
-                        val src = r.body.byteStream()
-                        val chunk = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = src.read(chunk)
-                            if (n < 0) break
-                            if (n > 0) incoming.append(chunk, n)
+                for (attempt in 1..SEGMENT_RETRIES) {
+                    if (incoming.cancelled) break
+                    val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
+                    val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                        .apply { interceptor?.let { addInterceptor(it) } }.build()
+                    call = client.newCall(requestFor(url, headers))
+                    incoming.call = call
+                    if (incoming.cancelled) { call.cancel(); break }
+                    activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
+                    try {
+                        call.execute().use { r ->
+                            if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES && !incoming.cancelled) {
+                                Log.w(TAG, "segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
+                                Thread.sleep(250L * attempt)
+                                return@use
+                            }
+                            val ok = r.code in 200..299
+                            incoming.answered(r.code, if (ok) r.body.contentLength() else -1L)
+                            if (ok) {
+                                val src = r.body.byteStream()
+                                val chunk = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = src.read(chunk)
+                                    if (n < 0) break
+                                    if (n > 0) incoming.append(chunk, n)
+                                }
+                            }
+                            return@execute
                         }
+                    } catch (t: Throwable) {
+                        val stopped = incoming.cancelled || t.message?.contains("cancel", ignoreCase = true) == true
+                        if (!stopped && incoming.code == 0 && attempt < SEGMENT_RETRIES) {
+                            Log.w(TAG, "segment request failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
+                            runCatching { Thread.sleep(250L * attempt) }
+                            continue
+                        }
+                        throw t
+                    } finally {
+                        activeCalls[id]?.remove(call)
+                        call = null
                     }
                 }
             } catch (t: Throwable) {
@@ -382,20 +408,40 @@ object HlsProxy {
         }
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
         builder.header("Range", range)
+        val req = builder.build()
         val interceptor = interceptorsById[id]
-        val client = com.lagradost.cloudstream3.app.baseClient.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }.build()
-        val call = client.newCall(builder.build())
-        activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
-        try {
-            call.execute().use { r ->
-                if (r.code !in 200..299) { ex.sendResponseHeaders(r.code, -1); ex.close(); return }
-                for (h in listOf("Content-Range", "Content-Type", "Accept-Ranges")) r.header(h)?.let { ex.responseHeaders.set(h, it) }
-                val length = r.body.contentLength()
-                ex.sendResponseHeaders(r.code, if (length >= 0) length else 0)
-                ex.responseBody.use { out -> r.body.byteStream().copyTo(out, 64 * 1024) }
+        for (attempt in 1..SEGMENT_RETRIES) {
+            val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
+            val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }.build()
+            val call = client.newCall(req)
+            activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
+            var headersSent = false
+            try {
+                call.execute().use { r ->
+                    if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES) {
+                        Log.w(TAG, "range segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
+                        Thread.sleep(250L * attempt)
+                        return@use
+                    }
+                    if (r.code !in 200..299) { ex.sendResponseHeaders(r.code, -1); ex.close(); return }
+                    for (h in listOf("Content-Range", "Content-Type", "Accept-Ranges")) r.header(h)?.let { ex.responseHeaders.set(h, it) }
+                    val length = r.body.contentLength()
+                    headersSent = true
+                    ex.sendResponseHeaders(r.code, if (length >= 0) length else 0)
+                    ex.responseBody.use { out -> r.body.byteStream().copyTo(out, 64 * 1024) }
+                    return
+                }
+            } catch (t: Throwable) {
+                val cancelled = t.message?.contains("cancel", ignoreCase = true) == true
+                if (!headersSent && !cancelled && attempt < SEGMENT_RETRIES) {
+                    Log.w(TAG, "range segment failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
+                    runCatching { Thread.sleep(250L * attempt) }
+                    continue
+                }
+                throw t
+            } finally {
+                activeCalls[id]?.remove(call)
             }
-        } finally {
-            activeCalls[id]?.remove(call)
         }
     }
 

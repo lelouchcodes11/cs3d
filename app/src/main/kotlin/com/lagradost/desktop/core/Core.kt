@@ -300,7 +300,27 @@ object NativeUi {
 
     fun loadResult(url: String, apiName: String, name: String, startAction: Int, startValue: Int?): Boolean {
         if (!active) return false
-        Navigator.go(Route.Details(url, apiName, name, null, startAction, startValue))
+        val target = Route.Details(url, apiName, name, null, startAction, startValue)
+        if (Navigator.stack.lastOrNull()?.route is Route.Player) {
+            EventQueue.invokeLater {
+                if (Navigator.stack.lastOrNull()?.route is Route.Player) {
+                    val popAndGo = {
+                        EventQueue.invokeLater {
+                            if (Navigator.stack.lastOrNull()?.route is Route.Player && Navigator.stack.size > 1) {
+                                Navigator.stack.removeAt(Navigator.stack.lastIndex).vms.clear()
+                            }
+                            Navigator.go(target)
+                        }
+                    }
+                    if (PlayerExit.hook?.invoke(popAndGo) == true) return@invokeLater
+                    popAndGo()
+                } else {
+                    Navigator.go(target)
+                }
+            }
+            return true
+        }
+        Navigator.go(target)
         return true
     }
 
