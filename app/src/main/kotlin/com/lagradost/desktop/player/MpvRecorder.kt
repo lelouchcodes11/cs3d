@@ -49,14 +49,23 @@ object MpvRecorder {
             opt("user-agent", headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT)
             headers.entries.firstOrNull { it.key.equals("Referer", true) }?.let { opt("referrer", it.value) }
             if (mpv.mpv_initialize(ctx) < 0) return Result(false, reason = "the video library could not start")
-            for ((k, v) in headers) if (!k.equals("User-Agent", true) && !k.equals("Referer", true)) mpv.mpv_command(ctx, arrayOf("change-list", "http-header-fields", "append", "$k: $v", null))
+            for ((k, v) in headers) {
+                if (k.equals("User-Agent", true) || k.equals("Referer", true) ||
+                    k.equals("Host", true) || k.equals("Range", true) ||
+                    k.equals("Content-Length", true) || k.equals("Connection", true) ||
+                    k.equals("Accept-Encoding", true)
+                ) continue
+                mpv.mpv_command(ctx, arrayOf("change-list", "http-header-fields", "append", "$k: $v", null))
+            }
             // the playlists come through the app (its DNS, the headers, one sound language, and getVideoInterceptor), as when the video plays
             val address = com.lagradost.desktop.net.UrlFix.encode(link.url)
             // the sound language the viewer plays in (the playlist server gives mpv one of them): a title watched in Hindi was saved with the default English
             val language = com.lagradost.cloudstream3.ui.player.CS3IPlayer.preferredAudioTrackLanguage ?: runCatching {
                 androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context).getString(com.lagradost.desktop.ui.screens.player.PlayerSession.AUDIO_LANG_KEY, null)
             }.getOrNull()
-            proxied = runCatching { proxyUrlFor(link, headers, language) }.getOrNull()
+            proxied = if (com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)) {
+                runCatching { proxyUrlFor(link, headers, language) }.getOrNull()
+            } else null
             val target = proxied ?: address
             Log.i(TAG, "recording ${link.name} into ${out.name}")
             if (mpv.mpv_command(ctx, arrayOf("loadfile", target, null)) < 0) return Result(false, reason = "the video could not be opened")

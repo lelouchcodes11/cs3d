@@ -1,15 +1,31 @@
 package com.lagradost.desktop.player
 
+import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URI
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class HlsSegmentStreamTest {
+    private var prevAllowedHosts: Set<String> = emptySet()
+
+    @BeforeTest
+    fun allowLoopbackTestServer() {
+        prevAllowedHosts = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+    }
+
+    @AfterTest
+    fun restoreAllowedHosts() {
+        PrivateNetworkGuard.testAllowedHosts = prevAllowedHosts
+    }
+
     private val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + ByteArray(62) { 1 }
 
     private fun ts(packets: Int) = ByteArray(packets * 188).also { b -> for (p in 0 until packets) { b[p * 188] = 0x47; b[p * 188 + 1] = (p and 0x1F).toByte() } }

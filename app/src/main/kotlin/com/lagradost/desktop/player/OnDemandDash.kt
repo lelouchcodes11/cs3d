@@ -22,7 +22,11 @@ object OnDemandDash {
     data class Files(val video: String, val audio: String?, val height: Int)
 
     private val client by lazy {
-        com.lagradost.cloudstream3.app.baseClient.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
+        val base = com.lagradost.cloudstream3.app.baseClient
+        com.lagradost.desktop.net.PrivateNetworkHttp.guard(
+            base.newBuilder().callTimeout(10, TimeUnit.SECONDS),
+            base.dns,
+        ).build()
     }
 
     /** The highest video the screen can show (at least 1080 lines): a 4K file on a smaller screen only costs bandwidth */
@@ -34,10 +38,15 @@ object OnDemandDash {
 
     /** What to play instead of the manifest at [url], or null when it is another kind of DASH (live, segment lists, DRM...) */
     fun resolve(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null): Files? {
-        val builder = Request.Builder().url(url)
+        val manifestUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
+        val builder = Request.Builder().url(manifestUrl)
         for ((k, v) in headers) if (!k.equals("Range", true)) com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
         val fetchClient = interceptor?.let {
-            client.newBuilder().callTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build()
+            val base = com.lagradost.cloudstream3.app.baseClient
+            com.lagradost.desktop.net.PrivateNetworkHttp.guard(
+                base.newBuilder().callTimeout(60, TimeUnit.SECONDS).addInterceptor(it),
+                base.dns,
+            ).build()
         } ?: client
         val (xml, finalUrl) = fetchClient.newCall(builder.build()).execute().use { r ->
             if (!r.isSuccessful || r.body.contentLength() > (8L shl 20)) return null
@@ -73,7 +82,11 @@ object OnDemandDash {
                 val target = if (templated) {
                     val playlist = hlsOf(rep, set, repBase, totalSeconds) ?: return null
                     playlist
-                } else rep.baseUrl()?.let { resolveUrl(setBase, it) } ?: return null
+                } else {
+                    val fileUrl = rep.baseUrl()?.let { resolveUrl(setBase, it) } ?: return null
+                    if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(fileUrl)) return null
+                    fileUrl
+                }
                 val codecs = rep.getAttribute("codecs").ifEmpty { set.getAttribute("codecs") }
                 val r = Rep(
                     target, rep.getAttribute("bandwidth").toLongOrNull() ?: 0L, rep.getAttribute("height").toIntOrNull() ?: 0,

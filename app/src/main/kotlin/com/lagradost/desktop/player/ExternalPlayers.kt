@@ -99,11 +99,12 @@ object ExternalPlayers {
         require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
         val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
         val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
-        val proxied = interceptor != null
+        val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
+        val proxied = interceptor != null && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
         val address = if (proxied) {
             VideoProxyRouter.wrap(link, interceptor = interceptor)
         } else {
-            com.lagradost.desktop.net.UrlFix.encode(link.url)
+            encoded
         }
         val command = ArrayList<String>()
         command += exe.absolutePath
@@ -208,10 +209,11 @@ object ExternalPlayers {
         val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
         val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
         val others = link.headers.filterKeys { !it.equals("User-Agent", true) && !it.equals("Referer", true) }
-        val address = if (others.isNotEmpty() || interceptor != null) {
+        val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
+        val address = if ((others.isNotEmpty() || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)) {
             VideoProxyRouter.wrap(link, interceptor = interceptor)
         } else {
-            com.lagradost.desktop.net.UrlFix.encode(link.url)
+            encoded
         }
         return vlcCommand(vlc, address, ua, referer, title, subtitleFile, startSeconds, extraArgs)
     }
@@ -331,11 +333,12 @@ object ExternalPlayers {
         if (!energyInstalledCheck()) return Outcome(false, "Energy Media Player is not installed")
         if (!energyCanPlay(link)) return Outcome(false, "Energy can not play this kind of link (DASH or protected streams). Use the in-app player.")
         val interceptor = VideoProxyRouter.resolveInterceptor(link)
-        val address = if (needsHeaders(link) || interceptor != null) {
+        val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
+        val address = if ((needsHeaders(link) || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)) {
             if (!energyLoopbackCheck()) return Outcome(false, ENERGY_LOOPBACK)
             VideoProxyRouter.wrap(link, interceptor = interceptor)
         } else {
-            com.lagradost.desktop.net.UrlFix.encode(link.url)
+            encoded
         }
         return try {
             val name = title?.replace('\n', ' ')?.replace('\r', ' ')?.takeIf { it.isNotBlank() } ?: "CloudStream"

@@ -1,6 +1,8 @@
 package com.lagradost.desktop.player
 
 import android.util.Log
+import com.lagradost.desktop.net.PrivateNetworkBlockedException
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -62,7 +64,11 @@ object RangeProxy {
     private val entries = ConcurrentHashMap<String, Entry>()
 
     private val sharedClient by lazy {
-        com.lagradost.cloudstream3.app.baseClient.newBuilder().callTimeout(0, TimeUnit.SECONDS).connectTimeout(8, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
+        val base = com.lagradost.cloudstream3.app.baseClient
+        PrivateNetworkHttp.guard(
+            base.newBuilder().callTimeout(0, TimeUnit.SECONDS).connectTimeout(8, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS),
+            base.dns,
+        ).build()
     }
     private val freshClient by lazy {
         sharedClient.newBuilder().connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS)).protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
@@ -96,8 +102,9 @@ object RangeProxy {
 
     /** Address to give the player instead of [url]; the file name (and with it the extension) is kept, players guess the format from it */
     fun wrap(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null): String {
+        require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
         if (entries.size > 50) entries.clear()
-        val id = Integer.toHexString(url.hashCode()) + "-" + System.nanoTime().toString(16)
+        val id = PrivateNetworkHttp.newSessionId()
         entries[id] = Entry(url, headers, interceptor)
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "video" }
         return "http://127.0.0.1:${server.address.port}/m/$id/$name"
@@ -116,7 +123,8 @@ object RangeProxy {
     /** [fresh]: on a new connection; some hosts decide per connection (edge server) whether they serve a request, a retry on the same one fails again */
     private fun upstream(entry: Entry, range: String?, fresh: Boolean = false): UpstreamResult {
         if (entry.cancelled) throw IOException("cancelled")
-        val builder = Request.Builder().url(entry.url.toHttpUrlOrNull() ?: throw IOException("bad address ${entry.url}"))
+        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(entry.url)
+        val builder = Request.Builder().url(targetUrl)
         var userAgent = false
         for ((k, v) in entry.headers) {
             if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) || k.equals("Accept-Encoding", true) || k.equals("Range", true)) continue
@@ -127,9 +135,10 @@ object RangeProxy {
         if (range != null) builder.header("Range", range)
         if (fresh) builder.header("Connection", "close")
         // the extension's video interceptor (getVideoInterceptor) sees every request, as with ExoPlayer on Android
-        val client = (if (fresh) freshClient else sharedClient).let { c ->
-            entry.interceptor?.let { c.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build() } ?: c
-        }
+        val base = if (fresh) freshClient else sharedClient
+        val client = entry.interceptor?.let {
+            PrivateNetworkHttp.guard(base.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it), base.dns).build()
+        } ?: base
         val call = client.newCall(builder.build())
         entry.activeCalls.add(call)
         val started = System.nanoTime()
@@ -171,6 +180,9 @@ object RangeProxy {
                     if (r.code == 404 || r.code == 410) return r.code
                     if (r.code in 400..499) refused = r.code // may be this connection only: try again on a new one
                 }
+            } catch (e: PrivateNetworkBlockedException) {
+                Log.w(TAG, "probe blocked: ${e.message}")
+                return 403
             } catch (e: IOException) {
                 if (entry.cancelled) return 502
                 Log.w(TAG, "probe attempt $attempt: ${e.javaClass.simpleName} ${e.message}")
@@ -181,7 +193,9 @@ object RangeProxy {
 
     private fun handle(ex: HttpExchange) {
         val id = ex.requestURI.path.removePrefix("/m/").substringBefore('/')
-        val entry = entries[id] ?: run { ex.sendResponseHeaders(404, -1); return }
+        val entry = entries[id]
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers))) return
+        if (entry == null) { ex.sendResponseHeaders(404, -1); return }
         // the host refused this file a moment ago: say so again at once, mpv would only start another round of retries
         if (System.currentTimeMillis() < entry.refusedUntil) {
             ex.sendResponseHeaders(entry.refusedCode, -1)
@@ -235,6 +249,10 @@ object RangeProxy {
                 val res = upstream(entry, if (entry.ranges) "bytes=$start-$last" else null, fresh = firstFailures > 0)
                 val r = res.response
                 if (r.code == 206 || r.code == 200) { first = res; firstLast = last } else { firstCode = r.code; res.close(); throw IOException("HTTP ${r.code}") }
+            } catch (e: PrivateNetworkBlockedException) {
+                Log.w(TAG, "first piece blocked: ${e.message}")
+                ex.sendResponseHeaders(403, -1)
+                return
             } catch (e: IOException) {
                 if (entry.cancelled) return
                 firstFailures++
@@ -301,6 +319,9 @@ object RangeProxy {
                         if (left > 0 && total >= 0 && position <= upTo && !entry.cancelled) throw IOException("chunk ended early")
                         if (total < 0 && left > 0) { position = end + 1 } // size unknown: the end of the file
                     }
+                } catch (e: PrivateNetworkBlockedException) {
+                    Log.w(TAG, "chunk blocked at $position: ${e.message}")
+                    return
                 } catch (e: IOException) {
                     if (entry.cancelled) return
                     failures++

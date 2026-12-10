@@ -751,7 +751,7 @@ open class MpvPlayer : IPlayer {
                                 mainHandler.post {
                                     if (!isReleased && currentLink === failed) currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
                                 }
-                            } else if (failed != null && !proxyTried && (isHls(failed) || isDash(failed)) && !(wrapper && useProxy) && !(lastHttpStatus in GONE_STATUS && !manifestRead) && !(useProxy && !manifestRead && isHls(failed) && HlsProxy.upstreamStatus(hlsAddress) in UPSTREAM_HARD_FAIL)) {
+                            } else if (failed != null && !proxyTried && (isHls(failed) || isDash(failed)) && !(wrapper && useProxy) && !(lastHttpStatus in GONE_STATUS && !manifestRead) && !(useProxy && !manifestRead && isHls(failed) && HlsProxy.upstreamStatus(hlsAddress) in UPSTREAM_HARD_FAIL) && (useProxy || com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(failed.url)))) {
                                 // (not after "not found" / "gone" or a confirmed upstream 5xx/429 before any manifest was read: the site itself answered that way)
                                 // once more the other way: plain when the playlist server failed, through it when the plain address did
                                 proxyTried = true
@@ -760,7 +760,7 @@ open class MpvPlayer : IPlayer {
                                 mainHandler.post {
                                     if (!isReleased && currentLink === failed) currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
                                 }
-                            } else if (failed != null && !rangeTried && !isHls(failed) && !useRangeProxy && isPlainFile(failed) && lastHttpStatus in RANGE_RETRY_STATUS) {
+                            } else if (failed != null && !rangeTried && !isHls(failed) && !useRangeProxy && isPlainFile(failed) && lastHttpStatus in RANGE_RETRY_STATUS && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(failed.url))) {
                                 rangeTried = true
                                 useRangeProxy = true
                                 Log.i(TAG, "opening failed (HTTP $lastHttpStatus), trying again through the range server")
@@ -1407,8 +1407,9 @@ open class MpvPlayer : IPlayer {
         val generation = ++loadGeneration
         // count this load right away so a stale END_FILE from the previous file cannot fail the new source while a DASH probe or license fetch runs
         if (link != null || data != null) loadsRequested.incrementAndGet()
-        if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink && link.url.startsWith("http", ignoreCase = true) &&
-            !link.url.contains("127.0.0.1") && !onDemand.containsKey(link.url)
+        if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
+            com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url)) &&
+            !onDemand.containsKey(link.url)
         ) {
             val headers = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
             val interceptor = videoInterceptor(link)
@@ -1434,14 +1435,15 @@ open class MpvPlayer : IPlayer {
             // HLS goes through the local playlist server: it loads the many playlists of a master at the same time (ffmpeg asks
             // for them one after the other, ~10 s for a service that lists dozens of subtitle playlists) and repairs wrappers;
             // DASH goes through DashProxy, which keeps live channels from repeating a segment (the "2 second loop")
-            useProxy = (isHls(link) || isDash(link)) && link.url.startsWith("http", ignoreCase = true) && !link.url.contains("127.0.0.1")
+            val proxyAllowed = com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url))
+            useProxy = (isHls(link) || isDash(link)) && proxyAllowed
             proxyTried = false
             useRangeProxy = false
             // the extension decodes or answers some requests itself (getVideoInterceptor, which ExoPlayer applies on Android): files go through the range server with it
-            if (videoInterceptor(link) != null && !isHls(link) && !isDash(link) && link.url.startsWith("http", ignoreCase = true)) useRangeProxy = true
+            if (videoInterceptor(link) != null && !isHls(link) && !isDash(link) && proxyAllowed) useRangeProxy = true
             rangeTried = false
             // testing: -Dcloudstream.forcerange=1 plays every plain file through the range server
-            if (System.getProperty("cloudstream.forcerange") != null && isPlainFile(link)) useRangeProxy = true
+            if (System.getProperty("cloudstream.forcerange") != null && isPlainFile(link) && proxyAllowed) useRangeProxy = true
         }
         lastHttpStatus = 0
         manifestRead = false
@@ -1564,10 +1566,10 @@ open class MpvPlayer : IPlayer {
                 val address = com.lagradost.desktop.net.UrlFix.encode(link.url)
                 // mpv fetches the files itself, with the headers set above
                 if (onDemandFiles != null) onDemandFiles.video
-                else if (useRangeProxy) {
+                else if (useRangeProxy && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)) {
                     val sent = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
                     VideoProxyRouter.wrap(link, headers = sent, interceptor = videoInterceptor(link))
-                } else if (useProxy) {
+                } else if (useProxy && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)) {
                     // the playlists (DASH: the manifest and the segments) are fetched with what mpv would have sent
                     val sent = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
                     val wrapped = VideoProxyRouter.wrap(

@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
@@ -46,6 +47,8 @@ class MpvRecorderTest {
         synchronized(APIHolder.allProviders) { APIHolder.allProviders.add(provider) }
 
         var wrapped: String? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
         try {
             val link = runBlocking {
                 newExtractorLink(sourceName, "Test DASH", "http://127.0.0.1:${server.address.port}/episode.mpd", ExtractorLinkType.DASH)
@@ -58,6 +61,7 @@ class MpvRecorderTest {
             }
             assertEquals(1, hits.get(), "Resolved interceptor should be applied to DASH proxy requests")
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
             VideoProxyRouter.cancel(wrapped)
             synchronized(APIHolder.allProviders) { APIHolder.allProviders.remove(provider) }
             server.stop(0)

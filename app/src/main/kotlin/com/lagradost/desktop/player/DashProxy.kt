@@ -1,6 +1,8 @@
 package com.lagradost.desktop.player
 
 import android.util.Log
+import com.lagradost.desktop.net.PrivateNetworkBlockedException
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -65,6 +67,15 @@ object DashProxy {
             entry.periodsMerged = true
             Log.i(TAG, "live manifest: ${Regex("<Period\\b").findAll(raw).count()} periods (ad markers) given to the player as one")
         }
+        // Validate every <BaseURL> in the manifest before handing it to the player or routing through this proxy
+        for (b in BASE_URL.findAll(text)) {
+            val rawBase = b.groupValues[2].trim().replace("&amp;", "&")
+            if (rawBase.isEmpty()) continue
+            val resolved = if (rawBase.startsWith("//") || !Regex("^[A-Za-z][A-Za-z0-9+.-]*:").containsMatchIn(rawBase)) {
+                entry.baseDir.toHttpUrlOrNull()?.resolve(rawBase)?.toString() ?: rawBase
+            } else rawBase
+            PrivateNetworkHttp.requireAllowedHttpUrl(resolved)
+        }
         val m = HEX_NUMBER.find(text)
         val transformed = if (m != null) {
             entry.hexWidth = m.groupValues[1].toInt()
@@ -85,6 +96,7 @@ object DashProxy {
                 rawAddress.startsWith("//") -> entry.baseDir.toHttpUrlOrNull()?.resolve(rawAddress)?.toString() ?: return@replace b.value
                 else -> return@replace b.value
             }
+            PrivateNetworkHttp.requireAllowedHttpUrl(address)
             val i = entry.bases.indexOf(address).takeIf { it >= 0 } ?: run { entry.bases.add(address); entry.bases.size - 1 }
             val suffix = if (address.endsWith("/") && '?' !in address) "/" else ""
             "${b.groupValues[1]}b$i$suffix</BaseURL>"
@@ -130,7 +142,8 @@ object DashProxy {
     /** The whole segment at [url] (no Range), or null when the CDN does not answer with it at once (then the player's own request takes the usual way) */
     private fun fetchWhole(entry: Entry, url: String): Cached? {
         if (entry.cancelled) return null
-        val builder = Request.Builder().url(url.toHttpUrlOrNull() ?: return null)
+        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
+        val builder = Request.Builder().url(targetUrl)
         var userAgent = false
         for ((k, v) in entry.headers) {
             if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) || k.equals("Accept-Encoding", true) || k.equals("Range", true) || k.equals("Cookie", true)) continue
@@ -188,13 +201,19 @@ object DashProxy {
     ) {
         val httpClient: okhttp3.OkHttpClient by lazy {
             interceptor?.let {
-                client.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build()
+                PrivateNetworkHttp.guard(
+                    client.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it),
+                    client.dns,
+                ).build()
             } ?: client
         }
 
         val freshHttpClient: okhttp3.OkHttpClient by lazy {
             interceptor?.let {
-                freshClient.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build()
+                PrivateNetworkHttp.guard(
+                    freshClient.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it),
+                    freshClient.dns,
+                ).build()
             } ?: freshClient
         }
         /**
@@ -404,7 +423,7 @@ object DashProxy {
 
     /** Where the manifest really came from (after redirects) is where its segments are, and its token and cookies go with them */
     private fun followManifest(entry: Entry, r: okhttp3.Response) {
-        val finalUrl = r.request.url
+        val finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
         for (c in r.headers("Set-Cookie")) entry.remember(finalUrl.host, c)
         if (finalUrl.toString().substringBefore('?') != entry.url.substringBefore('?')) {
             val base = dirOf(finalUrl.toString())
@@ -421,7 +440,8 @@ object DashProxy {
             if (entry.cancelled) return
             if (System.currentTimeMillis() - entry.manifestAt < 1000) return
             runCatching {
-                val builder = Request.Builder().url(entry.url.toHttpUrlOrNull() ?: return)
+                val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(entry.url)
+                val builder = Request.Builder().url(targetUrl)
                 for ((k, v) in entry.headers) if (!k.equals("Host", true) && !k.equals("Range", true) && !k.equals("Accept-Encoding", true) && !k.equals("Content-Length", true) && !k.equals("Cookie", true)) com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
                 entry.cookieFor(builder.build().url.host, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { builder.header("Cookie", it) }
                 if (entry.headers.keys.none { it.equals("User-Agent", true) }) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
@@ -468,7 +488,11 @@ object DashProxy {
     private val entries = ConcurrentHashMap<String, Entry>()
 
     private val client by lazy {
-        com.lagradost.cloudstream3.app.baseClient.newBuilder().callTimeout(0, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).readTimeout(6, TimeUnit.SECONDS).build()
+        val base = com.lagradost.cloudstream3.app.baseClient
+        PrivateNetworkHttp.guard(
+            base.newBuilder().callTimeout(0, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).readTimeout(6, TimeUnit.SECONDS),
+            base.dns,
+        ).build()
     }
     private val freshClient by lazy {
         client.newBuilder().connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS)).protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
@@ -532,8 +556,9 @@ object DashProxy {
         exactBandwidth: Long = 0L,
         interceptor: okhttp3.Interceptor? = null,
     ): String {
+        require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
         if (entries.size > 50) entries.clear()
-        val id = Integer.toHexString(url.hashCode()) + "-" + System.nanoTime().toString(16)
+        val id = PrivateNetworkHttp.newSessionId()
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "manifest.mpd" }
         entries[id] = Entry(url, headers, name, interceptor).also {
             it.maxBandwidth = maxBandwidth
@@ -546,7 +571,8 @@ object DashProxy {
 
     private inline fun <T> upstream(entry: Entry, url: String, ex: HttpExchange, fresh: Boolean, block: (okhttp3.Response) -> T): T {
         if (entry.cancelled) throw IOException("cancelled")
-        val builder = Request.Builder().url(url.toHttpUrlOrNull() ?: throw IOException("bad address $url"))
+        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
+        val builder = Request.Builder().url(targetUrl)
         var userAgent = false
         for ((k, v) in entry.headers) {
             if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) || k.equals("Accept-Encoding", true) || k.equals("Range", true) || k.equals("Cookie", true)) continue
@@ -580,7 +606,9 @@ object DashProxy {
 
     private fun handle(ex: HttpExchange) {
         val path = ex.requestURI.rawPath.removePrefix("/d/")
-        val entry = entries[path.substringBefore('/')] ?: run { ex.sendResponseHeaders(404, -1); return }
+        val entry = entries[path.substringBefore('/')]
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers))) return
+        if (entry == null) { ex.sendResponseHeaders(404, -1); return }
         if (entry.cancelled) {
             ex.sendResponseHeaders(503, -1)
             return
@@ -601,6 +629,10 @@ object DashProxy {
         }
         val extraQuery = ex.requestURI.rawQuery ?: if (routed == null) entry.tokenQuery else null
         val url = if (isManifest) entry.url else targetBase + (extraQuery?.let { if (targetBase.contains('?')) "&$it" else "?$it" } ?: "")
+        if (!PrivateNetworkHttp.isAllowedHttpUrl(url)) {
+            ex.sendResponseHeaders(403, -1)
+            return
+        }
         // the segment's place in the live manifest: which stream, which number (or time)
         val matched = if (!isManifest && entry.live) entry.timeline?.match(rest + (ex.requestURI.rawQuery?.let { "?$it" } ?: "")) else null
         val trace = System.getProperty("cloudstream.dashtrace") != null
@@ -728,6 +760,10 @@ object DashProxy {
                     if (key != null && (length < 0 || sent == length)) { if (entry.last[key] != rest) entry.sentCount.merge(key, 1, Int::plus); entry.last[key] = rest }
                     return
                 }
+            } catch (e: PrivateNetworkBlockedException) {
+                Log.w(TAG, "blocked private-network target for ${rest.takeLast(60)}: ${e.message}")
+                if (!started) runCatching { ex.sendResponseHeaders(403, -1) }
+                return
             } catch (e: IOException) {
                 failure = e
                 Log.w(TAG, "attempt $attempt for ${rest.takeLast(60)}: ${e.javaClass.simpleName} ${e.message}")

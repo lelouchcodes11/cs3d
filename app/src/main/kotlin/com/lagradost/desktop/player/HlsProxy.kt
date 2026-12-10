@@ -1,6 +1,8 @@
 package com.lagradost.desktop.player
 
 import android.util.Log
+import com.lagradost.desktop.net.PrivateNetworkBlockedException
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
@@ -32,6 +34,27 @@ object HlsProxy {
     private val headersById = ConcurrentHashMap<String, Map<String, String>>()
     // the extension's video interceptor of a wrapped stream (getVideoInterceptor): applied to its playlists, keys and segments, which then all come through here
     private val interceptorsById = ConcurrentHashMap<String, okhttp3.Interceptor>()
+    // URLs authorized for /pl and /seg per active session (root playlist + rewritten playlist entries only)
+    private val allowedPlaylistsById = ConcurrentHashMap<String, MutableSet<String>>()
+    private val allowedSegmentsById = ConcurrentHashMap<String, MutableSet<String>>()
+
+    private fun allowPlaylist(id: String, url: String) {
+        allowedPlaylistsById.computeIfAbsent(id) { ConcurrentHashMap.newKeySet() }.add(url)
+    }
+
+    private fun allowSegment(id: String, url: String) {
+        allowedSegmentsById.computeIfAbsent(id) { ConcurrentHashMap.newKeySet() }.add(url)
+    }
+
+    private fun isAllowedUrl(url: String): Boolean =
+        runCatching { PrivateNetworkHttp.isAllowedHttpUrl(toUri(url).toString()) }.getOrDefault(false)
+
+    private fun requireAllowedUrl(url: String): String {
+        val normalized = runCatching { toUri(url).toString() }
+            .getOrElse { throw PrivateNetworkBlockedException("Blocked malformed URL") }
+        PrivateNetworkHttp.requireAllowedHttpUrl(normalized)
+        return url
+    }
 
     /** A subtitle rendition of a master playlist that is one whole file (WebVTT/SRT), handed to the player as a subtitle file instead */
     data class StreamSubtitle(val url: String, val name: String, val language: String?)
@@ -219,6 +242,8 @@ object HlsProxy {
         if (id.isNotEmpty()) {
             headersById.remove(id)
             interceptorsById.remove(id)
+            allowedPlaylistsById.remove(id)
+            allowedSegmentsById.remove(id)
             streamSubtitlesById.remove(id)
             variantsById.remove(id)
             trimmedById.remove(id); masterById.remove(id); audioById.remove(id); audioPickById.remove(id); audioWantedById.remove(id); audioMasterById.remove(id)
@@ -254,6 +279,8 @@ object HlsProxy {
         generatedById.clear()
         headersById.clear()
         interceptorsById.clear()
+        allowedPlaylistsById.clear()
+        allowedSegmentsById.clear()
         streamSubtitlesById.clear()
         variantsById.clear()
         trimmedById.clear(); masterById.clear(); audioById.clear(); audioPickById.clear(); audioWantedById.clear(); audioMasterById.clear()
@@ -283,6 +310,8 @@ object HlsProxy {
      * ~6 s). Each is handed out once, then dropped.
      */
     private fun prefetchSegment(url: String, id: String, headers: Map<String, String>): String {
+        requireAllowedUrl(url)
+        allowSegment(id, url)
         val now = System.currentTimeMillis()
         firstSegments.entries.removeIf { e -> (now - e.value.at > 120_000).also { old -> if (old) e.value.cancel() } }
         val key = "$id|$url"
@@ -299,12 +328,14 @@ object HlsProxy {
         sidePool.execute {
             var call: okhttp3.Call? = null
             try {
+                requireAllowedUrl(url)
                 for (attempt in 1..SEGMENT_RETRIES) {
                     if (incoming.cancelled) break
                     val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-                    val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                    val builder = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
                         .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
-                        .apply { interceptor?.let { addInterceptor(it) } }.build()
+                        .apply { interceptor?.let { addInterceptor(it) } }
+                    val client = PrivateNetworkHttp.guard(builder, base.dns).build()
                     call = client.newCall(requestFor(url, headers))
                     incoming.call = call
                     if (incoming.cancelled) { call.cancel(); break }
@@ -329,6 +360,9 @@ object HlsProxy {
                             }
                             return@execute
                         }
+                    } catch (e: PrivateNetworkBlockedException) {
+                        incoming.answered(403, -1L)
+                        throw e
                     } catch (t: Throwable) {
                         val stopped = incoming.cancelled || t.message?.contains("cancel", ignoreCase = true) == true
                         if (!stopped && incoming.code == 0 && attempt < SEGMENT_RETRIES) {
@@ -342,6 +376,10 @@ object HlsProxy {
                         call = null
                     }
                 }
+            } catch (e: PrivateNetworkBlockedException) {
+                incoming.failed = true
+                if (incoming.code == 0) incoming.answered(403, -1L)
+                Log.w(TAG, "segment download blocked: ${e.message}")
             } catch (t: Throwable) {
                 incoming.failed = true
                 // cancelled: the player went away or the stream was closed (cancel / cancelAll)
@@ -357,8 +395,15 @@ object HlsProxy {
     }
 
     private fun firstSegment(ex: HttpExchange) {
-        val url = query(ex, "u") ?: return fail(ex, IllegalArgumentException("no address"))
-        val id = query(ex, "h") ?: ""
+        val id = query(ex, "h").orEmpty()
+        val headers = if (id.isNotEmpty()) headersById[id] else null
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers))) return
+        val url = query(ex, "u")
+        if (headers == null || url.isNullOrEmpty() || allowedSegmentsById[id]?.contains(url) != true || !isAllowedUrl(url)) {
+            ex.sendResponseHeaders(403, -1)
+            ex.close()
+            return
+        }
         // a part of a file (#EXT-X-BYTERANGE: Kisskh's segments are ranges of one 400 MB file): that range, passed on as it comes. Without the Range
         // header the whole file was read into memory for every segment (a 20 s wait, then the app ran out of memory).
         // mpv asks for every segment with "Range: bytes=0-": that is all of it (answered 200), or the segment fetched ahead was not used and came a second
@@ -368,7 +413,7 @@ object HlsProxy {
         // asked for again later (a seek back to the start), not fetched ahead, or the early fetch failed: fetched now
         if (incoming == null || incoming.awaitAnswer(30_000) !in 200..299) {
             incoming?.cancel()
-            incoming = download(url, headersById[id] ?: emptyMap(), interceptorsById[id], id)
+            incoming = download(url, headers, interceptorsById[id], id)
         }
         try {
             val code = incoming.awaitAnswer(60_000)
@@ -408,6 +453,7 @@ object HlsProxy {
     }
 
     private fun passRange(ex: HttpExchange, url: String, id: String, range: String) {
+        requireAllowedUrl(url)
         val builder = Request.Builder().url(url.toHttpUrlOrNull() ?: toUri(url).toString().toHttpUrl())
         var userAgent = false
         for ((k, v) in headersById[id].orEmpty()) {
@@ -421,13 +467,13 @@ object HlsProxy {
         val interceptor = interceptorsById[id]
         for (attempt in 1..SEGMENT_RETRIES) {
             val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-            val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
-                .apply {
-                    if (interceptor != null) {
-                        readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-                        addInterceptor(interceptor)
-                    }
-                }.build()
+            val clientBuilder = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).apply {
+                if (interceptor != null) {
+                    readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                    addInterceptor(interceptor)
+                }
+            }
+            val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
             val call = client.newCall(req)
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
             var headersSent = false
@@ -446,6 +492,9 @@ object HlsProxy {
                     ex.responseBody.use { out -> r.body.byteStream().copyTo(out, 64 * 1024) }
                     return
                 }
+            } catch (e: PrivateNetworkBlockedException) {
+                if (!headersSent) { ex.sendResponseHeaders(403, -1); ex.close() }
+                return
             } catch (t: Throwable) {
                 val cancelled = t.message?.contains("cancel", ignoreCase = true) == true
                 if (!headersSent && !cancelled && attempt < SEGMENT_RETRIES) {
@@ -503,12 +552,16 @@ object HlsProxy {
      * never delivered the cues of such a playlist (CNCVerse's Netflix / Prime Video / Hotstar); as a plain subtitle file it works.
      */
     private fun singleSubtitleFile(url: String, headers: Map<String, String>, id: String): String? = runCatching {
+        if (!isAllowedUrl(url)) return null
         val (code, bytes, finalUrl) = getFull(url, headers, interceptorsById[id], id)
         if (code !in 200..299) return null
         val text = String(bytes, Charsets.UTF_8)
         if (!text.contains("#EXT-X-ENDLIST")) return null
         val segments = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
-        segments.singleOrNull()?.let { return resolve(finalUrl, it) }
+        segments.singleOrNull()?.let {
+            val resolved = resolve(finalUrl, it)
+            return if (isAllowedUrl(resolved)) resolved else null
+        }
         // a playlist of several files stays in the master and the player asks for it next: it gets this copy. It was fetched again after this
         // check (one more wait: 0.8 s of a 1.4 s start with ten subtitle languages, 0.2 s per request on a test server)
         cache.putIfAbsent("$id|$url", CacheEntry(java.util.concurrent.CompletableFuture.completedFuture(Fetched(200, rewrite(text, finalUrl, id, headers).toByteArray(Charsets.UTF_8), true)), System.currentTimeMillis()))
@@ -656,7 +709,8 @@ object HlsProxy {
      * per playlist; every later copy is the whole playlist and playback goes on from the next segment, no seek and nothing else changed.
      */
     fun wrap(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null, startBehindSeconds: Double = 0.0, audioLanguage: String? = null): String {
-        val id = Integer.toHexString(url.hashCode()) + "-" + System.nanoTime().toString(16)
+        require(isAllowedUrl(url)) { "Blocked private-network URL" }
+        val id = PrivateNetworkHttp.newSessionId()
         headersById[id] = headers
         // the audio language chosen before (see oneAudio); none for a live channel, which keeps its own
         if (audioLanguage != null) audioWantedById[id] = audioLanguage
@@ -716,7 +770,8 @@ object HlsProxy {
         headers: Map<String, String> = emptyMap(),
         interceptor: okhttp3.Interceptor? = null,
     ): String {
-        val id = java.util.UUID.randomUUID().toString().take(12)
+        val id = PrivateNetworkHttp.newSessionId()
+        if (headers.isNotEmpty()) headersById[id] = headers
         val served = if (interceptor != null) {
             headersById[id] = headers
             interceptorsById[id] = interceptor
@@ -730,7 +785,11 @@ object HlsProxy {
 
     private fun rewriteGenerated(playlist: String, id: String): String {
         val uriAttribute = Regex("""URI="([^"]*)"""")
-        val viaProxy = { absolute: String -> "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(absolute, "UTF-8")}" }
+        val viaProxy = { absolute: String ->
+            PrivateNetworkHttp.requireAllowedHttpUrl(absolute)
+            allowSegment(id, absolute)
+            "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(absolute, "UTF-8")}"
+        }
         val out = StringBuilder(playlist.length + 256)
         for (raw in playlist.lineSequence()) {
             val line = raw.trimEnd('\r')
@@ -755,18 +814,29 @@ object HlsProxy {
     }
 
     private fun generated(ex: HttpExchange) {
-        val body = generatedById[ex.requestURI.path.substringAfterLast('/').removeSuffix(".m3u8")]?.toByteArray()
+        val id = ex.requestURI.path.substringAfterLast('/').removeSuffix(".m3u8")
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headersById[id]))) return
+        val body = generatedById[id]?.toByteArray()
         if (body == null) { ex.sendResponseHeaders(404, -1); ex.close(); return }
         ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
         ex.sendResponseHeaders(200, body.size.toLong())
         ex.responseBody.use { it.write(body) }
     }
 
-    private fun playlistAddress(url: String, id: String) =
-        "http://127.0.0.1:${server.address.port}/pl?h=$id&u=${URLEncoder.encode(url, "UTF-8")}"
+    private fun playlistAddress(url: String, id: String): String {
+        allowPlaylist(id, url)
+        return "http://127.0.0.1:${server.address.port}/pl?h=$id&u=${URLEncoder.encode(url, "UTF-8")}"
+    }
 
     private fun fail(ex: HttpExchange, t: Throwable) {
         val what = if (ex.requestURI.path.startsWith("/seg")) "segment" else "playlist"
+        val blocked = t is PrivateNetworkBlockedException || t.cause is PrivateNetworkBlockedException
+        if (blocked) {
+            Log.w(TAG, "$what request blocked: ${t.message ?: t.cause?.message}")
+            runCatching { ex.sendResponseHeaders(403, -1) }
+            ex.close()
+            return
+        }
         // the player closed the connection (a seek, a quality switch, the player closed): normal, not a failure (65 of the 72 warnings of a real log)
         val playerLeft = t is java.io.IOException && listOf("aborted by the software", "Socket closed", "insufficient bytes written", "Broken pipe")
             .any { t.message?.contains(it, ignoreCase = true) == true }
@@ -850,7 +920,10 @@ object HlsProxy {
     }
 
     private fun getFull(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null, id: String? = null, fresh: Boolean = false): Triple<Int, ByteArray, String> {
-        val client = (if (fresh) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient).newBuilder().callTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }.build()
+        requireAllowedUrl(url)
+        val base = if (fresh) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
+        val clientBuilder = base.newBuilder().callTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }
+        val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
         val call = client.newCall(requestFor(url, headers))
         if (id != null) {
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
@@ -900,6 +973,7 @@ object HlsProxy {
                     cache.remove(key, entry)
                 } else {
                     upstreamStatusById.remove(id)
+                    requireAllowedUrl(finalUrl)
                     val text = String(bytes, Charsets.UTF_8)
                     if (finalUrl.substringBefore('?') != url.substringBefore('?')) Log.i(TAG, "playlist redirected: segments come from ${finalUrl.substringBefore('?').take(100)}")
                     val isLive = text.contains("#EXTINF") && !text.contains("#EXT-X-ENDLIST")
@@ -922,11 +996,17 @@ object HlsProxy {
     }
 
     private fun playlist(ex: HttpExchange) {
-        val url = query(ex, "u") ?: return fail(ex, IllegalArgumentException("no address"))
-        val id = query(ex, "h") ?: ""
-        val headers = headersById[id] ?: emptyMap()
+        val id = query(ex, "h").orEmpty()
+        val headers = if (id.isNotEmpty()) headersById[id] else null
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers))) return
+        val url = query(ex, "u")
+        if (headers == null || url.isNullOrEmpty() || allowedPlaylistsById[id]?.contains(url) != true || !isAllowedUrl(url)) {
+            ex.sendResponseHeaders(403, -1)
+            ex.close()
+            return
+        }
         val started = System.currentTimeMillis()
-        if (id.isNotEmpty()) playerReadAt[id] = started
+        playerReadAt[id] = started
         val result = fetch(url, id, headers, forPlayer = true).get(30, java.util.concurrent.TimeUnit.SECONDS)
         if (result.status !in 200..299) {
             ex.sendResponseHeaders(result.status, -1)
@@ -971,7 +1051,12 @@ object HlsProxy {
             val subtitleLines = text.lineSequence().map { it.trim() }.filter { it.startsWith("#EXT-X-MEDIA") && it.contains("TYPE=SUBTITLES") }.toList()
             // (the copies of the playlists that stay in the master are kept for the player, see singleSubtitleFile)
             val checks = subtitleLines
-                .mapNotNull { line -> attr(line, "URI")?.let { uri -> line to java.util.concurrent.CompletableFuture.supplyAsync({ singleSubtitleFile(resolve(playlistUrl, uri), headers, id) }, sidePool) } }
+                .mapNotNull { line ->
+                    attr(line, "URI")?.let { uri ->
+                        val resolved = requireAllowedUrl(resolve(playlistUrl, uri))
+                        line to java.util.concurrent.CompletableFuture.supplyAsync({ singleSubtitleFile(resolved, headers, id) }, sidePool)
+                    }
+                }
             val deadline = System.currentTimeMillis() + 6_000
             for ((line, check) in checks) {
                 val file = runCatching { check.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
@@ -1021,7 +1106,11 @@ object HlsProxy {
         if (disguised) Log.i(TAG, "segments are disguised as other files: served through the proxy")
         // with the extension's interceptor every address goes through it (it decodes segments, answers key requests)
         val intercepted = interceptorsById.containsKey(id)
-        val viaProxy = { absolute: String -> "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(absolute, "UTF-8")}" }
+        val viaProxy = { absolute: String ->
+            requireAllowedUrl(absolute)
+            allowSegment(id, absolute)
+            "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(absolute, "UTF-8")}"
+        }
         // what the player will ask for next, in the order it is needed: video variants, audio, subtitles
         val variants = ArrayList<String>()
         val audio = ArrayList<String>()
@@ -1038,23 +1127,27 @@ object HlsProxy {
                         when {
                             line.startsWith("#EXT-X-STREAM-INF") && allSubtitlesOut -> line.replace(Regex(""",SUBTITLES="[^"]*""""), "")
                             (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-MAP")) && intercepted ->
-                                uriAttribute.replace(line) { m -> if (m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(resolve(playlistUrl, m.groupValues[1])) + "\"" }
+                                uriAttribute.replace(line) { m -> if (m.groupValues[1].isBlank() || m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(requireAllowedUrl(resolve(playlistUrl, m.groupValues[1]))) + "\"" }
                             line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY") ->
                                 uriAttribute.replace(line) { m -> "URI=\"" + keyAddress(m.groupValues[1], playlistUrl, embedded, headers) + "\"" }
                             // renditions (audio, subtitles) are playlists of their own: through here, keys get repaired there
                             line.startsWith("#EXT-X-MEDIA") && master ->
                                 uriAttribute.replace(line) { m ->
-                                    val absolute = resolve(playlistUrl, m.groupValues[1])
+                                    val absolute = requireAllowedUrl(resolve(playlistUrl, m.groupValues[1]))
                                     (if (line.contains("TYPE=SUBTITLES") || line.contains("TYPE=CLOSED-CAPTIONS")) subtitles else audio).add(absolute)
                                     "URI=\"" + playlistAddress(absolute, id) + "\""
                                 }
                             // every other address in a tag (init segments, parts, hints, reports) must not resolve against this server
-                            else -> uriAttribute.replace(line) { m -> "URI=\"" + resolve(playlistUrl, m.groupValues[1]) + "\"" }
+                            else -> uriAttribute.replace(line) { m ->
+                                val rawUri = m.groupValues[1]
+                                if (rawUri.isBlank() || rawUri.startsWith("data:", true)) m.value
+                                else "URI=\"" + requireAllowedUrl(resolve(playlistUrl, rawUri)) + "\""
+                            }
                         },
                     )
                 }
                 else -> {
-                    val absolute = resolve(playlistUrl, line.trim())
+                    val absolute = requireAllowedUrl(resolve(playlistUrl, line.trim()))
                     val isLiveStart = !master && segmentIndex++ == liveStart
                     // variants are playlists (through here); media segments stay on their server
                     if (master && nextIsVariant) variants.add(absolute)
@@ -1123,10 +1216,10 @@ object HlsProxy {
     /** The address of a key: where the playlist says, or next to the real playlist behind a wrapper service */
     private fun keyAddress(ref: String, playlistUrl: String, embedded: String?, headers: Map<String, String>): String {
         if (ref.isBlank() || ref.startsWith("data:", true)) return ref
-        val standard = resolve(playlistUrl, ref)
+        val standard = requireAllowedUrl(resolve(playlistUrl, ref))
         if (embedded == null) return standard
         return keyCache.getOrPut(standard + "|" + embedded) {
-            val candidates = listOf(standard, resolve(embedded, ref)).distinct()
+            val candidates = listOf(standard, resolve(embedded, ref)).distinct().filter { isAllowedUrl(it) }
             candidates.firstOrNull { candidate ->
                 runCatching {
                     val (code, bytes) = get(candidate, headers)

@@ -1,6 +1,7 @@
 package com.lagradost.desktop.net
 
 import com.lagradost.desktop.player.RangeProxy
+import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import okhttp3.Request
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -113,6 +114,9 @@ class RawHeadersTest {
             }
         }.apply { isDaemon = true; start() }
 
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        var proxyUrl: String? = null
         try {
             val upstreamUrl = "http://127.0.0.1:${server.localPort}/video.mp4"
             val cyrillicUa = "Mozilla/5.0 (KHTML, lik\u0435 Gecko)"
@@ -120,7 +124,7 @@ class RawHeadersTest {
                 "X-Test" to "val\r\nX-Injected: marker",
                 "User-Agent" to cyrillicUa,
             )
-            val proxyUrl = RangeProxy.wrap(upstreamUrl, headers, null)
+            proxyUrl = RangeProxy.wrap(upstreamUrl, headers, null)
             val conn = URI.create(proxyUrl).toURL().openConnection() as HttpURLConnection
             conn.requestMethod = "HEAD"
             conn.connectTimeout = 5_000
@@ -144,6 +148,8 @@ class RawHeadersTest {
                 "Legitimate non-ASCII UTF-8 User-Agent should still be sent: $capturedLines",
             )
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            RangeProxy.cancel(proxyUrl)
             runCatching { server.close() }
         }
     }

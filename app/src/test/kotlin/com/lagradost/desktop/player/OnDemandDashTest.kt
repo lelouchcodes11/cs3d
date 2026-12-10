@@ -1,5 +1,6 @@
 package com.lagradost.desktop.player
 
+import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.sun.net.httpserver.HttpServer
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -75,6 +76,8 @@ class OnDemandDashTest {
         }
         server.start()
         var files: OnDemandDash.Files? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
         try {
             val url = "http://127.0.0.1:${server.address.port}/manifest.mpd"
             // Without interceptor, manifest fetch is rejected (403 -> null)
@@ -100,6 +103,7 @@ class OnDemandDashTest {
             // Only the unintercepted call above should have missed auth
             assertEquals(1, missingAuth.get())
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
             files?.let { RangeProxy.cancel(it.video); RangeProxy.cancel(it.audio) }
             server.stop(0)
         }
@@ -138,6 +142,8 @@ class OnDemandDashTest {
         }
         server.start()
         var files: OnDemandDash.Files? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
         try {
             val url = "http://127.0.0.1:${server.address.port}/template.mpd"
             files = OnDemandDash.resolve(url, emptyMap(), authInterceptor)
@@ -175,6 +181,7 @@ class OnDemandDashTest {
                 assertEquals(404, r.code)
             }
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
             files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
             server.stop(0)
         }

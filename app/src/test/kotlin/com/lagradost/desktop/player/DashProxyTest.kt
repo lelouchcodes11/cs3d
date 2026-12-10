@@ -1,5 +1,6 @@
 package com.lagradost.desktop.player
 
+import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -57,6 +58,8 @@ class DashProxyTest {
             ex.sendResponseHeaders(200, body.size.toLong()); ex.responseBody.write(body); ex.close()
         }
         server.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
         try {
             val wrapped = DashProxy.wrap("http://127.0.0.1:${server.address.port}/live/cenc.mpd", emptyMap())
             val client = okhttp3.OkHttpClient()
@@ -70,6 +73,7 @@ class DashProxyTest {
             assertEquals(listOf(200, 404, 404), List(3) { get(edge) })
             DashProxy.cancel(wrapped)
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
             server.stop(0)
         }
     }
@@ -98,6 +102,8 @@ class DashProxyTest {
             ex.close()
         }
         mockServer.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
         try {
             val streamUrl = "http://127.0.0.1:${mockServer.address.port}/live.mpd"
             val wrapped = DashProxy.wrap(streamUrl, emptyMap())
@@ -133,6 +139,7 @@ class DashProxyTest {
             assertFalse(streamThread.isAlive, "Streaming thread must terminate quickly when DashProxy is cancelled")
             assertTrue(cancelDuration < 2000, "Cancellation should complete well within 2 seconds")
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
             mockServer.stop(0)
         }
     }
@@ -175,6 +182,8 @@ class DashProxyTest {
             ex.close()
         }
         mockServer.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
         try {
             val streamUrl = "http://127.0.0.1:${mockServer.address.port}/video.mp4"
             val wrapped = RangeProxy.wrap(streamUrl, emptyMap())
@@ -204,6 +213,7 @@ class DashProxyTest {
             assertFalse(streamThread.isAlive, "Streaming thread must terminate quickly when RangeProxy is cancelled")
             assertTrue(cancelDuration < 2000, "Cancellation should complete well within 2 seconds")
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
             mockServer.stop(0)
         }
     }
@@ -267,6 +277,8 @@ class DashProxyTest {
             chain.proceed(chain.request().newBuilder().header("X-Test-Auth", "signed").build())
         }
         var wrapped: String? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
         try {
             wrapped = DashProxy.wrap("http://127.0.0.1:${manifestServer.address.port}/live.mpd", emptyMap(), interceptor = interceptor)
             val client = okhttp3.OkHttpClient()
@@ -311,6 +323,7 @@ class DashProxyTest {
             assertTrue(manifestHits.get() >= 2, "refreshManifest should have re-fetched the manifest through the interceptor")
             assertEquals(0, missingAuth.get(), "Every upstream request must carry the interceptor header")
         } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
             DashProxy.cancel(wrapped)
             manifestServer.stop(0)
             cdnServer.stop(0)
