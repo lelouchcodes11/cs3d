@@ -64,6 +64,36 @@ object ExternalPlayers {
         return candidates.firstOrNull { it.isFile }
     }
 
+    private const val HEADER_NAME_SYMBOLS = "!#\$%&'*+-.^_`|~"
+
+    /** Validates an HTTP header field name against RFC 7230 token characters (rejects CR, LF, NUL, colons, whitespace, and delimiters) */
+    private fun isValidHeaderName(name: String): Boolean =
+        name.isNotEmpty() && name.all { c ->
+            c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in HEADER_NAME_SYMBOLS
+        }
+
+    /** Strips CR, LF, and NUL control characters from HTTP header values passed to external player CLI flags */
+    private fun sanitizeHeaderValue(value: String): String =
+        buildString(value.length) {
+            for (c in value) {
+                if (c != '\r' && c != '\n' && c != '\u0000') append(c)
+            }
+        }
+
+    private fun resolveUserAgent(headers: Map<String, String>): String =
+        headers.entries.firstOrNull { it.key.equals("User-Agent", true) }
+            ?.value
+            ?.let(::sanitizeHeaderValue)
+            ?.takeIf { it.isNotBlank() }
+            ?: sanitizeHeaderValue(com.lagradost.cloudstream3.USER_AGENT)
+
+    private fun resolveReferer(headers: Map<String, String>, linkReferer: String): String? =
+        headers.entries.firstOrNull { it.key.equals("Referer", true) }
+            ?.value
+            ?.let(::sanitizeHeaderValue)
+            ?.takeIf { it.isNotBlank() }
+            ?: sanitizeHeaderValue(linkReferer).takeIf { it.isNotBlank() }
+
     /** Only http:// and https:// URLs without leading '-', NUL, or newlines may be handed to external players */
     internal fun isAllowedPlaybackUrl(url: String): Boolean {
         if (url.isBlank() || url.startsWith("-")) return false
@@ -97,8 +127,8 @@ object ExternalPlayers {
         interceptor: okhttp3.Interceptor? = VideoProxyRouter.resolveInterceptor(link),
     ): List<String> {
         require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
-        val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
-        val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
+        val ua = resolveUserAgent(link.headers)
+        val referer = resolveReferer(link.headers, link.referer)
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val proxied = interceptor != null && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
         val address = if (proxied) {
@@ -112,11 +142,14 @@ object ExternalPlayers {
         // the link is the video: mpv's own hook must not hand it to yt-dlp first (a slow detour that can pick another stream)
         command += "--ytdl=no"
         if (!proxied) {
-            command += "--user-agent=$ua"
+            if (ua.isNotBlank()) command += "--user-agent=$ua"
             if (referer != null) command += "--referrer=$referer"
             for ((name, value) in link.headers) {
-                if (name.equals("User-Agent", true) || name.equals("Referer", true) || value.isBlank()) continue
-                command += "--http-header-fields-append=$name: ${value.replace('\n', ' ')}"
+                if (name.equals("User-Agent", true) || name.equals("Referer", true)) continue
+                if (!isValidHeaderName(name)) continue
+                val cleanValue = sanitizeHeaderValue(value)
+                if (cleanValue.isBlank()) continue
+                command += "--http-header-fields-append=$name: $cleanValue"
             }
         }
         title?.replace("\"", "'")?.takeIf { it.isNotBlank() }?.let { command += "--force-media-title=$it" }
@@ -183,10 +216,13 @@ object ExternalPlayers {
         startSeconds: Double?,
         extraArgs: List<String> = emptyList(),
     ): List<String> {
+        val cleanUa = sanitizeHeaderValue(ua).takeIf { it.isNotBlank() }
+            ?: sanitizeHeaderValue(com.lagradost.cloudstream3.USER_AGENT)
+        val cleanReferer = referer?.let(::sanitizeHeaderValue)?.takeIf { it.isNotBlank() }
         val command = ArrayList<String>()
         command += exe.absolutePath
-        command += "--http-user-agent=$ua"
-        if (referer != null) command += "--http-referrer=$referer"
+        if (cleanUa.isNotBlank()) command += "--http-user-agent=$cleanUa"
+        if (cleanReferer != null) command += "--http-referrer=$cleanReferer"
         title?.replace("\"", "'")?.takeIf { it.isNotBlank() }?.let { command += "--meta-title=$it" }
         subtitleFile?.let { command += "--sub-file=${it.absolutePath}" }
         if (startSeconds != null && startSeconds > 5) command += "--start-time=${startSeconds.toInt()}"
@@ -206,8 +242,8 @@ object ExternalPlayers {
         interceptor: okhttp3.Interceptor? = VideoProxyRouter.resolveInterceptor(link),
     ): List<String> {
         require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
-        val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
-        val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
+        val ua = resolveUserAgent(link.headers)
+        val referer = resolveReferer(link.headers, link.referer)
         val others = link.headers.filterKeys { !it.equals("User-Agent", true) && !it.equals("Referer", true) }
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val address = if ((others.isNotEmpty() || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)) {

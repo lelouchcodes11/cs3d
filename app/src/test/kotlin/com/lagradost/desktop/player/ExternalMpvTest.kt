@@ -295,4 +295,114 @@ class ExternalMpvTest {
             }
         }
     }
+
+    @Test
+    fun mpvAndVlcCommandsSanitizeCrLfAndNulInHeadersAndValidateHeaderNames() {
+        val headers = linkedMapOf(
+            "User-Agent" to "TestUA\r\nX-Canary-UA: 1\u0000tail",
+            "X-Custom" to "val\rX-Canary-CR: 2\nline\u0000end",
+            "X-Bad\r\nName" to "ok",
+            "X-Bad\u0000Name" to "ok",
+            "X-Bad:Name" to "ok",
+            "X-Bad Name" to "ok",
+            "X-Bad\tName" to "ok",
+            "" to "ok",
+            "X-Valid_Token.1" to "clean-value",
+        )
+        val referer = "https://ref.example.invalid/\r\nX-Canary-Ref: 1\u0000"
+        val testLink = link("https://cdn.example.invalid/v.mp4", referer = referer, headers = headers)
+
+        val mpvCmd = ExternalPlayers.mpvCommand(exe, testLink, "Title")
+        for (arg in mpvCmd) {
+            assertFalse(arg.contains('\r'), "mpv arg must not contain CR: $arg")
+            assertFalse(arg.contains('\n'), "mpv arg must not contain LF: $arg")
+            assertFalse(arg.contains('\u0000'), "mpv arg must not contain NUL: $arg")
+        }
+        assertTrue("--user-agent=TestUAX-Canary-UA: 1tail" in mpvCmd)
+        assertTrue("--referrer=https://ref.example.invalid/X-Canary-Ref: 1" in mpvCmd)
+        assertTrue("--http-header-fields-append=X-Custom: valX-Canary-CR: 2lineend" in mpvCmd)
+        assertTrue("--http-header-fields-append=X-Valid_Token.1: clean-value" in mpvCmd)
+        assertFalse(mpvCmd.any { it.startsWith("--http-header-fields-append=X-Bad") })
+        assertFalse(mpvCmd.any { it.startsWith("--http-header-fields-append=: ") })
+
+        val vlcCmd = ExternalPlayers.vlcCommand(vlcExe, testLink, "Title")
+        try {
+            for (arg in vlcCmd) {
+                assertFalse(arg.contains('\r'), "vlc arg must not contain CR: $arg")
+                assertFalse(arg.contains('\n'), "vlc arg must not contain LF: $arg")
+                assertFalse(arg.contains('\u0000'), "vlc arg must not contain NUL: $arg")
+            }
+            assertTrue("--http-user-agent=TestUAX-Canary-UA: 1tail" in vlcCmd)
+            assertTrue("--http-referrer=https://ref.example.invalid/X-Canary-Ref: 1" in vlcCmd)
+        } finally {
+            if (vlcCmd.last().startsWith("http://127.0.0.1:")) {
+                VideoProxyRouter.cancel(vlcCmd.last())
+            }
+        }
+
+        val directVlcCmd = ExternalPlayers.vlcCommand(
+            exe = vlcExe,
+            address = "https://cdn.example.invalid/v.mp4",
+            ua = "DirectUA\r\nX-Injected: 1\u0000",
+            referer = "https://ref.example.invalid/\r\nX-Injected-Ref: 1\u0000",
+            title = "Title",
+            subtitleFile = null,
+            startSeconds = null,
+        )
+        for (arg in directVlcCmd) {
+            assertFalse(arg.contains('\r'), "direct vlc arg must not contain CR: $arg")
+            assertFalse(arg.contains('\n'), "direct vlc arg must not contain LF: $arg")
+            assertFalse(arg.contains('\u0000'), "direct vlc arg must not contain NUL: $arg")
+        }
+        assertTrue("--http-user-agent=DirectUAX-Injected: 1" in directVlcCmd)
+        assertTrue("--http-referrer=https://ref.example.invalid/X-Injected-Ref: 1" in directVlcCmd)
+    }
+
+    @Test
+    fun blankSanitizedHeadersFallbackOrAreOmitted() {
+        val blankHeaders = mapOf(
+            "User-Agent" to " \r\n\u0000 ",
+            "Referer" to "\r\n\u0000",
+            "X-Empty-After-Strip" to "\r\n\u0000   ",
+        )
+        val linkWithBlankReferer = link("https://cdn.example.invalid/v.mp4", referer = "\r\n\u0000", headers = blankHeaders)
+
+        val mpvCmd = ExternalPlayers.mpvCommand(exe, linkWithBlankReferer, "Title")
+        assertTrue("--user-agent=${com.lagradost.cloudstream3.USER_AGENT}" in mpvCmd)
+        assertFalse(mpvCmd.any { it.startsWith("--referrer=") })
+        assertFalse(mpvCmd.any { it.startsWith("--http-header-fields-append=X-Empty-After-Strip") })
+
+        val vlcCmd = ExternalPlayers.vlcCommand(vlcExe, linkWithBlankReferer, "Title")
+        try {
+            assertTrue("--http-user-agent=${com.lagradost.cloudstream3.USER_AGENT}" in vlcCmd)
+            assertFalse(vlcCmd.any { it.startsWith("--http-referrer=") })
+        } finally {
+            if (vlcCmd.last().startsWith("http://127.0.0.1:")) {
+                VideoProxyRouter.cancel(vlcCmd.last())
+            }
+        }
+
+        val directVlcCmd = ExternalPlayers.vlcCommand(
+            exe = vlcExe,
+            address = "https://cdn.example.invalid/v.mp4",
+            ua = "\r\n\u0000  ",
+            referer = "\r\n\u0000  ",
+            title = "Title",
+            subtitleFile = null,
+            startSeconds = null,
+        )
+        assertTrue("--http-user-agent=${com.lagradost.cloudstream3.USER_AGENT}" in directVlcCmd)
+        assertFalse(directVlcCmd.any { it.startsWith("--http-referrer=") })
+
+        // If header Referer becomes blank after stripping, fall back to sanitized link.referer
+        val fallbackRefererLink = link(
+            "https://cdn.example.invalid/v.mp4",
+            referer = "https://fallback.example.invalid/",
+            headers = mapOf("Referer" to "\r\n\u0000"),
+        )
+        val mpvFallbackCmd = ExternalPlayers.mpvCommand(exe, fallbackRefererLink, "Title")
+        assertTrue("--referrer=https://fallback.example.invalid/" in mpvFallbackCmd)
+        val vlcFallbackCmd = ExternalPlayers.vlcCommand(vlcExe, fallbackRefererLink, "Title")
+        assertTrue("--http-referrer=https://fallback.example.invalid/" in vlcFallbackCmd)
+    }
 }
