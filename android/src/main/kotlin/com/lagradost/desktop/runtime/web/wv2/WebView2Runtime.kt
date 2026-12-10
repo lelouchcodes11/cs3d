@@ -155,8 +155,11 @@ object WebView2Runtime {
         }
     }
 
+    @Volatile internal var postForTest: ((() -> Unit) -> Unit)? = null
+
     /** Runs [block] on the WebView2 thread */
     fun post(block: () -> Unit) {
+        postForTest?.let { it(block); return }
         ensureThread()
         queue.add(block)
         started.await(10, TimeUnit.SECONDS)
@@ -302,17 +305,38 @@ object WebView2Runtime {
     }
 
     /** The browser process ended (crash or update): every page starts again on its next use */
-    internal fun onBrowserProcessExited() {
+    internal fun onBrowserProcessExited(expectedEnv: Pointer? = null) {
+        if (env == null || (expectedEnv != null && env !== expectedEnv)) return
         Log.w(TAG, "WebView2 browser process exited")
         for (b in browsers.toList()) runCatching { b.dropAfterCrash() }
         cores.clear()
         cookiesGiven = false
         if (WebCookies.backend === cookieBackend) WebCookies.backend = null
-        Com.release(env2)
-        Com.release(env)
+        val oldEnv2 = env2
+        val oldEnv = env
         env2 = null
         env = null
+        Com.release(oldEnv2)
+        Com.release(oldEnv)
     }
+
+    internal fun setEnvironmentForTest(testEnv: Pointer?, testEnv2: Pointer?) {
+        env = testEnv
+        env2 = testEnv2
+    }
+
+    internal fun setCookieStateForTest(core2: Pointer?, given: Boolean, installBackend: Boolean) {
+        cores.clear()
+        if (core2 != null) cores.add(core2)
+        cookiesGiven = given
+        if (installBackend) WebCookies.backend = cookieBackend
+    }
+
+    internal fun hasBrowserForTest(b: Wv2Browser): Boolean = b in browsers
+    internal fun isUserForTest(b: Wv2Browser): Boolean = b in users
+    internal fun hasCoreForTest(core2: Pointer): Boolean = core2 in cores
+    internal fun cookiesGivenForTest(): Boolean = cookiesGiven
+    internal fun isCookieBackendInstalledForTest(): Boolean = WebCookies.backend === cookieBackend
 
     private fun startTimers() {
         timer.scheduleWithFixedDelay({ post { shutdownIfIdle() } }, 10, 10, TimeUnit.SECONDS)

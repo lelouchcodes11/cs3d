@@ -144,6 +144,10 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         super.dropAfterCrash()
     }
 
+    override fun onProcessFailed(kind: Int) {
+        if (kind == 0 || kind == 1) main.post { view.client.onRenderProcessGone(view, RenderProcessGoneDetail()) }
+    }
+
     override fun setup(core: Pointer) {
         Com.getPtr(core, 3)?.let { settings ->
             // Read the engine default before an extension's per-WebView override is applied.
@@ -171,11 +175,6 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         // camera, microphone, location, notifications, clipboard...: a page in the app (an extension's page, a check, an advert inside one) never gets them,
         // and nobody is asked (Windows asked the user whether CloudStream may use the camera). PermissionRequested args: put_State(7) = DENY (2)
         on(core, 23, IID_PERMISSION_REQUESTED) { _, a -> if (a != null) { Com.call(a, 7, 2); Log.i(TAG, "a page asked for permission ${Com.getInt(a, 4) ?: -1}: denied") } }
-        on(core, 25, IID_PROCESS_FAILED) { _, a ->
-            val kind = a?.let { Com.getInt(it, 3) } ?: -1
-            if (kind == 0) rt.post { rt.onBrowserProcessExited() }
-            if (kind == 0 || kind == 1) main.post { view.client.onRenderProcessGone(view, RenderProcessGoneDetail()) }
-        }
         on(core, 44, IID_NEW_WINDOW) { _, a ->
             if (a == null) return@on
             val url = Com.getString(a, 3)

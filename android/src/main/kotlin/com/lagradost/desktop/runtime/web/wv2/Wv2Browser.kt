@@ -123,6 +123,7 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
                 rt.onCoreCreated(core2)
                 if (cw != null) {
                     try {
+                        registerProcessFailed(cw, env)
                         setup(cw)
                     } catch (t: Throwable) {
                         Log.e(TAG, "page setup failed: ${Log.getStackTraceString(t)}")
@@ -149,6 +150,17 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
 
     /** Event handlers and settings of a new page */
     protected abstract fun setup(core: Pointer)
+
+    /** Called on the WebView2 thread when WebView2 reports a ProcessFailed event */
+    protected open fun onProcessFailed(kind: Int) {}
+
+    internal fun registerProcessFailed(core: Pointer, expectedEnv: Pointer) {
+        on(core, 25, IID_PROCESS_FAILED) { _, a ->
+            val kind = a?.let { Com.getInt(it, 3) } ?: -1
+            if (kind == 0) rt.post { rt.onBrowserProcessExited(expectedEnv) }
+            onProcessFailed(kind)
+        }
+    }
 
     /** After [setup] and the queued work */
     protected open fun onReady() {}
@@ -224,15 +236,25 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
     open fun dropAfterCrash() {
         if (state == State.CLOSED) return
         pending.clear()
-        rt.onCoreRemoved(core2)
-        controller = null
-        core2 = null
-        core = null
-        host?.let { rt.destroyHost(it) }
-        host = null
-        rt.release(this)
+        releasePointers(close = false)
         state = State.NONE
     }
+
+    internal fun attachPointersForTest(
+        controller: Pointer?,
+        core: Pointer?,
+        core2: Pointer?,
+        state: State = State.READY,
+        acquireUser: Boolean = true,
+    ) {
+        this.controller = controller
+        this.core = core
+        this.core2 = core2
+        this.state = state
+        if (acquireUser) rt.acquire(this)
+    }
+
+    internal fun hasLivePointersForTest(): Boolean = controller != null || core != null || core2 != null
 
     /** WebView2 thread, once a minute */
     open fun parkIfForgotten(now: Long) {}

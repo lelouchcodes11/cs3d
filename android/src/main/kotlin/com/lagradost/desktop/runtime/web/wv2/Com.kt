@@ -160,6 +160,8 @@ internal class ComObject private constructor(private val iid: Guid.GUID) {
         private val live = ConcurrentHashMap.newKeySet<ComObject>()
         private val IUNKNOWN = Com.iid("00000000-0000-0000-C000-000000000046")
 
+        internal fun liveCountForTest(): Int = live.size
+
         /** An event handler: [block] gets (sender, args), both only valid during the call */
         fun event(iid: Guid.GUID, block: (sender: Pointer?, args: Pointer?) -> Unit): ComObject = ComObject(iid).apply {
             invokeFn = object : EventFn {

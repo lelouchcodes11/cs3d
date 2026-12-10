@@ -39,12 +39,24 @@ internal object BrowserFetch {
 
     class Page(val code: Int, val type: String, val text: String)
 
+    internal interface PageHandle {
+        val destroyed: Boolean
+        fun evaluate(script: String, callback: ((String) -> Unit)?)
+        fun destroy()
+    }
+
+    private class BrowserPageHandle(private val browser: HeadlessBrowser) : PageHandle {
+        override val destroyed: Boolean get() = browser.destroyed
+        override fun evaluate(script: String, callback: ((String) -> Unit)?) = browser.evaluate(script, callback)
+        override fun destroy() = browser.destroy()
+    }
+
     /** A hidden page that is open on [origin] with the clearance in it */
-    private class Session(val origin: String, val browser: HeadlessBrowser) {
+    internal class Session(val origin: String, val browser: PageHandle) {
         @Volatile var lastUsed = System.currentTimeMillis()
     }
 
-    private val sessions = ConcurrentHashMap<String, Session>()
+    internal val sessions = ConcurrentHashMap<String, Session>()
     private val making = ConcurrentHashMap<String, Mutex>()
 
     /** The state of the page as the script below reports it */
@@ -66,7 +78,7 @@ internal object BrowserFetch {
         }, "browser-fetch-idle").apply { isDaemon = true; start() }
     }
 
-    private fun close(browser: HeadlessBrowser) = main { runCatching { browser.destroy() } }
+    private fun close(browser: PageHandle) = main { runCatching { browser.destroy() } }
 
     /** [url] answered by the browser: a page of the site that is open, or a new page; a 403 when no clearance came in time */
     suspend fun get(url: String, host: String, timeoutMs: Long = com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 30_000): Page {
@@ -84,28 +96,51 @@ internal object BrowserFetch {
     }
 
     /** One `fetch` in the page that is open (null: the page does not serve this address, or the answer was a Cloudflare check: a new page is made) */
-    private suspend fun inOpenPage(s: Session, host: String, url: String): Page? = inPage.withPermit {
-        if (originOf(url) != s.origin || s.browser.destroyed) { sessions.remove(host, s); return@withPermit null }
-        s.lastUsed = System.currentTimeMillis()
+    internal suspend fun inOpenPage(
+        s: Session,
+        host: String,
+        url: String,
+        evalTimeoutMs: Long = 5_000,
+        answerTimeoutMs: Long = 20_000,
+    ): Page? = inPage.withPermit {
+        if (originOf(url) != s.origin || s.browser.destroyed) {
+            if (sessions.remove(host, s)) close(s.browser)
+            return@withPermit null
+        }
         val literal = mapper.writeValueAsString(url)
-        val id = evaluate(s.browser, "(function(){var i='f'+Math.random().toString(36).slice(2);window.__bf=window.__bf||{};window.__bf[i]=null;" +
-            "fetch($literal,{credentials:'include',headers:{'Accept':'application/json, text/plain, */*'}}).then(function(r){return r.text().then(function(t){window.__bf[i]={s:r.status,t:r.headers.get('content-type')||'',b:t};});})" +
-            ".catch(function(){window.__bf[i]={s:0,t:'',b:''};});return i;})()") ?: return@withPermit null
-        val answer = withTimeoutOrNull(20_000) {
+        val id = evaluate(
+            s.browser,
+            "(function(){var i='f'+Math.random().toString(36).slice(2);window.__bf=window.__bf||{};window.__bf[i]=null;" +
+                "fetch($literal,{credentials:'include',headers:{'Accept':'application/json, text/plain, */*'}}).then(function(r){return r.text().then(function(t){window.__bf[i]={s:r.status,t:r.headers.get('content-type')||'',b:t};});})" +
+                ".catch(function(){window.__bf[i]={s:0,t:'',b:''};});return i;})()",
+            evalTimeoutMs,
+        )
+        if (id == null) {
+            if (sessions.remove(host, s)) close(s.browser)
+            return@withPermit null
+        }
+        val answer = withTimeoutOrNull(answerTimeoutMs) {
             var json: JsonNode? = null
-            while (json == null) {
+            while (json == null && !s.browser.destroyed) {
                 delay(120)
-                val text = evaluate(s.browser, "JSON.stringify(window.__bf['$id']||null)") ?: continue
+                val text = evaluate(s.browser, "JSON.stringify(window.__bf['$id']||null)", evalTimeoutMs) ?: continue
                 json = runCatching { mapper.readTree(text) }.getOrNull()?.takeIf { it.isObject }
             }
             json
         }
         runCatching { s.browser.evaluate("delete window.__bf['$id']", null) }
-        if (answer == null) return@withPermit null
+        if (answer == null) {
+            if (sessions.remove(host, s)) close(s.browser)
+            return@withPermit null
+        }
         val code = answer.get("s")?.asInt() ?: 0
         val body = answer.get("b")?.asText().orEmpty()
         val refused = code == 0 || ((code == 403 || code == 503) && (body.contains("Just a moment", true) || body.contains("challenge-platform", true) || body.isBlank()))
-        if (refused) { sessions.remove(host, s); close(s.browser); return@withPermit null }
+        if (refused) {
+            if (sessions.remove(host, s)) close(s.browser)
+            return@withPermit null
+        }
+        s.lastUsed = System.currentTimeMillis()
         Page(code, answer.get("t")?.asText().orEmpty().ifBlank { "text/html" }, body.take(MAX_CHARS))
     }
 
@@ -114,12 +149,14 @@ internal object BrowserFetch {
         val allowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PrivateNetworkGuard.isAllowed(url) }
         if (!allowed) return@withPermit Page(403, "text/html", "")
         var browser: HeadlessBrowser? = null
+        var handle: PageHandle? = null
         var kept = false
         try {
             browser = HeadlessBrowser(userAgent = null, onRequest = { r ->
                 // the page may not be used to reach this PC or its network, whatever it redirects to
                 if (PrivateNetworkGuard.isAllowed(r.url)) HeadlessBrowser.Decision.CONTINUE else HeadlessBrowser.Decision.BLOCK
             })
+            handle = BrowserPageHandle(browser)
             browser.load(url)
             // a check that does not pass by itself is shown to the user (a box to tick), and this page loads again once that page is through; one nobody can see
             // ends at the unattended limit (see CheckWindow)
@@ -132,9 +169,9 @@ internal object BrowserFetch {
                 var page: Page? = null
                 while (page == null && !stopped.isCompleted) {
                     delay(450)
-                    val s = state(browser) ?: continue
+                    val s = state(handle) ?: continue
                     if (s.ready == "complete" && !s.challenge && s.length > 0) {
-                        val text = evaluate(browser, CONTENT_SCRIPT) ?: continue
+                        val text = evaluate(handle, CONTENT_SCRIPT) ?: continue
                         page = Page(200, s.type.ifBlank { "text/html" }, text.take(MAX_CHARS))
                     }
                 }
@@ -143,26 +180,26 @@ internal object BrowserFetch {
             if (found != null) {
                 val origin = originOf(url)
                 if (origin != null) {
-                    sessions.put(host, Session(origin, browser))?.let { close(it.browser) }
+                    sessions.put(host, Session(origin, handle))?.let { close(it.browser) }
                     kept = true
                 }
             }
             found ?: Page(403, "text/html", "")
         } finally {
             // a page that was not kept is closed on the thread that owns the browser
-            val b = browser
-            if (b != null && !kept) close(b)
+            val h = handle
+            if (h != null && !kept) close(h)
         }
     }
 
-    private suspend fun evaluate(browser: HeadlessBrowser, script: String): String? {
+    private suspend fun evaluate(browser: PageHandle, script: String, timeoutMs: Long = 5_000): String? {
         val out = CompletableDeferred<String?>()
         runCatching { browser.evaluate(script) { json -> out.complete(runCatching { mapper.readTree(json).takeIf { it.isTextual }?.asText() }.getOrNull()) } }
             .onFailure { out.complete(null) }
-        return withTimeoutOrNull(5_000) { out.await() }
+        return withTimeoutOrNull(timeoutMs) { out.await() }
     }
 
-    private suspend fun state(browser: HeadlessBrowser): State? {
+    private suspend fun state(browser: PageHandle): State? {
         val text = evaluate(browser, STATE_SCRIPT) ?: return null
         val n: JsonNode = runCatching { mapper.readTree(text) }.getOrNull() ?: return null
         return State(n.get("r")?.asText().orEmpty(), n.get("c")?.asBoolean() == true, n.get("t")?.asText().orEmpty(), n.get("n")?.asInt() ?: 0)

@@ -146,6 +146,13 @@ internal class Wv2Headless(
 
     override fun currentUrl(): String? = url
 
+    override fun dropAfterCrash() {
+        destroyed = true
+        super.dropAfterCrash()
+        state = State.CLOSED
+        rt.unregister(this)
+    }
+
     override fun destroy() {
         if (destroyed) return
         destroyed = true
