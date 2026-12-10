@@ -5,13 +5,16 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ExternalMpvTest {
     private val exe = File("C:\\Tools\\mpv\\mpv.exe")
+    private val vlcExe = File("C:\\Program Files\\VideoLAN\\VLC\\vlc.exe")
 
     private fun link(url: String, type: ExtractorLinkType = ExtractorLinkType.VIDEO, referer: String = "", headers: Map<String, String> = emptyMap()): ExtractorLink =
         runBlocking {
@@ -21,23 +24,37 @@ class ExternalMpvTest {
             }
         }
 
+    private fun waitForNonEmpty(file: File, timeoutMs: Long = 5_000): List<String> {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (file.isFile && file.length() > 0) return file.readLines()
+            Thread.sleep(25)
+        }
+        return if (file.isFile) file.readLines() else emptyList()
+    }
+
     @Test
-    fun linkGoesFirstAndTheHeadersGoToMpvItself() {
+    fun optionsPrecedeEndOfOptionsSeparatorAndUrlComesLast() {
         val command = ExternalPlayers.mpvCommand(
             exe, link("https://cdn.example.invalid/v.m3u8", ExtractorLinkType.M3U8, headers = mapOf("User-Agent" to "UA/1", "Referer" to "https://site.invalid/", "Cookie" to "a=b", "Origin" to "https://site.invalid")),
             "Show - Episode 3",
+            extraArgs = listOf("--mute=yes", "--length=4"),
         )
         assertEquals(exe.absolutePath, command[0])
-        assertEquals("https://cdn.example.invalid/v.m3u8", command[1])
-        assertTrue("--user-agent=UA/1" in command)
-        assertTrue("--referrer=https://site.invalid/" in command)
-        assertTrue("--http-header-fields-append=Cookie: a=b" in command)
-        assertTrue("--http-header-fields-append=Origin: https://site.invalid" in command)
+        assertEquals("--", command[command.size - 2])
+        assertEquals("https://cdn.example.invalid/v.m3u8", command.last())
+        val sep = command.indexOf("--")
+        assertTrue(command.indexOf("--user-agent=UA/1") in 1 until sep)
+        assertTrue(command.indexOf("--referrer=https://site.invalid/") in 1 until sep)
+        assertTrue(command.indexOf("--http-header-fields-append=Cookie: a=b") in 1 until sep)
+        assertTrue(command.indexOf("--http-header-fields-append=Origin: https://site.invalid") in 1 until sep)
         // the user agent and the referer have options of their own: not sent twice as header fields
         assertFalse(command.any { it.startsWith("--http-header-fields-append=User-Agent") || it.startsWith("--http-header-fields-append=Referer") })
-        assertTrue("--force-media-title=Show - Episode 3" in command)
-        assertTrue("--no-terminal" in command)
-        assertTrue("--ytdl=no" in command)
+        assertTrue(command.indexOf("--force-media-title=Show - Episode 3") in 1 until sep)
+        assertTrue(command.indexOf("--no-terminal") in 1 until sep)
+        assertTrue(command.indexOf("--ytdl=no") in 1 until sep)
+        assertTrue(command.indexOf("--mute=yes") in 1 until sep)
+        assertTrue(command.indexOf("--length=4") in 1 until sep)
     }
 
     @Test
@@ -45,6 +62,8 @@ class ExternalMpvTest {
         val command = ExternalPlayers.mpvCommand(exe, link("https://cdn.example.invalid/v.mp4", referer = "https://embed.invalid/"), null)
         assertTrue("--referrer=https://embed.invalid/" in command)
         assertFalse(command.any { it.startsWith("--force-media-title") })
+        assertEquals("--", command[command.size - 2])
+        assertEquals("https://cdn.example.invalid/v.mp4", command.last())
     }
 
     @Test
@@ -67,8 +86,111 @@ class ExternalMpvTest {
     @Test
     fun mpvPlaysFilesHlsAndDash() {
         assertTrue(ExternalPlayers.mpvCanPlay(link("https://x.invalid/v.mp4")))
-        assertTrue(ExternalPlayers.mpvCanPlay(link("https://x.invalid/v.m3u8", ExtractorLinkType.M3U8)))
+        assertTrue(ExternalPlayers.mpvCanPlay(link("http://x.invalid/v.mp4")))
+        assertTrue(ExternalPlayers.mpvCanPlay(link("HTTPS://x.invalid/v.m3u8", ExtractorLinkType.M3U8)))
         assertTrue(ExternalPlayers.mpvCanPlay(link("https://x.invalid/v.mpd", ExtractorLinkType.DASH)))
         assertFalse(ExternalPlayers.mpvCanPlay(link("magnet:?xt=urn:btih:abc", ExtractorLinkType.MAGNET)))
+    }
+
+    @Test
+    fun vlcPlaysFilesAndHlsOnlyWithHttpOrHttpsUrls() {
+        assertTrue(ExternalPlayers.vlcCanPlay(link("https://x.invalid/v.mp4")))
+        assertTrue(ExternalPlayers.vlcCanPlay(link("http://x.invalid/v.m3u8", ExtractorLinkType.M3U8)))
+        assertFalse(ExternalPlayers.vlcCanPlay(link("https://x.invalid/v.mpd", ExtractorLinkType.DASH)))
+    }
+
+    @Test
+    fun optionLikeAndNonHttpUrlsAreRejectedByCanPlayAndLaunchers() {
+        val invalidUrls = listOf(
+            "--option-injection-marker=1",
+            "--script=/tmp/evil.lua",
+            "-v",
+            "file:///etc/passwd",
+            "ftp://cdn.example.invalid/v.mp4",
+            "rtsp://cdn.example.invalid/live",
+            "javascript:alert(1)",
+            "http://",
+            "https:///",
+            "http:cdn.example.invalid/v.mp4",
+            "",
+            "   ",
+            "https://cdn.example.invalid/v.mp4\n--evil=1",
+            "https://cdn.example.invalid/v.mp4\r--evil=1",
+            "https://cdn.example.invalid/v.mp4\u0000--evil=1",
+        )
+        for (bad in invalidUrls) {
+            val badLink = link(bad, headers = mapOf("Cookie" to "a=b"))
+            assertFalse(ExternalPlayers.isAllowedPlaybackUrl(bad), "Expected isAllowedPlaybackUrl to reject: $bad")
+            assertFalse(ExternalPlayers.mpvCanPlay(badLink), "Expected mpvCanPlay to reject: $bad")
+            assertFalse(ExternalPlayers.vlcCanPlay(badLink), "Expected vlcCanPlay to reject: $bad")
+            assertFailsWith<IllegalArgumentException>("Expected mpvCommand to reject: $bad") {
+                ExternalPlayers.mpvCommand(exe, badLink, "Test", emptyList(), null)
+            }
+            assertFalse(ExternalPlayers.openInMpv(badLink, "Test", exe = exe).ok, "Expected openInMpv to reject: $bad")
+            assertFalse(ExternalPlayers.openInVlc(badLink, "Test", exe = vlcExe).ok, "Expected openInVlc to reject: $bad")
+        }
+    }
+
+    @Test
+    fun vlcCommandPlacesAllFlagsAndExtraArgsBeforeSeparatorAndAddressLast() {
+        val sub = File("C:\\Temp\\sub.srt")
+        val command = ExternalPlayers.vlcCommand(
+            exe = vlcExe,
+            address = "https://cdn.example.invalid/v.mp4",
+            ua = "UA/1",
+            referer = "https://site.invalid/",
+            title = "Episode \"1\"",
+            subtitleFile = sub,
+            startSeconds = 42.0,
+            extraArgs = listOf("--play-and-exit", "--no-audio"),
+        )
+        assertEquals(vlcExe.absolutePath, command[0])
+        assertEquals("--", command[command.size - 2])
+        assertEquals("https://cdn.example.invalid/v.mp4", command.last())
+        val sep = command.indexOf("--")
+        assertTrue(command.indexOf("--http-user-agent=UA/1") in 1 until sep)
+        assertTrue(command.indexOf("--http-referrer=https://site.invalid/") in 1 until sep)
+        assertTrue(command.indexOf("--meta-title=Episode '1'") in 1 until sep)
+        assertTrue(command.indexOf("--sub-file=${sub.absolutePath}") in 1 until sep)
+        assertTrue(command.indexOf("--start-time=42") in 1 until sep)
+        assertTrue(command.indexOf("--play-and-exit") in 1 until sep)
+        assertTrue(command.indexOf("--no-audio") in 1 until sep)
+    }
+
+    @Test
+    fun openInMpvAndOpenInVlcPassExtraArgsBeforeSeparatorAndUrlAfter() {
+        if (System.getProperty("os.name").startsWith("Windows")) return
+        val dir = Files.createTempDirectory("ext-player-test").toFile()
+        try {
+            val mpvOut = File(dir, "mpv-args.txt")
+            val mpvStub = File(dir, "mpv-stub.sh").apply {
+                writeText("#!/bin/sh\nprintf '%s\\n' \"\$@\" > '${mpvOut.absolutePath}'\n")
+                setExecutable(true)
+            }
+            val validLink = link("https://cdn.example.invalid/Show [720p].mp4")
+            val mpvOutcome = ExternalPlayers.openInMpv(validLink, "Show", exe = mpvStub, extraArgs = listOf("--mute=yes"))
+            assertTrue(mpvOutcome.ok)
+            val mpvArgs = waitForNonEmpty(mpvOut)
+            assertTrue(mpvArgs.size >= 3, "Expected mpv stub args, got: $mpvArgs")
+            assertEquals("--", mpvArgs[mpvArgs.size - 2])
+            assertEquals("https://cdn.example.invalid/Show%20%5B720p%5D.mp4", mpvArgs.last())
+            assertTrue(mpvArgs.indexOf("--mute=yes") in 0 until mpvArgs.indexOf("--"))
+
+            val vlcOut = File(dir, "vlc-args.txt")
+            val vlcStub = File(dir, "vlc-stub.sh").apply {
+                writeText("#!/bin/sh\nprintf '%s\\n' \"\$@\" > '${vlcOut.absolutePath}'\n")
+                setExecutable(true)
+            }
+            val vlcOutcome = ExternalPlayers.openInVlc(validLink, "Show", extraArgs = listOf("--play-and-exit", "--no-audio"), exe = vlcStub)
+            assertTrue(vlcOutcome.ok)
+            val vlcArgs = waitForNonEmpty(vlcOut)
+            assertTrue(vlcArgs.size >= 3, "Expected vlc stub args, got: $vlcArgs")
+            assertEquals("--", vlcArgs[vlcArgs.size - 2])
+            assertEquals("https://cdn.example.invalid/Show%20%5B720p%5D.mp4", vlcArgs.last())
+            assertTrue(vlcArgs.indexOf("--play-and-exit") in 0 until vlcArgs.indexOf("--"))
+            assertTrue(vlcArgs.indexOf("--no-audio") in 0 until vlcArgs.indexOf("--"))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

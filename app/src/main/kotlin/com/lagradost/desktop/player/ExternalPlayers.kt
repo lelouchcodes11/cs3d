@@ -64,20 +64,41 @@ object ExternalPlayers {
         return candidates.firstOrNull { it.isFile }
     }
 
+    /** Only http:// and https:// URLs without leading '-', NUL, or newlines may be handed to external players */
+    internal fun isAllowedPlaybackUrl(url: String): Boolean {
+        if (url.isBlank() || url.startsWith("-")) return false
+        if (url.any { it == '\u0000' || it == '\r' || it == '\n' }) return false
+        val lower = url.lowercase(java.util.Locale.ROOT)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        val schemeEnd = url.indexOf("://")
+        val afterScheme = url.substring(schemeEnd + 3)
+        return afterScheme.isNotBlank() && !afterScheme.startsWith("/")
+    }
+
     /** What mpv can play: plain files, HLS and DASH (no protected streams) */
     fun mpvCanPlay(link: ExtractorLink): Boolean =
-        (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8 || link.type == ExtractorLinkType.DASH) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink
+        (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8 || link.type == ExtractorLinkType.DASH) &&
+            link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
+            isAllowedPlaybackUrl(link.url)
 
     /**
      * The command line that starts mpv on [link]: the headers of the link go to mpv itself (it sends them with every request, segments included), so no
      * helper server is needed as for VLC; every subtitle file is loaded, the title is shown, and it starts at [startSeconds].
      */
-    fun mpvCommand(exe: File, link: ExtractorLink, title: String?, subtitleFiles: List<File> = emptyList(), startSeconds: Double? = null): List<String> {
+    @JvmOverloads
+    fun mpvCommand(
+        exe: File,
+        link: ExtractorLink,
+        title: String?,
+        subtitleFiles: List<File> = emptyList(),
+        startSeconds: Double? = null,
+        extraArgs: List<String> = emptyList(),
+    ): List<String> {
+        require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
         val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
         val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
         val command = ArrayList<String>()
         command += exe.absolutePath
-        command += com.lagradost.desktop.net.UrlFix.encode(link.url)
         command += "--no-terminal"
         // the link is the video: mpv's own hook must not hand it to yt-dlp first (a slow detour that can pick another stream)
         command += "--ytdl=no"
@@ -90,14 +111,18 @@ object ExternalPlayers {
         title?.replace("\"", "'")?.takeIf { it.isNotBlank() }?.let { command += "--force-media-title=$it" }
         for (file in subtitleFiles) command += "--sub-file=${file.absolutePath}"
         if (startSeconds != null && startSeconds > 5) command += "--start=${startSeconds.toInt()}"
+        command += extraArgs
+        command += "--"
+        command += com.lagradost.desktop.net.UrlFix.encode(link.url)
         return command
     }
 
     /** Starts mpv with [link] (see [mpvCommand]); [exe] is the mpv to use when it is not the chosen or found one */
     fun openInMpv(link: ExtractorLink, title: String?, subtitles: List<SubtitleData> = emptyList(), startSeconds: Double? = null, exe: File? = mpvPath(), extraArgs: List<String> = emptyList()): Outcome {
+        if (!isAllowedPlaybackUrl(link.url)) return Outcome(false, "mpv can only open http and https links")
         val mpv = exe ?: return Outcome(false, "mpv is not installed")
         if (!mpvCanPlay(link)) return Outcome(false, "mpv can not play this kind of link (protected streams). Use the in-app player.")
-        val command = mpvCommand(mpv, link, title, subtitleFiles(subtitles, 4), startSeconds) + extraArgs
+        val command = mpvCommand(mpv, link, title, subtitleFiles(subtitles, 4), startSeconds, extraArgs)
         return try {
             Log.i(TAG, "mpv: ${command.drop(1).joinToString(" ").take(400)}")
             ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
@@ -131,16 +156,50 @@ object ExternalPlayers {
 
     /** What VLC can play: plain files and HLS (no DASH, no DRM) */
     fun vlcCanPlay(link: ExtractorLink): Boolean =
-        (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink
+        (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8) &&
+            link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
+            isAllowedPlaybackUrl(link.url)
 
     class Outcome(val ok: Boolean, val message: String? = null)
+
+    internal fun vlcCommand(
+        exe: File,
+        address: String,
+        ua: String,
+        referer: String?,
+        title: String?,
+        subtitleFile: File?,
+        startSeconds: Double?,
+        extraArgs: List<String> = emptyList(),
+    ): List<String> {
+        val command = ArrayList<String>()
+        command += exe.absolutePath
+        command += "--http-user-agent=$ua"
+        if (referer != null) command += "--http-referrer=$referer"
+        title?.replace("\"", "'")?.takeIf { it.isNotBlank() }?.let { command += "--meta-title=$it" }
+        subtitleFile?.let { command += "--sub-file=${it.absolutePath}" }
+        if (startSeconds != null && startSeconds > 5) command += "--start-time=${startSeconds.toInt()}"
+        command += extraArgs
+        command += "--"
+        command += address
+        return command
+    }
 
     /**
      * Starts VLC with [link] (its referer and user agent as VLC options; other headers through the app's own header-adding
      * servers) and, when given, the first of [subtitles] that downloads.
      */
-    fun openInVlc(link: ExtractorLink, title: String?, subtitles: List<SubtitleData> = emptyList(), startSeconds: Double? = null, extraArgs: List<String> = emptyList()): Outcome {
-        val vlc = vlcPath() ?: return Outcome(false, "VLC is not installed")
+    @JvmOverloads
+    fun openInVlc(
+        link: ExtractorLink,
+        title: String?,
+        subtitles: List<SubtitleData> = emptyList(),
+        startSeconds: Double? = null,
+        extraArgs: List<String> = emptyList(),
+        exe: File? = vlcPath(),
+    ): Outcome {
+        if (!isAllowedPlaybackUrl(link.url)) return Outcome(false, "VLC can only open http and https links")
+        val vlc = exe ?: return Outcome(false, "VLC is not installed")
         if (!vlcCanPlay(link)) return Outcome(false, "VLC can not play this kind of link (DASH or protected streams). Use the in-app player.")
         val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
         val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
@@ -150,15 +209,7 @@ object ExternalPlayers {
             val all = buildMap { put("User-Agent", ua); putAll(link.headers); if (referer != null) put("Referer", referer) }
             address = if (link.type == ExtractorLinkType.M3U8) HlsProxy.wrap(address, all) else RangeProxy.wrap(address, all)
         }
-        val command = ArrayList<String>()
-        command += vlc.absolutePath
-        command += address
-        command += "--http-user-agent=$ua"
-        if (referer != null) command += "--http-referrer=$referer"
-        title?.replace("\"", "'")?.takeIf { it.isNotBlank() }?.let { command += "--meta-title=$it" }
-        subtitleFile(subtitles)?.let { command += "--sub-file=${it.absolutePath}" }
-        if (startSeconds != null && startSeconds > 5) command += "--start-time=${startSeconds.toInt()}"
-        command += extraArgs
+        val command = vlcCommand(vlc, address, ua, referer, title, subtitleFile(subtitles), startSeconds, extraArgs)
         return try {
             Log.i(TAG, "VLC: ${command.drop(1).joinToString(" ").take(300)}")
             ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
