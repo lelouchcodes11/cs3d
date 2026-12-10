@@ -137,9 +137,19 @@ object RemoteBrowserHost {
                 null
             }
             "settings" -> { onMain { applySettings(page.view, b.get("settings")) }; null }
-            // the address is checked here, off the UI thread (its name look-up can take seconds); the check on the UI thread then finds the answer kept
-            "load" -> { b.get("url")?.asText()?.let { runCatching { PrivateNetworkGuard.isAllowed(it) } }; onMain { load(page, b) }; null }
-            "loadData" -> { b.get("base")?.asText()?.let { runCatching { PrivateNetworkGuard.isAllowed(it) } }; onMain { loadData(page, b) }; null }
+            // the address is checked and pre-resolved here, off the UI thread (its name look-up can take seconds)
+            "load" -> {
+                val url = b.get("url")?.asText().orEmpty()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { requireWeb(url) }
+                onMain { load(page, b, url) }
+                null
+            }
+            "loadData" -> {
+                val base = b.get("base")?.asText().orEmpty()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { requireWeb(base) }
+                onMain { loadData(page, b, base) }
+                null
+            }
             "reload" -> { onMain { page.view.reload() }; null }
             "stop" -> { onMain { page.view.stopLoading() }; null }
             "back" -> { onMain { page.view.goBack() }; null }
@@ -154,7 +164,9 @@ object RemoteBrowserHost {
                 require(script.length <= MAX_SCRIPT) { "script too long" }
                 // what the page is on now (a name that was public when it was opened may have been turned toward this PC since)
                 val current = onMain { page.view.getUrl() }
-                require(current == null || PrivateNetworkGuard.isAllowed(current)) { "the page is on an address that is not allowed" }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    require(current == null || PrivateNetworkGuard.isAllowed(current)) { "the page is on an address that is not allowed" }
+                }
                 val result = CompletableDeferred<String?>()
                 onMain { page.view.evaluateJavascript(script) { result.complete(it) } }
                 mapper.createObjectNode().put("v", withTimeout(80_000) { result.await() })
@@ -204,9 +216,7 @@ object RemoteBrowserHost {
 
     private fun host(url: String): String? = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull()
 
-    private fun load(page: Page, b: JsonNode) {
-        val url = b.get("url")?.asText().orEmpty()
-        requireWeb(url)
+    private fun load(page: Page, b: JsonNode, url: String) {
         applySettings(page.view, b.get("settings"))
         // the cookies the extension holds for this site go into the app's jar, for this site only
         val site = host(url)
@@ -230,9 +240,7 @@ object RemoteBrowserHost {
         } else page.view.loadUrl(url, headers)
     }
 
-    private fun loadData(page: Page, b: JsonNode) {
-        val base = b.get("base")?.asText().orEmpty()
-        requireWeb(base)
+    private fun loadData(page: Page, b: JsonNode, base: String) {
         val data = b.get("data")?.asText().orEmpty()
         require(data.length <= MAX_DATA) { "too much data" }
         applySettings(page.view, b.get("settings"))

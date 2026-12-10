@@ -573,8 +573,8 @@ object IsolatedHost {
         val b = req.body
         val url = b.get("url")?.asText().orEmpty()
         require(url.startsWith("https://") || url.startsWith("http://")) { "not a web address" }
-        // the hidden browser may not be used to reach this PC or its network
-        require(com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url)) { "that address is not allowed" }
+        // the hidden browser may not be used to reach this PC or its network (pre-resolved off the UI thread)
+        require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
         val intercept = b.get("intercept")?.asText().orEmpty()
         val additional = b.get("additional")?.map { it.asText() }.orEmpty()
         require(intercept.length <= 600 && additional.size <= 12 && additional.all { it.length <= 600 }) { "patterns too long" }
@@ -609,6 +609,8 @@ object IsolatedHost {
         val clearanceBefore = if (cloudflareSolve) clearance() else null
         try {
             return browsers.withPermit {
+                // re-validate and pre-resolve off the UI thread right before WebView navigation
+                require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
                 val watcher = if (!cloudflareSolve) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     while (true) {
                         kotlinx.coroutines.delay(600)

@@ -105,6 +105,8 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
                 .headers(headers).body((okio.Buffer().write(bytes) as okio.Source).buffer().asResponseBody(headers["Content-Type"]?.toMediaTypeOrNull(), bytes.size.toLong())).build()
         }
 
+        private class InitialHost(val host: String)
+
         /**
          * The app's side of a sandbox request that Cloudflare refused: made with the app's client and the pass of the app's browser. Only for a site the browser
          * holds a pass for (a page whose check was passed), never for an address of the private network; the answer comes back whole (32 MB at most).
@@ -113,15 +115,16 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
             val out = mapper.createObjectNode().put("code", 0)
             val url = b.get("url")?.asText().orEmpty()
             if (url.length > 8_000 || !(url.startsWith("https://") || url.startsWith("http://"))) return@withContext out
-            if (!com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url)) return@withContext out
+            if (!com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowedHttpUrlSyntax(url)) return@withContext out
             val method = b.get("method")?.asText()?.uppercase()?.takeIf { it in setOf("GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS") } ?: return@withContext out
             val builder = Request.Builder().url(url)
             b.get("headers")?.forEach { p -> val k = p.get(0).asText(); if (!k.equals("Host", true) && !k.equals("Content-Length", true) && !k.equals("Accept-Encoding", true) && !k.equals("Connection", true)) runCatching { builder.addHeader(k, p.get(1).asText()) } }
             val body = b.get("body")?.asText()?.let { java.util.Base64.getDecoder().decode(it).toRequestBody(b.get("type")?.asText()?.toMediaTypeOrNull()) }
             builder.method(method, body ?: if (method == "POST" || method == "PUT" || method == "PATCH") ByteArray(0).toRequestBody(null) else null)
-            val request = sandboxRequests.withPass(builder.build()) ?: return@withContext out
+            val rawRequest = sandboxRequests.withPass(builder.build()) ?: return@withContext out
+            val request = rawRequest.newBuilder().tag(InitialHost::class.java, InitialHost(rawRequest.url.host.lowercase(java.util.Locale.ROOT))).build()
             runCatching {
-                com.lagradost.cloudstream3.app.baseClient.newCall(request).execute().use { r ->
+                publicClient().newCall(request).execute().use { r ->
                     // Cloudflare still refused the browser's pass: that pass (only that one, see dropRejected) is dead, the next solve starts clean
                     if (challenged(r)) dropRejected(request)
                     val length = r.body.contentLength()
@@ -137,6 +140,133 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
 
         // the app's side uses the browser's pass as [requests] does
         private val sandboxRequests = CloudflarePass(false)
+
+        @Volatile
+        private var serveClientRef: Pair<okhttp3.OkHttpClient, okhttp3.OkHttpClient>? = null
+
+        /**
+         * Dedicated OkHttp client for [serve] that pins DNS lookups and socket connections to public addresses
+         * verified via [com.lagradost.desktop.runtime.web.PrivateNetworkGuard], blocking DNS rebinding and 3xx
+         * redirects to loopback or private networks. Rebuilt whenever [base] changes.
+         */
+        internal fun publicClient(base: okhttp3.OkHttpClient = com.lagradost.cloudstream3.app.baseClient): okhttp3.OkHttpClient {
+            serveClientRef?.let { (b, c) -> if (b === base) return c }
+            return synchronized(this) {
+                serveClientRef?.let { (b, c) -> if (b === base) return@synchronized c }
+                buildPublicClient(base).also { serveClientRef = base to it }
+            }
+        }
+
+        internal fun buildPublicClient(base: okhttp3.OkHttpClient): okhttp3.OkHttpClient {
+            val baseDns = base.dns
+            val safeDns = okhttp3.Dns { hostname ->
+                val normalized = hostname.trim().lowercase(java.util.Locale.ROOT).trim('[', ']', '.')
+                if (normalized in com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts) {
+                    return@Dns baseDns.lookup(hostname)
+                }
+                if (com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isLocalName(normalized)) {
+                    throw java.net.UnknownHostException("Refused private host: $hostname")
+                }
+                val resolved = baseDns.lookup(hostname)
+                if (resolved.isEmpty() || resolved.any { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isPrivate(it) }) {
+                    throw java.net.UnknownHostException("Refused private address for host: $hostname")
+                }
+                resolved
+            }
+            val builder = base.newBuilder()
+                .connectionPool(okhttp3.ConnectionPool())
+                .dns(safeDns)
+            if (base.proxy == null || base.proxy == java.net.Proxy.NO_PROXY) {
+                builder.socketFactory(PublicSocketFactory())
+            }
+            return builder
+                .addNetworkInterceptor { chain ->
+                    var req = chain.request()
+                    val scheme = req.url.scheme.lowercase(java.util.Locale.ROOT)
+                    if (scheme != "http" && scheme != "https") {
+                        throw java.io.IOException("Refused non-http(s) scheme: $scheme")
+                    }
+                    val host = req.url.host.lowercase(java.util.Locale.ROOT).trim('[', ']', '.')
+                    val allowedTest = host in com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts
+                    val route = chain.connection()?.route()
+                    val isDirect = route == null || route.proxy.type() == java.net.Proxy.Type.DIRECT
+                    if (!allowedTest && isDirect) {
+                        val remoteAddr = chain.connection()?.socket()?.inetAddress
+                        if (remoteAddr == null || com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isPrivate(remoteAddr)) {
+                            throw java.io.IOException("Refused connection to private address: $remoteAddr")
+                        }
+                    }
+                    val initialHost = req.tag(InitialHost::class.java)?.host
+                    if (initialHost != null && !host.equals(initialHost, ignoreCase = true)) {
+                        req = req.newBuilder()
+                            .removeHeader("Cookie")
+                            .removeHeader("Authorization")
+                            .build()
+                    }
+                    chain.proceed(req)
+                }
+                .build()
+        }
+
+        private class PublicSocketFactory : javax.net.SocketFactory() {
+            private fun checkAddress(address: java.net.InetAddress?, hostHint: String? = null) {
+                val allowed = com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts
+                if (allowed.isNotEmpty()) {
+                    val host = (hostHint ?: address?.hostAddress)?.trim()?.lowercase(java.util.Locale.ROOT)?.trim('[', ']', '.')
+                    if (host != null && host in allowed) return
+                }
+                if (address == null || com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isPrivate(address)) {
+                    throw java.io.IOException("Refused connection to private address: $address")
+                }
+            }
+
+            override fun createSocket(): java.net.Socket = object : java.net.Socket() {
+                override fun connect(endpoint: java.net.SocketAddress?) {
+                    validateEndpoint(endpoint)
+                    super.connect(endpoint)
+                }
+
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                    validateEndpoint(endpoint)
+                    super.connect(endpoint, timeout)
+                }
+
+                private fun validateEndpoint(endpoint: java.net.SocketAddress?) {
+                    val isa = endpoint as? java.net.InetSocketAddress
+                        ?: throw java.io.IOException("Refused non-inet socket endpoint: $endpoint")
+                    checkAddress(isa.address, isa.hostString)
+                }
+            }
+
+            override fun createSocket(host: String, port: Int): java.net.Socket {
+                val addr = resolveAndCheck(host)
+                return java.net.Socket(addr, port)
+            }
+
+            override fun createSocket(host: String, port: Int, localHost: java.net.InetAddress?, localPort: Int): java.net.Socket {
+                val addr = resolveAndCheck(host)
+                return java.net.Socket(addr, port, localHost, localPort)
+            }
+
+            override fun createSocket(host: java.net.InetAddress, port: Int): java.net.Socket {
+                checkAddress(host)
+                return java.net.Socket(host, port)
+            }
+
+            override fun createSocket(address: java.net.InetAddress, port: Int, localAddress: java.net.InetAddress?, localPort: Int): java.net.Socket {
+                checkAddress(address)
+                return java.net.Socket(address, port, localAddress, localPort)
+            }
+
+            private fun resolveAndCheck(host: String): java.net.InetAddress {
+                val normalized = host.trim().lowercase(java.util.Locale.ROOT).trim('[', ']', '.')
+                if (normalized in com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts) {
+                    return java.net.InetAddress.getByName(host)
+                }
+                val pub = com.lagradost.desktop.runtime.web.PrivateNetworkGuard.resolvePublic(host)
+                return pub.firstOrNull() ?: throw java.net.UnknownHostException("Refused private host: $host")
+            }
+        }
 
         /** Drops the pass [request] carried when Cloudflare refused it; a newer pass the browser got meanwhile stays */
         internal fun dropRejected(request: Request) {

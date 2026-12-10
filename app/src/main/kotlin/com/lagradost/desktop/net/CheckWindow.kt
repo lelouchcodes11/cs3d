@@ -116,6 +116,13 @@ object CheckWindow {
             openFor[host] = done
             var page: Page? = null
             try {
+                // pre-resolve off the UI thread before Page() loads the URL on the EDT
+                val allowed = withContext(kotlinx.coroutines.Dispatchers.IO) { PrivateNetworkGuard.isAllowed(url) }
+                if (!allowed) {
+                    Log.w(TAG, "the check of $host was refused (an address of this PC or its network)")
+                    stop()
+                    return
+                }
                 // made whatever happens to this call: a check that passed while the page was being made (this call cancelled) left a page nobody closed,
                 // running the check page for the rest of the session. Now it is kept in [page] and the finally below closes it.
                 page = runCatching { withContext(NonCancellable) { onMain { Page(url, host, userAgent) } } }.onFailure { Log.w(TAG, "no page could be made for the check of $host: $it") }.getOrNull()
@@ -184,8 +191,9 @@ object CheckWindow {
                     }.getOrNull()
                     Log.i(TAG, "the check page of $host is still blank after 8 s: ${if (fallbackUrl != null) "loading $fallbackUrl" else "reloading"}")
                     runCatching { com.lagradost.desktop.runtime.web.WebCookies.dropCloudflareCookies(host) }
+                    val safeFallback = fallbackUrl?.takeIf { withContext(kotlinx.coroutines.Dispatchers.IO) { PrivateNetworkGuard.isAllowed(it) } }
                     onMain {
-                        if (fallbackUrl != null) page.view.loadUrl(fallbackUrl) else page.view.reload()
+                        if (safeFallback != null) page.view.loadUrl(safeFallback) else page.view.reload()
                     }
                     continue
                 }

@@ -111,6 +111,8 @@ internal object BrowserFetch {
 
     /** [url] loaded in a new hidden page; the page is kept (as the page of the site) when it passed */
     private suspend fun loadPage(url: String, host: String, timeoutMs: Long): Page = pageLoads.withPermit {
+        val allowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PrivateNetworkGuard.isAllowed(url) }
+        if (!allowed) return@withPermit Page(403, "text/html", "")
         var browser: HeadlessBrowser? = null
         var kept = false
         try {
@@ -170,7 +172,7 @@ internal object BrowserFetch {
     suspend fun serve(b: JsonNode): JsonNode {
         val url = b.get("url")?.asText().orEmpty()
         require(url.length <= 8_000 && (url.startsWith("https://") || url.startsWith("http://"))) { "not a web address" }
-        require(PrivateNetworkGuard.isAllowed(url)) { "that address is not allowed" }
+        require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
         val host = runCatching { java.net.URI(url).host }.getOrNull() ?: error("no host")
         val out = mapper.createObjectNode()
         if (!CloudflareGate.allowsSolving(host)) return out.put("code", 0)

@@ -4,6 +4,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -13,68 +14,128 @@ import java.util.concurrent.ConcurrentHashMap
  * looked up and refused when any of its addresses is such an address.
  */
 object PrivateNetworkGuard {
-    private class Verdict(val allowed: Boolean, val at: Long)
-
-    private val cache = ConcurrentHashMap<String, Verdict>()
-    private const val CACHE_MS = 30_000L
-
     private val localSuffixes = listOf(".localhost", ".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".home.arpa", ".localdomain")
 
     /** Whether [url] may be loaded: a public web address, or a page without a network (about:blank, data:, blob:) */
     @JvmStatic
     fun isAllowed(url: String): Boolean {
-        val lower = url.trim().lowercase()
+        val lower = url.trim().lowercase(Locale.ROOT)
         if (lower == "about:blank" || lower.startsWith("data:") || lower.startsWith("blob:")) return true
         val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
-        if (uri.scheme?.lowercase() !in setOf("http", "https", "ws", "wss")) return false
-        val host = uri.host?.lowercase()?.trim('[', ']', '.')?.takeIf { it.isNotEmpty() } ?: return false
+        if (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https", "ws", "wss")) return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']', '.')?.takeIf { it.isNotEmpty() } ?: return false
         return hostAllowed(host)
+    }
+
+    /**
+     * Fast synchronous HTTP/HTTPS URL pre-check that validates scheme, rejects local/single-label names and literal private IPs
+     * without invoking OS DNS (avoiding EDT stalls and preserving OkHttp DoH). Callers MUST still enforce resolved IPs at connect time.
+     */
+    @JvmStatic
+    fun isAllowedHttpUrlSyntax(url: String): Boolean {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']', '.')?.takeIf { it.isNotEmpty() } ?: return false
+        return isAllowedHostSyntax(host)
+    }
+
+    @JvmStatic
+    fun isAllowedHostSyntax(host: String): Boolean {
+        val normalized = host.trim().lowercase(Locale.ROOT).trim('[', ']', '.')
+        if (normalized.isEmpty()) return false
+        if (normalized in testAllowedHosts) return true
+        if (isLocalName(normalized)) return false
+        if (isNumericIpLiteral(normalized)) {
+            val addr = runCatching { InetAddress.getByName(normalized) }.getOrNull() ?: return false
+            return !isPrivate(addr)
+        }
+        if ('.' !in normalized) return false
+        return true
+    }
+
+    private fun isNumericIpLiteral(host: String): Boolean {
+        if (':' in host) return true
+        val parts = host.split('.')
+        if (parts.isEmpty() || parts.size > 4) return false
+        return parts.all { p ->
+            p.isNotEmpty() && (
+                p.all { it in '0'..'9' } ||
+                    (p.startsWith("0x") && p.length > 2 && p.substring(2).all { it in '0'..'9' || it in 'a'..'f' })
+                )
+        }
     }
 
     /** Hosts that a test of this app lets through (a page on this PC's loopback address that the test itself serves); nothing sets it in a normal run */
     @Volatile
     var testAllowedHosts: Set<String> = emptySet()
 
+    /** Optional DNS resolver override for unit tests; null in normal runs (uses [InetAddress.getAllByName]) */
+    @Volatile
+    var testResolver: ((String) -> Array<InetAddress>)? = null
+
+    /** Whether [host] is localhost or uses a local-only suffix */
+    @JvmStatic
+    fun isLocalName(host: String): Boolean {
+        val normalized = host.trim().lowercase(Locale.ROOT).trim('[', ']', '.')
+        return normalized.isEmpty() || normalized == "localhost" || localSuffixes.any { normalized.endsWith(it) }
+    }
+
+    /**
+     * Resolves [host] and returns its addresses only when every resolved address is public (not this PC, local network, link-local, or unrouted).
+     * Returns an empty list on local names, DNS failures, empty DNS responses, or when any resolved address is private.
+     */
+    @JvmStatic
+    fun resolvePublic(host: String): List<InetAddress> {
+        val normalized = host.trim().lowercase(Locale.ROOT).trim('[', ']', '.')
+        if (isLocalName(normalized)) return emptyList()
+        val addresses = try {
+            testResolver?.invoke(normalized) ?: InetAddress.getAllByName(normalized)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (addresses.isEmpty() || addresses.any { isPrivate(it) }) return emptyList()
+        return addresses.toList()
+    }
+
     fun hostAllowed(host: String): Boolean {
-        if (host in testAllowedHosts) return true
-        val now = System.currentTimeMillis()
-        cache[host]?.let { if (now - it.at < CACHE_MS) return it.allowed }
+        val normalized = host.trim().lowercase(Locale.ROOT).trim('[', ']', '.')
+        if (normalized.isEmpty()) return false
+        if (normalized in testAllowedHosts) return true
         // The look-up of a name can take seconds when the DNS is slow or failing. Asked on the UI thread (a page load, and every request a page
-        // makes goes through the browser's network guard on that thread), it froze the whole app: 8 s in a real log (23:56, names not resolving).
-        // There it waits a short while; a name still not looked up then counts as one that does not resolve (as below) and the answer is kept
-        // for the next request once it comes.
+        // makes goes through the browser's network guard on that thread), it must not freeze the app: wait at most UI_WAIT_MS and fail closed on timeout.
         if (javax.swing.SwingUtilities.isEventDispatchThread()) {
-            val job = pending.computeIfAbsent(host) { h -> lookups.submit(java.util.concurrent.Callable { remember(h, compute(h)) }) }
+            val fresh = java.util.concurrent.CompletableFuture<Boolean>()
+            val existing = pending.putIfAbsent(normalized, fresh)
+            val job = if (existing == null) {
+                lookups.execute {
+                    try {
+                        fresh.complete(compute(normalized))
+                    } catch (_: Throwable) {
+                        fresh.complete(false)
+                    } finally {
+                        pending.remove(normalized, fresh)
+                    }
+                }
+                fresh
+            } else {
+                existing
+            }
             return try {
                 job.get(UI_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (e: Exception) {
-                host.contains('.')
+                if (e is InterruptedException) Thread.currentThread().interrupt()
+                false
             }
         }
-        return remember(host, compute(host))
+        return compute(normalized)
     }
 
     private const val UI_WAIT_MS = 800L
-    private val pending = ConcurrentHashMap<String, java.util.concurrent.Future<Boolean>>()
+    private val pending = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Boolean>>()
     private val lookups = java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r, "network-guard-lookup").apply { isDaemon = true } }
 
-    private fun remember(host: String, allowed: Boolean): Boolean {
-        if (cache.size > 2_000) cache.clear()
-        cache[host] = Verdict(allowed, System.currentTimeMillis())
-        pending.remove(host)
-        return allowed
-    }
-
-    private fun compute(host: String): Boolean {
-        if (host == "localhost" || localSuffixes.any { host.endsWith(it) }) return false
-        val addresses = try {
-            InetAddress.getAllByName(host)
-        } catch (e: Exception) {
-            // a name that does not resolve cannot be loaded either; a single word is a name of the local network
-            return host.contains('.')
-        }
-        return addresses.none { isPrivate(it) }
-    }
+    private fun compute(host: String): Boolean = resolvePublic(host).isNotEmpty()
 
     /** An address that is this PC, the local network or not routed on the internet */
     @JvmStatic
