@@ -212,34 +212,11 @@ fun SearchScreen(route: Route.Search) {
             HistoryPage(history.orEmpty(), vm, validTypes, types, cardWidth) { types = it; DataStoreHelper.searchPreferenceTags = it }
             return@BoxWithConstraints
         }
+        val homeProvider = com.lagradost.desktop.ui.shell.selectedHomeProvider()
+        val pinnedNames = com.lagradost.desktop.net.ExtensionPriority.names
         // every extension shows up as soon as it answers; the ones without results are left out
-        val results = current.orEmpty().filterValues { it.list.isNotEmpty() }.let { all ->
-            // an extension with a title that matches what was typed comes before one whose answer has none (some answer any search with their
-            // newest titles: "interstellar" put a row of one unrelated drama on top, the film itself further down); the rest keep their order
-            // A row's place is that of its best title (named as typed, then every word in it), and how early in the row it is: Kisskh answered
-            // "breaking bad" with 48 "Bad ..." dramas and one match far down, and that row stood above AniVortex's "Breaking Bad" in first place.
-            // Inside a row the matching titles come first, the rest keep the extension's order.
-            val words = searchWords(query)
-            val typed = words.joinToString(" ")
-            fun tier(name: String?) = when {
-                searchWords(name.orEmpty()).joinToString(" ") == typed -> 0
-                matches(name, words) -> 1
-                else -> 2
-            }
-            if (words.isEmpty()) all else all.entries
-                .sortedWith(compareBy({ e -> e.value.list.minOfOrNull { r -> tier(r.name) } ?: 2 }, { e -> e.value.list.indexOfFirst { r -> tier(r.name) < 2 }.let { if (it < 0) Int.MAX_VALUE else it } }))
-                .associate { e -> e.key to e.value.copy(list = e.value.list.sortedBy { r -> tier(r.name) }) }
-        }.let { all ->
-            // the extension chosen on Home comes first when it has something that matches (the others keep the order they answered in): AnimePahe
-            // answers "breaking bad" with "Nanbaka", and as the Home extension that unrelated row was on top of the real show
-            val words = searchWords(query)
-            val first = com.lagradost.desktop.ui.shell.selectedHomeProvider()
-                ?.takeIf { route.only == null && it in all && (words.isEmpty() || all[it]!!.list.any { r -> matches(r.name, words) }) }
-            if (first == null) all else all.entries.sortedBy { if (it.key == first) 0 else 1 }.associate { it.key to it.value }
-        }.let { shown ->
-            // the extensions the viewer pinned (Settings > General > Extension priority) before all the others, in their order
-            if (com.lagradost.desktop.net.ExtensionPriority.names.isEmpty()) shown
-            else shown.entries.sortedBy { com.lagradost.desktop.net.ExtensionPriority.rank(it.key) }.associate { it.key to it.value }
+        val results = remember(current, query, route.only, homeProvider, pinnedNames) {
+            rankSearchResults(current.orEmpty(), query, route.only, homeProvider, pinnedNames)
         }
         val searched = (total - pending.size).coerceAtLeast(0)
         val header: @Composable (androidx.compose.ui.unit.Dp) -> Unit = { inset ->
@@ -248,18 +225,9 @@ fun SearchScreen(route: Route.Search) {
 
         // one grid of every extension: titles named as typed first, then those with every word in them, then the rest (each group keeps the
         // extensions' turn-about order); in answer order alone an unrelated first answer of the first extension led the grid
-        val mergedList = if (merged) {
-            val words = searchWords(query)
-            val typed = words.joinToString(" ")
-            interleave(results.values.map { it.list }).sortedBy { r ->
-                when {
-                    words.isEmpty() -> 0
-                    searchWords(r.name).joinToString(" ") == typed -> 0
-                    matches(r.name, words) -> 1
-                    else -> 2
-                }
-            }
-        } else emptyList()
+        val mergedList = remember(merged, results, query) {
+            if (merged) buildMergedSearchResults(results, query) else emptyList()
+        }
         if (merged && mergedList.isNotEmpty()) {
             // all extensions in one grid: each card says which extension it is from (the same title came five times, "ONE PIECE · Anime", with no way to tell them apart)
             PosterGrid(mergedList, showType = true, subtitle = { card ->
@@ -646,15 +614,134 @@ private fun HistoryChip(item: SearchHistoryItem, onOpen: () -> Unit, onRemove: (
     }
 }
 
+private val SEARCH_WORD_SPLIT_REGEX = Regex("""[^\p{L}\p{N}]+""")
+
 /** The words of a search, as titles are compared: lower case, letters and digits only (accents kept) */
 private fun searchWords(text: String): List<String> =
-    text.lowercase().split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotBlank() }
+    text.lowercase().split(SEARCH_WORD_SPLIT_REGEX).filter { it.isNotBlank() }
 
-/** A title that has every word of the search in it */
-private fun matches(title: String?, words: List<String>): Boolean {
-    if (title.isNullOrBlank()) return false
-    val t = searchWords(title).joinToString(" ")
-    return words.all { it in t }
+/** Match tier for a title against normalized search terms: 0 = exact, 1 = contains all words, 2 = other */
+internal fun titleTier(name: String?, words: List<String>, typed: String): Int {
+    if (name.isNullOrBlank()) return 2
+    val normalized = searchWords(name).joinToString(" ")
+    return when {
+        normalized == typed -> 0
+        words.all { it in normalized } -> 1
+        else -> 2
+    }
+}
+
+private data class RankedProvider(
+    val name: String,
+    val list: com.lagradost.cloudstream3.ui.search.ExpandableSearchList,
+    val bestTier: Int,
+    val firstMatchIndex: Int,
+)
+
+/**
+ * Ranks non-empty provider search lists by relevance (exact match, all words, then earliest match),
+ * boosts the selected Home provider when it has at least one match (and no single-provider filter is active),
+ * and places pinned extensions first in their configured priority order.
+ */
+internal fun rankSearchResults(
+    current: Map<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>,
+    query: String,
+    only: String?,
+    homeProvider: String?,
+    pinnedNames: List<String>,
+    tierEvaluator: (name: String?, words: List<String>, typed: String) -> Int = ::titleTier,
+): Map<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList> {
+    if (current.isEmpty()) return emptyMap()
+    val words = searchWords(query)
+    val typed = words.joinToString(" ")
+
+    val ranked = ArrayList<RankedProvider>(current.size)
+    var boostedHome: String? = null
+    for ((providerName, expandable) in current) {
+        val items = expandable.list
+        if (items.isEmpty()) continue
+        if (words.isEmpty()) {
+            ranked.add(RankedProvider(providerName, expandable, bestTier = 0, firstMatchIndex = 0))
+            if (only == null && providerName == homeProvider) boostedHome = providerName
+        } else {
+            val tier0 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
+            val tier1 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
+            val tier2 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
+            var bestTier = 2
+            var firstMatchIndex = Int.MAX_VALUE
+            items.forEachIndexed { index, item ->
+                val tier = tierEvaluator(item.name, words, typed)
+                if (tier < bestTier) bestTier = tier
+                if (tier < 2 && firstMatchIndex == Int.MAX_VALUE) firstMatchIndex = index
+                when (tier) {
+                    0 -> tier0.add(item)
+                    1 -> tier1.add(item)
+                    else -> tier2.add(item)
+                }
+            }
+            val sortedItems = ArrayList<com.lagradost.cloudstream3.SearchResponse>(items.size).apply {
+                addAll(tier0)
+                addAll(tier1)
+                addAll(tier2)
+            }
+            ranked.add(RankedProvider(providerName, expandable.copy(list = sortedItems), bestTier, firstMatchIndex))
+            if (only == null && providerName == homeProvider && bestTier < 2) boostedHome = providerName
+        }
+    }
+    if (ranked.isEmpty()) return emptyMap()
+
+    val pinnedRank = if (pinnedNames.isEmpty()) emptyMap() else buildMap(pinnedNames.size) {
+        pinnedNames.forEachIndexed { index, name -> putIfAbsent(name, index) }
+    }
+
+    val sorted = if (words.isEmpty() && boostedHome == null && pinnedRank.isEmpty()) {
+        ranked
+    } else {
+        ranked.sortedWith(
+            compareBy<RankedProvider>(
+                { pinnedRank[it.name] ?: Int.MAX_VALUE },
+                { if (it.name == boostedHome) 0 else 1 },
+                { it.bestTier },
+                { it.firstMatchIndex },
+            )
+        )
+    }
+
+    return LinkedHashMap<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>(sorted.size).apply {
+        for (provider in sorted) put(provider.name, provider.list)
+    }
+}
+
+/**
+ * Interleaves provider search lists in round-robin order (deduplicated by URL) and partitions
+ * items into exact-match, all-word-match, and remaining buckets in a single linear pass.
+ */
+internal fun buildMergedSearchResults(
+    results: Map<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>,
+    query: String,
+    tierEvaluator: (name: String?, words: List<String>, typed: String) -> Int = ::titleTier,
+): List<com.lagradost.cloudstream3.SearchResponse> {
+    if (results.isEmpty()) return emptyList()
+    val interleaved = interleave(results.values.map { it.list })
+    if (interleaved.isEmpty()) return emptyList()
+    val words = searchWords(query)
+    if (words.isEmpty()) return interleaved
+    val typed = words.joinToString(" ")
+    val tier0 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
+    val tier1 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
+    val tier2 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
+    for (item in interleaved) {
+        when (tierEvaluator(item.name, words, typed)) {
+            0 -> tier0.add(item)
+            1 -> tier1.add(item)
+            else -> tier2.add(item)
+        }
+    }
+    return ArrayList<com.lagradost.cloudstream3.SearchResponse>(interleaved.size).apply {
+        addAll(tier0)
+        addAll(tier1)
+        addAll(tier2)
+    }
 }
 
 /**
