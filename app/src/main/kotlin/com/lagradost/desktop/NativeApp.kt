@@ -96,8 +96,13 @@ fun ApplicationScope.NativeWindow() {
         val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
         androidx.compose.runtime.SideEffect { NativeKeys.focusManager = focusManager }
         remember { com.lagradost.desktop.platform.StartupProfile.mark("window content composing") }
-        // the rest of the extensions load once the first frame is up (see PluginLoadGate)
-        LaunchedEffect(Unit) { delay(700); com.lagradost.cloudstream3.plugins.PluginLoadGate.firstFrame.complete(Unit) }
+        // the rest of the extensions load once the first frame is presented (see PluginLoadGate)
+        LaunchedEffect(Unit) {
+            androidx.compose.runtime.withFrameNanos { }
+            androidx.compose.runtime.withFrameNanos { }
+            com.lagradost.desktop.platform.StartupProfile.mark("first frame rendered")
+            com.lagradost.cloudstream3.plugins.PluginLoadGate.firstFrame.complete(Unit)
+        }
         // files and links dropped on the window (a video plays, subtitles are added, a CloudStream link opens): the drawing surface exists once the window shows
         LaunchedEffect(window) { delay(1500); com.lagradost.desktop.ui.DropOpen.install(window) }
         if (com.lagradost.desktop.tools.FrameStats.enabled) LaunchedEffect(Unit) { com.lagradost.desktop.tools.FrameStats.run() }

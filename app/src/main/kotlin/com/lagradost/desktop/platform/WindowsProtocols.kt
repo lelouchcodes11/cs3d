@@ -52,27 +52,55 @@ object WindowsProtocols {
         return null
     }
 
+    internal interface RegistryOps {
+        fun getStringValue(keyPath: String, valueName: String): String?
+        fun createKey(parentPath: String, keyName: String)
+        fun setStringValue(keyPath: String, valueName: String, value: String)
+    }
+
+    private object WinRegistryOps : RegistryOps {
+        private val root = com.sun.jna.platform.win32.WinReg.HKEY_CURRENT_USER
+
+        override fun getStringValue(keyPath: String, valueName: String): String? =
+            runCatching { com.sun.jna.platform.win32.Advapi32Util.registryGetStringValue(root, keyPath, valueName) }.getOrNull()
+
+        override fun createKey(parentPath: String, keyName: String) {
+            com.sun.jna.platform.win32.Advapi32Util.registryCreateKey(root, parentPath, keyName)
+        }
+
+        override fun setStringValue(keyPath: String, valueName: String, value: String) {
+            com.sun.jna.platform.win32.Advapi32Util.registrySetStringValue(root, keyPath, valueName, value)
+        }
+    }
+
     /**
      * Writes the scheme with the registry API. (It used to run `reg add`: Java does not escape the quotes inside an argument on
      * Windows, so the command value `"<exe>" "%1"` was "Invalid syntax", only the empty scheme keys were written, and Windows had
      * no program to hand `cloudstreamapp://` links to: AniList / MAL / Simkl logins never came back to the app.)
+     *
+     * Reads the existing command value first and skips all five writes when the scheme already points to [exePath].
      */
-    private fun registerScheme(scheme: String, exePath: String) {
-        try {
-            val root = com.sun.jna.platform.win32.WinReg.HKEY_CURRENT_USER
+    internal fun registerScheme(scheme: String, exePath: String, ops: RegistryOps = WinRegistryOps): Boolean {
+        return try {
             val base = "Software\\Classes\\$scheme"
             val command = "$base\\shell\\open\\command"
             val value = "\"$exePath\" \"%1\""
-            com.sun.jna.platform.win32.Advapi32Util.registryCreateKey(root, "Software\\Classes", scheme)
-            com.sun.jna.platform.win32.Advapi32Util.registrySetStringValue(root, base, "", "URL:$scheme Protocol")
-            com.sun.jna.platform.win32.Advapi32Util.registrySetStringValue(root, base, "URL Protocol", "")
-            com.sun.jna.platform.win32.Advapi32Util.registryCreateKey(root, base, "shell\\open\\command")
-            com.sun.jna.platform.win32.Advapi32Util.registrySetStringValue(root, command, "", value)
+            val existing = ops.getStringValue(command, "")
+            if (existing == value) {
+                return false
+            }
+            ops.createKey("Software\\Classes", scheme)
+            ops.setStringValue(base, "", "URL:$scheme Protocol")
+            ops.setStringValue(base, "URL Protocol", "")
+            ops.createKey(base, "shell\\open\\command")
+            ops.setStringValue(command, "", value)
             // read back: a failed write must show in the log
-            val written = com.sun.jna.platform.win32.Advapi32Util.registryGetStringValue(root, command, "")
+            val written = ops.getStringValue(command, "")
             if (written == value) Log.i(TAG, "Registered protocol: $scheme -> $value") else Log.w(TAG, "Protocol $scheme reads back as $written")
+            true
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to register scheme $scheme: $t")
+            false
         }
     }
 }

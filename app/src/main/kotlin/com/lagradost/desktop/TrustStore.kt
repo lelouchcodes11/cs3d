@@ -4,6 +4,8 @@ import android.util.Log
 import java.io.File
 import java.security.KeyStore
 import java.security.cert.X509Certificate
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -17,7 +19,81 @@ object TrustStore {
     private const val TAG = "TrustStore"
     private const val PASSWORD = "changeit"
 
+    private val futureLock = Any()
+    @Volatile
+    private var sharedTrustManagerFuture: CompletableFuture<X509TrustManager?>? = null
+    internal val tmfInitCountForTest = AtomicInteger(0)
+
+    /**
+     * Installs the merged trust store synchronously (preserving callers/tests that expect
+     * `cacerts-merged.p12` on disk immediately) and starts a shared background future to
+     * initialize [TrustManagerFactory] once for all outbound clients.
+     */
     fun install(dataDir: File) {
+        installStoreFiles(dataDir)
+        startTrustManagerInitAsync()
+    }
+
+    /**
+     * Runs first-launch merged trust store generation (inside [com.lagradost.desktop.sandbox.SandboxGate])
+     * and [TrustManagerFactory.init] once on a shared background daemon thread so startup never
+     * stalls the UI thread. Outbound client initialization synchronizes on the returned future off the EDT.
+     */
+    fun installAsync(dataDir: File): CompletableFuture<X509TrustManager?> {
+        val future = CompletableFuture<X509TrustManager?>()
+        synchronized(futureLock) {
+            sharedTrustManagerFuture = future
+        }
+        Thread({
+            try {
+                installStoreFiles(dataDir)
+                future.complete(initDefaultTrustManager())
+            } catch (t: Throwable) {
+                Log.e(TAG, "Background trust store init failed: $t")
+                future.complete(null)
+            }
+        }, "trust-store-init").apply { isDaemon = true }.start()
+        return future
+    }
+
+    /** Returns the shared [X509TrustManager] future, lazily initializing it once if [install]/[installAsync] was not called. */
+    fun trustManagerFuture(): CompletableFuture<X509TrustManager?> {
+        sharedTrustManagerFuture?.let { return it }
+        return synchronized(futureLock) {
+            sharedTrustManagerFuture ?: startTrustManagerInitAsyncLocked()
+        }
+    }
+
+    /** Blocks the calling thread (must be called off the EDT) until the shared trust store and [X509TrustManager] are ready. */
+    fun awaitTrustManager(): X509TrustManager? = runCatching { trustManagerFuture().get() }.getOrNull()
+
+    internal fun resetForTest() {
+        synchronized(futureLock) {
+            sharedTrustManagerFuture = null
+        }
+        tmfInitCountForTest.set(0)
+    }
+
+    private fun startTrustManagerInitAsync(): CompletableFuture<X509TrustManager?> =
+        synchronized(futureLock) { startTrustManagerInitAsyncLocked() }
+
+    private fun startTrustManagerInitAsyncLocked(): CompletableFuture<X509TrustManager?> {
+        val future = CompletableFuture<X509TrustManager?>()
+        sharedTrustManagerFuture = future
+        Thread({
+            future.complete(runCatching { initDefaultTrustManager() }.getOrNull())
+        }, "trust-store-init").apply { isDaemon = true }.start()
+        return future
+    }
+
+    private fun initDefaultTrustManager(): X509TrustManager? {
+        tmfInitCountForTest.incrementAndGet()
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(null as KeyStore?)
+        return tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+    }
+
+    private fun installStoreFiles(dataDir: File) {
         com.lagradost.desktop.sandbox.SandboxGate.run(Runnable {
             try {
                 val file = File(dataDir, "cacerts-merged.p12")

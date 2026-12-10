@@ -286,11 +286,20 @@ object PluginManager {
     /** desktop: the file name of the plugin whose classes [loader] loads (null for the app's own classes) */
     fun pluginFileOfLoader(loader: ClassLoader?): String? = synchronized(classLoaders) { classLoaders.entries.firstOrNull { it.key === loader }?.value?.filename }
 
+    val localPluginsReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val onlinePluginsReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+
     var loadedLocalPlugins = false
-        private set
+        private set(value) {
+            field = value
+            if (value) localPluginsReady.complete(Unit)
+        }
 
     var loadedOnlinePlugins = false
-        private set
+        private set(value) {
+            field = value
+            if (value) onlinePluginsReady.complete(Unit)
+        }
 
     private suspend fun maybeLoadPlugin(context: Context, file: File) {
         val name = file.name

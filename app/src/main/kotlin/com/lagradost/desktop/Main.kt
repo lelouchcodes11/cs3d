@@ -140,10 +140,8 @@ fun main(args: Array<String>) {
     }
     val isLink = { arg: String -> arg.contains("://") || com.lagradost.desktop.platform.ShareLinks.isShareOrRedirect(arg) }
     com.lagradost.desktop.platform.StartupProfile.mark("instance checks done")
-    EventQueue.invokeAndWait {
-        DesktopBootstrap.initApplication()
-        AndroidRuntime.host = DesktopUiHost()
-    }
+    DesktopBootstrap.initApplication()
+    AndroidRuntime.host = DesktopUiHost()
     com.lagradost.desktop.platform.StartupProfile.mark("android runtime ready")
     // The preferences exist now: the renderer is the user's choice (or the safe fall back after starts that did not become healthy; see Graphics), and the
     // caches are sized for the PC. Skia keeps up to 256 MB of textures by default; on a PC with integrated graphics that is the app's own RAM. 64 MB holds every
@@ -160,17 +158,14 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.StartupProfile.mark("application initialised")
     // upstream CloudStreamApp is the SingletonImageLoader.Factory, so the loader exists before any activity
     SingletonImageLoader.setSafe { buildImageLoader(AndroidRuntime.context) }
-    // The engine starts without any Android UI; a deep link on the command line is handled like an intent
-    EventQueue.invokeAndWait {
-        DesktopBootstrap.startEngine()
-        com.lagradost.desktop.core.NativeUi.active = true
-        args.firstOrNull(isLink)?.let { NativeLinks.open(it) }
-    }
+    // The engine starts without any Android UI off the EDT; outbound client init synchronizes on TrustStore's shared future off the EDT
+    DesktopBootstrap.startEngine()
+    com.lagradost.desktop.core.NativeUi.active = true
     com.lagradost.desktop.platform.StartupProfile.mark("engine started")
     System.getProperty("cloudstream.devport")?.toIntOrNull()?.let { DevServer.start(it) }
 
-    // Register URL protocol associations (WP11)
-    WindowsProtocols.registerCurrentExecutable()
+    // Register URL protocol associations (WP11) off the pre-window critical path
+    Thread({ WindowsProtocols.registerCurrentExecutable() }, "windows-protocols").apply { isDaemon = true }.start()
 
     // Initialize desktop tray notifications (WP10.1)
     // (the first window owns the tray icon and the new-episode checks)
@@ -202,9 +197,11 @@ fun main(args: Array<String>) {
         }
     }, AWTEvent.MOUSE_EVENT_MASK)
 
-    // objects that hold Compose state are created here, on the UI thread before the first composition: created later by a
-    // background thread (the update check) inside a running composition, their state could not be read and the window stayed blank
+    // Single EDT barrier for UI-thread affinity work and Compose snapshot state pre-touching before the first composition:
+    // objects that hold Compose state are created here on the EDT so a background thread cannot create them inside a running composition.
     EventQueue.invokeAndWait {
+        com.lagradost.desktop.ui.DesktopUiHost.androidDialogs
+        com.lagradost.desktop.DesktopLifecycle.windowActive
         com.lagradost.desktop.ui.Startup.stage
         com.lagradost.desktop.ui.fluent.Appearance.navPosition
         // the video window's object was first touched by its warm-up thread 2.5 s after the start, and, on a busy PC, by the composition at the same
@@ -212,6 +209,8 @@ fun main(args: Array<String>) {
         // only 1.1 GB of memory free). The update state is read by the coroutines of the updater in the same way.
         com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive
         com.lagradost.desktop.update.UpdateCheck.status
+        // A deep link on the command line is handled on the EDT like an intent
+        args.firstOrNull(isLink)?.let { NativeLinks.open(it) }
     }
 
     application(exitProcessOnExit = false) {

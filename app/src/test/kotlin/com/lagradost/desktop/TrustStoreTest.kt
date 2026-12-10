@@ -33,6 +33,35 @@ class TrustStoreTest {
             TrustStore.install(dir) // next start: the new copy takes over
             assertTrue(!next.isFile && file.isFile && System.currentTimeMillis() - file.lastModified() < 60_000)
         } finally {
+            TrustStore.resetForTest()
+            saved.forEach { (k, v) -> if (v == null) System.clearProperty(k) else System.setProperty(k, v) }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun installAsyncSharesSingleTrustManagerInitWithAiaTrust() {
+        val dir = kotlin.io.path.createTempDirectory("truststore-async").toFile()
+        val saved = listOf("javax.net.ssl.trustStore", "javax.net.ssl.trustStoreType", "javax.net.ssl.trustStorePassword").associateWith { System.getProperty(it) }
+        try {
+            TrustStore.resetForTest()
+            val file = File(dir, "cacerts-merged.p12")
+            val started = System.currentTimeMillis()
+            val future = TrustStore.installAsync(dir)
+            val enqueueElapsed = System.currentTimeMillis() - started
+            assertTrue(enqueueElapsed < 200, "installAsync should not block caller thread (took $enqueueElapsed ms)")
+
+            val tm = future.get(30, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(tm != null, "Expected a resolved X509TrustManager")
+            assertTrue(file.isFile, "Expected merged trust store to be built in background")
+            assertTrue(tm.acceptedIssuers.size > 100, "Expected >100 trusted roots, got ${tm.acceptedIssuers.size}")
+
+            // Multiple AiaTrust.install calls must reuse the shared TrustManager without duplicate TrustManagerFactory.init()
+            com.lagradost.desktop.net.AiaTrust.install(okhttp3.OkHttpClient.Builder())
+            com.lagradost.desktop.net.AiaTrust.install(okhttp3.OkHttpClient.Builder())
+            kotlin.test.assertEquals(1, TrustStore.tmfInitCountForTest.get(), "TrustManagerFactory.init() must run only once")
+        } finally {
+            TrustStore.resetForTest()
             saved.forEach { (k, v) -> if (v == null) System.clearProperty(k) else System.setProperty(k, v) }
             dir.deleteRecursively()
         }

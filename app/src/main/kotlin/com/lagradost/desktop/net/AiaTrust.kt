@@ -77,16 +77,26 @@ object AiaTrust {
         return PrivateNetworkGuard.isAllowedHttpUrlSyntax(httpUrl.toString())
     }
 
+    private class CachedSsl(
+        val base: X509TrustManager,
+        val socketFactory: javax.net.ssl.SSLSocketFactory,
+        val manager: X509TrustManager,
+    )
+
+    @Volatile
+    private var cachedSsl: CachedSsl? = null
+
     /** The client trusts what the platform trusts plus what [complete] can add */
     fun install(builder: OkHttpClient.Builder) {
         try {
-            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-            tmf.init(null as KeyStore?)
-            val base = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull() ?: return
-            val manager = wrap(base)
-            val context = runCatching { SSLContext.getInstance("TLS", "Conscrypt") }.getOrElse { SSLContext.getInstance("TLS") }
-            context.init(null, arrayOf(manager), null)
-            builder.sslSocketFactory(context.socketFactory, manager)
+            val base = com.lagradost.desktop.TrustStore.awaitTrustManager() ?: return
+            val ssl = cachedSsl?.takeIf { it.base === base } ?: run {
+                val manager = wrap(base)
+                val context = runCatching { SSLContext.getInstance("TLS", "Conscrypt") }.getOrElse { SSLContext.getInstance("TLS") }
+                context.init(null, arrayOf(manager), null)
+                CachedSsl(base, context.socketFactory, manager).also { cachedSsl = it }
+            }
+            builder.sslSocketFactory(ssl.socketFactory, ssl.manager)
         } catch (t: Throwable) {
             Log.w(TAG, "chain completion not installed: $t")
         }

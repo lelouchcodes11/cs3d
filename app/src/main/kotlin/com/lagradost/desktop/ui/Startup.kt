@@ -21,6 +21,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -29,13 +31,18 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.BitmapPainter
-import androidx.compose.ui.res.loadImageBitmap
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentMotion
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The app's one loading screen. The native splash (only the logo, see src/main/splash) shows while Java starts; the window then
@@ -52,9 +59,14 @@ object Startup {
 
     const val MAX_MS = 3_000L
 
+    internal val warmingFlow = MutableStateFlow(false)
+
     /** The main pages are being prepared off screen under the loader (see ScreenWarmup in AppShell): the loader may stay this much longer for it */
-    @Volatile
-    var warming = false
+    var warming: Boolean
+        get() = warmingFlow.value
+        set(value) {
+            warmingFlow.value = value
+        }
     const val WARM_MS = 3_000L
 
     /** The extension update (a background job that can take a minute) is waited for this long, no longer */
@@ -71,6 +83,61 @@ private fun homeSettled(): Boolean = runCatching {
     page is com.lagradost.cloudstream3.mvvm.Resource.Success || page is com.lagradost.cloudstream3.mvvm.Resource.Failure
 }.getOrDefault(true)
 
+/**
+ * Reactively waits for startup readiness signals (local plugins, online plugins, optional screen warmup)
+ * without fixed sleep floors or polling loops, while preserving [maxMs], [warmMs], and [onlineWaitMs]
+ * as upper safety caps and short-circuiting immediately if the setup wizard route becomes active.
+ */
+internal suspend fun awaitStartupReadiness(
+    isSafeMode: Boolean,
+    isSetupNow: () -> Boolean,
+    setupFlow: Flow<Boolean>,
+    localPluginsReady: Deferred<Unit>,
+    onlinePluginsReady: Deferred<Unit>,
+    warmingFlow: MutableStateFlow<Boolean>,
+    maxMs: Long = Startup.MAX_MS,
+    warmMs: Long = Startup.WARM_MS,
+    onlineWaitMs: Long = Startup.ONLINE_WAIT_MS,
+    clockMs: () -> Long = System::currentTimeMillis,
+    onStage: (String) -> Unit = {},
+) {
+    if (isSetupNow()) return
+    val started = clockMs()
+    fun remaining(capMs: Long): Long = (capMs - (clockMs() - started)).coerceAtLeast(0L)
+
+    coroutineScope {
+        val readiness = launch {
+            if (!isSafeMode && !localPluginsReady.isCompleted) {
+                val waitMs = remaining(maxMs)
+                if (waitMs > 0L) {
+                    onStage("Loading extensions")
+                    withTimeoutOrNull(waitMs) { localPluginsReady.await() }
+                }
+            }
+            if (!isSafeMode && !onlinePluginsReady.isCompleted) {
+                val waitMs = minOf(remaining(onlineWaitMs), remaining(maxMs))
+                if (waitMs > 0L) {
+                    onStage("Updating extensions")
+                    withTimeoutOrNull(waitMs) { onlinePluginsReady.await() }
+                }
+            }
+            if (warmingFlow.value) {
+                val waitMs = remaining(maxMs + warmMs)
+                if (waitMs > 0L) {
+                    onStage("Getting ready")
+                    withTimeoutOrNull(waitMs) { warmingFlow.first { !it } }
+                }
+            }
+        }
+        val setupWatcher = launch {
+            setupFlow.first { it }
+            readiness.cancel()
+        }
+        readiness.join()
+        setupWatcher.cancel()
+    }
+}
+
 @Composable
 fun StartupReveal(content: @Composable () -> Unit) {
     // The app is the same composition under the loader and after it. Called from two places as it was, everything was thrown away and built a second
@@ -83,34 +150,32 @@ fun StartupReveal(content: @Composable () -> Unit) {
         return
     }
     val c = Fluent.colors
-    val logo = remember { runCatching { BitmapPainter(Thread.currentThread().contextClassLoader.getResourceAsStream("app-icon.png")!!.use { loadImageBitmap(it) }, filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium) }.getOrNull() }
+    val logo = remember {
+        com.lagradost.desktop.platform.AppIcon.logoBitmap()?.let {
+            BitmapPainter(it, filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium)
+        }
+    }
     val leave = remember { Animatable(0f) } // 0 -> 1: the loader fades away, the app settles in
     var gone by remember { mutableStateOf(false) }
     var showLine by remember { mutableStateOf(false) }
     // the line and the stage text fade in (they popped in at once)
     val lineAlpha by androidx.compose.animation.core.animateFloatAsState(if (showLine) 1f else 0f, tween(240, easing = LinearEasing))
-    // the last time a frame took long (the "hand" of a busy start): the app is shown once the window has been smooth for a moment
-    var lastJank by remember { mutableStateOf(System.currentTimeMillis()) }
     var frames by remember { mutableStateOf(0) }
     // the loader's own pauses (a frozen line is what a slow start looks like): logged when the app is revealed
     val pauses = remember { StringBuilder() }
     var pauseCount by remember { mutableStateOf(0) }
-    // System.currentTimeMillis() of the last frame over 50 ms (read by the reveal below; not state: nothing redraws for it)
-    val lastPauseAt = remember { longArrayOf(System.currentTimeMillis()) }
     // the app is drawn under the (opaque) loader from the moment the start has settled: see the reveal
     var drawApp by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        val first = androidx.compose.runtime.withFrameNanos { it }
+        val first = withFrameNanos { it }
         var previous = first
         var lastPause = first
         while (true) {
-            val now = androidx.compose.runtime.withFrameNanos { it }
+            val now = withFrameNanos { it }
             frames++
             val gapMs = (now - previous) / 1_000_000
-            if (gapMs > 90) lastJank = System.currentTimeMillis()
             if (gapMs > 50) {
                 lastPause = now
-                lastPauseAt[0] = System.currentTimeMillis()
                 pauseCount++
                 if (pauses.length < 400) pauses.append((now - first) / 1_000_000).append(':').append(gapMs).append("ms(").append(Startup.stage.ifEmpty { "-" }.take(9)).append(if (showLine) ",line" else "").append(if (leave.value > 0f) ",fade" else if (drawApp) ",draw" else "").append(") ")
             }
@@ -123,38 +188,44 @@ fun StartupReveal(content: @Composable () -> Unit) {
     }
     LaunchedEffect(Unit) {
         val started = System.currentTimeMillis()
-        delay(350)
-        while (System.currentTimeMillis() - started < Startup.MAX_MS + (if (Startup.warming) Startup.WARM_MS else 0L)) {
-            val pm = com.lagradost.cloudstream3.plugins.PluginManager
-            val setup = com.lagradost.desktop.core.Navigator.current.route is com.lagradost.desktop.core.Route.Setup
-            val now = System.currentTimeMillis()
-            val stage = when {
-                setup -> null
-                !pm.loadedLocalPlugins -> "Loading extensions"
-                !pm.loadedOnlinePlugins && now - started < Startup.ONLINE_WAIT_MS -> "Updating extensions"
-                // the pages people open first are composed under the loader, so their first visit does not stall
-                Startup.warming -> "Getting ready"
-                // smooth for 0.5 s (and a few frames drawn): nothing heavy is running on the UI thread any more
-                // (not on a weak PC: its frames may never be calm, and a loader that stays for seconds looks like a hang; the app shows itself instead)
-                !com.lagradost.desktop.ui.fluent.Appearance.light && (now - lastJank < 500 || frames < 8) -> "Getting ready"
-                else -> null
-            }
-            if (stage == null) break
-            if (stage != Startup.stage) android.util.Log.i("Startup", "waiting for: $stage (${System.currentTimeMillis() - started} ms)")
-            Startup.stage = stage
-            delay(100)
-        }
-        android.util.Log.i("Startup", "settled after ${System.currentTimeMillis() - started} ms (local=${com.lagradost.cloudstream3.plugins.PluginManager.loadedLocalPlugins} online=${com.lagradost.cloudstream3.plugins.PluginManager.loadedOnlinePlugins} home=${homeSettled()})")
+        val pm = com.lagradost.cloudstream3.plugins.PluginManager
+        awaitStartupReadiness(
+            isSafeMode = pm.isSafeMode(),
+            isSetupNow = { com.lagradost.desktop.core.Navigator.current.route is com.lagradost.desktop.core.Route.Setup },
+            setupFlow = snapshotFlow { com.lagradost.desktop.core.Navigator.current.route is com.lagradost.desktop.core.Route.Setup },
+            localPluginsReady = pm.localPluginsReady,
+            onlinePluginsReady = pm.onlinePluginsReady,
+            warmingFlow = Startup.warmingFlow,
+            onStage = { stage ->
+                if (stage != Startup.stage) {
+                    android.util.Log.i("Startup", "waiting for: $stage (${System.currentTimeMillis() - started} ms)")
+                    Startup.stage = stage
+                }
+            },
+        )
+        android.util.Log.i("Startup", "settled after ${System.currentTimeMillis() - started} ms (local=${pm.loadedLocalPlugins} online=${pm.loadedOnlinePlugins} home=${homeSettled()})")
         Startup.stage = ""
-        // The app's first draw happens under the still loader, not in the fade: Home's pictures and shapes going to the graphics card for the
-        // first time paused the fade 3-5 times (60-300 ms, measured with fast extensions). The loader waits until those frames are done (0.7 s at most).
+        // The app's first draw happens under the still loader, not in the fade. Confirm the draw via
+        // Compose's frame clock instead of fixed sleeps; low-end PC mode skips jank-settling waits.
         drawApp = true
-        delay(180)
-        val drawnBy = System.currentTimeMillis() + 700
-        while (System.currentTimeMillis() < drawnBy && System.currentTimeMillis() - lastPauseAt[0] < 200) delay(30)
+        val drawStart = withFrameNanos { it }
+        var prevDraw = withFrameNanos { it }
+        if (!com.lagradost.desktop.ui.fluent.Appearance.light) {
+            val drawGapMs = (prevDraw - drawStart) / 1_000_000L
+            if (drawGapMs > 50L) {
+                val calmCapNanos = 500_000_000L
+                while (prevDraw - drawStart < calmCapNanos) {
+                    val next = withFrameNanos { it }
+                    val gapMs = (next - prevDraw) / 1_000_000L
+                    prevDraw = next
+                    if (gapMs <= 50L) break
+                }
+            }
+        }
         leave.animateTo(1f, tween(FluentMotion.ms(360).coerceAtLeast(1), easing = FluentMotion.standard))
         gone = true
         android.util.Log.i("Startup", "loader: $frames frames, $pauseCount pauses over 50 ms: $pauses")
+        com.lagradost.desktop.platform.StartupProfile.mark("Startup.revealed")
         Startup.revealed.complete(Unit)
     }
     Box(Modifier.fillMaxSize()) {

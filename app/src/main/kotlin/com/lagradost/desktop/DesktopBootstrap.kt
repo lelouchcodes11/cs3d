@@ -108,12 +108,9 @@ object DesktopBootstrap {
             com.lagradost.desktop.platform.DataKeep.restoreIfFresh(AndroidRuntime.dataDir)
             com.lagradost.desktop.platform.DataKeep.start()
         }
-        TrustStore.install(AndroidRuntime.dataDir)
-        // the trust store (a few hundred certificates) takes over a second to parse, and the first HTTPS client of the engine, created on the UI thread,
-        // would wait for that: it is read here, in parallel with the rest of the start-up, and the JDK keeps the result
-        Thread({
-            runCatching { javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()).init(null as java.security.KeyStore?) }
-        }, "trust-store-warm-up").apply { isDaemon = true }.start()
+        // First-launch PKCS12 generation and TrustManagerFactory.init() run once on a shared background future
+        // so neither the EDT nor pre-window setup stalls; outbound client init synchronizes on it off the EDT.
+        TrustStore.installAsync(AndroidRuntime.dataDir)
         // Chromium (WebView) is needed by few extensions and its start takes the UI thread for about two seconds (it pumps its message loop there),
         // so it starts when an extension first asks for it (JcefRuntime.await), not in the background of every session.
         // libmpv is loaded early (the first Play must not wait for it).
@@ -140,7 +137,7 @@ object DesktopBootstrap {
     fun init(dataDir: File? = null): MainActivity {
         runCatching { Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) } // before OkHttp is first used, see main()
         if (dataDir != null) AndroidRuntime.init(dataDir) else AndroidRuntime.init()
-        TrustStore.install(AndroidRuntime.dataDir)
+        TrustStore.installAsync(AndroidRuntime.dataDir)
         // bundled Chromium (only where WebView2 is missing) takes a few seconds to start, do it in the background right away
         // (the extension sandbox process has no browser of its own: its hidden browser is the app's)
         if (System.getProperty("cloudstream.worker") == null && !com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) com.lagradost.desktop.runtime.web.JcefRuntime.startAsync()
@@ -340,9 +337,11 @@ object DesktopBootstrap {
         APIRepository.dubStatusActive = act.getApiDubstatusSettings()
 
         try {
-            // this ensures that no unnecessary space is taken
-            act.loadCache()
-            File(act.filesDir, "exoplayer").deleteRecursively() // old cache
+            // this ensures that no unnecessary space is taken (act.loadCache() already ran above)
+            ioSafe {
+                runCatching { File(act.filesDir, "exoplayer").deleteRecursively() } // old cache
+                    .onFailure { logError(it) }
+            }
             MainActivity.deleteFileOnExit(File(act.cacheDir, "exoplayer"))   // current cache
         } catch (e: Exception) {
             logError(e)
