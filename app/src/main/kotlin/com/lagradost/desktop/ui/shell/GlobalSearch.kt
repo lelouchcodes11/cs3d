@@ -20,7 +20,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
@@ -73,16 +78,68 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
         else -> emptyList()
     }
 
+    GlobalSearchField(
+        text = text,
+        onTextChange = { ShellState.searchText = it },
+        rows = rows,
+        placeholder = if (only != null) "Search in $only…   (Ctrl+K)" else "Search all extensions…   (Ctrl+K)",
+        focusRequester = ShellState.searchFocus,
+        onSubmit = ::submit,
+        onFocusChange = { focused = it; if (it) hadFocus[0] = true else if (hadFocus[0]) { hadFocus[0] = false; onBlur() } },
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun GlobalSearchField(
+    text: String,
+    onTextChange: (String) -> Unit,
+    rows: List<Pair<String, Boolean>>,
+    placeholder: String,
+    focusRequester: FocusRequester,
+    onSubmit: (String) -> Unit,
+    onFocusChange: (Boolean) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    var focused by remember { mutableStateOf(false) }
+    var activeIndex by remember { mutableStateOf(-1) }
+    LaunchedEffect(text, rows) { activeIndex = -1 }
+
     Box(modifier) {
         TextBox(
             value = text,
-            onValueChange = { ShellState.searchText = it },
-            placeholder = if (only != null) "Search in $only…   (Ctrl+K)" else "Search all extensions…   (Ctrl+K)",
+            onValueChange = onTextChange,
+            placeholder = placeholder,
             leadingIcon = Icons.Search,
-            focusRequester = ShellState.searchFocus,
-            onSubmit = { submit(text) },
+            focusRequester = focusRequester,
+            onSubmit = { onSubmit(rows.getOrNull(activeIndex)?.first ?: text) },
+            onKey = { e ->
+                if (e.type != KeyEventType.KeyDown || !focused || rows.isEmpty()) false
+                else when (e.key) {
+                    Key.DirectionDown -> {
+                        activeIndex = (activeIndex + 1).coerceAtMost(rows.lastIndex)
+                        true
+                    }
+                    Key.DirectionUp -> {
+                        activeIndex = (activeIndex - 1).coerceAtLeast(-1)
+                        true
+                    }
+                    Key.NumPadEnter -> {
+                        onSubmit(rows.getOrNull(activeIndex)?.first ?: text)
+                        true
+                    }
+                    Key.Escape -> {
+                        if (activeIndex >= 0) { activeIndex = -1; true } else false
+                    }
+                    else -> false
+                }
+            },
             // the first report of a box that was never focused is "not focused": that is not a loss of focus
-            onFocusChange = { focused = it; if (it) hadFocus[0] = true else if (hadFocus[0]) { hadFocus[0] = false; onBlur() } },
+            onFocusChange = {
+                focused = it
+                if (!it) activeIndex = -1
+                onFocusChange(it)
+            },
             modifier = Modifier.fillMaxWidth(),
             pill = true,
             height = 38.dp,
@@ -91,7 +148,9 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
             Popup(popupPositionProvider = BelowAnchor(4), properties = PopupProperties(focusable = false)) {
                 FlyoutSurface(Modifier.width(480.dp)) {
                     Column(Modifier.padding(vertical = 4.dp)) {
-                        for ((s, isHistory) in rows) SuggestionRow(s, isHistory) { submit(s) }
+                        rows.forEachIndexed { index, (s, isHistory) ->
+                            SuggestionRow(s, isHistory, active = index == activeIndex) { onSubmit(s) }
+                        }
                     }
                 }
             }
@@ -100,7 +159,7 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
 }
 
 @Composable
-private fun SuggestionRow(text: String, history: Boolean, onClick: () -> Unit) {
+private fun SuggestionRow(text: String, history: Boolean, active: Boolean = false, onClick: () -> Unit) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
@@ -111,7 +170,7 @@ private fun SuggestionRow(text: String, history: Boolean, onClick: () -> Unit) {
             .fillMaxWidth()
             .height(36.dp)
             .clip(shape)
-            .background(if (hovered) c.subtleHover else Color.Transparent, shape)
+            .background(if (hovered || active) c.subtleHover else Color.Transparent, shape)
             .fluentClickable(source, true, shape, Role.Button, onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

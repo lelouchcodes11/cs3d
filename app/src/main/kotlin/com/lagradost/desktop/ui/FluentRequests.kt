@@ -91,7 +91,11 @@ private fun showTextInput(r: DesktopDialogs.Request.TextInput) {
             title = r.name, primary = label(R.string.sort_apply), close = label(R.string.sort_cancel), width = 460.dp,
             onPrimary = { applied = true; r.callback(text); r.dismissCallback() },
             onClose = { if (!applied) r.dismissCallback() },
-        ) { TextBox(text, { text = it }, Modifier.fillMaxWidth(), focusRequester = remember { FocusRequester() }) },
+        ) {
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+            TextBox(text, { text = it }, Modifier.fillMaxWidth(), focusRequester = focus)
+        },
     )
 }
 
@@ -191,10 +195,12 @@ private fun showPin(r: DesktopDialogs.Request.PinInput) {
         },
         onClose = { if (!finished) { finished = true; r.callback(null) } },
     ) {
+        val focus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             TextBox(
                 pin, ::onChange, Modifier.fillMaxWidth(), placeholder = "••••", leadingIcon = Icons.Lock,
-                visualTransformation = PasswordVisualTransformation(), focusRequester = remember { FocusRequester() },
+                visualTransformation = PasswordVisualTransformation(), focusRequester = focus,
                 onSubmit = { if (valid) finish(pin) },
             )
             error?.let { FText(it, color = Fluent.colors.critical, style = Fluent.type.caption) }

@@ -148,15 +148,25 @@ class AlertController(private val context: Context, private val dialog: DialogIn
 
     /** A native UI pressed a button: the listener runs, then the dialog closes (like the view button does) */
     fun clickButton(which: Int) {
-        buttonListeners[which]?.onClick(dialog, which)
-        dialog.dismiss()
+        try {
+            buttonListeners[which]?.onClick(dialog, which)
+        } finally {
+            dialog.dismiss()
+        }
     }
 
     /** A native UI picked a list item */
     fun clickItem(index: Int) {
         val p = listParams ?: return
-        p.mOnClickListener?.onClick(dialog, index)
-        if (!p.mIsSingleChoice && !p.mIsMultiChoice) dialog.dismiss()
+        if (!p.mIsSingleChoice && !p.mIsMultiChoice) {
+            try {
+                p.mOnClickListener?.onClick(dialog, index)
+            } finally {
+                dialog.dismiss()
+            }
+        } else {
+            p.mOnClickListener?.onClick(dialog, index)
+        }
     }
 
     fun toggleItem(index: Int, checked: Boolean) {
@@ -259,8 +269,11 @@ class AlertController(private val context: Context, private val dialog: DialogIn
             b.setBackground(null)
             b.setVisibility(if (buttonTexts[which].isNullOrEmpty()) View.GONE else View.VISIBLE)
             b.setOnClickListener {
-                buttonListeners[which]?.onClick(dialog, which)
-                dialog.dismiss()
+                try {
+                    buttonListeners[which]?.onClick(dialog, which)
+                } finally {
+                    dialog.dismiss()
+                }
             }
             buttons[which] = b
             val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -307,8 +320,11 @@ class AlertController(private val context: Context, private val dialog: DialogIn
                 }
             }
             else -> lv.setOnItemClickListener { _, _, position, _ ->
-                p.mOnClickListener?.onClick(dialog, position)
-                dialog.dismiss()
+                try {
+                    p.mOnClickListener?.onClick(dialog, position)
+                } finally {
+                    dialog.dismiss()
+                }
             }
         }
         listView = lv

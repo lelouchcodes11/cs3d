@@ -162,19 +162,117 @@ fun MenuFlyout(
 }
 
 @Composable
-private fun MenuColumn(entries: List<MenuEntry>, onDismiss: () -> Unit) {
-    // the submenu that is open (the pointer rests on its row); another row under the pointer closes it
-    var openSub by remember { mutableStateOf<MenuSub?>(null) }
-    Column(Modifier.padding(vertical = 4.dp).width(IntrinsicSize.Max)) {
-        for (entry in entries) {
+private fun MenuColumn(
+    entries: List<MenuEntry>,
+    onDismiss: () -> Unit,
+    onClose: (() -> Unit)? = null,
+    registerKeyHandler: (((androidx.compose.ui.input.key.KeyEvent) -> Boolean)?) -> Unit = {},
+) {
+    // the submenu that is open (the pointer rests on its row or keyboard opened it); another row under the pointer closes it
+    var openSub by remember(entries) { mutableStateOf<MenuSub?>(null) }
+    val navigableIndices = remember(entries) {
+        entries.indices.filter { i ->
+            val e = entries[i]
+            (e is MenuItem && e.enabled) || e is MenuSub
+        }
+    }
+    var activeIndex by remember(entries) { mutableStateOf(navigableIndices.firstOrNull() ?: -1) }
+    var subKeyHandler by remember(entries) { mutableStateOf<((androidx.compose.ui.input.key.KeyEvent) -> Boolean)?>(null) }
+
+    val handleKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean = { e ->
+        if (e.type != KeyEventType.KeyDown) {
+            false
+        } else if (openSub != null) {
+            when {
+                subKeyHandler?.invoke(e) == true -> true
+                e.key == Key.Escape -> { onDismiss(); true }
+                e.key == Key.DirectionLeft -> { openSub = null; true }
+                else -> false
+            }
+        } else {
+            when (e.key) {
+                Key.DirectionDown -> {
+                    if (navigableIndices.isNotEmpty()) {
+                        val pos = navigableIndices.indexOf(activeIndex)
+                        activeIndex = if (pos < 0) navigableIndices.first() else navigableIndices[(pos + 1).coerceAtMost(navigableIndices.lastIndex)]
+                    }
+                    true
+                }
+                Key.DirectionUp -> {
+                    if (navigableIndices.isNotEmpty()) {
+                        val pos = navigableIndices.indexOf(activeIndex)
+                        activeIndex = if (pos < 0) navigableIndices.last() else navigableIndices[(pos - 1).coerceAtLeast(0)]
+                    }
+                    true
+                }
+                Key.Enter, Key.NumPadEnter -> {
+                    when (val active = entries.getOrNull(activeIndex)) {
+                        is MenuItem -> if (active.enabled) { onDismiss(); active.onClick() }
+                        is MenuSub -> openSub = active
+                        else -> Unit
+                    }
+                    true
+                }
+                Key.DirectionRight -> {
+                    val active = entries.getOrNull(activeIndex)
+                    if (active is MenuSub) { openSub = active; true } else false
+                }
+                Key.DirectionLeft -> {
+                    if (onClose != null) { onClose(); true } else false
+                }
+                Key.Escape -> {
+                    onDismiss()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    val latestHandleKey by androidx.compose.runtime.rememberUpdatedState(handleKey)
+    val columnModifier = if (onClose == null) {
+        val focus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+        Modifier
+            .focusRequester(focus)
+            .focusTarget()
+            .onPreviewKeyEvent { latestHandleKey(it) }
+    } else {
+        androidx.compose.runtime.DisposableEffect(registerKeyHandler) {
+            val dispatcher: (androidx.compose.ui.input.key.KeyEvent) -> Boolean = { latestHandleKey(it) }
+            registerKeyHandler(dispatcher)
+            onDispose { registerKeyHandler(null) }
+        }
+        Modifier
+    }
+
+    Column(columnModifier.padding(vertical = 4.dp).width(IntrinsicSize.Max)) {
+        entries.forEachIndexed { i, entry ->
             when (entry) {
                 MenuSeparator -> Box(Modifier.padding(vertical = 4.dp)) { Divider() }
-                is MenuItem -> MenuRow(entry, onHover = { openSub = null }) { onDismiss(); entry.onClick() }
+                is MenuItem -> MenuRow(
+                    entry,
+                    active = i == activeIndex,
+                    onHover = { openSub = null; if (entry.enabled) activeIndex = i },
+                ) { onDismiss(); entry.onClick() }
                 is MenuSub -> Box {
-                    MenuRow(MenuItem(entry.text, entry.icon) {}, open = openSub === entry, sub = true, onHover = { openSub = entry }) { openSub = if (openSub === entry) null else entry }
+                    MenuRow(
+                        MenuItem(entry.text, entry.icon) {},
+                        open = openSub === entry,
+                        active = i == activeIndex,
+                        sub = true,
+                        onHover = { activeIndex = i; openSub = entry },
+                    ) { activeIndex = i; openSub = if (openSub === entry) null else entry }
                     if (openSub === entry) {
                         Popup(popupPositionProvider = BesideAnchor(), properties = PopupProperties(focusable = false)) {
-                            FlyoutSurface(Modifier.widthIn(min = 160.dp, max = 360.dp)) { MenuColumn(entry.entries, onDismiss) }
+                            FlyoutSurface(Modifier.widthIn(min = 160.dp, max = 360.dp)) {
+                                MenuColumn(
+                                    entry.entries,
+                                    onDismiss = onDismiss,
+                                    onClose = { openSub = null },
+                                    registerKeyHandler = { subKeyHandler = it },
+                                )
+                            }
                         }
                     }
                 }
@@ -184,7 +282,7 @@ private fun MenuColumn(entries: List<MenuEntry>, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun MenuRow(item: MenuItem, open: Boolean = false, sub: Boolean = false, onHover: (() -> Unit)? = null, onClick: () -> Unit) {
+private fun MenuRow(item: MenuItem, open: Boolean = false, active: Boolean = false, sub: Boolean = false, onHover: (() -> Unit)? = null, onClick: () -> Unit) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
@@ -195,7 +293,7 @@ private fun MenuRow(item: MenuItem, open: Boolean = false, sub: Boolean = false,
             .padding(horizontal = 4.dp)
             .fillMaxWidth()
             .height(32.dp)
-            .background(if ((hovered || open) && item.enabled) c.subtleHover else Color.Transparent, shape)
+            .background(if ((hovered || open || active) && item.enabled) c.subtleHover else Color.Transparent, shape)
             .fluentClickable(source, item.enabled, shape, Role.Button, onClick)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

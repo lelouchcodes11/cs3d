@@ -69,8 +69,14 @@ object FluentAlerts {
             secondary = neutral,
             close = negative ?: if (positive == null && neutral == null) (if (plainList) "Cancel" else "OK") else null,
             width = if (hasItems) 480.dp else 460.dp,
-            onPrimary = { controller.clickButton(DialogInterface.BUTTON_POSITIVE) },
-            onSecondary = { controller.clickButton(DialogInterface.BUTTON_NEUTRAL) },
+            onPrimary = {
+                shown.remove(dialog)
+                controller.clickButton(DialogInterface.BUTTON_POSITIVE)
+            },
+            onSecondary = {
+                shown.remove(dialog)
+                controller.clickButton(DialogInterface.BUTTON_NEUTRAL)
+            },
             onClose = {
                 shown.remove(dialog)
                 if (negative != null) controller.clickButton(DialogInterface.BUTTON_NEGATIVE)
@@ -78,7 +84,17 @@ object FluentAlerts {
                 else controller.cancelDialog()
             },
         ) { dismiss ->
-            AlertBody(model.message?.toString(), model.items, model.multi, model.single, checked, model.checkedItem, controller, dismiss)
+            AlertBody(
+                model.message?.toString(),
+                model.items,
+                model.multi,
+                model.single,
+                checked,
+                model.checkedItem,
+                controller,
+                onBeforePlainDismiss = { shown.remove(dialog) },
+                dismiss = dismiss,
+            )
         }
         shown[dialog] = d
         Overlays.show(d)
@@ -100,6 +116,7 @@ private fun AlertBody(
     checkedInitial: List<Boolean>,
     checkedItem: Int,
     controller: AlertController,
+    onBeforePlainDismiss: () -> Unit,
     dismiss: () -> Unit,
 ) {
     val c = Fluent.colors
@@ -126,7 +143,14 @@ private fun AlertBody(
                                         controller.toggleItem(index, next)
                                     }
                                     single -> { selected = index; controller.clickItem(index) }
-                                    else -> { controller.clickItem(index); dismiss() }
+                                    else -> {
+                                        onBeforePlainDismiss()
+                                        try {
+                                            controller.clickItem(index)
+                                        } finally {
+                                            dismiss()
+                                        }
+                                    }
                                 }
                             }.padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
