@@ -89,6 +89,7 @@ object ResetApp {
             Thread.sleep(500)
         }
         DataKeep.forget()
+        runCatching { com.lagradost.desktop.isolate.ExtensionKeyRegistry.clear() }
         // the extensions' sandbox has a profile of its own in Windows: nothing of the app is to be left on the PC
         if (com.lagradost.desktop.isolate.AppContainerLauncher.available) com.lagradost.desktop.isolate.AppContainerLauncher.deleteProfile(com.lagradost.desktop.isolate.IsolatedHost.CONTAINER)
         return left

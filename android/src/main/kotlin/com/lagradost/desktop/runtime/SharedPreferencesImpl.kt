@@ -50,6 +50,13 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
 
     private class Delta(val clear: Boolean, val del: Set<String>, val put: Map<String, Any>)
 
+    private class CommitResult(
+        val changed: List<String?>,
+        val putKeys: Set<String>,
+        val removedKeys: Set<String>,
+        val cleared: Boolean,
+    )
+
     private data class Stamp(val modified: Long, val length: Long)
 
     companion object {
@@ -80,6 +87,11 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             val list = synchronized(instances) { instances.toList() }
             for (p in list) p.writeToDiskIfDirty()
         }
+
+        /** Called on the caller thread after a commit/apply mutates this store (null in worker process) */
+        @Volatile
+        @JvmStatic
+        var onCommitted: ((store: String, putKeys: Set<String>, removedKeys: Set<String>, cleared: Boolean) -> Unit)? = null
 
         private fun stampOf(f: File): Stamp = if (f.isFile) Stamp(f.lastModified(), f.length()) else NO_FILE
     }
@@ -439,9 +451,12 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             clear = true; this
         }
 
-        private fun commitToMemory(): List<String?> {
+        private fun commitToMemory(trackHook: Boolean): CommitResult {
             ensureLoaded()
             val changed = ArrayList<String?>()
+            val putKeys = if (trackHook) HashSet<String>() else null
+            val removedKeys = if (trackHook) HashSet<String>() else null
+            var wasCleared = false
             var kept = 0
             // which keys were kept (named in the log: "1 of your saved items" alone did not say what a sync extension went after)
             val keptKeys = ArrayList<String>()
@@ -467,6 +482,11 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                     }
                     if (clear) {
                         val survivors = if (keep.isEmpty()) emptyMap() else map.filterKeys { it in keep }
+                        if (survivors.isEmpty()) {
+                            wasCleared = true
+                        } else if (removedKeys != null) {
+                            for (k in map.keys) if (k !in keep) removedKeys.add(k)
+                        }
                         if (map.isNotEmpty()) {
                             map.clear()
                             changed.add(null)
@@ -480,6 +500,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                     }
                     for (k in removed) {
                         if (k in keep) { if (map.containsKey(k)) { kept++; keptKeys += k }; continue }
+                        removedKeys?.add(k)
                         if (map.containsKey(k)) {
                             map.remove(k)
                             changed.add(k)
@@ -491,17 +512,21 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                         // Like Android, putting null removes the key
                         if (v == null) {
                             if (k in keep) { kept++; keptKeys += k; continue }
+                            removedKeys?.add(k)
                             if (map.containsKey(k)) {
                                 map.remove(k)
                                 changed.add(k)
                                 pendingDel.add(k)
                                 pendingPut.remove(k)
                             }
-                        } else if (map[k] != v || !map.containsKey(k)) {
-                            map[k] = v
-                            changed.add(k)
-                            pendingPut[k] = v
-                            pendingDel.remove(k)
+                        } else {
+                            putKeys?.add(k)
+                            if (map[k] != v || !map.containsKey(k)) {
+                                map[k] = v
+                                changed.add(k)
+                                pendingPut[k] = v
+                                pendingDel.remove(k)
+                            }
                         }
                     }
                     // what the same bulk deletion took out a moment ago comes back
@@ -520,20 +545,31 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                 }
             }
             if (kept > 0) WipeGuard.report(file.nameWithoutExtension, kept, total.coerceAtLeast(kept), keptKeys)
-            return changed
+            return CommitResult(changed, putKeys ?: emptySet(), removedKeys ?: emptySet(), wasCleared)
+        }
+
+        private fun notifyCommitHook(hook: ((String, Set<String>, Set<String>, Boolean) -> Unit)?, result: CommitResult) {
+            if (hook == null) return
+            if (result.putKeys.isNotEmpty() || result.removedKeys.isNotEmpty() || result.cleared) {
+                runCatching { hook(file.nameWithoutExtension, result.putKeys, result.removedKeys, result.cleared) }
+            }
         }
 
         override fun commit(): Boolean {
-            val changed = commitToMemory()
+            val hook = onCommitted
+            val result = commitToMemory(hook != null)
             writeToDiskIfDirty()
-            notifyListeners(changed)
+            notifyListeners(result.changed)
+            notifyCommitHook(hook, result)
             return true
         }
 
         override fun apply() {
-            val changed = commitToMemory()
-            if (changed.isNotEmpty()) scheduleWrite()
-            notifyListeners(changed)
+            val hook = onCommitted
+            val result = commitToMemory(hook != null)
+            if (result.changed.isNotEmpty()) scheduleWrite()
+            notifyListeners(result.changed)
+            notifyCommitHook(hook, result)
         }
     }
 }

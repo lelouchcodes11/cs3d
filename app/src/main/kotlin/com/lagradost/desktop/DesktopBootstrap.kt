@@ -131,6 +131,7 @@ object DesktopBootstrap {
         }
         ContextImpl.appResourceTable = resourceIndex()
         AndroidRuntime.startApplication(CloudStreamApp())
+        com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
         // work the window's thread would otherwise do the first time a page needs it, and Chromium when the last run needed it
         Warmups.start()
     }
@@ -152,6 +153,7 @@ object DesktopBootstrap {
         ContextImpl.appResourceTable = resourceIndex()
         val application = CloudStreamApp()
         AndroidRuntime.startApplication(application)
+        com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
 
         val act = MainActivity()
         act.attach(AndroidRuntime.context, application)

@@ -372,11 +372,16 @@ object IsolatedHost {
      * the app's own look and anything that looks like a credential), the data store keys that are an extension's (its provider switches), the extensions' own
      * preference files (what is changed on an extension's settings page) and the browser's user agent. Sent again when it changed.
      */
-    private fun settingsSnapshot(): JsonNode {
+    internal fun settingsSnapshot(): JsonNode {
         val ctx = AndroidRuntime.context
+        val defaultStore = androidx.preference.PreferenceManager.getDefaultSharedPreferencesName(ctx)
         val root = mapper.createObjectNode()
-        root.set<JsonNode>("default", typed(androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx).all) { !it.startsWith("desktop_") && !sensitive.containsMatchIn(it) })
-        root.set<JsonNode>("store", typed(ctx.getSharedPreferences("rebuild_preference", 0).all) { !appStoreKey.containsMatchIn(it) })
+        root.set<JsonNode>("default", typed(androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx).all) {
+            ExtensionKeyRegistry.isAllowed(defaultStore, it) || (!it.startsWith("desktop_", ignoreCase = true) && !sensitive.containsMatchIn(it))
+        })
+        root.set<JsonNode>("store", typed(ctx.getSharedPreferences("rebuild_preference", 0).all) {
+            ExtensionKeyRegistry.isAllowed("rebuild_preference", it) || (!ExtensionKeyRegistry.isAppReserved(it) && !appStoreKey.containsMatchIn(it))
+        })
         val files = mapper.createObjectNode()
         val appFiles = setOf("com.lagradost.cloudstream3_preferences", "rebuild_preference")
         AndroidRuntime.sharedPrefsDir().listFiles { f -> f.isFile && f.name.endsWith(".xml") }?.forEach { f ->
@@ -392,7 +397,7 @@ object IsolatedHost {
     /** The settings the running sandbox was last sent (null: it has none yet, the next copy is the whole one) */
     @Volatile private var lastSentSettings: JsonNode? = null
 
-    private fun settingsDelta(old: JsonNode?, new: JsonNode): JsonNode {
+    internal fun settingsDelta(old: JsonNode?, new: JsonNode): JsonNode {
         if (old == null) return new
         fun diff(o: JsonNode?, n: JsonNode?): com.fasterxml.jackson.databind.node.ObjectNode {
             val r = mapper.createObjectNode()
