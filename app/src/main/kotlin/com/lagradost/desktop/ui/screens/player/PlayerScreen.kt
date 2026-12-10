@@ -796,9 +796,9 @@ private fun PlayerContent(s: PlayerSession) {
         BoostPill(s, Modifier.align(Alignment.TopCenter).padding(top = if (pip) 14.dp else 56.dp))
         // subtitles: fetching, on, or given up; at the top right, lower while the controls are shown
         if (!pip) {
-            val pillTop by androidx.compose.animation.core.animateDpAsState(if (visible) (if (modernChrome) 112.dp else 96.dp) else 24.dp, glide(300))
-            SubtitlePill(s, Modifier.align(Alignment.TopEnd).padding(top = pillTop, end = 28.dp + com.lagradost.desktop.ui.shell.captionInset))
-            TorrentPill(s, Modifier.align(Alignment.TopStart).padding(top = pillTop, start = 28.dp))
+            val pillTop = androidx.compose.animation.core.animateDpAsState(if (visible) (if (modernChrome) 112.dp else 96.dp) else 24.dp, glide(300))
+            SubtitlePill(s, Modifier.align(Alignment.TopEnd).padding(end = 28.dp + com.lagradost.desktop.ui.shell.captionInset).offset { androidx.compose.ui.unit.IntOffset(0, pillTop.value.roundToPx()) })
+            TorrentPill(s, Modifier.align(Alignment.TopStart).padding(start = 28.dp).offset { androidx.compose.ui.unit.IntOffset(0, pillTop.value.roundToPx()) })
         }
 
         val episodesOn = showEpisodes && !pip
@@ -893,30 +893,71 @@ private fun androidx.compose.foundation.layout.BoxScope.SkipLayer(s: PlayerSessi
         com.lagradost.cloudstream3.utils.videoskip.SkipType.Intro -> true
         else -> false
     }
-    val above by androidx.compose.animation.core.animateDpAsState(if (visible) 128.dp else 44.dp, glide(420))
-    val enter = fadeIn(glide(300)) + androidx.compose.animation.slideInVertically(glide(460)) { it / 2 }
-    val exit = fadeOut(tween(140)) + androidx.compose.animation.slideOutVertically(tween(160)) { it / 3 }
     // the last stamp stays while the button fades out
     var lastStamp by remember { mutableStateOf(stamp) }
     if (stamp != null) lastStamp = stamp
+    val shown = stamp ?: lastStamp
+    val skipLabel = shown?.uiText?.asStringNull(com.lagradost.desktop.DesktopBootstrap.activity) ?: "Skip"
+    SkipLayerContent(
+        stateKey = s,
+        visible = visible,
+        pip = pip,
+        hasStamp = stamp != null,
+        isOpening = isOpening,
+        skipLabel = if (shown != null) skipLabel else null,
+        skipProgress = if (Appearance.autoSkipStamps && Appearance.autoSkipDelay5s) (5 - countdown) / 5f else null,
+        onSkipStamp = { s.skipStamp() },
+        hasNext = s.hasNext,
+        durationMs = s.durationMs,
+        positionMs = { s.positionMs },
+        onNextEpisode = { s.nextEpisode() },
+    )
+}
+
+@Composable
+internal fun androidx.compose.foundation.layout.BoxScope.SkipLayerContent(
+    stateKey: Any,
+    visible: Boolean,
+    pip: Boolean,
+    hasStamp: Boolean,
+    isOpening: Boolean,
+    skipLabel: String?,
+    skipProgress: Float?,
+    onSkipStamp: () -> Unit,
+    hasNext: Boolean,
+    durationMs: Long,
+    positionMs: () -> Long,
+    onNextEpisode: () -> Unit,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val above = androidx.compose.animation.core.animateDpAsState(if (visible) 128.dp else 44.dp, glide(420))
+    val enter = fadeIn(glide(300)) + androidx.compose.animation.slideInVertically(glide(460)) { it / 2 }
+    val exit = fadeOut(tween(140)) + androidx.compose.animation.slideOutVertically(tween(160)) { it / 3 }
     AnimatedVisibility(
-        stamp != null && !pip,
-        Modifier.align(if (isOpening) Alignment.BottomStart else Alignment.BottomEnd).padding(start = 28.dp, end = 28.dp, bottom = above),
+        hasStamp && !pip,
+        Modifier.align(if (isOpening) Alignment.BottomStart else Alignment.BottomEnd)
+            .padding(horizontal = 28.dp)
+            .offset { androidx.compose.ui.unit.IntOffset(0, -above.value.roundToPx()) },
         enter = enter, exit = exit,
     ) {
-        val shown = stamp ?: lastStamp
-        if (shown != null) {
-            val label = shown.uiText.asStringNull(com.lagradost.desktop.DesktopBootstrap.activity) ?: "Skip"
-            SkipPill(label, if (Appearance.autoSkipStamps && Appearance.autoSkipDelay5s) (5 - countdown) / 5f else null, { s.skipStamp() })
+        if (skipLabel != null) {
+            SkipPill(skipLabel, skipProgress, onSkipStamp)
         }
     }
     NextEpisodePrompt(
-        s = s,
+        stateKey = stateKey,
         pip = pip,
-        stamp = stamp,
+        hasNext = hasNext,
+        durationMs = durationMs,
+        hasStamp = hasStamp,
+        positionMs = positionMs,
+        onNextEpisode = onNextEpisode,
         enter = enter,
         exit = exit,
-        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = above),
+        modifier = Modifier.align(Alignment.BottomEnd)
+            .padding(end = 28.dp)
+            .offset { androidx.compose.ui.unit.IntOffset(0, -above.value.roundToPx()) },
     )
 }
 
@@ -953,29 +994,6 @@ internal fun ScreenTextDismissEffect(
  * Leaf composable for the next-episode countdown pill. Short-circuits before reading [PlayerSession.positionMs]
  * when ineligible, and gates visibility with [derivedStateOf] so 4 Hz ticks outside the final 25 s never recompose [SkipLayer].
  */
-@Composable
-private fun NextEpisodePrompt(
-    s: PlayerSession,
-    pip: Boolean,
-    stamp: com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp?,
-    enter: androidx.compose.animation.EnterTransition,
-    exit: androidx.compose.animation.ExitTransition,
-    modifier: Modifier = Modifier,
-) {
-    NextEpisodePrompt(
-        stateKey = s,
-        pip = pip,
-        hasNext = s.hasNext,
-        durationMs = s.durationMs,
-        hasStamp = stamp != null,
-        positionMs = { s.positionMs },
-        onNextEpisode = { s.nextEpisode() },
-        enter = enter,
-        exit = exit,
-        modifier = modifier,
-    )
-}
-
 @Composable
 internal fun NextEpisodePrompt(
     stateKey: Any,
@@ -1516,40 +1534,127 @@ private fun PlayerChrome(
 /** Elapsed time, the seek bar and the length of the video (a live channel has only the bar) */
 @Composable
 private fun SeekRow(s: PlayerSession) {
+    ClassicSeekRow(
+        stateKey = s,
+        live = s.live,
+        liveWindowKnown = s.liveWindowKnown,
+        positionMs = { s.positionMs },
+        durationMs = { s.durationMs },
+        liveElapsedMs = { s.liveElapsedMs },
+        liveAtEdge = { s.liveAtEdge },
+        liveLengthMs = { s.liveLengthMs },
+        seekBar = { SeekBar(s) },
+    )
+}
+
+@Composable
+internal fun ClassicSeekRow(
+    stateKey: Any,
+    live: Boolean,
+    liveWindowKnown: Boolean,
+    positionMs: () -> Long,
+    durationMs: () -> Long,
+    liveElapsedMs: () -> Long = { 0L },
+    liveAtEdge: () -> Boolean = { true },
+    liveLengthMs: () -> Long = { 0L },
+    showRemainingTime: () -> Boolean = { Appearance.showRemainingTime },
+    onToggleRemaining: () -> Unit = {
+        Appearance.showRemainingTime = !Appearance.showRemainingTime
+        Appearance.save()
+    },
+    onRowCompose: (() -> Unit)? = null,
+    onElapsedCompose: (() -> Unit)? = null,
+    onRemainingCompose: (() -> Unit)? = null,
+    seekBar: @Composable () -> Unit,
+) {
+    if (onRowCompose != null) androidx.compose.runtime.SideEffect(onRowCompose)
     val time = Fluent.type.bodyStrong.copy(fontFeatureSettings = "tnum")
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (!s.live) FText(fmt(s.positionMs), Modifier.widthIn(min = 52.dp), style = time, color = Color.White, maxLines = 1, softWrap = false)
+        if (!live) ClassicElapsedTime(stateKey, positionMs, time, onElapsedCompose)
         // a live channel: how far into its window playback is (left) and how long the window is (right)
-        else if (s.liveWindowKnown) FText(fmt(s.liveElapsedMs), Modifier.widthIn(min = 52.dp), style = time, color = Color.White, maxLines = 1, softWrap = false)
-        Box(Modifier.weight(1f)) { SeekBar(s) }
-        if (s.live) {
-            if (s.liveWindowKnown && s.liveAtEdge) com.lagradost.desktop.ui.fluent.Tooltip("Live: the newest picture of the channel") {
-                FText("LIVE", Modifier.widthIn(min = 54.dp), style = time.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = Color(0xFFFF6B6B), maxLines = 1, softWrap = false, textAlign = androidx.compose.ui.text.style.TextAlign.End)
-            } else if (s.liveWindowKnown) com.lagradost.desktop.ui.fluent.Tooltip("How far back you can go (what the channel keeps)") {
-                FText(fmt(s.liveLengthMs), Modifier.widthIn(min = 54.dp), style = time.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Normal), color = Color(0xB3FFFFFF), maxLines = 1, softWrap = false, textAlign = androidx.compose.ui.text.style.TextAlign.End)
-            }
+        else if (liveWindowKnown) ClassicLiveElapsedTime(stateKey, liveElapsedMs, time)
+        Box(Modifier.weight(1f)) { seekBar() }
+        if (live) {
+            if (liveWindowKnown) ClassicLiveWindowTime(stateKey, liveAtEdge, liveLengthMs, time)
         } else {
-            val remainingMs = (s.durationMs - s.positionMs).coerceAtLeast(0L)
-            val text = if (Appearance.showRemainingTime) "-${fmt(remainingMs)}" else fmt(s.durationMs)
-            val tooltip = if (Appearance.showRemainingTime) "Remaining time (click for total)" else "Total duration (click for remaining)"
-            com.lagradost.desktop.ui.fluent.Tooltip(tooltip) {
-                val shape = RoundedCornerShape(4.dp)
-                FText(
-                    text,
-                    Modifier.widthIn(min = 54.dp)
-                        .clip(shape)
-                        .fluentClickable(rememberInteraction(), true, shape, Role.Button) {
-                            Appearance.showRemainingTime = !Appearance.showRemainingTime
-                            Appearance.save()
-                        },
-                    style = time.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Normal),
-                    color = Color(0xB3FFFFFF),
-                    maxLines = 1,
-                    softWrap = false,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.End
-                )
+            ClassicRemainingTime(stateKey, durationMs, positionMs, showRemainingTime, onToggleRemaining, time, onRemainingCompose)
+        }
+    }
+}
+
+@Composable
+private fun ClassicElapsedTime(
+    stateKey: Any,
+    positionMs: () -> Long,
+    style: androidx.compose.ui.text.TextStyle,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val seconds by remember(stateKey) { derivedStateOf { (positionMs() / 1000L).coerceAtLeast(0L) } }
+    FText(fmt(seconds * 1000L), Modifier.widthIn(min = 52.dp), style = style, color = Color.White, maxLines = 1, softWrap = false)
+}
+
+@Composable
+private fun ClassicLiveElapsedTime(
+    stateKey: Any,
+    liveElapsedMs: () -> Long,
+    style: androidx.compose.ui.text.TextStyle,
+) {
+    val seconds by remember(stateKey) { derivedStateOf { (liveElapsedMs() / 1000L).coerceAtLeast(0L) } }
+    FText(fmt(seconds * 1000L), Modifier.widthIn(min = 52.dp), style = style, color = Color.White, maxLines = 1, softWrap = false)
+}
+
+@Composable
+private fun ClassicLiveWindowTime(
+    stateKey: Any,
+    liveAtEdge: () -> Boolean,
+    liveLengthMs: () -> Long,
+    style: androidx.compose.ui.text.TextStyle,
+) {
+    if (liveAtEdge()) com.lagradost.desktop.ui.fluent.Tooltip("Live: the newest picture of the channel") {
+        FText("LIVE", Modifier.widthIn(min = 54.dp), style = style.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = Color(0xFFFF6B6B), maxLines = 1, softWrap = false, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+    } else com.lagradost.desktop.ui.fluent.Tooltip("How far back you can go (what the channel keeps)") {
+        val seconds by remember(stateKey) { derivedStateOf { (liveLengthMs() / 1000L).coerceAtLeast(0L) } }
+        FText(fmt(seconds * 1000L), Modifier.widthIn(min = 54.dp), style = style.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Normal), color = Color(0xB3FFFFFF), maxLines = 1, softWrap = false, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+    }
+}
+
+@Composable
+private fun ClassicRemainingTime(
+    stateKey: Any,
+    durationMs: () -> Long,
+    positionMs: () -> Long,
+    showRemainingTime: () -> Boolean,
+    onToggleRemaining: () -> Unit,
+    style: androidx.compose.ui.text.TextStyle,
+    onCompose: (() -> Unit)? = null,
+) {
+    val showLeft = showRemainingTime()
+    val text by remember(stateKey, showLeft) {
+        derivedStateOf {
+            if (showLeft) {
+                val remainingSec = ((durationMs() - positionMs()).coerceAtLeast(0L)) / 1000L
+                "-${fmt(remainingSec * 1000L)}"
+            } else {
+                fmt(durationMs())
             }
         }
+    }
+    val tooltip = if (showLeft) "Remaining time (click for total)" else "Total duration (click for remaining)"
+    com.lagradost.desktop.ui.fluent.Tooltip(tooltip) {
+        if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+        val shape = RoundedCornerShape(4.dp)
+        FText(
+            text,
+            Modifier.widthIn(min = 54.dp)
+                .clip(shape)
+                .fluentClickable(rememberInteraction(), true, shape, Role.Button, onToggleRemaining),
+            style = style.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Normal),
+            color = Color(0xB3FFFFFF),
+            maxLines = 1,
+            softWrap = false,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+        )
     }
 }
 
@@ -1582,19 +1687,49 @@ private fun InfoChip(text: String) {
  */
 @Composable
 private fun SeekBar(s: PlayerSession) {
+    ClassicSeekBar(
+        live = { s.live },
+        durationMs = { s.durationMs },
+        barFraction = { s.barFraction },
+        barBuffered = { s.barBuffered },
+        stampRanges = { s.stampRanges() },
+        stampLabelAt = { ms -> s.stampLabelAt(ms) },
+        barLabelAt = { f -> s.barLabelAt(f) },
+        stillAt = { f -> s.seekThumbs?.frameAt(f) },
+        pointerInputModifier = { width, onHoverX, dragFraction, onDragFraction ->
+            Modifier.seekBarPointerInput(s, width, onHoverX, dragFraction, onDragFraction)
+        },
+    )
+}
+
+@Composable
+internal fun ClassicSeekBar(
+    live: () -> Boolean,
+    durationMs: () -> Long,
+    barFraction: () -> Float,
+    barBuffered: () -> Float,
+    stampRanges: () -> List<Pair<Long, Long>> = { emptyList() },
+    stampLabelAt: (Long) -> String? = { null },
+    barLabelAt: (Float) -> String = { "" },
+    stillAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap? = { null },
+    pointerInputModifier: (
+        width: () -> Float,
+        onHoverX: (Float?) -> Unit,
+        dragFraction: () -> Float?,
+        onDragFraction: (Float?) -> Unit,
+    ) -> Modifier = { _, _, _, _ -> Modifier },
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     var width by remember { mutableStateOf(1f) }
     var dragFraction by remember { mutableStateOf<Float?>(null) }
     var hoverX by remember { mutableStateOf<Float?>(null) }
-    val duration = s.durationMs.coerceAtLeast(1)
-    val shown = dragFraction ?: s.barFraction
-    val buffered = s.barBuffered
-    val stamps = if (s.live) emptyList() else s.stampFractions(duration)
     val active = hovered || dragFraction != null
-    val trackH by androidx.compose.animation.core.animateDpAsState(if (active) 7.dp else 4.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(160))
-    val thumb by androidx.compose.animation.core.animateFloatAsState(if (active) 1f else 0f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(180))
+    val trackH = androidx.compose.animation.core.animateDpAsState(if (active) 7.dp else 4.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(160))
+    val thumb = androidx.compose.animation.core.animateFloatAsState(if (active) 1f else 0f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(180))
     val accent = c.accent
 
     Box(
@@ -1604,30 +1739,40 @@ private fun SeekBar(s: PlayerSession) {
             .hoverable(source)
             .onSizeChanged { width = it.width.toFloat().coerceAtLeast(1f) }
             .pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand)
-            .seekBarPointerInput(s, { width }, { hoverX = it }, { dragFraction }, { dragFraction = it })
+            .then(pointerInputModifier({ width }, { hoverX = it }, { dragFraction }, { dragFraction = it }))
             .drawBehind {
-                val h = trackH.toPx()
+                val isLive = live()
+                val duration = durationMs().coerceAtLeast(1)
+                val shown = dragFraction ?: barFraction()
+                val buffered = barBuffered()
+                val h = trackH.value.toPx()
                 val y = (size.height - h) / 2
                 val r = androidx.compose.ui.geometry.CornerRadius(h / 2, h / 2)
                 drawRoundRect(Color(0x33FFFFFF), Offset(0f, y), Size(size.width, h), r)
                 drawRoundRect(Color(0x4DFFFFFF), Offset(0f, y), Size(size.width * buffered, h), r)
                 // skip markers (intro / outro)
-                for ((from, to) in stamps) drawRect(Color(0xCCFFD54F), Offset(size.width * from, y), Size(size.width * (to - from), h))
+                if (!isLive) for ((from, to) in stampRanges()) {
+                    val a = (from.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                    val b = (to.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                    if (b > a) drawRect(Color(0xCCFFD54F), Offset(a, y), Size(b - a, h))
+                }
                 // the played part: a flat accent fill (no glow)
                 drawRoundRect(accent, Offset(0f, y), Size(size.width * shown, h), r)
-                hoverX?.let { hx -> if (!s.live) drawRect(Color(0x66FFFFFF), Offset(hx - 1f, y), Size(2f, h)) }
-                if (thumb > 0f) {
+                hoverX?.let { hx -> if (!isLive) drawRect(Color(0x66FFFFFF), Offset(hx - 1f, y), Size(2f, h)) }
+                val t = thumb.value
+                if (t > 0f) {
                     val cx = size.width * shown
-                    drawCircle(Color.White, 7.dp.toPx() * thumb, Offset(cx, size.height / 2))
+                    drawCircle(Color.White, 7.dp.toPx() * t, Offset(cx, size.height / 2))
                 }
             },
     ) {
         hoverX?.let { x ->
+            val isLive = live()
             val f = (x / width).coerceIn(0f, 1f)
-            val stamp = if (s.live) null else s.stampLabelAt((f * s.durationMs).toLong())
-            val label = s.barLabelAt(f)
+            val stamp = if (isLive) null else stampLabelAt((f * durationMs()).toLong())
+            val label = barLabelAt(f)
             // the still of the scene (SeekThumbs), when there is one
-            val still = if (s.live) null else s.seekThumbs?.frameAt(f)
+            val still = if (isLive) null else stillAt(f)
             val stillW = if (still != null) 160f else 88f
             Box(Modifier.align(Alignment.TopStart).offset { androidx.compose.ui.unit.IntOffset(((x - stillW / 2).coerceIn(0f, (width - stillW).coerceAtLeast(0f))).toInt(), if (still != null) -(40.dp.roundToPx() + 92.dp.roundToPx()) else -40) }) {
                 Column(
@@ -1645,10 +1790,6 @@ private fun SeekBar(s: PlayerSession) {
         }
     }
 }
-
-/** Skip stamps as fractions of the duration */
-private fun PlayerSession.stampFractions(duration: Long): List<Pair<Float, Float>> =
-    stampRanges().map { (a, b) -> (a.toFloat() / duration).coerceIn(0f, 1f) to (b.toFloat() / duration).coerceIn(0f, 1f) }
 
 // ------------------------------------------------------------------------------------------------
 

@@ -35,6 +35,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -148,7 +150,13 @@ internal fun ExtensionSearch(provider: String?) {
 
 /** The pages in one capsule: a pill glides (spring) from the page you leave to the one you open; names show beside the icons while there is room */
 @Composable
-private fun NavCapsule(compact: Boolean, modifier: Modifier) {
+internal fun NavCapsule(
+    compact: Boolean,
+    modifier: Modifier,
+    onCompose: (() -> Unit)? = null,
+    onItemCompose: ((String) -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
     val items = navItems + footerItems
     val selected = items.indexOfFirst { it.id == Navigator.selectedTab.id() }
@@ -156,15 +164,14 @@ private fun NavCapsule(compact: Boolean, modifier: Modifier) {
     val spots = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
     val target = spots[selected]
     val spec = com.lagradost.desktop.ui.fluent.FluentMotion.springSoft<Float>()
-    val pillX by animateFloatAsState(target?.first ?: 0f, spec, label = "pillX")
-    val pillW by animateFloatAsState(target?.second ?: 0f, spec, label = "pillW")
-    val density = LocalDensity.current
+    val pillX = animateFloatAsState(target?.first ?: 0f, spec, label = "pillX")
+    val pillW = animateFloatAsState(target?.second ?: 0f, spec, label = "pillW")
     val shape = RoundedCornerShape(26.dp)
     val coloredPill = Appearance.navAccentPill
     // the default (classic) look is a dark glass capsule; in Light mode it is white glass with dark ink and a dark selected pill (a dark slab on a light page looked heavy)
     val light = !c.dark
     val isClassic = Appearance.theme == "classic" && !light
-    val pillShape = RoundedCornerShape(19.dp)
+    val pillColor = if (coloredPill) c.button else if (light) Color(0xFF16171C) else Color(0x2EFFFFFF)
     // laid out left to right in every language (the pill glides to a measured x); in Arabic the items come in the opposite order
     LeftToRight { rtl ->
     Box(
@@ -180,10 +187,20 @@ private fun NavCapsule(compact: Boolean, modifier: Modifier) {
         if (target != null && selected >= 0) {
             Box(
                 Modifier
-                    .offset { IntOffset(pillX.roundToInt(), 0) }
-                    .width(with(density) { pillW.toDp() })
-                    .height(38.dp)
-                    .background(if (coloredPill) c.button else if (light) Color(0xFF16171C) else Color(0x2EFFFFFF), pillShape),
+                    .matchParentSize()
+                    .drawBehind {
+                        val w = pillW.value.coerceAtLeast(0f)
+                        if (w > 0f) {
+                            val h = 38.dp.toPx()
+                            val r = 19.dp.toPx()
+                            drawRoundRect(
+                                color = pillColor,
+                                topLeft = Offset(pillX.value, (size.height - h) / 2f),
+                                size = Size(w, h),
+                                cornerRadius = CornerRadius(r, r),
+                            )
+                        }
+                    },
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -191,7 +208,16 @@ private fun NavCapsule(compact: Boolean, modifier: Modifier) {
                 val item = items[i]
                 // the divider stands between the pages and the utility pages, whichever side they are on
                 if (!rtl && i == navItems.size) Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(18.dp).background(if (light) c.divider else Color(0x26FFFFFF)))
-                CapsuleItem(item, selected = i == selected, showName = i < navItems.size && (!compact || i == selected), onPlace = { x, w -> spots[i] = x to w })
+                CapsuleItem(
+                    item,
+                    selected = i == selected,
+                    showName = i < navItems.size && (!compact || i == selected),
+                    onPlace = { x, w ->
+                        val next = x to w
+                        if (spots[i] != next) spots[i] = next
+                    },
+                    onCompose = onItemCompose?.let { cb -> { cb(item.id) } },
+                )
                 if (rtl && i == navItems.size) Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(18.dp).background(if (light) c.divider else Color(0x26FFFFFF)))
             }
         }
@@ -200,7 +226,14 @@ private fun NavCapsule(compact: Boolean, modifier: Modifier) {
 }
 
 @Composable
-private fun CapsuleItem(item: NavItem, selected: Boolean, showName: Boolean, onPlace: (Float, Float) -> Unit) {
+private fun CapsuleItem(
+    item: NavItem,
+    selected: Boolean,
+    showName: Boolean,
+    onPlace: (Float, Float) -> Unit,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()

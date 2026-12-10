@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -16,14 +17,19 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.lagradost.cloudstream3.ui.player.CSPlayerLoading
 import com.lagradost.desktop.player.ScreenText
+import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.FluentTheme
+import com.lagradost.desktop.ui.fluent.Motion
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import java.time.LocalTime
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 /**
@@ -418,5 +424,217 @@ class PlayerPositionRecompositionTest {
         assertEquals(40, beforeSkipRecompositions)
         assertEquals(0, afterRootRecompositions)
         assertEquals(0, afterSkipRecompositions)
+    }
+
+    @Test
+    fun skipLayerControlsToggleDoesNotRecomposeAcrossAnimationFramesAndKeepsClickBounds() {
+        val savedMotion = Appearance.motion
+        try {
+            Appearance.motion = Motion.Full
+            compose.mainClock.autoAdvance = false
+            var visible by mutableStateOf(false)
+            var skipLayerCompositions = 0
+            var skipClicks = 0
+
+            compose.setContent {
+                FluentTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        SkipLayerContent(
+                            stateKey = "skip-toggle-test",
+                            visible = visible,
+                            pip = false,
+                            hasStamp = true,
+                            isOpening = true,
+                            skipLabel = "Skip Intro",
+                            skipProgress = null,
+                            onSkipStamp = { skipClicks++ },
+                            hasNext = false,
+                            durationMs = 120_000L,
+                            positionMs = { 10_000L },
+                            onNextEpisode = {},
+                            onCompose = { skipLayerCompositions++ },
+                        )
+                    }
+                }
+            }
+
+            // Settle initial enter animation of SkipPill
+            repeat(30) {
+                compose.mainClock.advanceTimeBy(16L)
+                compose.mainClock.advanceTimeByFrame()
+            }
+            compose.waitForIdle()
+
+            // Toggle controls visible -> starts 420 ms `above` dp animation
+            visible = true
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            val compositionsAfterToggle = skipLayerCompositions
+
+            // Advance across the 420 ms glide animation (30 frames * 16 ms = 480 ms)
+            repeat(30) {
+                compose.mainClock.advanceTimeBy(16L)
+                compose.mainClock.advanceTimeByFrame()
+            }
+            compose.waitForIdle()
+
+            assertEquals(
+                0,
+                skipLayerCompositions - compositionsAfterToggle,
+                "SkipLayerContent must not recompose during controls visibility offset animation frames",
+            )
+
+            // Verify SkipPill keeps accurate hit bounds after offset animation
+            compose.onNodeWithText("Skip Intro").assertIsDisplayed().performClick()
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            assertEquals(1, skipClicks, "SkipPill must remain clickable after deferred Modifier.offset animation")
+        } finally {
+            Appearance.motion = savedMotion
+        }
+    }
+
+    @Test
+    fun classicSeekRowAndSeekBarDoNotRecomposeAt4HzAndQuantizeTimeLabels() {
+        val state = FakePlaybackState(positionMs = 10_000L, durationMs = 120_000L)
+        var bufferedFraction by mutableFloatStateOf(0.25f)
+        var showRemaining by mutableStateOf(true)
+        var rowCompositions = 0
+        var barCompositions = 0
+        var elapsedCompositions = 0
+        var remainingCompositions = 0
+
+        compose.setContent {
+            FluentTheme {
+                ClassicSeekRow(
+                    stateKey = state,
+                    live = false,
+                    liveWindowKnown = false,
+                    positionMs = { state.positionMs },
+                    durationMs = { state.durationMs },
+                    showRemainingTime = { showRemaining },
+                    onToggleRemaining = { showRemaining = !showRemaining },
+                    onRowCompose = { rowCompositions++ },
+                    onElapsedCompose = { elapsedCompositions++ },
+                    onRemainingCompose = { remainingCompositions++ },
+                    seekBar = {
+                        ClassicSeekBar(
+                            live = { false },
+                            durationMs = { state.durationMs },
+                            barFraction = { (state.positionMs.toFloat() / state.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f) },
+                            barBuffered = { bufferedFraction },
+                            stampRanges = { listOf(0L to 30_000L) },
+                            onCompose = { barCompositions++ },
+                        )
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(1, rowCompositions)
+        assertEquals(1, barCompositions)
+        assertEquals(1, elapsedCompositions)
+        assertEquals(1, remainingCompositions)
+
+        // Drive 10 seconds at 4 Hz (40 ticks) in remaining-time mode
+        repeat(40) { step ->
+            state.positionMs = 10_000L + (step + 1) * 250L
+            bufferedFraction = (0.25f + (step + 1) * 0.005f).coerceAtMost(1f)
+            compose.mainClock.advanceTimeBy(250L)
+            compose.waitForIdle()
+        }
+
+        assertEquals(0, rowCompositions - 1, "ClassicSeekRow must not recompose on 4 Hz playback ticks")
+        assertEquals(0, barCompositions - 1, "ClassicSeekBar must not recompose on 4 Hz playback/buffer ticks")
+        assertEquals(10, elapsedCompositions - 1, "ClassicElapsedTime should update at 1 Hz (10 times in 10 s)")
+        assertEquals(10, remainingCompositions - 1, "ClassicRemainingTime should update at 1 Hz in remaining mode")
+        compose.onNodeWithText("00:20").assertIsDisplayed()
+        compose.onNodeWithText("-01:40").assertIsDisplayed()
+
+        // Switch to total duration mode: ClassicRemainingTime must skip positionMs updates
+        showRemaining = false
+        compose.waitForIdle()
+        val remainingAfterSwitch = remainingCompositions
+        compose.onNodeWithText("02:00").assertIsDisplayed()
+
+        repeat(40) { step ->
+            state.positionMs = 20_000L + (step + 1) * 250L
+            compose.mainClock.advanceTimeBy(250L)
+            compose.waitForIdle()
+        }
+
+        assertEquals(0, rowCompositions - 1, "ClassicSeekRow must not recompose in total-duration mode")
+        assertEquals(0, barCompositions - 1, "ClassicSeekBar must not recompose in total-duration mode")
+        assertEquals(0, remainingCompositions - remainingAfterSwitch, "ClassicRemainingTime must not recompose on positionMs ticks in total-duration mode")
+    }
+
+    @Test
+    fun modernTimeLeftUpdatesAt1HzSkipsPositionInTotalModeAndRefreshesTooltip() {
+        val state = FakePlaybackState(positionMs = 10_000L, durationMs = 3_600_000L)
+        var status by mutableStateOf(CSPlayerLoading.IsPlaying)
+        var speed by mutableFloatStateOf(1f)
+        var showRemaining by mutableStateOf(true)
+        var timeLeftCompositions = 0
+        var lastTooltip = ""
+        val fixedNow = LocalTime.of(20, 0, 0)
+
+        compose.setContent {
+            FluentTheme {
+                TimeLeft(
+                    stateKey = state,
+                    durationMs = { state.durationMs },
+                    positionMs = { state.positionMs },
+                    status = { status },
+                    speed = { speed },
+                    showRemainingTime = { showRemaining },
+                    onToggle = { showRemaining = !showRemaining },
+                    now = { fixedNow },
+                    onTooltip = { lastTooltip = it },
+                    onCompose = { timeLeftCompositions++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(1, timeLeftCompositions)
+        assertTrue(lastTooltip.contains("ends "), "Playing tooltip should include end time: $lastTooltip")
+
+        // 10 seconds at 4 Hz in remaining-time mode -> 10 recompositions (1 Hz)
+        repeat(40) { step ->
+            state.positionMs = 10_000L + (step + 1) * 250L
+            compose.mainClock.advanceTimeBy(250L)
+            compose.waitForIdle()
+        }
+        assertEquals(10, timeLeftCompositions - 1, "TimeLeft should recompose at 1 Hz in remaining mode, not 4 Hz")
+
+        // Switch to total-duration mode -> 0 recompositions on 4 Hz positionMs ticks
+        showRemaining = false
+        compose.waitForIdle()
+        val compositionsInTotalMode = timeLeftCompositions
+        val tooltipAt1x = lastTooltip
+        compose.onNodeWithText("1:00:00").assertIsDisplayed()
+
+        repeat(40) { step ->
+            state.positionMs = 20_000L + (step + 1) * 250L
+            compose.mainClock.advanceTimeBy(250L)
+            compose.waitForIdle()
+        }
+        assertEquals(0, timeLeftCompositions - compositionsInTotalMode, "TimeLeft must skip positionMs updates in total-duration mode")
+
+        // Changing playback speed must refresh end-time tooltip
+        speed = 2f
+        compose.waitForIdle()
+        val tooltipAt2x = lastTooltip
+        assertNotEquals(tooltipAt1x, tooltipAt2x, "Changing speed must refresh the end-time tooltip")
+
+        // Changing duration must refresh end-time tooltip
+        state.durationMs = 7_200_000L
+        compose.waitForIdle()
+        val tooltipAfterDurationChange = lastTooltip
+        assertNotEquals(tooltipAt2x, tooltipAfterDurationChange, "Changing duration must refresh the end-time tooltip")
+
+        // Pausing must remove the end-time suffix from the tooltip
+        status = CSPlayerLoading.IsPaused
+        compose.waitForIdle()
+        assertTrue(!lastTooltip.contains("ends "), "Paused tooltip must omit end time: $lastTooltip")
     }
 }

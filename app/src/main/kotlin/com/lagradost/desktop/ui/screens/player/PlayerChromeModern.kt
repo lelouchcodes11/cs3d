@@ -138,6 +138,10 @@ private fun scrim(fromTop: Boolean, peak: Float): Brush {
     return Brush.verticalGradient(*(if (fromTop) stops else stops.reversedArray()))
 }
 
+private val TopChromeScrim: Brush = scrim(fromTop = true, peak = 0.66f)
+private val BottomChromeScrim: Brush = scrim(fromTop = false, peak = 0.9f)
+private val ShortTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+
 /**
  * The controls over the picture, flat on a soft shade (no panels), in a fixed order that never moves:
  *  - top left: the back button and what plays (title, episode, quality and source); top right: Video & Audio;
@@ -172,7 +176,7 @@ internal fun ModernChrome(
         Box(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
                 .graphicsLayer { alpha = reveal; translationY = -(1f - reveal) * 16.dp.toPx() }
-                .background(scrim(fromTop = true, peak = 0.66f))
+                .background(TopChromeScrim)
                 .padding(start = 28.dp, end = 28.dp + com.lagradost.desktop.ui.shell.captionInset, top = 16.dp, bottom = 40.dp),
         ) {
             Row(Modifier.fillMaxWidth().onGloballyPositioned { onTop(it.boundsInRoot()) }, verticalAlignment = Alignment.CenterVertically) {
@@ -202,7 +206,7 @@ internal fun ModernChrome(
         if (!loading) Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .graphicsLayer { alpha = reveal; translationY = (1f - reveal) * 20.dp.toPx() }
-                .background(scrim(fromTop = false, peak = 0.9f))
+                .background(BottomChromeScrim)
                 .padding(start = 28.dp, end = 28.dp, top = 84.dp, bottom = 12.dp)
                 .onGloballyPositioned { onBottom(it.boundsInRoot()) },
         ) {
@@ -282,17 +286,58 @@ private fun LiveWindowTime(s: PlayerSession) {
 /** The time left; a click shows the total length instead (and back). The tooltip says when the video will end. */
 @Composable
 private fun TimeLeft(s: PlayerSession) {
-    val remainingMs = (s.durationMs - s.positionMs).coerceAtLeast(0L)
-    val showLeft = Appearance.showRemainingTime
-    val ends = if (s.durationMs > 0 && s.status == CSPlayerLoading.IsPlaying) {
-        LocalTime.now().plusSeconds((remainingMs / 1000f / s.speed.coerceAtLeast(0.25f)).toLong()).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+    TimeLeft(
+        stateKey = s,
+        durationMs = { s.durationMs },
+        positionMs = { s.positionMs },
+        status = { s.status },
+        speed = { s.speed },
+    )
+}
+
+@Composable
+internal fun TimeLeft(
+    stateKey: Any,
+    durationMs: () -> Long,
+    positionMs: () -> Long,
+    status: () -> CSPlayerLoading,
+    speed: () -> Float,
+    showRemainingTime: () -> Boolean = { Appearance.showRemainingTime },
+    onToggle: () -> Unit = {
+        Appearance.showRemainingTime = !Appearance.showRemainingTime
+        Appearance.save()
+    },
+    now: () -> LocalTime = { LocalTime.now() },
+    onTooltip: ((String) -> Unit)? = null,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val showLeft = showRemainingTime()
+    val dur = durationMs()
+    val playing = status() == CSPlayerLoading.IsPlaying
+    val currentSpeed = speed().coerceAtLeast(0.25f)
+    val remainingSec by remember(stateKey, showLeft) {
+        derivedStateOf {
+            if (!showLeft) -1L
+            else ((durationMs() - positionMs()).coerceAtLeast(0L)) / 1000L
+        }
+    }
+    val ends = if (dur > 0L && playing) {
+        val remSec = if (showLeft) {
+            remainingSec
+        } else {
+            val pos = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { positionMs() }
+            ((dur - pos).coerceAtLeast(0L)) / 1000L
+        }
+        now().plusSeconds((remSec / currentSpeed).toLong()).format(ShortTimeFormatter)
     } else null
     val tip = (if (showLeft) "Time left (click for the total length)" else "Total length (click for the time left)") + (ends?.let { "  ·  ends $it" } ?: "")
+    if (onTooltip != null) androidx.compose.runtime.SideEffect { onTooltip(tip) }
     val shape = RoundedCornerShape(6.dp)
     Tooltip(tip) {
         FText(
-            if (showLeft) "-${fmt(remainingMs)}" else fmt(s.durationMs),
-            Modifier.widthIn(min = 44.dp).clip(shape).fluentClickable(rememberInteraction(), true, shape, Role.Button) { Appearance.showRemainingTime = !Appearance.showRemainingTime; Appearance.save() },
+            if (showLeft) "-${fmt(remainingSec * 1000L)}" else fmt(dur),
+            Modifier.widthIn(min = 44.dp).clip(shape).fluentClickable(rememberInteraction(), true, shape, Role.Button, onToggle),
             style = SeekTimeStyle, color = Color(0xE6FFFFFF), textAlign = androidx.compose.ui.text.style.TextAlign.End, maxLines = 1, softWrap = false,
         )
     }
