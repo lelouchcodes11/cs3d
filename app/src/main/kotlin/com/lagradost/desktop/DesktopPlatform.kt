@@ -15,18 +15,79 @@ object DesktopPlatform {
     val isWindows = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
     val isMac = System.getProperty("os.name").lowercase(Locale.ROOT).contains("mac")
 
-    /** Opens the url with the default browser/handler of the OS */
+    /** Validates and normalizes an http/https URI string, returning null if invalid. */
+    internal fun parseHttpUri(url: String): URI? {
+        if (url.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return null
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Throwable) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.host.isNullOrBlank()) return null
+        return try {
+            URI(uri.toASCIIString())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Validates and normalizes a mailto URI string, returning null if invalid. */
+    internal fun parseMailtoUri(url: String): URI? {
+        if (url.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return null
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Throwable) {
+            return null
+        }
+        if (!uri.scheme.equals("mailto", ignoreCase = true)) return null
+        if (uri.schemeSpecificPart.isNullOrBlank()) return null
+        return try {
+            URI(uri.toASCIIString())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Opens an http/https URL with the default browser of the OS */
     fun openExternalBrowser(url: String): Boolean {
+        val uri = parseHttpUri(url)
+        if (uri == null) {
+            Log.w(TAG, "Refused non-http(s) or malformed URL")
+            return false
+        }
+        val normalized = uri.toASCIIString()
         return try {
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(URI(url))
+                Desktop.getDesktop().browse(uri)
                 true
             } else {
-                openWithShell(url)
+                openWithShell(normalized)
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "Desktop.browse failed for $url: $t")
-            openWithShell(url)
+            Log.w(TAG, "Desktop.browse failed for $normalized: $t")
+            openWithShell(normalized)
+        }
+    }
+
+    /** Opens a validated mailto URI with the OS default mail client */
+    internal fun openMailto(uri: URI): Boolean {
+        if (!uri.scheme.equals("mailto", ignoreCase = true) || uri.schemeSpecificPart.isNullOrBlank()) return false
+        return try {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.MAIL)) {
+                Desktop.getDesktop().mail(uri)
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Desktop.mail failed for ${uri.toASCIIString()}: $t")
+            false
         }
     }
 

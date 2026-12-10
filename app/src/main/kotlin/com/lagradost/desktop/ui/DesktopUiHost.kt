@@ -114,10 +114,17 @@ class DesktopUiHost : UiHost {
         // an extension may open a web page or a mail address, not a file or a program (Desktop.browse starts the program a file:// address belongs to)
         val extension = com.lagradost.desktop.sandbox.PluginSandbox.extensionOnStack()
         if (extension != null) {
-            val scheme = runCatching { java.net.URI(url.trim()).scheme?.lowercase() }.getOrNull()
+            val scheme = runCatching { java.net.URI(url.trim()).scheme?.lowercase(java.util.Locale.ROOT) }.getOrNull()
             if (scheme != "http" && scheme != "https" && scheme != "mailto") com.lagradost.desktop.sandbox.PluginSandbox.refuse(extension, "open the address $url")
         }
-        return com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier { DesktopPlatform.openExternalBrowser(url) })
+        return com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+            val mailtoUri = DesktopPlatform.parseMailtoUri(url)
+            if (mailtoUri != null) {
+                DesktopPlatform.openMailto(mailtoUri)
+            } else {
+                DesktopPlatform.openExternalBrowser(url)
+            }
+        })
     }
 
     override fun startActivity(intent: Intent): Boolean {

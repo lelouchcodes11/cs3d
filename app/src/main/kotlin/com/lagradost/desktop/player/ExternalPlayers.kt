@@ -223,7 +223,7 @@ object ExternalPlayers {
     // ------------------------------------------------------------------ Energy Media Player (Microsoft Store)
 
     /** The Store page of Energy Media Player (DimitrovDev) */
-    const val ENERGY_STORE = "ms-windows-store://pdp/?productid=9P9ZH5FL1BFK"
+    const val ENERGY_STORE = "https://apps.microsoft.com/detail/9P9ZH5FL1BFK"
     /** The free Energy Media Player (Store 9P9ZH5FL1BFK) */
     const val ENERGY_FAMILY = "6615IvanDimitrov89.EnergyPlayer_1gdjqnh0agk8c"
     /** The paid "Energy Media Player for Windows" (Store 9PB80MGK67RF, same developer and permissions): a package of its own */
