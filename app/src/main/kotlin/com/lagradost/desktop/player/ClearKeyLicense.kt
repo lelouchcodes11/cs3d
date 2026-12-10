@@ -1,5 +1,6 @@
 package com.lagradost.desktop.player
 
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -83,9 +84,10 @@ object ClearKeyLicense {
      * Blocking: call it off the UI thread. Returns the pairs, empty when the server gave none.
      */
     fun fetch(licenseUrl: String, manifestUrl: String?, headers: Map<String, String>, client: OkHttpClient = com.lagradost.cloudstream3.app.baseClient): List<Pair<String, String>> {
-        val http = client.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
+        val http = PrivateNetworkHttp.guard(client.newBuilder().callTimeout(12, TimeUnit.SECONDS), client.dns).build()
         fun request(url: String, body: String?): String? = runCatching {
-            val b = Request.Builder().url(url)
+            val httpUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
+            val b = Request.Builder().url(httpUrl)
             for ((k, v) in headers) if (!k.equals("Content-Length", true) && !k.equals("Content-Type", true) && !k.equals("Host", true)) com.lagradost.desktop.net.RawHeaders.set(b, k, v)
             if (body != null) b.post(body.toRequestBody("application/json".toMediaType()))
             http.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
