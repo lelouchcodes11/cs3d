@@ -136,6 +136,109 @@ open class MpvPlayer : IPlayer {
                 if (bytes.size != 16) null else bytes.joinToString("") { "%02x".format(it) }
             }.getOrNull()
         }
+
+        internal fun readMpvTracks(getProperty: (String) -> String?): List<MpvTrack> {
+            val count = getProperty("track-list/count")?.toIntOrNull() ?: return emptyList()
+            return (0 until count).mapNotNull { i ->
+                val p = "track-list/$i/"
+                val type = getProperty(p + "type") ?: return@mapNotNull null
+                val id = getProperty(p + "id")?.toIntOrNull() ?: return@mapNotNull null
+                MpvTrack(
+                    type, id, getProperty(p + "title"), getProperty(p + "lang"), getProperty(p + "codec"),
+                    getProperty(p + "selected") == "yes", getProperty(p + "external") == "yes", getProperty(p + "external-filename"),
+                )
+            }
+        }
+
+        internal fun existingSubtitleFiles(getProperty: (String) -> String?): MutableSet<String> =
+            readMpvTracks(getProperty).asSequence()
+                .filter { it.type == "sub" }
+                .mapNotNull { it.externalFile }
+                .toMutableSet()
+
+        /**
+         * Reverse-scans `track-list` from the tail to locate the most recently added subtitle track matching [file].
+         * Reads only `type`, `external-filename` (for sub tracks), and `id` on the first match, making the common append case O(1).
+         */
+        internal fun findAddedSubtitleTrackId(file: String, getProperty: (String) -> String?): Int? {
+            val count = getProperty("track-list/count")?.toIntOrNull() ?: return null
+            for (i in count - 1 downTo 0) {
+                val p = "track-list/$i/"
+                if (getProperty(p + "type") != "sub") continue
+                if (getProperty(p + "external-filename") != file) continue
+                return getProperty(p + "id")?.toIntOrNull()
+            }
+            return null
+        }
+
+        internal fun addStreamSubtitleIfAbsent(
+            file: String,
+            existingFiles: MutableSet<String>,
+            streamSubtitleTracks: MutableSet<Int>,
+            getProperty: (String) -> String?,
+            subAdd: (String) -> Int,
+            onFailure: (Int) -> Unit = {},
+        ): Boolean {
+            if (file in existingFiles) return false
+            val rc = subAdd(file)
+            if (rc < 0) {
+                onFailure(rc)
+                return false
+            }
+            val trackId = findAddedSubtitleTrackId(file, getProperty)
+            if (trackId != null) {
+                streamSubtitleTracks.add(trackId)
+                existingFiles.add(file)
+                return true
+            }
+            onFailure(rc)
+            return false
+        }
+    }
+
+    /**
+     * Race-free coalescer that collapses bursts of triggers into at most one in-flight draining task on [executor],
+     * guaranteeing a trailing trigger arriving mid-work or during drain exit is never dropped.
+     */
+    internal class CoalescingRunner(
+        private val executor: java.util.concurrent.Executor,
+        private val onError: (Throwable) -> Unit = {},
+        private val work: () -> Unit,
+    ) {
+        private val dirty = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val running = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun trigger() {
+            dirty.set(true)
+            scheduleIfNeeded()
+        }
+
+        private fun scheduleIfNeeded() {
+            if (!running.compareAndSet(false, true)) return
+            try {
+                executor.execute { drain() }
+            } catch (t: Throwable) {
+                running.set(false)
+                throw t
+            }
+        }
+
+        private fun drain() {
+            try {
+                while (dirty.getAndSet(false)) {
+                    try {
+                        work()
+                    } catch (t: Throwable) {
+                        onError(t)
+                    }
+                }
+            } finally {
+                running.set(false)
+                if (dirty.get()) {
+                    scheduleIfNeeded()
+                }
+            }
+        }
     }
 
     private val mpv: Mpv = Mpv.INSTANCE
@@ -311,10 +414,15 @@ open class MpvPlayer : IPlayer {
     // External subtitles are added to the file that plays once it is open: SubtitleData id -> mpv track id
     private val externalTracks = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private var subtitlesDisabled = false
+    private val embeddedLock = Any()
+    @Volatile
     private var lastEmbedded: List<SubtitleData> = emptyList()
     // sub-add may download the file: never on the UI or event threads
     // idle threads end after 30 s: every video page makes a player, and pools that never let go kept 5 threads per video opened for the whole session
     private val subExecutor = idlePool(4, "MpvPlayer-Subtitles")
+    private val publishEmbeddedRunner = CoalescingRunner(subExecutor, onError = { Log.w(TAG, "subtitles: ${it.message}", it) }) {
+        publishEmbeddedSubtitles()
+    }
     @Volatile
     private var fileGeneration = 0
     private var currentLink: ExtractorLink? = null
@@ -568,7 +676,7 @@ open class MpvPlayer : IPlayer {
                         fileGeneration++
                         externalTracks.clear()
                         streamSubtitleTracks.clear()
-                        lastEmbedded = emptyList()
+                        synchronized(embeddedLock) { lastEmbedded = emptyList() }
                         tracksSnapshot = null
                         sidSnapshot = null
                         updateStatus()
@@ -797,7 +905,7 @@ open class MpvPlayer : IPlayer {
             }
             "track-list/count" -> {
                 refreshTracks()
-                subtitleTask { publishEmbeddedSubtitles() }
+                schedulePublishEmbeddedSubtitles()
             }
             "sid", "aid", "vid" -> refreshTracks()
             "demuxer-cache-time" -> {
@@ -1597,18 +1705,9 @@ open class MpvPlayer : IPlayer {
         val externalFile: String?,
     )
 
-    fun tracks(): List<MpvTrack> {
-        val count = getMpvPropertyString("track-list/count")?.toIntOrNull() ?: return emptyList()
-        return (0 until count).mapNotNull { i ->
-            val p = "track-list/$i/"
-            val type = getMpvPropertyString(p + "type") ?: return@mapNotNull null
-            val id = getMpvPropertyString(p + "id")?.toIntOrNull() ?: return@mapNotNull null
-            MpvTrack(
-                type, id, getMpvPropertyString(p + "title"), getMpvPropertyString(p + "lang"), getMpvPropertyString(p + "codec"),
-                getMpvPropertyString(p + "selected") == "yes", getMpvPropertyString(p + "external") == "yes", getMpvPropertyString(p + "external-filename"),
-            )
-        }
-    }
+    fun tracks(): List<MpvTrack> = readMpvTracks(::getMpvPropertyString)
+
+    internal fun findAddedSubtitleTrackId(file: String): Int? = Companion.findAddedSubtitleTrackId(file, ::getMpvPropertyString)
 
     /**
      * Subtitle renditions of the HLS master that are one whole file (the playlist server left them out, see HlsProxy.streamSubtitles):
@@ -1629,6 +1728,7 @@ open class MpvPlayer : IPlayer {
         val fetchMs = java.util.concurrent.atomic.AtomicLong(0)
         val files = subs.map { sub -> pool.submit<String?> { val t0 = System.currentTimeMillis(); try { shiftedStreamSubtitle(sub.url) } finally { fetchMs.addAndGet(System.currentTimeMillis() - t0) } } }
         pool.shutdown()
+        val existingFiles = if (subs.isEmpty()) mutableSetOf() else existingSubtitleFiles(::getMpvPropertyString)
         for ((i, sub) in subs.withIndex()) {
             if (handle == null || generation != fileGeneration) { pool.shutdownNow(); return }
             // the wanted language is in: the automatic choice can take it now, the others follow
@@ -1637,10 +1737,14 @@ open class MpvPlayer : IPlayer {
                 syncSubtitles()
             }
             val file = runCatching { files[i].get(30, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() ?: sub.url
-            if (tracks().any { it.type == "sub" && it.externalFile == file }) continue
-            val rc = mpvCommandResult("sub-add", file, "auto", sub.name, sub.language ?: "")
-            val track = tracks().lastOrNull { it.type == "sub" && it.externalFile == file }
-            if (rc >= 0 && track != null) streamSubtitleTracks.add(track.id) else Log.w(TAG, "stream subtitle ${sub.name} not added ($rc)")
+            addStreamSubtitleIfAbsent(
+                file = file,
+                existingFiles = existingFiles,
+                streamSubtitleTracks = streamSubtitleTracks,
+                getProperty = ::getMpvPropertyString,
+                subAdd = { mpvCommandResult("sub-add", it, "auto", sub.name, sub.language ?: "") },
+                onFailure = { rc -> Log.w(TAG, "stream subtitle ${sub.name} not added ($rc)") },
+            )
         }
         if (subs.isNotEmpty()) Log.i(TAG, "${subs.size} stream subtitles added in ${System.currentTimeMillis() - started} ms (fetches took ${fetchMs.get()} ms in all)")
     }
@@ -1839,17 +1943,25 @@ open class MpvPlayer : IPlayer {
         DownloadedSubtitle(null, false)
     }
 
+    private fun schedulePublishEmbeddedSubtitles() = publishEmbeddedRunner.trigger()
+
     private fun publishEmbeddedSubtitles() {
         if (handle == null) return
+        val generation = fileGeneration
         val list = tracks().filter { it.type == "sub" && (!it.external || it.id in streamSubtitleTracks) }.map { t ->
             val language = com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName(t.lang) ?: t.lang?.takeIf { it.isNotBlank() }
             val name = language ?: t.title?.takeIf { it.isNotBlank() } ?: "Subtitle ${t.id}"
             val suffix = t.title?.takeIf { it.isNotBlank() && !it.equals(name, true) } ?: ""
             SubtitleData(name, suffix, t.id.toString(), SubtitleOrigin.EMBEDDED_IN_VIDEO, "application/x-subrip", emptyMap(), t.lang)
         }
-        if (list == lastEmbedded) return
-        lastEmbedded = list
-        if (list.isNotEmpty()) postEvent(EmbeddedSubtitlesFetchedEvent(list))
+        val shouldPost = synchronized(embeddedLock) {
+            if (handle == null || generation != fileGeneration || list == lastEmbedded) false
+            else {
+                lastEmbedded = list
+                list.isNotEmpty()
+            }
+        }
+        if (shouldPost) postEvent(EmbeddedSubtitlesFetchedEvent(list))
     }
 
     private val selectLock = Any()
@@ -2162,17 +2274,17 @@ open class MpvPlayer : IPlayer {
     @Volatile private var tracksSnapshot: CurrentTracks? = null
     @Volatile private var sidSnapshot: String? = null
     private val tracksExecutor = idlePool(1, "MpvPlayer-Tracks")
-
-    private fun refreshTracks() {
-        tracksExecutor.execute {
-            try {
-                if (handle == null) return@execute
-                tracksSnapshot = readTracks()
-                sidSnapshot = getMpvPropertyString("sid")
-                postEvent(TracksChangedEvent())
-            } catch (t: Throwable) { Log.w(TAG, "tracks: ${t.message}") }
-        }
+    private val refreshTracksRunner = CoalescingRunner(tracksExecutor, onError = { Log.w(TAG, "tracks: ${it.message}") }) {
+        if (handle == null) return@CoalescingRunner
+        val tracks = readTracks()
+        val sid = getMpvPropertyString("sid")
+        if (handle == null) return@CoalescingRunner
+        tracksSnapshot = tracks
+        sidSnapshot = sid
+        postEvent(TracksChangedEvent())
     }
+
+    private fun refreshTracks() = refreshTracksRunner.trigger()
 
     override fun getVideoTracks(): CurrentTracks = tracksSnapshot ?: CurrentTracks(null, null, emptyList(), emptyList(), emptyList(), emptyList())
 
