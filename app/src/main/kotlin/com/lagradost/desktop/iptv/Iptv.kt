@@ -24,13 +24,26 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.desktop.net.PrivateNetworkBlockedException
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
 /**
@@ -293,7 +306,7 @@ internal object Channels {
             when {
                 line.isEmpty() -> {}
                 line.startsWith("#EXTM3U", true) -> attr.findAll(line).filter { it.groupValues[1].lowercase() in setOf("url-tvg", "x-tvg-url", "tvg-url") }
-                    .forEach { m -> guides += m.groupValues[2].split(',').map { it.trim() }.filter { it.startsWith("http") } }
+                    .forEach { m -> guides += m.groupValues[2].split(',').map { it.trim() }.filter { PrivateNetworkHttp.isAllowedHttpUrl(it) } }
                 // options may come before #EXTINF (the usual JioTV-style lists: #KODIPROP keys and #EXTVLCOPT agents first) or after it: both belong to
                 // the next address, so they are cleared only once an address has used them
                 line.startsWith("#EXTINF", true) -> info = line
@@ -378,14 +391,101 @@ internal object Channels {
 
 /** What is on: the XMLTV guides of a playlist, read when a channel's page is first opened (not for Home), from 2 hours ago to a day ahead */
 internal object Guide {
+    internal const val MAX_GUIDE_BYTES = 32L shl 20
+    internal const val MAX_GUIDE_UNCOMPRESSED_BYTES = 64L shl 20
+
     class Show(val start: Long, val stop: Long, val title: String, val desc: String?)
-    private class Loaded(val at: Long, val byId: Map<String, List<Show>>, val idByName: Map<String, String>)
+    internal class Loaded(val at: Long, val byId: Map<String, List<Show>>, val idByName: Map<String, String>)
     private val cache = ConcurrentHashMap<String, Loaded>()
     private val locks = ConcurrentHashMap<String, Mutex>()
+
+    private val client by lazy {
+        val base = app.baseClient
+        PrivateNetworkHttp.guard(
+            base.newBuilder().callTimeout(90, TimeUnit.SECONDS),
+            base.dns,
+        ).build()
+    }
 
     fun forget(id: String) { cache.remove(id) }
 
     private fun norm(s: String) = s.lowercase().replace(Regex("""\b(hd|fhd|uhd|4k|sd|hevc)\b"""), "").filter { it.isLetterOrDigit() }
+
+    private fun sameOriginXtreamUrl(p: IptvPlaylist, url: String): HttpUrl? {
+        if (!p.xtream) return null
+        val base = p.url.trim().toHttpUrlOrNull() ?: return null
+        val target = url.trim().toHttpUrlOrNull() ?: return null
+        if ((base.scheme != "http" && base.scheme != "https") || base.scheme != target.scheme) return null
+        if (!base.host.equals(target.host, ignoreCase = true) || base.port != target.port) return null
+        return target
+    }
+
+    private fun sameOriginXtreamClient(origin: HttpUrl): OkHttpClient {
+        val base = app.baseClient
+        return base.newBuilder()
+            .callTimeout(90, TimeUnit.SECONDS)
+            .addNetworkInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val resp = chain.proceed(req)
+                if (resp.isRedirect) {
+                    val location = resp.header("Location")
+                    val target = location?.takeIf { it.isNotBlank() }?.let { req.url.resolve(it) }
+                    if (
+                        target == null ||
+                        target.scheme != origin.scheme ||
+                        !target.host.equals(origin.host, ignoreCase = true) ||
+                        target.port != origin.port
+                    ) {
+                        resp.close()
+                        throw PrivateNetworkBlockedException("Blocked cross-origin redirect from LAN Xtream guide")
+                    }
+                }
+                resp
+            })
+            .build()
+    }
+
+    internal fun readBoundedBytes(input: InputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) throw IOException("Guide response exceeds size limit ($maxBytes bytes)")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    internal class BoundedInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long,
+    ) : InputStream() {
+        private var readTotal = 0L
+
+        override fun read(): Int {
+            val b = delegate.read()
+            if (b >= 0) advance(1L)
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = delegate.read(b, off, len)
+            if (n > 0) advance(n.toLong())
+            return n
+        }
+
+        private fun advance(n: Long) {
+            readTotal += n
+            if (readTotal > maxBytes) throw IOException("Uncompressed guide exceeds size limit ($maxBytes bytes)")
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+    }
 
     suspend fun shows(p: IptvPlaylist, c: IptvChannel): List<Show> {
         val g = locks.getOrPut(p.id) { Mutex() }.withLock {
@@ -398,47 +498,90 @@ internal object Guide {
         return g.byId[id].orEmpty()
     }
 
-    private suspend fun read(p: IptvPlaylist): Loaded {
+    internal suspend fun read(
+        p: IptvPlaylist,
+        maxRawBytes: Long = MAX_GUIDE_BYTES,
+        maxUncompressedBytes: Long = MAX_GUIDE_UNCOMPRESSED_BYTES,
+    ): Loaded = readFromUrls(p, Channels.guides(p), maxRawBytes, maxUncompressedBytes)
+
+    internal suspend fun readFromUrls(
+        p: IptvPlaylist,
+        urls: List<String>,
+        maxRawBytes: Long = MAX_GUIDE_BYTES,
+        maxUncompressedBytes: Long = MAX_GUIDE_UNCOMPRESSED_BYTES,
+    ): Loaded = withContext(Dispatchers.IO) {
         val byId = HashMap<String, MutableList<Show>>()
         val idByName = HashMap<String, String>()
         val from = System.currentTimeMillis() - 2 * 3_600_000L
         val to = System.currentTimeMillis() + 24 * 3_600_000L
-        for (url in Channels.guides(p).take(3)) runCatching {
-            val bytes = app.get(url, headers = mapOf("User-Agent" to IptvPlaylists.USER_AGENT), timeout = 90).okhttpResponse.body.bytes()
-            val input = if (bytes.size > 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) GZIPInputStream(ByteArrayInputStream(bytes)) else ByteArrayInputStream(bytes)
-            val f = javax.xml.stream.XMLInputFactory.newFactory().apply {
-                setProperty(javax.xml.stream.XMLInputFactory.SUPPORT_DTD, false)
-                setProperty(javax.xml.stream.XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
+        for (url in urls.take(3)) runCatching {
+            val (fetchClient, targetUrl) = if (PrivateNetworkHttp.isAllowedHttpUrl(url)) {
+                client to PrivateNetworkHttp.requireAllowedHttpUrl(url)
+            } else {
+                val lanXtream = sameOriginXtreamUrl(p, url)
+                    ?: throw PrivateNetworkBlockedException("Blocked private-network guide URL")
+                sameOriginXtreamClient(lanXtream) to lanXtream
             }
-            val r = f.createXMLStreamReader(input)
-            var channelId: String? = null
-            var start = 0L; var stop = 0L; var title: String? = null; var desc: String? = null
-            var inProgramme = false
-            while (r.hasNext()) {
-                when (r.next()) {
-                    javax.xml.stream.XMLStreamConstants.START_ELEMENT -> when (r.localName) {
-                        "channel" -> channelId = r.getAttributeValue(null, "id")
-                        "display-name" -> if (!inProgramme) channelId?.let { id -> runCatching { r.elementText }.getOrNull()?.let { idByName.putIfAbsent(norm(it), id) } }
-                        "programme" -> {
-                            inProgramme = true
-                            channelId = r.getAttributeValue(null, "channel")
-                            start = time(r.getAttributeValue(null, "start")); stop = time(r.getAttributeValue(null, "stop"))
-                            title = null; desc = null
+            val request = Request.Builder()
+                .url(targetUrl)
+                .header("User-Agent", IptvPlaylists.USER_AGENT)
+                .build()
+            val bytes = fetchClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Guide server answered HTTP ${response.code}")
+                val body = response.body
+                val declaredLength = body.contentLength()
+                if (declaredLength > maxRawBytes) {
+                    throw IOException("Guide response exceeds size limit ($declaredLength > $maxRawBytes)")
+                }
+                readBoundedBytes(body.byteStream(), maxRawBytes)
+            }
+            val guideById = HashMap<String, MutableList<Show>>()
+            val guideIdByName = HashMap<String, String>()
+            val rawStream: InputStream = if (bytes.size > 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
+                GZIPInputStream(ByteArrayInputStream(bytes))
+            } else {
+                ByteArrayInputStream(bytes)
+            }
+            BoundedInputStream(rawStream, maxUncompressedBytes).use { input ->
+                val f = javax.xml.stream.XMLInputFactory.newFactory().apply {
+                    setProperty(javax.xml.stream.XMLInputFactory.SUPPORT_DTD, false)
+                    setProperty(javax.xml.stream.XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
+                }
+                val r = f.createXMLStreamReader(input)
+                try {
+                    var channelId: String? = null
+                    var start = 0L; var stop = 0L; var title: String? = null; var desc: String? = null
+                    var inProgramme = false
+                    while (r.hasNext()) {
+                        when (r.next()) {
+                            javax.xml.stream.XMLStreamConstants.START_ELEMENT -> when (r.localName) {
+                                "channel" -> channelId = r.getAttributeValue(null, "id")
+                                "display-name" -> if (!inProgramme) channelId?.let { id -> runCatching { r.elementText }.getOrNull()?.let { guideIdByName.putIfAbsent(norm(it), id) } }
+                                "programme" -> {
+                                    inProgramme = true
+                                    channelId = r.getAttributeValue(null, "channel")
+                                    start = time(r.getAttributeValue(null, "start")); stop = time(r.getAttributeValue(null, "stop"))
+                                    title = null; desc = null
+                                }
+                                "title" -> if (inProgramme && title == null) title = runCatching { r.elementText }.getOrNull()
+                                "desc" -> if (inProgramme && desc == null) desc = runCatching { r.elementText }.getOrNull()
+                            }
+                            javax.xml.stream.XMLStreamConstants.END_ELEMENT -> if (r.localName == "programme") {
+                                inProgramme = false
+                                val id = channelId
+                                if (id != null && title != null && stop > from && start < to) guideById.getOrPut(id) { ArrayList() } += Show(start, stop, title!!, desc)
+                            }
                         }
-                        "title" -> if (inProgramme && title == null) title = runCatching { r.elementText }.getOrNull()
-                        "desc" -> if (inProgramme && desc == null) desc = runCatching { r.elementText }.getOrNull()
                     }
-                    javax.xml.stream.XMLStreamConstants.END_ELEMENT -> if (r.localName == "programme") {
-                        inProgramme = false
-                        val id = channelId
-                        if (id != null && title != null && stop > from && start < to) byId.getOrPut(id) { ArrayList() } += Show(start, stop, title!!, desc)
-                    }
+                } finally {
+                    runCatching { r.close() }
                 }
             }
-            r.close()
+            for ((id, list) in guideById) byId.getOrPut(id) { ArrayList() }.addAll(list)
+            for ((name, id) in guideIdByName) idByName.putIfAbsent(name, id)
         }
         byId.values.forEach { it.sortBy { s -> s.start } }
-        return Loaded(System.currentTimeMillis(), byId, idByName)
+        Loaded(System.currentTimeMillis(), byId, idByName)
     }
 
     /** "20261029190000 +0100" -> epoch ms */
