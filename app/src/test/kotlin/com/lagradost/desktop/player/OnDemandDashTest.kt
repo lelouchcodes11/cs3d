@@ -4,8 +4,12 @@ import com.lagradost.desktop.net.PrivateNetworkBlockedException
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.sun.net.httpserver.HttpServer
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
@@ -190,6 +194,46 @@ class OnDemandDashTest {
         }
     }
 
+    private fun mockMpdInterceptor(mpd: String): Interceptor = Interceptor { chain ->
+        Response.Builder()
+            .request(chain.request())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(mpd.toResponseBody("application/dash+xml".toMediaType()))
+            .build()
+    }
+
+    private fun staticTimelineMpd(
+        timelineBody: String,
+        mediaPresentationDuration: String = "PT10S",
+        timescale: Long = 1L,
+    ): String = """
+        <MPD type="static" mediaPresentationDuration="$mediaPresentationDuration">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="1" bandwidth="1000000" height="720">
+                <SegmentTemplate media="seg-${'$'}Time${'$'}.m4s" timescale="$timescale">
+                  <SegmentTimeline>$timelineBody</SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+    """.trimIndent()
+
+    @Test
+    fun segmentTimelineNormalManifestResolves() {
+        val mpd = staticTimelineMpd("""<S t="0" d="2" r="4"/>""")
+        val files = OnDemandDash.resolve("https://example.com/manifest.mpd", emptyMap(), mockMpdInterceptor(mpd))
+        try {
+            assertNotNull(files)
+            assertTrue(files.video.contains("/gen/"))
+        } finally {
+            files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
+        }
+    }
+
     @Test
     fun segmentTemplateRejectsBlockedBaseUrlInitMediaAndInjectionsWithAndWithoutInterceptor() {
         val manifests = mapOf(
@@ -362,6 +406,64 @@ class OnDemandDashTest {
             PrivateNetworkGuard.testAllowedHosts = prevAllowed
             files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun segmentTimelineRejectsRepeatAboveMaxSegments() {
+        val cases = listOf(
+            staticTimelineMpd("""<S d="1" r="${OnDemandDash.MAX_SEGMENTS}"/>"""),
+            staticTimelineMpd("""<S d="1" r="50000000"/>"""),
+            staticTimelineMpd("""<S d="1" r="${Long.MAX_VALUE}"/>"""),
+            staticTimelineMpd("""<S d="1" r="4294967296"/>"""),
+            staticTimelineMpd("""<S d="1" r="${OnDemandDash.MAX_SEGMENTS / 2}"/><S d="1" r="${OnDemandDash.MAX_SEGMENTS / 2}"/>"""),
+        )
+        for (mpd in cases) {
+            val files = OnDemandDash.resolve("https://example.com/manifest.mpd", emptyMap(), mockMpdInterceptor(mpd))
+            try {
+                assertNull(files, "Expected oversized SegmentTimeline manifest to return null")
+            } finally {
+                files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
+            }
+        }
+    }
+
+    @Test
+    fun segmentTimelineRejectsNegativeRepeatWithHugeDurationOrInvalidEnd() {
+        val cases = listOf(
+            staticTimelineMpd("""<S t="0" d="1" r="-1"/>""", mediaPresentationDuration = "PT100000000S"),
+            staticTimelineMpd("""<S t="0" d="1" r="-1"/>""", mediaPresentationDuration = "P999999999999999D"),
+            staticTimelineMpd("""<S t="100" d="1" r="-1"/>""", mediaPresentationDuration = "PT10S"),
+            staticTimelineMpd("""<S t="100" d="1" r="-1"/><S t="50" d="1" r="0"/>""", mediaPresentationDuration = "PT1000S"),
+        )
+        for (mpd in cases) {
+            val files = OnDemandDash.resolve("https://example.com/manifest.mpd", emptyMap(), mockMpdInterceptor(mpd))
+            try {
+                assertNull(files, "Expected invalid or oversized negative-repeat manifest to return null")
+            } finally {
+                files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
+            }
+        }
+    }
+
+    @Test
+    fun fixedDurationRejectsHugeDurationTimescaleRatio() {
+        val mpd = """
+            <MPD type="static" mediaPresentationDuration="PT100000S">
+              <Period>
+                <AdaptationSet contentType="video" mimeType="video/mp4">
+                  <Representation id="1" bandwidth="1000000" height="720">
+                    <SegmentTemplate media="seg-${'$'}Number${'$'}.m4s" timescale="1000" duration="1"/>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+        val files = OnDemandDash.resolve("https://example.com/manifest.mpd", emptyMap(), mockMpdInterceptor(mpd))
+        try {
+            assertNull(files)
+        } finally {
+            files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
         }
     }
 

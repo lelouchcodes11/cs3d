@@ -17,6 +17,7 @@ import javax.xml.parsers.DocumentBuilderFactory
  */
 object OnDemandDash {
     private const val TAG = "OnDemandDash"
+    internal const val MAX_SEGMENTS = 50_000
 
     /** [video] and [audio] (null when the video has its own sound) to play instead of the manifest: files or loopback HLS playlists */
     data class Files(val video: String, val audio: String?, val height: Int)
@@ -161,22 +162,37 @@ object OnDemandDash {
             for ((i, s) in entries.withIndex()) {
                 s.getAttribute("t").toLongOrNull()?.let { t = it }
                 val d = s.getAttribute("d").toLongOrNull()?.takeIf { it > 0 } ?: return null
-                var r = s.getAttribute("r").toLongOrNull() ?: 0L
-                if (r < 0) {
+                val r = s.getAttribute("r").toLongOrNull() ?: 0L
+                val remaining = (MAX_SEGMENTS - segments.size).toLong()
+                val n = if (r < 0) {
                     // repeat until the next entry's start or the end of the period
                     val end = entries.getOrNull(i + 1)?.getAttribute("t")?.toLongOrNull()
-                        ?: totalSeconds?.let { pto + (it * timescale).toLong() } ?: return null
-                    r = ((end - t + d - 1) / d) - 1
+                        ?: totalSeconds?.let {
+                            val endDouble = pto.toDouble() + it * timescale.toDouble()
+                            if (!endDouble.isFinite() || endDouble > Long.MAX_VALUE.toDouble() || endDouble < Long.MIN_VALUE.toDouble()) return null
+                            endDouble.toLong()
+                        } ?: return null
+                    if (end < t) return null
+                    val span = end - t
+                    if (span < 0L) return null
+                    if (span == 0L) 0L else (span - 1) / d + 1
+                } else {
+                    if (r >= remaining) return null
+                    r + 1
                 }
-                repeat((r + 1).toInt()) { segments.add(t to d); t += d }
+                if (n > remaining) return null
+                repeat(n.toInt()) { segments.add(t to d); t += d }
             }
         } else {
             val d = attr("duration").toLongOrNull()?.takeIf { it > 0 } ?: return null
             val total = totalSeconds ?: return null
-            val count = kotlin.math.ceil(total * timescale / d).toLong()
+            val countDouble = kotlin.math.ceil(total * timescale.toDouble() / d.toDouble())
+            if (!countDouble.isFinite() || countDouble <= 0.0 || countDouble > MAX_SEGMENTS.toDouble()) return null
+            val count = countDouble.toLong()
+            if (count <= 0L || count > MAX_SEGMENTS) return null
             for (i in 0 until count) segments.add(pto + i * d to d)
         }
-        if (segments.isEmpty() || segments.size > 50_000) return null
+        if (segments.isEmpty() || segments.size > MAX_SEGMENTS) return null
 
         val sb = StringBuilder("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n")
         sb.append("#EXT-X-TARGETDURATION:").append(kotlin.math.ceil(segments.maxOf { it.second }.toDouble() / timescale).toLong()).append('\n')

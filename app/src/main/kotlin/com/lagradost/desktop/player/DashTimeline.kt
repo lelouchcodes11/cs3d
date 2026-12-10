@@ -67,6 +67,7 @@ class DashTimeline private constructor(val tracks: List<Track>) {
     }
 
     companion object {
+        const val MAX_SEGMENTS = 50_000L
         private val TOKEN = Regex("""\$(Number|Time|RepresentationID|Bandwidth)(%0(\d+)d)?\$""")
 
         fun parse(xml: String): DashTimeline? = runCatching {
@@ -101,13 +102,16 @@ class DashTimeline private constructor(val tracks: List<Track>) {
                             var durations = 0L
                             var count = 0L
                             var openEnded = false
+                            var exceeded = false
                             val listed = ArrayList<Long>()
                             for (s in timeline.children("S")) {
                                 s.getAttribute("t").toLongOrNull()?.let { time = it }
                                 val d = s.getAttribute("d").toLongOrNull() ?: continue
                                 val r = s.getAttribute("r").toLongOrNull() ?: 0L
                                 if (r < 0) { openEnded = true; break }
+                                if (r >= MAX_SEGMENTS) { exceeded = true; break }
                                 val n = r + 1
+                                if (n > MAX_SEGMENTS - count) { exceeded = true; break }
                                 lastTime = time + (n - 1) * d
                                 for (k in 0 until n) listed.add(if (byTime) time + k * d else number + k)
                                 lastNumber = number + n - 1
@@ -116,7 +120,7 @@ class DashTimeline private constructor(val tracks: List<Track>) {
                                 durations += n * d
                                 count += n
                             }
-                            if (openEnded || count == 0L) continue
+                            if (openEnded || exceeded || count == 0L) continue
                             val segmentMs = durations * 1000 / timescale / count
                             tracks.add(Track(id, pattern, byTime, if (byTime) lastTime else lastNumber, null, segmentMs, listed.toLongArray()))
                         } else if (!byTime && ast != null) {
