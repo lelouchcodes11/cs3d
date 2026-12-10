@@ -78,4 +78,4 @@ tools/sync-upstream <commit-or-tag>
 
 - **Extension bugs:** Do not open issues or PRs here for broken third-party extensions/providers. This repository only contains the desktop application and runtime.
 - **Code style:** Keep changes focused, preserve existing comments, and add unit tests under `app/src/test/kotlin/` where practical.
-- **Testing UI changes:** You can launch the app with `-PdevPort=8765` and inspect `/state`, `/screenshot?sk=1`, and `/log` via [`DevServer.kt`](app/src/main/kotlin/com/lagradost/desktop/tools/DevServer.kt).
+- **Testing UI changes:** You can launch the app with `-PdevPort=8765` and inspect `/state`, `/screenshot?sk=1`, and `/log` via [`DevServer.kt`](app/src/main/kotlin/com/lagradost/desktop/tools/DevServer.kt) using the per-run token written to `<data-dir>/devserver-8765.token` in `Authorization: Bearer <token>` or `X-DevServer-Token: <token>`.

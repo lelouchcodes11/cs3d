@@ -141,6 +141,7 @@ class SandboxRulesTest {
     fun sensitiveHostPathsAreExcludedFromReadAndWrite() {
         val sensitive = listOf(
             "$data\\ipc-52525.token",
+            "$data\\devserver-8765.token",
             "$data\\cacerts-merged.p12",
             "$data\\cacerts-merged.next.p12",
             "$data\\cacerts-merged.p12.tmp",

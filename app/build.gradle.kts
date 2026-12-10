@@ -946,8 +946,12 @@ fun trainStartupArchive(root: File) {
         val proc = pb.start()
         Thread { runCatching { proc.inputStream.readBytes() } }.apply { isDaemon = true }.start()
         fun call(path: String): Boolean = runCatching {
+            val token = runCatching { File(scratch, "devserver-$port.token").readText().trim() }.getOrDefault("")
+            if (token.isEmpty()) return@runCatching false
             (URI("http://127.0.0.1:$port$path").toURL().openConnection() as HttpURLConnection).run {
-                connectTimeout = 1000; readTimeout = 20000; responseCode in 200..299
+                connectTimeout = 1000; readTimeout = 20000
+                setRequestProperty("Authorization", "Bearer $token")
+                responseCode in 200..299
             }
         }.getOrDefault(false)
         val deadline = System.currentTimeMillis() + 120_000

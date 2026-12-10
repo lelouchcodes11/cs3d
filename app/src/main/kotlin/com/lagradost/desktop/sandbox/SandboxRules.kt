@@ -155,7 +155,7 @@ internal object SandboxRules {
         if (deny.isNotEmpty() && within(path, deny)) return true
         val lastSep = path.lastIndexOf('\\')
         val fileName = if (lastSep >= 0) path.substring(lastSep + 1) else path
-        if (fileName.startsWith("ipc-") && fileName.endsWith(".token")) return true
+        if ((fileName.startsWith("ipc-") || fileName.startsWith("devserver-")) && fileName.endsWith(".token")) return true
         if (fileName.startsWith("cacerts-merged") && (fileName.endsWith(".p12") || fileName.endsWith(".p12.tmp"))) return true
         if (path.endsWith("\\backups") || path.contains("\\backups\\")) return true
         val prefIdx = path.lastIndexOf("\\shared_prefs\\")

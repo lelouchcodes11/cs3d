@@ -185,19 +185,25 @@ object PrivateNetworkHttp {
      * Returns `true` when the request may proceed; sends the rejection status and returns `false` otherwise.
      */
     fun validateLoopbackRequest(ex: HttpExchange, expectedOrigin: String? = null): Boolean {
-        val host = ex.requestHeaders.getFirst("Host")
-        if (!isAllowedLoopbackHostHeader(host)) {
+        val hosts = ex.requestHeaders["Host"]
+        if (hosts == null || hosts.size != 1 || !isAllowedLoopbackHostHeader(hosts[0])) {
             runCatching { ex.sendResponseHeaders(421, -1) }
             runCatching { ex.close() }
             return false
         }
-        val secFetchSite = ex.requestHeaders.getFirst("Sec-Fetch-Site")?.trim()
-        if (secFetchSite != null && secFetchSite.equals("cross-site", ignoreCase = true)) {
+        val secFetchSites = ex.requestHeaders["Sec-Fetch-Site"]
+        if (secFetchSites != null && secFetchSites.any { it.trim().equals("cross-site", ignoreCase = true) }) {
             runCatching { ex.sendResponseHeaders(403, -1) }
             runCatching { ex.close() }
             return false
         }
-        val origin = ex.requestHeaders.getFirst("Origin")
+        val origins = ex.requestHeaders["Origin"]
+        if (origins != null && origins.size > 1) {
+            runCatching { ex.sendResponseHeaders(403, -1) }
+            runCatching { ex.close() }
+            return false
+        }
+        val origin = origins?.firstOrNull()
         val matchesSession = origin != null &&
             expectedOrigin != null &&
             origin.trim().equals(expectedOrigin.trim(), ignoreCase = true)

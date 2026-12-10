@@ -20,7 +20,7 @@ each language, separated by tabs. An empty cell = not translated yet (English is
 
 ## Finding what is missing
 
-Run the app in a language, open the pages, then ask the dev server for the texts that were shown as they are:
-`http://127.0.0.1:<devport>/i18n` (add `?lang=tr` to switch the language first, `?res=<android string name>` to read an Android string).
+Run the app in a language, open the pages, then ask the dev server for the texts that were shown as they are, passing the per-run token from `<data-dir>/devserver-<devport>.token` in `Authorization: Bearer <token>` (or `X-DevServer-Token: <token>`):
+`curl -H "Authorization: Bearer $(cat <data-dir>/devserver-<devport>.token)" "http://127.0.0.1:<devport>/i18n"` (add `?lang=tr` to switch the language first, `?res=<android string name>` to read an Android string).
 `java tools/i18n/Extract.java app/src/main/kotlin/com/lagradost/desktop out.tsv` lists every text literal of the code (with `{0}` for
 `${...}`), to compare with the table. `app/src/test/.../TrTest.kt` checks the table (same pieces in every language, no empty cell, no duplicate).

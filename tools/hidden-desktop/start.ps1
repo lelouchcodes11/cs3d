@@ -1,6 +1,10 @@
 # Starts the development build on a separate Windows desktop ("cs3d-hidden") that is never shown: its windows can not cover or take the focus from
 # the person using the PC, yet they draw (Direct3D), play video and answer the dev server like a normal window. Real mouse and keyboard can not
-# reach it; drive it with the dev server (/nav, /playurl, /screenshot?sk=1, /videostats, /quit).
+# reach it; drive it with the dev server (/nav, /playurl, /screenshot?sk=1, /videostats, /quit) using the per-run token written to
+# "$Data\devserver-$Port.token":
+#   $tok = (Get-Content "$Data\devserver-$Port.token" -Raw).Trim()
+#   Invoke-RestMethod "http://127.0.0.1:$Port/state" -Headers @{ Authorization = "Bearer $tok" }
+#   (or -Headers @{ "X-DevServer-Token" = $tok })
 #
 #   tools/hidden-desktop/start.ps1 -Port 8771 -Data <data folder> [-Jar <android.jar copy>] [-Extra "-Dx=y -Dz=w"] [-Exe <packaged copy>CloudStream.exe]
 #

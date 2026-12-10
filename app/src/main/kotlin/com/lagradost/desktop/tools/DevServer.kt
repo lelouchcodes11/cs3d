@@ -1,6 +1,7 @@
 package com.lagradost.desktop.tools
 
 import com.lagradost.cloudstream3.newAnimeLoadResponse
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.lagradost.desktop.runtime.LogBuffer
 import kotlinx.coroutines.async
 import okhttp3.Request
@@ -36,6 +37,8 @@ import javax.swing.SwingUtilities
 /**
  * Development only (started with -Dcloudstream.devport=<port>, bound to 127.0.0.1): lets tooling
  * look at and drive the real window without bringing it to the front, to test the UI end to end.
+ * Requests must use a loopback Host/Origin and present the per-run secret from `devserver-<port>.token`
+ * in the user data directory via `Authorization: Bearer <token>` or `X-DevServer-Token: <token>`.
  * Coordinates are window content pixels (the screenshot's pixels).
  *
  * GET /screenshot                                   PNG of the window content (PrintWindow)
@@ -59,24 +62,153 @@ object DevServer {
     private val mouseCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val mouseLog = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
-    fun start(port: Int) {
-        val server = try {
-            HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
-        } catch (e: java.io.IOException) {
-            System.err.println("Dev server not started, port $port: $e")
-            return
+    private val lifecycleLock = Any()
+    private val shutdownHookRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var activeServer: HttpServer? = null
+    @Volatile private var activeExecutor: java.util.concurrent.ExecutorService? = null
+    @Volatile private var activeTokenFile: java.io.File? = null
+    @Volatile private var activePort: Int = -1
+
+    private fun dataDir(): java.io.File =
+        System.getProperty("cloudstream.data")?.let { java.io.File(it) }
+            ?: com.lagradost.desktop.runtime.AndroidRuntime.defaultDataDir()
+
+    internal fun tokenFile(port: Int): java.io.File =
+        java.io.File(dataDir(), "devserver-$port.token")
+
+    internal fun burstOutputDir(): java.io.File =
+        java.io.File(dataDir(), "devserver-burst")
+
+    /**
+     * Resolves a `/burst?save=` relative filename inside [baseDir], rejecting absolute paths,
+     * drive-qualified paths, NUL bytes, and any path traversal outside [baseDir].
+     */
+    internal fun resolveBurstSaveFile(rawPath: String, baseDir: java.io.File = burstOutputDir()): java.io.File? {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || '\u0000' in trimmed) return null
+        if (trimmed.startsWith("/") || trimmed.startsWith("\\")) return null
+        if (trimmed.length >= 2 && trimmed[0].isLetter() && trimmed[1] == ':') return null
+        val normalizedName = trimmed.replace('\\', '/')
+        val segments = normalizedName.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+        val basePath = baseDir.toPath().toAbsolutePath().normalize()
+        val resolved = basePath.resolve(normalizedName).normalize()
+        if (resolved == basePath || !resolved.startsWith(basePath)) return null
+        val baseCanonical = runCatching { baseDir.canonicalFile.toPath() }.getOrElse { basePath }
+        val resolvedCanonical = runCatching { resolved.toFile().canonicalFile.toPath() }.getOrNull() ?: return null
+        if (resolvedCanonical == baseCanonical || !resolvedCanonical.startsWith(baseCanonical)) return null
+        return resolvedCanonical.toFile()
+    }
+
+    private fun newToken(port: Int): Pair<String, java.io.File> {
+        val bytes = ByteArray(24).also { java.security.SecureRandom().nextBytes(it) }
+        val token = bytes.joinToString("") { "%02x".format(it) }
+        val file = tokenFile(port)
+        runCatching {
+            file.parentFile?.mkdirs()
+            file.writeText(token, Charsets.UTF_8)
+            restrictTokenPermissions(file)
+            file.deleteOnExit()
+        }.onFailure {
+            System.err.println("Dev server could not write token file ${file.absolutePath}: $it")
         }
-        server.createContext("/") { ex ->
-            try {
-                handle(ex)
-            } catch (t: Throwable) {
-                respond(ex, 500, "text/plain", t.stackTraceToString().toByteArray())
+        return token to file
+    }
+
+    private fun restrictTokenPermissions(file: java.io.File) {
+        val posixApplied = runCatching {
+            val perms = java.util.EnumSet.of(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            )
+            java.nio.file.Files.setPosixFilePermissions(file.toPath(), perms)
+            true
+        }.getOrDefault(false)
+        if (!posixApplied) {
+            runCatching {
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
             }
         }
-        server.executor = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "dev-server").also { it.isDaemon = true } }
-        server.start()
-        println("Dev server on http://127.0.0.1:$port")
     }
+
+    private fun sameToken(a: String, b: String): Boolean =
+        java.security.MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+    private fun isAuthorized(ex: HttpExchange, expectedToken: String): Boolean {
+        if (expectedToken.isBlank()) return false
+        val headerTokens = ex.requestHeaders["X-DevServer-Token"]
+        val authHeaders = ex.requestHeaders["Authorization"]
+        if (headerTokens != null && headerTokens.size != 1) return false
+        if (authHeaders != null && authHeaders.size != 1) return false
+        if (headerTokens == null && authHeaders == null) return false
+
+        if (headerTokens != null) {
+            val supplied = headerTokens[0].trim()
+            if (supplied.isEmpty() || !sameToken(supplied, expectedToken)) return false
+        }
+        if (authHeaders != null) {
+            val auth = authHeaders[0].trim()
+            if (auth.length <= 7 || !auth.regionMatches(0, "Bearer ", 0, 7, ignoreCase = true)) return false
+            val supplied = auth.substring(7).trim()
+            if (supplied.isEmpty() || !sameToken(supplied, expectedToken)) return false
+        }
+        return true
+    }
+
+    fun start(port: Int) {
+        synchronized(lifecycleLock) {
+            stop()
+            val server = try {
+                HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
+            } catch (e: java.io.IOException) {
+                System.err.println("Dev server not started, port $port: $e")
+                return
+            }
+            val boundPort = server.address.port
+            val (token, tokenPath) = newToken(boundPort)
+            server.createContext("/") { ex ->
+                if (!PrivateNetworkHttp.validateLoopbackRequest(ex)) return@createContext
+                if (!isAuthorized(ex, token)) {
+                    ex.responseHeaders.add("WWW-Authenticate", "Bearer realm=\"DevServer\"")
+                    respond(ex, 401, "text/plain; charset=utf-8", "unauthorized".toByteArray())
+                    return@createContext
+                }
+                try {
+                    handle(ex)
+                } catch (t: Throwable) {
+                    respond(ex, 500, "text/plain", t.stackTraceToString().toByteArray())
+                }
+            }
+            val executor = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "dev-server").also { it.isDaemon = true } }
+            server.executor = executor
+            server.start()
+            activeServer = server
+            activeExecutor = executor
+            activeTokenFile = tokenPath
+            activePort = boundPort
+            if (shutdownHookRegistered.compareAndSet(false, true)) {
+                runCatching { Runtime.getRuntime().addShutdownHook(Thread({ stop() }, "dev-server-shutdown")) }
+            }
+            println("Dev server on http://127.0.0.1:$boundPort")
+        }
+    }
+
+    fun stop() {
+        synchronized(lifecycleLock) {
+            runCatching { activeServer?.stop(0) }
+            activeServer = null
+            runCatching { activeExecutor?.shutdownNow() }
+            activeExecutor = null
+            runCatching { activeTokenFile?.delete() }
+            activeTokenFile = null
+            activePort = -1
+        }
+    }
+
+    internal fun boundPort(): Int = activePort
 
     private fun findWebView(view: android.view.View): android.webkit.WebView? {
         if (view is android.webkit.WebView) return view
@@ -400,7 +532,10 @@ object DevServer {
                 ok(ex, out.toString())
             }
             "/burst" -> {
-                // dev: frames of the window right after Play, as numbers: /burst?play=<url>&n=40&gap=30 (mean brightness of the area under the title bar, 0 = black, 255 = white); &save=1 keeps the brightest frame
+                // dev: frames of the window right after Play, as numbers: /burst?play=<url>&n=40&gap=30 (mean brightness of the area under the title bar, 0 = black, 255 = white); &save=<relative-file> keeps the brightest frame under <data>/devserver-burst/
+                val saveFile = q["save"]?.let { raw ->
+                    resolveBurstSaveFile(raw) ?: return respond(ex, 400, "text/plain; charset=utf-8", "invalid save path".toByteArray())
+                }
                 val n = q["n"]?.toInt() ?: 30
                 val gap = q["gap"]?.toLong() ?: 30L
                 q["play"]?.let { url ->
@@ -425,7 +560,12 @@ object DevServer {
                     }
                     Thread.sleep(gap)
                 }
-                if (q["save"] != null) bestImg?.let { ImageIO.write(it, "png", java.io.File(q["save"]!!)) }
+                if (saveFile != null) {
+                    bestImg?.let {
+                        saveFile.parentFile?.mkdirs()
+                        ImageIO.write(it, "png", saveFile)
+                    }
+                }
                 ok(ex, out.toString())
             }
             "/seekthumb" -> {
