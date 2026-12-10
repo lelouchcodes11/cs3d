@@ -28,7 +28,9 @@ data class SubtitleLoadEvent(
     override val source: PlayerEventSource = PlayerEventSource.Player,
 ) : PlayerEvent()
 
-open class MpvPlayer : IPlayer {
+open class MpvPlayer internal constructor(private val mpv: Mpv) : IPlayer {
+    constructor() : this(Mpv.INSTANCE)
+
     companion object {
         /** A pool of up to [n] daemon threads that end when idle for 30 s (tasks wait in order when all are busy) */
         internal fun idlePool(n: Int, name: String): java.util.concurrent.ExecutorService =
@@ -241,9 +243,89 @@ open class MpvPlayer : IPlayer {
         }
     }
 
-    private val mpv: Mpv = Mpv.INSTANCE
-    @Volatile
-    private var handle: Pointer? = null
+    /**
+     * Per-core reference-counted lease around a single native `mpv_handle`.
+     * Bit 31 of [state] is the closed flag; bits 0..30 are the active lease count
+     * (initialized to 1 for the owner lease held until [release] finishes signaling stop/wakeup).
+     */
+    private class CoreLease(
+        val handle: Pointer,
+        val isNative: Boolean,
+        val destroyed: java.util.concurrent.CompletableFuture<Unit> = java.util.concurrent.CompletableFuture(),
+    ) {
+        companion object {
+            private const val CLOSED_BIT = Int.MIN_VALUE
+            private const val COUNT_MASK = Int.MAX_VALUE
+        }
+
+        private val state = java.util.concurrent.atomic.AtomicInteger(1)
+        private val drained = java.util.concurrent.CountDownLatch(1)
+
+        @Volatile var renderContext: Pointer? = null
+        @Volatile var eventThread: Thread? = null
+
+        fun isOpen(): Boolean = (state.get() and CLOSED_BIT) == 0
+
+        fun tryAcquire(): Boolean {
+            while (true) {
+                val cur = state.get()
+                if ((cur and CLOSED_BIT) != 0) return false
+                val count = cur and COUNT_MASK
+                if (count == 0) return false
+                if (state.compareAndSet(cur, cur + 1)) return true
+            }
+        }
+
+        fun releaseLease() {
+            while (true) {
+                val cur = state.get()
+                val count = cur and COUNT_MASK
+                if (count <= 0) return
+                val next = (cur and CLOSED_BIT) or (count - 1)
+                if (state.compareAndSet(cur, next)) {
+                    if (count == 1) drained.countDown()
+                    return
+                }
+            }
+        }
+
+        fun close(): Boolean {
+            while (true) {
+                val cur = state.get()
+                if ((cur and CLOSED_BIT) != 0) return false
+                if (state.compareAndSet(cur, cur or CLOSED_BIT)) return true
+            }
+        }
+
+        fun awaitDrained() {
+            var interrupted = false
+            while (true) {
+                try {
+                    drained.await()
+                    break
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    private val activeCore = java.util.concurrent.atomic.AtomicReference<CoreLease?>(null)
+
+    private val hasActiveCore: Boolean get() = activeCore.get()?.isOpen() == true
+
+    private inline fun <T> withCore(block: (CoreLease) -> T): T? {
+        val core = activeCore.get() ?: return null
+        if (!core.tryAcquire()) return null
+        return try {
+            block(core)
+        } finally {
+            core.releaseLease()
+        }
+    }
+
+    private inline fun <T> withCoreLease(block: (Pointer) -> T): T? = withCore { core -> block(core.handle) }
 
     /** This core draws into a native window (see [nativeWindow]) */
     @Volatile
@@ -253,7 +335,6 @@ open class MpvPlayer : IPlayer {
     // Video goes through libmpv's software render API into the view's bitmap (vo=libmpv), so the
     // player controls are drawn over it like on Android
     private val renderLock = Any()
-    private var renderContext: Pointer? = null
     @Volatile
     private var surface: com.lagradost.desktop.runtime.ui.MpvSurfaceView? = null
     private val renderUpdateCallback = Mpv.RenderUpdateCallback { surface?.requestRender() }
@@ -281,36 +362,37 @@ open class MpvPlayer : IPlayer {
             if (want != zimgThreads) { zimgThreads = want; setMpvPropertyAsync("zimg-threads", want) }
         }
         var targetNs = 0L
-        val rendered = synchronized(renderLock) {
-            val rc = renderContext ?: return@synchronized false
-            mpv.mpv_render_context_update(rc)
-            swSize.setInt(0, w)
-            swSize.setInt(4, h)
-            swStride.setLong(0, stride.toLong())
-            // for the frame the render call below draws: when mpv wants it on screen (mpv's clock -> System.nanoTime(): the same instant read on both)
-            if (FramePacer.enabled && frameInfoWorks) {
-                frameInfo.clear()
-                val got = runCatching { mpv.mpv_render_context_get_info(rc, Mpv.RenderParam().also { it.type = Mpv.MPV_RENDER_PARAM_NEXT_FRAME_INFO; it.data = frameInfo }) }
-                val core = handle
-                val targetMpvNs = frameInfo.getLong(8)
-                if (got.isFailure) { frameInfoWorks = false; Log.w(TAG, "no frame timing from mpv: ${got.exceptionOrNull()?.message}") }
-                else if (targetMpvNs > 0 && core != null) {
-                    val now = System.nanoTime()
-                    val t = now + (targetMpvNs - mpv.mpv_get_time_us(core) * 1000L)
-                    // a frame time is within a second or two of now; anything else is a wrong clock or unit: mpv's own blocking is used
-                    if (Math.abs(t - now) < 2_000_000_000L) targetNs = t
+        val rendered = withCore { core ->
+            synchronized(renderLock) {
+                val rc = core.renderContext ?: return@synchronized false
+                mpv.mpv_render_context_update(rc)
+                swSize.setInt(0, w)
+                swSize.setInt(4, h)
+                swStride.setLong(0, stride.toLong())
+                // for the frame the render call below draws: when mpv wants it on screen (mpv's clock -> System.nanoTime(): the same instant read on both)
+                if (FramePacer.enabled && frameInfoWorks) {
+                    frameInfo.clear()
+                    val got = runCatching { mpv.mpv_render_context_get_info(rc, Mpv.RenderParam().also { it.type = Mpv.MPV_RENDER_PARAM_NEXT_FRAME_INFO; it.data = frameInfo }) }
+                    val targetMpvNs = frameInfo.getLong(8)
+                    if (got.isFailure) { frameInfoWorks = false; Log.w(TAG, "no frame timing from mpv: ${got.exceptionOrNull()?.message}") }
+                    else if (targetMpvNs > 0) {
+                        val now = System.nanoTime()
+                        val t = now + (targetMpvNs - mpv.mpv_get_time_us(core.handle) * 1000L)
+                        // a frame time is within a second or two of now; anything else is a wrong clock or unit: mpv's own blocking is used
+                        if (Math.abs(t - now) < 2_000_000_000L) targetNs = t
+                    }
                 }
+                val params = renderParams(
+                    Mpv.MPV_RENDER_PARAM_SW_SIZE to swSize,
+                    Mpv.MPV_RENDER_PARAM_SW_FORMAT to swFormat,
+                    Mpv.MPV_RENDER_PARAM_SW_STRIDE to swStride,
+                    Mpv.MPV_RENDER_PARAM_SW_POINTER to Pointer(address),
+                    // paced: mpv hands the frame over about a frame interval before its target time and FramePacer holds it for its refresh (mpv would block instead)
+                    *(if (targetNs != 0L) arrayOf(Mpv.MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME to noBlock) else emptyArray()),
+                )
+                mpv.mpv_render_context_render(rc, params) >= 0
             }
-            val params = renderParams(
-                Mpv.MPV_RENDER_PARAM_SW_SIZE to swSize,
-                Mpv.MPV_RENDER_PARAM_SW_FORMAT to swFormat,
-                Mpv.MPV_RENDER_PARAM_SW_STRIDE to swStride,
-                Mpv.MPV_RENDER_PARAM_SW_POINTER to Pointer(address),
-                // paced: mpv hands the frame over about a frame interval before its target time and FramePacer holds it for its refresh (mpv would block instead)
-                *(if (targetNs != 0L) arrayOf(Mpv.MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME to noBlock) else emptyArray()),
-            )
-            mpv.mpv_render_context_render(rc, params) >= 0
-        }
+        } ?: false
         // shown at the refresh this frame's target time belongs to (an even 2-3 rhythm for 24 fps on 60 Hz), not at whichever one the render jitter lands before
         // smooth motion draws every refresh from the frames and their target times itself, but only while blending is useful (24 / 25 fps on 60 Hz);
         // otherwise a frame waits here for its slot. (A 30 or 60 fps video with smooth motion on used to skip both: mpv hands frames over about a
@@ -467,7 +549,6 @@ open class MpvPlayer : IPlayer {
     private var timeStamps: List<VideoSkipStamp> = emptyList()
     private var currentActiveStamp: VideoSkipStamp? = null
 
-    private var eventThread: Thread? = null
     @Volatile
     private var isReleased: Boolean = false
 
@@ -507,7 +588,7 @@ open class MpvPlayer : IPlayer {
     }
 
     private fun currentPlaybackState(): Int = when {
-        handle == null || !fileLoaded -> if (currentLink != null || currentUri != null) Player.STATE_BUFFERING else Player.STATE_IDLE
+        !hasActiveCore || !fileLoaded -> if (currentLink != null || currentUri != null) Player.STATE_BUFFERING else Player.STATE_IDLE
         isEnded -> Player.STATE_ENDED
         isBuffering -> Player.STATE_BUFFERING
         else -> Player.STATE_READY
@@ -520,111 +601,126 @@ open class MpvPlayer : IPlayer {
     }
 
     @Synchronized
-    private fun initMpvIfNeeded() {
+    internal fun initMpvIfNeeded() {
         // like CS3IPlayer, a released player makes a new core on the next load
-        if (handle != null) return
+        if (hasActiveCore) return
         active = this
         isReleased = false
         fileLoaded = false
         val ctx = mpv.mpv_create() ?: throw RuntimeException("Failed to create mpv context")
-        handle = ctx
-        // a future of its own for this core: the first release (before any core, when the page asks for its sources) completed the shared one and
-        // leaving a GPU-player page no longer waited for the core to close
-        destroyed = java.util.concurrent.CompletableFuture()
-
         val gpuVideoAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
         val wid = if (headless || !gpuVideoAllowed) 0L else runCatching { nativeWindow?.invoke() ?: 0L }.getOrDefault(0L)
-        native = wid != 0L
-        if (!headless && !native && nativeWindow != null && gpuVideoAllowed) {
-            // the page asked for the native player but its window is not there: the standard player takes over (the page switches to it)
-            Log.w(TAG, "native video window not ready: using the standard player")
-            com.lagradost.desktop.ui.screens.player.NativeVideo.broken = true
-        }
-        val hwdec = resolveHwdec(com.lagradost.desktop.ui.fluent.Appearance.videoDecoder, native)
-        if (native) {
-            // mpv's own renderer in a window of the app: Direct3D 11, decoding stays on the GPU, frames timed to the audio clock (mpv's default).
-            // display-resample + interpolation timed frames to the screen's refresh instead, but the refresh a child window sees is jittery
-            // (mpv measured ~54 Hz, jitter 0.46 on a 60 Hz screen): 66 dropped and 155 mistimed frames in 40 s of 24p; audio timing: none
-            Log.i(TAG, "native video window 0x${java.lang.Long.toHexString(wid)}")
-            for ((k, v) in listOf("wid" to wid.toString(), "vo" to (if (System.getProperty("cloudstream.novo") != null) "null" else "gpu"), "gpu-api" to "d3d11", "hwdec" to hwdec,
-                "osc" to "no", "osd-level" to "0", "input-default-bindings" to "no", "input-vo-keyboard" to "no", "input-media-keys" to "no", "media-controls" to "no", "input-cursor" to "no", "cursor-autohide" to "no", "keepaspect" to "yes", "background-color" to "#000000"))
-                mpv.mpv_set_option_string(ctx, k, v)
-            // the upscaling mode of the settings (Off leaves mpv's own defaults alone)
-            com.lagradost.desktop.ui.fluent.Appearance.upscaler.takeIf { it != com.lagradost.desktop.ui.fluent.Upscaler.Off }
-                ?.let { for ((k, v) in Upscaling.settings(it)) mpv.mpv_set_option_string(ctx, k, v) }
-            // testing: -Dcloudstream.mpvopts=force-window=immediate,d3d11-flip=no sets more mpv options of the native window
-            System.getProperty("cloudstream.mpvopts")?.split(',')?.forEach { kv -> kv.split('=', limit = 2).takeIf { it.size == 2 }?.let { mpv.mpv_set_option_string(ctx, it[0], it[1]) } }
-        } else {
-            mpv.mpv_set_option_string(ctx, "vo", if (headless) "null" else "libmpv")
-            // decoded frames are read back for the software renderer (forced to "no" when Graphics.hwdecAllowed is false)
-            mpv.mpv_set_option_string(ctx, "hwdec", hwdec)
-            // few picture-conversion threads (see zimgThreadsFor)
-            zimgThreads = zimgThreadsFor(0L)
-            mpv.mpv_set_option_string(ctx, "zimg-threads", zimgThreads)
-        }
-        mpv.mpv_set_option_string(ctx, "audio-spdif", com.lagradost.desktop.ui.fluent.Appearance.audioDecoder.spdif)
-        // stable volume and the compressor of the settings (both off leaves the sound alone)
-        com.lagradost.desktop.ui.fluent.Appearance.audioFilter.takeIf { it.isNotEmpty() && !headless }?.let { mpv.mpv_set_option_string(ctx, "af", it) }
-        if (headless) mpv.mpv_set_option_string(ctx, "ao", "null")
-        mpv.mpv_set_option_string(ctx, "keep-open", "yes")
-        mpv.mpv_set_option_string(ctx, "idle", "yes")
-        mpv.mpv_set_option_string(ctx, "force-window", "no")
-        mpv.mpv_set_option_string(ctx, "ytdl", "no")
-        // embedded HLS WebVTT: every seek re-reads the cached cues and libass would draw each one again (the same line stacked 3, 5, 9 times)
-        mpv.mpv_set_option_string(ctx, "sub-clear-on-seek", "yes")
-        // the fonts of the subtitle style settings, found by libass by their family names
-        runCatching { SubtitleStyler.prepareFonts(); mpv.mpv_set_option_string(ctx, "sub-fonts-dir", SubtitleStyler.fontsDir.absolutePath) }
-        // test runs on the owner's PC: -Dcloudstream.mute=true keeps every player silent from its first frame
-        if (System.getProperty("cloudstream.mute") == "true") runCatching { mpv.mpv_set_option_string(ctx, "mute", "yes") }
-        // AudioManager STREAM_MUSIC + LoudnessEnhancer boost (up to 200%)
-        mpv.mpv_set_option_string(ctx, "volume-max", "200")
-        // a longer audio buffer (mpv's default is 0.2 s) rides out a busy moment of the PC without a crackle
-        mpv.mpv_set_option_string(ctx, "audio-buffer", "0.4")
-        mpv.mpv_set_option_string(ctx, "volume", DesktopAudioVolume.format())
-        // a stalled connection ends in an error (and the next source) instead of waiting for ever; plenty of read-ahead
-        mpv.mpv_set_option_string(ctx, "network-timeout", "15")
-        // names are resolved with the app's DNS setting (DNS over HTTPS ...), like Android's player does; -Dcloudstream.noproxy=true switches it off
-        if (System.getProperty("cloudstream.noproxy") != "true") (System.getProperty("cloudstream.httpproxy") ?: com.lagradost.desktop.net.NetProxy.address)?.let { mpv.mpv_set_option_string(ctx, "http-proxy", it) }
-        // like ExoPlayer: Android's default user agent unless the link names its own
-        mpv.mpv_set_option_string(ctx, "user-agent", com.lagradost.cloudstream3.USER_AGENT)
-        mpv.mpv_set_option_string(ctx, "cache", "yes")
-        // read ahead one minute, not more (mpv's default cache-secs is unlimited, which preloaded ~10 minutes); keep little behind
-        mpv.mpv_set_option_string(ctx, "cache-secs", "60")
-        mpv.mpv_set_option_string(ctx, "demuxer-readahead-secs", "60")
-        mpv.mpv_set_option_string(ctx, "demuxer-max-bytes", "150MiB")
-        mpv.mpv_set_option_string(ctx, "demuxer-max-back-bytes", "32MiB")
+        val isNativeCore = wid != 0L
+        native = isNativeCore
+        // a future of its own for this core: the first release (before any core, when the page asks for its sources) completed the shared one and
+        // leaving a GPU-player page no longer waited for the core to close
+        val core = CoreLease(ctx, isNativeCore)
+        try {
+            if (!headless && !isNativeCore && nativeWindow != null && gpuVideoAllowed) {
+                // the page asked for the native player but its window is not there: the standard player takes over (the page switches to it)
+                Log.w(TAG, "native video window not ready: using the standard player")
+                com.lagradost.desktop.ui.screens.player.NativeVideo.broken = true
+            }
+            val hwdec = resolveHwdec(com.lagradost.desktop.ui.fluent.Appearance.videoDecoder, isNativeCore)
+            if (isNativeCore) {
+                // mpv's own renderer in a window of the app: Direct3D 11, decoding stays on the GPU, frames timed to the audio clock (mpv's default).
+                // display-resample + interpolation timed frames to the screen's refresh instead, but the refresh a child window sees is jittery
+                // (mpv measured ~54 Hz, jitter 0.46 on a 60 Hz screen): 66 dropped and 155 mistimed frames in 40 s of 24p; audio timing: none
+                Log.i(TAG, "native video window 0x${java.lang.Long.toHexString(wid)}")
+                for ((k, v) in listOf("wid" to wid.toString(), "vo" to (if (System.getProperty("cloudstream.novo") != null) "null" else "gpu"), "gpu-api" to "d3d11", "hwdec" to hwdec,
+                    "osc" to "no", "osd-level" to "0", "input-default-bindings" to "no", "input-vo-keyboard" to "no", "input-media-keys" to "no", "media-controls" to "no", "input-cursor" to "no", "cursor-autohide" to "no", "keepaspect" to "yes", "background-color" to "#000000"))
+                    mpv.mpv_set_option_string(ctx, k, v)
+                // the upscaling mode of the settings (Off leaves mpv's own defaults alone)
+                com.lagradost.desktop.ui.fluent.Appearance.upscaler.takeIf { it != com.lagradost.desktop.ui.fluent.Upscaler.Off }
+                    ?.let { for ((k, v) in Upscaling.settings(it)) mpv.mpv_set_option_string(ctx, k, v) }
+                // testing: -Dcloudstream.mpvopts=force-window=immediate,d3d11-flip=no sets more mpv options of the native window
+                System.getProperty("cloudstream.mpvopts")?.split(',')?.forEach { kv -> kv.split('=', limit = 2).takeIf { it.size == 2 }?.let { mpv.mpv_set_option_string(ctx, it[0], it[1]) } }
+            } else {
+                mpv.mpv_set_option_string(ctx, "vo", if (headless) "null" else "libmpv")
+                // decoded frames are read back for the software renderer (forced to "no" when Graphics.hwdecAllowed is false)
+                mpv.mpv_set_option_string(ctx, "hwdec", hwdec)
+                // few picture-conversion threads (see zimgThreadsFor)
+                zimgThreads = zimgThreadsFor(0L)
+                mpv.mpv_set_option_string(ctx, "zimg-threads", zimgThreads)
+            }
+            mpv.mpv_set_option_string(ctx, "audio-spdif", com.lagradost.desktop.ui.fluent.Appearance.audioDecoder.spdif)
+            // stable volume and the compressor of the settings (both off leaves the sound alone)
+            com.lagradost.desktop.ui.fluent.Appearance.audioFilter.takeIf { it.isNotEmpty() && !headless }?.let { mpv.mpv_set_option_string(ctx, "af", it) }
+            if (headless) mpv.mpv_set_option_string(ctx, "ao", "null")
+            mpv.mpv_set_option_string(ctx, "keep-open", "yes")
+            mpv.mpv_set_option_string(ctx, "idle", "yes")
+            mpv.mpv_set_option_string(ctx, "force-window", "no")
+            mpv.mpv_set_option_string(ctx, "ytdl", "no")
+            // embedded HLS WebVTT: every seek re-reads the cached cues and libass would draw each one again (the same line stacked 3, 5, 9 times)
+            mpv.mpv_set_option_string(ctx, "sub-clear-on-seek", "yes")
+            // the fonts of the subtitle style settings, found by libass by their family names
+            runCatching { SubtitleStyler.prepareFonts(); mpv.mpv_set_option_string(ctx, "sub-fonts-dir", SubtitleStyler.fontsDir.absolutePath) }
+            // test runs on the owner's PC: -Dcloudstream.mute=true keeps every player silent from its first frame
+            if (System.getProperty("cloudstream.mute") == "true") runCatching { mpv.mpv_set_option_string(ctx, "mute", "yes") }
+            // AudioManager STREAM_MUSIC + LoudnessEnhancer boost (up to 200%)
+            mpv.mpv_set_option_string(ctx, "volume-max", "200")
+            // a longer audio buffer (mpv's default is 0.2 s) rides out a busy moment of the PC without a crackle
+            mpv.mpv_set_option_string(ctx, "audio-buffer", "0.4")
+            mpv.mpv_set_option_string(ctx, "volume", DesktopAudioVolume.format())
+            // a stalled connection ends in an error (and the next source) instead of waiting for ever; plenty of read-ahead
+            mpv.mpv_set_option_string(ctx, "network-timeout", "15")
+            // names are resolved with the app's DNS setting (DNS over HTTPS ...), like Android's player does; -Dcloudstream.noproxy=true switches it off
+            if (System.getProperty("cloudstream.noproxy") != "true") (System.getProperty("cloudstream.httpproxy") ?: com.lagradost.desktop.net.NetProxy.address)?.let { mpv.mpv_set_option_string(ctx, "http-proxy", it) }
+            // like ExoPlayer: Android's default user agent unless the link names its own
+            mpv.mpv_set_option_string(ctx, "user-agent", com.lagradost.cloudstream3.USER_AGENT)
+            mpv.mpv_set_option_string(ctx, "cache", "yes")
+            // read ahead one minute, not more (mpv's default cache-secs is unlimited, which preloaded ~10 minutes); keep little behind
+            mpv.mpv_set_option_string(ctx, "cache-secs", "60")
+            mpv.mpv_set_option_string(ctx, "demuxer-readahead-secs", "60")
+            mpv.mpv_set_option_string(ctx, "demuxer-max-bytes", "150MiB")
+            mpv.mpv_set_option_string(ctx, "demuxer-max-back-bytes", "32MiB")
 
-        // the viewer's subtitle encoding, for the files mpv opens itself (local ones; downloaded ones are converted before mpv sees them)
-        SubtitleEncoding.value().takeIf { it.isNotEmpty() }?.let { mpv.mpv_set_option_string(ctx, "sub-codepage", it) }
-        // debugging: ffmpeg demuxer messages only show with a module level, e.g. -Dcloudstream.mpvmsglevel=all=no,ffmpeg/demuxer=v,cplayer=v
-        System.getProperty("cloudstream.mpvmsglevel")?.let { mpv.mpv_set_option_string(ctx, "msg-level", it) }
-        val res = mpv.mpv_initialize(ctx)
-        if (res < 0) {
-            Log.e(TAG, "Failed to initialize mpv: ${mpv.mpv_error_string(res)}")
+            // the viewer's subtitle encoding, for the files mpv opens itself (local ones; downloaded ones are converted before mpv sees them)
+            SubtitleEncoding.value().takeIf { it.isNotEmpty() }?.let { mpv.mpv_set_option_string(ctx, "sub-codepage", it) }
+            // debugging: ffmpeg demuxer messages only show with a module level, e.g. -Dcloudstream.mpvmsglevel=all=no,ffmpeg/demuxer=v,cplayer=v
+            System.getProperty("cloudstream.mpvmsglevel")?.let { mpv.mpv_set_option_string(ctx, "msg-level", it) }
+            val res = mpv.mpv_initialize(ctx)
+            if (res < 0) {
+                Log.e(TAG, "Failed to initialize mpv: ${mpv.mpv_error_string(res)}")
+            }
+            if (!headless && !isNativeCore) createRenderContext(core)
+            mpv.mpv_request_log_messages(ctx, System.getProperty("cloudstream.mpvlog") ?: "warn")
+
+            mpv.mpv_observe_property(ctx, 1, "time-pos", Mpv.MPV_FORMAT_DOUBLE)
+            mpv.mpv_observe_property(ctx, 2, "duration", Mpv.MPV_FORMAT_DOUBLE)
+            mpv.mpv_observe_property(ctx, 3, "pause", Mpv.MPV_FORMAT_FLAG)
+            mpv.mpv_observe_property(ctx, 4, "paused-for-cache", Mpv.MPV_FORMAT_FLAG)
+            mpv.mpv_observe_property(ctx, 5, "eof-reached", Mpv.MPV_FORMAT_FLAG)
+            // display size (after aspect correction), what ExoPlayer reports as the video size
+            mpv.mpv_observe_property(ctx, 6, "dwidth", Mpv.MPV_FORMAT_INT64)
+            mpv.mpv_observe_property(ctx, 7, "dheight", Mpv.MPV_FORMAT_INT64)
+            mpv.mpv_observe_property(ctx, 8, "track-list/count", Mpv.MPV_FORMAT_INT64)
+            mpv.mpv_observe_property(ctx, 9, "demuxer-cache-time", Mpv.MPV_FORMAT_DOUBLE)
+            // selected tracks, so track menus show what really plays
+            mpv.mpv_observe_property(ctx, 10, "sid", Mpv.MPV_FORMAT_STRING)
+            mpv.mpv_observe_property(ctx, 11, "aid", Mpv.MPV_FORMAT_STRING)
+            mpv.mpv_observe_property(ctx, 12, "vid", Mpv.MPV_FORMAT_STRING)
+            // a seek in progress shows the loading ring at once (paused-for-cache only comes once the buffer has run dry, often seconds later)
+            mpv.mpv_observe_property(ctx, 13, "seeking", Mpv.MPV_FORMAT_FLAG)
+            mpv.mpv_observe_property(ctx, 14, "seekable", Mpv.MPV_FORMAT_FLAG)
+        } catch (t: Throwable) {
+            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
+            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
+            runCatching { mpv.mpv_terminate_destroy(ctx) }
+            core.destroyed.complete(Unit)
+            throw t
         }
-        if (!headless && !native) createRenderContext(ctx)
+        if (isReleased) {
+            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
+            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
+            runCatching { mpv.mpv_terminate_destroy(ctx) }
+            core.destroyed.complete(Unit)
+            return
+        }
+        destroyed = core.destroyed
+        activeCore.set(core)
         com.lagradost.desktop.runtime.DesktopAudio.addListener(volumeListener)
-        mpv.mpv_request_log_messages(ctx, System.getProperty("cloudstream.mpvlog") ?: "warn")
-
-        mpv.mpv_observe_property(ctx, 1, "time-pos", Mpv.MPV_FORMAT_DOUBLE)
-        mpv.mpv_observe_property(ctx, 2, "duration", Mpv.MPV_FORMAT_DOUBLE)
-        mpv.mpv_observe_property(ctx, 3, "pause", Mpv.MPV_FORMAT_FLAG)
-        mpv.mpv_observe_property(ctx, 4, "paused-for-cache", Mpv.MPV_FORMAT_FLAG)
-        mpv.mpv_observe_property(ctx, 5, "eof-reached", Mpv.MPV_FORMAT_FLAG)
-        // display size (after aspect correction), what ExoPlayer reports as the video size
-        mpv.mpv_observe_property(ctx, 6, "dwidth", Mpv.MPV_FORMAT_INT64)
-        mpv.mpv_observe_property(ctx, 7, "dheight", Mpv.MPV_FORMAT_INT64)
-        mpv.mpv_observe_property(ctx, 8, "track-list/count", Mpv.MPV_FORMAT_INT64)
-        mpv.mpv_observe_property(ctx, 9, "demuxer-cache-time", Mpv.MPV_FORMAT_DOUBLE)
-        // selected tracks, so track menus show what really plays
-        mpv.mpv_observe_property(ctx, 10, "sid", Mpv.MPV_FORMAT_STRING)
-        mpv.mpv_observe_property(ctx, 11, "aid", Mpv.MPV_FORMAT_STRING)
-        mpv.mpv_observe_property(ctx, 12, "vid", Mpv.MPV_FORMAT_STRING)
-        // a seek in progress shows the loading ring at once (paused-for-cache only comes once the buffer has run dry, often seconds later)
-        mpv.mpv_observe_property(ctx, 13, "seeking", Mpv.MPV_FORMAT_FLAG)
-        mpv.mpv_observe_property(ctx, 14, "seekable", Mpv.MPV_FORMAT_FLAG)
-
-        startEventLoop(ctx)
+        startEventLoop(core)
         postEvent(PlayerAttachedEvent(exoPlayer))
         // the saved subtitle look (settings, Player, Subtitles), and later changes of it
         runCatching { updateSubtitleStyle(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
@@ -633,31 +729,33 @@ open class MpvPlayer : IPlayer {
 
     private val styleListener: (SaveCaptionStyle) -> Unit = { style -> updateSubtitleStyle(style) }
 
-    private val volumeListener: (Double) -> Unit = { v -> if (handle != null) setMpvPropertyAsync("volume", String.format(java.util.Locale.ROOT, "%.1f", v)) }
+    private val volumeListener: (Double) -> Unit = { v -> if (hasActiveCore) setMpvPropertyAsync("volume", String.format(java.util.Locale.ROOT, "%.1f", v)) }
 
     private object DesktopAudioVolume {
         fun format(): String = String.format(java.util.Locale.ROOT, "%.1f", com.lagradost.desktop.runtime.DesktopAudio.volumePercent)
     }
 
-    private fun createRenderContext(ctx: Pointer) {
+    private fun createRenderContext(core: CoreLease) {
         synchronized(renderLock) {
             val apiType = com.sun.jna.Memory(8).apply { setString(0, "sw") }
             val out = com.sun.jna.ptr.PointerByReference()
-            val res = mpv.mpv_render_context_create(out, ctx, renderParams(Mpv.MPV_RENDER_PARAM_API_TYPE to apiType))
+            val res = mpv.mpv_render_context_create(out, core.handle, renderParams(Mpv.MPV_RENDER_PARAM_API_TYPE to apiType))
             if (res < 0) {
                 Log.e(TAG, "Failed to create the render context: ${mpv.mpv_error_string(res)}")
                 return
             }
-            renderContext = out.value
+            core.renderContext = out.value
             mpv.mpv_render_context_set_update_callback(out.value, renderUpdateCallback, null)
         }
         surface?.requestRender()
     }
 
-    private fun startEventLoop(ctx: Pointer) {
-        eventThread = Thread({
-            while (!isReleased && handle == ctx) {
-                val eventPtr = mpv.mpv_wait_event(ctx, 0.05) ?: continue
+    private fun startEventLoop(core: CoreLease) {
+        if (!core.tryAcquire()) return
+        val thread = Thread({
+            try {
+                while (core.isOpen()) {
+                    val eventPtr = mpv.mpv_wait_event(core.handle, 0.05) ?: continue
                 val event = Mpv.MpvEvent(eventPtr)
                 when (event.event_id) {
                     Mpv.MPV_EVENT_NONE -> {}
@@ -789,10 +887,20 @@ open class MpvPlayer : IPlayer {
                     Mpv.MPV_EVENT_SHUTDOWN -> break
                     else -> {}
                 }
+                }
+            } finally {
+                core.releaseLease()
             }
         }, "MpvPlayer-EventLoop").apply {
             isDaemon = true
-            start()
+        }
+        core.eventThread = thread
+        try {
+            thread.start()
+        } catch (t: Throwable) {
+            core.eventThread = null
+            core.releaseLease()
+            throw t
         }
     }
 
@@ -947,10 +1055,9 @@ open class MpvPlayer : IPlayer {
         }
     }
 
-    fun getMpvPropertyString(name: String): String? {
-        val ctx = handle ?: return null
-        val ptr = mpv.mpv_get_property_string(ctx, name) ?: return null
-        return try {
+    fun getMpvPropertyString(name: String): String? = withCoreLease { ctx ->
+        val ptr = mpv.mpv_get_property_string(ctx, name) ?: return@withCoreLease null
+        try {
             ptr.getString(0, "UTF-8")
         } finally {
             mpv.mpv_free(ptr)
@@ -958,8 +1065,9 @@ open class MpvPlayer : IPlayer {
     }
 
     fun setMpvProperty(name: String, value: String) {
-        val ctx = handle ?: return
-        mpv.mpv_set_property_string(ctx, name, value)
+        withCoreLease { ctx ->
+            mpv.mpv_set_property_string(ctx, name, value)
+        }
     }
 
     /** A new audio decoder choice (SW / HW / HW+) while a video plays: mpv reopens the sound in place, the position stays */
@@ -979,7 +1087,7 @@ open class MpvPlayer : IPlayer {
 
     /** The picture on screen as a PNG file, at the video's own size, without subtitles and controls (for reading the writing on it); false when mpv has none */
     fun captureFrame(file: java.io.File): Boolean {
-        if (handle == null) return false
+        if (!hasActiveCore) return false
         setMpvProperty("screenshot-format", "png")
         return mpvCommandResult("screenshot-to-file", file.absolutePath, "video") >= 0 && file.length() > 0
     }
@@ -998,17 +1106,17 @@ open class MpvPlayer : IPlayer {
 
     /** Stops the file that is loading or playing (a load that follows replaces it anyway): its reads end now instead of going on in the background */
     fun stopFile() {
-        val ctx = handle ?: return
-        runCatching { mpv.mpv_command_async(ctx, 0L, arrayOf("stop", null)) }
+        withCoreLease { ctx ->
+            runCatching { mpv.mpv_command_async(ctx, 0L, arrayOf("stop", null)) }
+        }
     }
 
-    fun mpvCommandResult(vararg args: String): Int {
-        val ctx = handle ?: return -1
+    fun mpvCommandResult(vararg args: String): Int = withCoreLease { ctx ->
         val arr = arrayOfNulls<String>(args.size + 1)
         for (i in args.indices) arr[i] = args[i]
         arr[args.size] = null
-        return mpv.mpv_command(ctx, arr)
-    }
+        mpv.mpv_command(ctx, arr)
+    } ?: -1
 
     /**
      * The same without waiting for mpv: the opening of a video (loadPlayer) runs on the window's thread, and a core still busy with the video before it (a
@@ -1018,20 +1126,22 @@ open class MpvPlayer : IPlayer {
     fun setMpvPropertyAsync(name: String, value: String) = mpvCommandAsync("set", name, value)
 
     private fun mpvCommandAsync(vararg args: String) {
-        val ctx = handle ?: return
-        val arr = arrayOfNulls<String>(args.size + 1)
-        for (i in args.indices) arr[i] = args[i]
-        mpv.mpv_command_async(ctx, 0L, arr)
+        withCoreLease { ctx ->
+            val arr = arrayOfNulls<String>(args.size + 1)
+            for (i in args.indices) arr[i] = args[i]
+            mpv.mpv_command_async(ctx, 0L, arr)
+        }
     }
 
     fun mpvCommand(vararg args: String) {
-        val ctx = handle ?: return
-        val arr = arrayOfNulls<String>(args.size + 1)
-        for (i in args.indices) {
-            arr[i] = args[i]
+        withCoreLease { ctx ->
+            val arr = arrayOfNulls<String>(args.size + 1)
+            for (i in args.indices) {
+                arr[i] = args[i]
+            }
+            arr[args.size] = null
+            mpv.mpv_command(ctx, arr)
         }
-        arr[args.size] = null
-        mpv.mpv_command(ctx, arr)
     }
 
     override fun getPlaybackSpeed(): Float = currentSpeed
@@ -1072,7 +1182,7 @@ open class MpvPlayer : IPlayer {
     private fun enqueueLiveSeek(gen: Int, load: Int, wanted: () -> Double?) {
         seekExecutor.execute {
             try {
-                if (handle == null || isReleased || gen != fileGeneration || load != loadsRequested.get() || !liveStream) return@execute
+                if (!hasActiveCore || isReleased || gen != fileGeneration || load != loadsRequested.get() || !liveStream) return@execute
                 val seconds = wanted() ?: return@execute
                 if (dvr != null && com.lagradost.desktop.ui.fluent.Appearance.liveWindow) {
                     dvrSeek(seconds, gen, load)
@@ -1347,7 +1457,7 @@ open class MpvPlayer : IPlayer {
 
     /** Not paused by the user, the file is open and mpv is paused anyway: play */
     private fun ensurePlaying() {
-        if (userPaused || isEnded || !fileLoaded || isReleased || handle == null) return
+        if (userPaused || isEnded || !fileLoaded || isReleased || !hasActiveCore) return
         if (getMpvPropertyString("pause") == "yes") {
             Log.i(TAG, "paused by mpv itself after a source change: playing")
             setMpvProperty("pause", "no")
@@ -1369,7 +1479,7 @@ open class MpvPlayer : IPlayer {
         this.eventHandler = eventHandler
         this.requestedListeningPercentages = requestedListeningPercentages
         this.reportedPercentages.clear()
-        if (handle != null) {
+        if (hasActiveCore) {
             postEvent(PlayerAttachedEvent(exoPlayer))
         }
     }
@@ -1379,7 +1489,7 @@ open class MpvPlayer : IPlayer {
     }
 
     override fun updateSubtitleStyle(style: SaveCaptionStyle) {
-        if (handle == null) return
+        if (!hasActiveCore) return
         SubtitleStyler.apply(this, style)
     }
 
@@ -1666,7 +1776,7 @@ open class MpvPlayer : IPlayer {
 
     /** A native core whose video output did not start (no Direct3D 11, a driver problem): the standard player is used from now on, and this video restarts in it */
     private fun checkNativeOutput() {
-        if (!native || handle == null || isReleased) return
+        if (!native || !hasActiveCore || isReleased) return
         val hasVideo = getMpvPropertyString("vid")?.let { it != "no" && it != "false" } == true
         if (hasVideo && getMpvPropertyString("current-vo").isNullOrBlank()) {
             Log.w(TAG, "native video output did not start: switching to the standard player")
@@ -1754,7 +1864,7 @@ open class MpvPlayer : IPlayer {
         pool.shutdown()
         val existingFiles = if (subs.isEmpty()) mutableSetOf() else existingSubtitleFiles(::getMpvPropertyString)
         for ((i, sub) in subs.withIndex()) {
-            if (handle == null || generation != fileGeneration) { pool.shutdownNow(); return }
+            if (!hasActiveCore || generation != fileGeneration) { pool.shutdownNow(); return }
             // the wanted language is in: the automatic choice can take it now, the others follow
             if (i == firstOthers && i > 0) {
                 Log.i(TAG, "stream subtitles in the chosen language added after ${System.currentTimeMillis() - started} ms")
@@ -1798,7 +1908,7 @@ open class MpvPlayer : IPlayer {
 
     /** Called once the file is open: adds the external subtitles, lists the embedded ones, selects the preferred one */
     private fun syncSubtitles() {
-        if (handle == null || !fileLoaded) return
+        if (!hasActiveCore || !fileLoaded) return
         publishEmbeddedSubtitles()
         // only the wanted one is fetched: a source can list hundreds of subtitles, and fetching them all kept the workers busy for minutes
         // so that the one the viewer picked waited in the queue (the other files are fetched when they are picked)
@@ -1970,7 +2080,7 @@ open class MpvPlayer : IPlayer {
     private fun schedulePublishEmbeddedSubtitles() = publishEmbeddedRunner.trigger()
 
     private fun publishEmbeddedSubtitles() {
-        if (handle == null) return
+        if (!hasActiveCore) return
         val generation = fileGeneration
         val list = tracks().filter { it.type == "sub" && (!it.external || it.id in streamSubtitleTracks) }.map { t ->
             val language = com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName(t.lang) ?: t.lang?.takeIf { it.isNotBlank() }
@@ -1979,7 +2089,7 @@ open class MpvPlayer : IPlayer {
             SubtitleData(name, suffix, t.id.toString(), SubtitleOrigin.EMBEDDED_IN_VIDEO, "application/x-subrip", emptyMap(), t.lang)
         }
         val shouldPost = synchronized(embeddedLock) {
-            if (handle == null || generation != fileGeneration || list == lastEmbedded) false
+            if (!hasActiveCore || generation != fileGeneration || list == lastEmbedded) false
             else {
                 lastEmbedded = list
                 list.isNotEmpty()
@@ -1992,7 +2102,7 @@ open class MpvPlayer : IPlayer {
 
     /** Makes mpv show the preferred subtitle (or none after the user chose "none") */
     private fun applySubtitleSelection() {
-        if (handle == null || !fileLoaded) return
+        if (!hasActiveCore || !fileLoaded) return
         val sub = preferredSubtitle
         if (sub == null) {
             if (subtitlesDisabled) setMpvProperty("sid", "no")
@@ -2011,7 +2121,7 @@ open class MpvPlayer : IPlayer {
         if (!embedded) postEvent(SubtitleLoadEvent(SubtitleLoadState.Loading, sub))
         val id = if (embedded) sub.url.toIntOrNull() else ensureExternal(sub)
         // another file plays or another subtitle was chosen while this one was fetched: that choice has its own task
-        if (handle == null || generation != fileGeneration || preferredSubtitle != sub) return
+        if (!hasActiveCore || generation != fileGeneration || preferredSubtitle != sub) return
         // one choice queues several of these tasks (the list, the choice, the file's tracks) and they run side by side: the first that got the track
         // selects it, the others have nothing left to do (each started its own watcher, and three watchers seeked the picture three times)
         if (id != null && synchronized(selectLock) { (getMpvPropertyString("sid") == id.toString()).also { if (!it) setMpvProperty("sid", id.toString()) } }) {
@@ -2069,7 +2179,7 @@ open class MpvPlayer : IPlayer {
                 var nudges = 0
                 while (true) {
                     Thread.sleep(400)
-                    if (handle == null || isReleased || generation != fileGeneration || preferredSubtitle != sub) return@Thread
+                    if (!hasActiveCore || isReleased || generation != fileGeneration || preferredSubtitle != sub) return@Thread
                     // the viewer paused or the film ended: nothing to wait for
                     if (userPaused || isEnded || currentPositionMs - positionBefore >= 600) {
                         postEvent(SubtitleLoadEvent(SubtitleLoadState.Loaded, sub))
@@ -2091,7 +2201,7 @@ open class MpvPlayer : IPlayer {
                 Log.w(TAG, "subtitle track $trackId: the picture stood still for ${SWITCH_PATIENCE_MS / 1000} s after the switch, opening the file again with it")
                 val ctx = currentContext ?: return@Thread
                 mainHandler.post {
-                    if (handle == null || isReleased || generation != fileGeneration || preferredSubtitle != sub) return@post
+                    if (!hasActiveCore || isReleased || generation != fileGeneration || preferredSubtitle != sub) return@post
                     openWithSid = trackId
                     reopenedWith = sub
                     loadPlayer(ctx, true, currentLink, currentUri, currentPositionMs.takeIf { it > 0 } ?: positionBefore, activeSubtitles, sub, !userPaused, false)
@@ -2130,7 +2240,7 @@ open class MpvPlayer : IPlayer {
         secondarySubtitle = subtitle
         // another track: the automatic choice decides again
         secondaryInPlace = null
-        if (handle == null || !fileLoaded) return
+        if (!hasActiveCore || !fileLoaded) return
         subtitleTask {
             val sub = secondarySubtitle
             if (sub == null) {
@@ -2167,11 +2277,11 @@ open class MpvPlayer : IPlayer {
 
     fun setSecondaryInPlace(value: Boolean?) {
         secondaryInPlace = value
-        if (handle != null && fileLoaded) subtitleTask { applySecondaryPlaces() }
+        if (hasActiveCore && fileLoaded) subtitleTask { applySecondaryPlaces() }
     }
 
     override fun getCurrentPreferredSubtitle(): SubtitleData? {
-        if (handle == null || !fileLoaded) return preferredSubtitle
+        if (!hasActiveCore || !fileLoaded) return preferredSubtitle
         val sid = sidSnapshot?.toIntOrNull() ?: return null
         externalTracks.entries.firstOrNull { it.value == sid }?.key?.let { key ->
             activeSubtitles.firstOrNull { it.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO && it.getId() == key }?.let { return it }
@@ -2238,43 +2348,40 @@ open class MpvPlayer : IPlayer {
 
         // Detach everything from the caller's thread at once; tearing the core down can block for seconds on a
         // stuck network read, which froze the whole window when leaving a video.
-        val render = synchronized(renderLock) {
-            val r = renderContext
-            renderContext = null
-            r
-        }
-        val ctx = handle
-        handle = null
+        val core = activeCore.getAndSet(null)
         fileLoaded = false
         // without a core there is nothing to wait for: [destroyed] stays what it was (done, or the close of the core before still under way)
-        val done = destroyed
-        val loop = eventThread
-        eventThread = null
+        if (core == null) return
+        core.close()
+        val render = synchronized(renderLock) {
+            val r = core.renderContext
+            core.renderContext = null
+            r
+        }
         if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null) }
 
-        if (ctx != null) {
-            // Stop playback asynchronously so demuxer and decoder threads abort immediately
-            runCatching { mpv.mpv_command_async(ctx, 0L, arrayOf("stop", null)) }
-            runCatching { mpv.mpv_wakeup(ctx) }
-        }
+        // Stop playback asynchronously and wake the event loop while holding the owner lease.
+        runCatching { mpv.mpv_command_async(core.handle, 0L, arrayOf("stop", null)) }
+        runCatching { mpv.mpv_wakeup(core.handle) }
+        core.releaseLease()
 
         val started = System.currentTimeMillis()
         Thread({
             try {
                 // the event loop polls this core; it must exit completely before the core is destroyed (a timed join returned early while FILE_LOADED waited on mpv, freeing ctx under it)
-                loop?.let { if (it !== Thread.currentThread()) it.join() }
-                // so must a detach still waiting on it (the page's video area went away in the same pass): it called into a freed core
-                detachThread?.let { if (it !== Thread.currentThread()) it.join(5000) }
+                core.eventThread?.let { if (it !== Thread.currentThread()) it.join() }
+                // wait until every active caller lease (JNA wrappers, frameRenderer, detachNativeWindow, eventThread) has released
+                core.awaitDrained()
                 // the render context goes before the core (render.h)
                 if (render != null) mpv.mpv_render_context_free(render)
                 // never on the UI thread: this call waits for mpv's core, which can be stuck on a network read for seconds
-                if (ctx != null && native) runCatching { mpv.mpv_set_property_string(ctx, "wid", "0") }
-                if (ctx != null) mpv.mpv_terminate_destroy(ctx)
+                if (core.isNative) runCatching { mpv.mpv_set_property_string(core.handle, "wid", "0") }
+                mpv.mpv_terminate_destroy(core.handle)
             } catch (t: Throwable) {
                 Log.w(TAG, "Error terminating mpv: ${t.message}")
             } finally {
                 Log.i(TAG, "core destroyed after ${System.currentTimeMillis() - started} ms")
-                if (ctx != null) done.complete(Unit)
+                core.destroyed.complete(Unit)
             }
         }, "MpvPlayer-Destroy").apply { isDaemon = true; start() }
     }
@@ -2285,30 +2392,40 @@ open class MpvPlayer : IPlayer {
 
     /** Detaches the native window (wid=0) so mpv's Direct3D 11 swapchain releases the Canvas HWND */
     fun detachNativeWindow() {
-        val ctx = handle ?: return
+        val core = activeCore.get() ?: return
         // a release under way detaches the window itself before it destroys the core
-        if (!native || isReleased) return
-        // the call waits for the core: not on the UI thread. Kept, so that the destroy waits for it (see release)
-        detachThread = Thread({ runCatching { mpv.mpv_set_property_string(ctx, "wid", "0") } }, "MpvPlayer-Detach").apply { isDaemon = true; start() }
+        if (!core.isNative || isReleased) return
+        if (!core.tryAcquire()) return
+        try {
+            // the call waits for the core: not on the UI thread. The core lease ensures destroy waits for it.
+            Thread({
+                try {
+                    runCatching { mpv.mpv_set_property_string(core.handle, "wid", "0") }
+                } finally {
+                    core.releaseLease()
+                }
+            }, "MpvPlayer-Detach").apply { isDaemon = true; start() }
+        } catch (t: Throwable) {
+            core.releaseLease()
+            throw t
+        }
     }
-
-    @Volatile private var detachThread: Thread? = null
 
     /** Loads asked of mpv, and how many had been asked when the file now open started (see MPV_EVENT_END_FILE) */
     private val loadsRequested = java.util.concurrent.atomic.AtomicInteger()
     @Volatile private var loadsAtStart = 0
 
-    override fun isActive(): Boolean = handle != null && !isReleased
+    override fun isActive(): Boolean = hasActiveCore && !isReleased
 
     // The track list is read by one background worker when mpv reports a change: asked on the UI thread, mpv blocks the call for as long as its core is busy
     @Volatile private var tracksSnapshot: CurrentTracks? = null
     @Volatile private var sidSnapshot: String? = null
     private val tracksExecutor = idlePool(1, "MpvPlayer-Tracks")
     private val refreshTracksRunner = CoalescingRunner(tracksExecutor, onError = { Log.w(TAG, "tracks: ${it.message}") }) {
-        if (handle == null) return@CoalescingRunner
+        if (!hasActiveCore) return@CoalescingRunner
         val tracks = readTracks()
         val sid = getMpvPropertyString("sid")
-        if (handle == null) return@CoalescingRunner
+        if (!hasActiveCore) return@CoalescingRunner
         tracksSnapshot = tracks
         sidSnapshot = sid
         postEvent(TracksChangedEvent())
