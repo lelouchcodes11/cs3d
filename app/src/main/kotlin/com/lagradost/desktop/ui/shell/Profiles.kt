@@ -21,6 +21,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +50,15 @@ import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.hairBorder
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.fluent.selectedEdge
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private val profileIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+internal var onMyPicturesReadForTest: (() -> Unit)? = null
 
 /** How a profile's picture is drawn: a stock or own picture, an animated character, or a show icon */
 enum class AvatarStyle(val label: String) { Picture("Picture"), Character("Character"), Animated("Animated"), Icon("Icon") }
@@ -153,16 +163,21 @@ fun confirmDeleteProfile(account: DataStoreHelper.Account, onDeleted: () -> Unit
 /** A profile can be deleted when there is another one to open (the last profile stays) */
 fun canDeleteProfiles(): Boolean = runCatching { DataStoreHelper.getAccounts(DesktopBootstrap.activity).size }.getOrDefault(0) > 1
 
+internal fun deleteProfilePictures(keyIndex: Int) {
+    runCatching {
+        java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files")
+            .listFiles { f -> f.name.startsWith("profile-$keyIndex-") }?.forEach { it.delete() }
+    }
+}
+
 private fun deleteProfile(account: DataStoreHelper.Account, onDeleted: () -> Unit) {
     val ctx = DesktopBootstrap.activity
     com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.account.AccountViewModel>().handleAccountDelete(account, ctx)
     ProfileLooks.remove(account.keyIndex)
     if (StartProfile.get() == account.keyIndex) StartProfile.set(null)
     // the picture copied into the data folder for this profile only
-    runCatching {
-        java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files")
-            .listFiles { f -> f.name.startsWith("profile-${account.keyIndex}-") }?.forEach { it.delete() }
-    }
+    val keyIndex = account.keyIndex
+    profileIoScope.launch { deleteProfilePictures(keyIndex) }
     onDeleted()
 }
 
@@ -301,13 +316,12 @@ fun updateProfile(updated: DataStoreHelper.Account) {
     }
 }
 
-/** A picture chosen in the Windows file dialog, copied into the data folder for this profile; null when cancelled */
-private fun pickProfilePicture(keyIndex: Int, keep: String?): String? {
+/** Shows the OS file picker on the AWT EDT; returns the chosen file (without copying or touching disk) or null when cancelled */
+private fun chooseProfilePictureFile(): java.io.File? {
     val dialog = java.awt.FileDialog(com.lagradost.desktop.ui.DesktopUiHost.window, "Choose a picture", java.awt.FileDialog.LOAD)
-    dialog.setFilenameFilter { _, n -> n.lowercase().substringAfterLast('.') in setOf("png", "jpg", "jpeg", "webp", "bmp", "gif") }
+    dialog.setFilenameFilter { _, n -> n.lowercase().substringAfterLast('.') in PICTURE_TYPES }
     dialog.isVisible = true
-    val file = dialog.file?.let { java.io.File(dialog.directory, it) }?.takeIf { it.isFile } ?: return null
-    return copyProfilePicture(keyIndex, file, keep)
+    return dialog.file?.let { java.io.File(dialog.directory, it) }
 }
 
 private val PICTURE_TYPES = setOf("png", "jpg", "jpeg", "webp", "bmp", "gif")
@@ -315,17 +329,24 @@ private val PICTURE_TYPES = setOf("png", "jpg", "jpeg", "webp", "bmp", "gif")
 /** The folder for the viewer's own pictures */
 private fun picturesFolder(): java.io.File = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "avatars").also { it.mkdirs() }
 
-private fun myPictures(): List<java.io.File> =
-    picturesFolder().listFiles { f -> f.isFile && f.extension.lowercase() in PICTURE_TYPES }?.sortedBy { it.name.lowercase() }.orEmpty()
+internal fun myPictures(): List<java.io.File> {
+    onMyPicturesReadForTest?.invoke()
+    return picturesFolder().listFiles { f -> f.isFile && f.extension.lowercase() in PICTURE_TYPES }?.sortedBy { it.name.lowercase() }.orEmpty()
+}
 
-/** Pictures chosen in the Windows file dialog copied into [picturesFolder] */
-private fun addMyPictures(): Int {
+/** Shows the multi-select OS file picker on the AWT EDT and returns the chosen files */
+private fun chooseMyPictureFiles(): List<java.io.File> {
     val dialog = java.awt.FileDialog(com.lagradost.desktop.ui.DesktopUiHost.window, "Choose pictures", java.awt.FileDialog.LOAD)
     dialog.isMultipleMode = true
     dialog.setFilenameFilter { _, n -> n.lowercase().substringAfterLast('.') in PICTURE_TYPES }
     dialog.isVisible = true
+    return dialog.files.orEmpty().toList()
+}
+
+/** Copies chosen pictures into [picturesFolder] (run on [Dispatchers.IO]) */
+internal fun copyToMyPictures(files: List<java.io.File>): Int {
     var added = 0
-    for (file in dialog.files.orEmpty()) {
+    for (file in files) {
         if (!file.isFile || file.extension.lowercase() !in PICTURE_TYPES) continue
         val target = java.io.File(picturesFolder(), file.name)
         if (target.exists()) continue
@@ -334,9 +355,9 @@ private fun addMyPictures(): Int {
     return added
 }
 
-/** [file] copied into the data folder as the picture of this profile */
+/** [file] copied into the data folder as the picture of this profile (run on [Dispatchers.IO]) */
 // [keep] = the picture the saved profile still uses: removing it before Save would leave a cancelled edit with no picture
-private fun copyProfilePicture(keyIndex: Int, file: java.io.File, keep: String?): String {
+internal fun copyProfilePicture(keyIndex: Int, file: java.io.File, keep: String?): String {
     return runCatching {
         val dir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files").also { it.mkdirs() }
         val copy = java.io.File(dir, "profile-$keyIndex-${System.currentTimeMillis()}." + file.extension.lowercase().ifBlank { "png" })
@@ -346,8 +367,8 @@ private fun copyProfilePicture(keyIndex: Int, file: java.io.File, keep: String?)
     }.getOrElse { file.absolutePath }
 }
 
-/** After Save: the copies of pictures this profile no longer uses */
-private fun removeOldProfilePictures(keyIndex: Int, inUse: String?) {
+/** After Save: the copies of pictures this profile no longer uses (run on [Dispatchers.IO]) */
+internal fun removeOldProfilePictures(keyIndex: Int, inUse: String?) {
     runCatching {
         val dir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files")
         dir.listFiles { f -> f.name.startsWith("profile-$keyIndex-") && f.absolutePath != inUse }?.forEach { it.delete() }
@@ -378,7 +399,9 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
                 val updated = account.copy(name = draft.name.trim(), customImage = draft.custom, defaultImageIndex = draft.index, lockPin = draft.pin)
                 updateProfile(updated)
                 if (updated.keyIndex == DataStoreHelper.selectedKeyIndex && updated.lockPin == null) PinLock.covered = false
-                removeOldProfilePictures(account.keyIndex, updated.customImage)
+                val cleanupKey = account.keyIndex
+                val keepImage = updated.customImage
+                profileIoScope.launch { removeOldProfilePictures(cleanupKey, keepImage) }
                 ProfileLooks.set(account.keyIndex, draft.asLook())
                 if (draft.startHere) StartProfile.set(account.keyIndex) else if (StartProfile.get() == account.keyIndex) StartProfile.set(null)
                 val kidsBefore = com.lagradost.desktop.core.Kids.isKids(account.keyIndex) to com.lagradost.desktop.core.Kids.allowed(account.keyIndex)
@@ -448,10 +471,21 @@ internal fun ProfileEditorBody(
     initialCategory: String = "🔥 Popular",
 ) {
     val c = Fluent.colors
+    val scope = rememberCoroutineScope()
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember(initialCategory) { mutableStateOf(initialCategory) }
     var picturesVersion by remember { mutableIntStateOf(0) }
     var pickedMine by remember { mutableStateOf<String?>(null) }
+    var activeCopyId by remember { mutableIntStateOf(0) }
+    var mine by remember { mutableStateOf<List<java.io.File>>(emptyList()) }
+
+    LaunchedEffect(picturesVersion, selectedCategory) {
+        mine = if (selectedCategory == "📁 My Pictures") {
+            withContext(Dispatchers.IO) { myPictures() }
+        } else {
+            emptyList()
+        }
+    }
 
     val categories = remember {
         listOf("🔥 Popular", "All Shows (${ProfileIconCatalog.all.size})") +
@@ -479,9 +513,6 @@ internal fun ProfileEditorBody(
         val popularRows = remember(cols62) { ProfileIconCatalog.coolDefaults.chunked(cols62) }
         val animatedGroupRows = remember(cols58) {
             animatedAvatarGroups.map { group -> group to animatedAvatars.filter { it.group == group }.chunked(cols58) }
-        }
-        val mine = remember(picturesVersion, selectedCategory) {
-            if (selectedCategory == "📁 My Pictures") myPictures() else emptyList()
         }
         val mineRows = remember(mine, cols58) { mine.chunked(cols58) }
         val categoryIcons = remember(selectedCategory) {
@@ -523,7 +554,19 @@ internal fun ProfileEditorBody(
                             }
                             FText(selectedInfo, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button("Upload…", { pickProfilePicture(account.keyIndex, account.customImage)?.let { draft.custom = it; draft.style = AvatarStyle.Picture } }, kind = ButtonKind.Subtle, icon = Icons.Folder, height = 28.dp)
+                                Button("Upload…", {
+                                    val chosen = chooseProfilePictureFile() ?: return@Button
+                                    val reqId = ++activeCopyId
+                                    scope.launch {
+                                        val copied = withContext(Dispatchers.IO) {
+                                            if (chosen.isFile) copyProfilePicture(account.keyIndex, chosen, account.customImage) else null
+                                        }
+                                        if (copied != null && activeCopyId == reqId) {
+                                            draft.custom = copied
+                                            draft.style = AvatarStyle.Picture
+                                        }
+                                    }
+                                }, kind = ButtonKind.Subtle, icon = Icons.Folder, height = 28.dp)
                                 if (draft.custom != null || draft.style != AvatarStyle.Icon || draft.character != ProfileIconCatalog.defaultFor(account.keyIndex).id) {
                                     Button("Reset", {
                                         val def = ProfileIconCatalog.defaultFor(account.keyIndex)
@@ -733,8 +776,18 @@ internal fun ProfileEditorBody(
                         item(key = "my-pictures-header") {
                             Row(Modifier.padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 FText("Custom Images Folder", style = Fluent.type.bodyStrong, color = c.textSecondary)
-                                Button("Add pictures…", { if (addMyPictures() > 0) picturesVersion++ }, kind = ButtonKind.Subtle, icon = Icons.Add, height = 28.dp)
-                                Button("Open folder", { com.lagradost.desktop.DesktopPlatform.openFile(picturesFolder()) }, kind = ButtonKind.Subtle, icon = Icons.Folder, height = 28.dp)
+                                Button("Add pictures…", {
+                                    val chosen = chooseMyPictureFiles()
+                                    if (chosen.isNotEmpty()) {
+                                        scope.launch {
+                                            val added = withContext(Dispatchers.IO) { copyToMyPictures(chosen) }
+                                            if (added > 0) picturesVersion++
+                                        }
+                                    }
+                                }, kind = ButtonKind.Subtle, icon = Icons.Add, height = 28.dp)
+                                Button("Open folder", {
+                                    scope.launch(Dispatchers.IO) { com.lagradost.desktop.DesktopPlatform.openFile(picturesFolder()) }
+                                }, kind = ButtonKind.Subtle, icon = Icons.Folder, height = 28.dp)
                             }
                         }
                         if (mineRows.isEmpty()) {
@@ -751,9 +804,18 @@ internal fun ProfileEditorBody(
                                                 Box(
                                                     Modifier.size(58.dp).clip(CircleShape).border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
                                                         .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) {
-                                                            draft.custom = copyProfilePicture(account.keyIndex, f, account.customImage)
-                                                            draft.style = AvatarStyle.Picture
-                                                            pickedMine = f.name
+                                                            val selectedFile = f
+                                                            pickedMine = selectedFile.name
+                                                            val reqId = ++activeCopyId
+                                                            scope.launch {
+                                                                val copied = withContext(Dispatchers.IO) {
+                                                                    copyProfilePicture(account.keyIndex, selectedFile, account.customImage)
+                                                                }
+                                                                if (activeCopyId == reqId) {
+                                                                    draft.custom = copied
+                                                                    draft.style = AvatarStyle.Picture
+                                                                }
+                                                            }
                                                         },
                                                 ) { UiImageView(com.lagradost.cloudstream3.utils.UiImage.Image(f.absolutePath), f.nameWithoutExtension, Modifier.size(58.dp)) }
                                             }

@@ -2,6 +2,10 @@ package com.lagradost.desktop.platform
 
 import android.util.Log
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import java.io.File
 
 /**
@@ -38,8 +42,18 @@ object MultiInstance {
         runCatching { if (on) f.delete() else { f.parentFile?.mkdirs(); f.writeText("A second start of the app only brings the first window to the front. Delete this file to open new windows.") } }
     }
 
+    internal fun probePortsConcurrently(ports: List<Int>, probe: (Int) -> Boolean): Boolean {
+        if (ports.isEmpty()) return false
+        return runBlocking(Dispatchers.IO) {
+            ports.map { port -> async { probe(port) } }.awaitAll().any { it }
+        }
+    }
+
     /** Is a window of the app other than this one running? (a reset needs the data folder to itself) */
-    fun otherWindowsRunning(): Boolean = (1..11).any { it != number && SingleInstanceIpc.isRunning(portOf(it)) }
+    fun otherWindowsRunning(): Boolean {
+        val ports = (1..11).filter { it != number }.map(::portOf)
+        return probePortsConcurrently(ports, SingleInstanceIpc::isRunning)
+    }
 
     internal fun isDeepLink(args: Array<String>) = args.any {
         it.contains("://") || it.startsWith("cloudstream", ignoreCase = true) || ShareLinks.isShareOrRedirect(it)

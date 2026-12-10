@@ -23,9 +23,12 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
+import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.platform.AccentPalette
 import com.lagradost.desktop.platform.WinTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Design tokens of the app: pure black pages with solid grey grouped surfaces and translucent grey controls (the Apple TV look); see docs/PLAN.md section 2. */
@@ -208,6 +211,13 @@ object FluentFonts {
         // shipped with the app
         runCatching { FontFamily(bundled("MaterialIconsOutlined-Regular.otf", FontWeight.Normal)) }.getOrDefault(FontFamily.Default)
     }
+
+    /** Preloads text, heading, and icon font families off the UI thread during startup warmup. */
+    fun warmup() {
+        text
+        heading
+        icons
+    }
 }
 
 /**
@@ -291,23 +301,25 @@ object FluentSettings {
 
 @Composable
 fun FluentTheme(content: @Composable () -> Unit) {
-    // follow Windows while the app runs
-    LaunchedEffect(Unit) {
-        while (true) {
-            WinTheme.refreshIfChanged()
-            delay(3000)
+    // follow Windows while the app runs (skipped on Linux/macOS to avoid unnecessary polling and JNA calls)
+    if (DesktopPlatform.isWindows) {
+        LaunchedEffect(Unit) {
+            while (true) {
+                withContext(Dispatchers.IO) { WinTheme.refreshIfChanged() }
+                delay(3000)
+            }
         }
     }
     val revision = WinTheme.systemRevision
     val mode = FluentSettings.themeMode
     // the interface of a special theme (Netflix, Prime Video, ...) is a dark one whatever the app mode is: its bars and banners are made for a dark page
-    val systemDark = remember(revision) { WinTheme.systemIsDark() }
+    val systemDark = remember(revision) { WinTheme.cachedSystemIsDark }
     val dark = if (Skins.spec != null) true else when (mode) {
         ThemeMode.System -> systemDark
         ThemeMode.Light -> false
         ThemeMode.Dark -> true
     }
-    val system = remember(revision) { WinTheme.systemAccent() }
+    val system = remember(revision) { WinTheme.cachedSystemAccent }
     val preset = Skins.preset
     // the accent the user picked wins, then the theme's own, then the Windows one
     val override = FluentSettings.accentOverride ?: preset.accent

@@ -146,6 +146,7 @@ fun main(args: Array<String>) {
             builder.addText("CloudStream 0123 abc")
             builder.build().layout(300f)
         }
+        runCatching { com.lagradost.desktop.ui.fluent.FluentFonts.warmup() }
     }, "ui-warmup").apply { isDaemon = true }.start()
     // set to the user's choice (or the safe fall back) once the preferences exist, below; this is the default
     val renderApiOnCommandLine = System.getProperty("skiko.renderApi") != null
@@ -163,6 +164,7 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.StartupProfile.mark("instance checks done")
     DesktopBootstrap.initApplication()
     AndroidRuntime.host = DesktopUiHost()
+    com.lagradost.desktop.platform.WindowGeometry.preload()
     com.lagradost.desktop.platform.StartupProfile.mark("android runtime ready")
     // The preferences exist now: the renderer is the user's choice (or the safe fall back after starts that did not become healthy; see Graphics), and the
     // caches are sized for the PC. Skia keeps up to 256 MB of textures by default; on a PC with integrated graphics that is the app's own RAM. 64 MB holds every

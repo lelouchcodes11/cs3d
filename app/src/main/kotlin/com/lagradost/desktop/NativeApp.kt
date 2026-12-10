@@ -59,7 +59,10 @@ import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.shell.AppShell
 import com.lagradost.desktop.ui.shell.ShellState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 import java.awt.Dimension
 
 /** The native Windows UI: one Fluent window around [AppShell] */
@@ -67,8 +70,13 @@ import java.awt.Dimension
 fun ApplicationScope.NativeWindow() {
     val state = remember { WindowGeometry.initialState() }
     LaunchedEffect(state) {
-        snapshotFlow { Triple(state.placement, state.position, state.size) }
-            .collect { delay(400); WindowGeometry.update(state) }
+        snapshotFlow { WindowGeometry.capture(state) }
+            .collectLatest { snapshot ->
+                delay(400)
+                withContext(Dispatchers.IO) {
+                    WindowGeometry.persist(snapshot)
+                }
+            }
     }
     Window(
         onCloseRequest = {
