@@ -173,7 +173,7 @@ object DownloadQueueManager {
         downloadStatus[id] = status
     }
 
-    private fun startQueueService(context: Context?) {
+    internal fun startQueueService(context: Context?) {
         if (context == null) {
             Log.d(TAG, "Cannot start download queue service, null context.")
             return

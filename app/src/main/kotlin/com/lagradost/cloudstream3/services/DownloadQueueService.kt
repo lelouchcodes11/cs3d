@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.measureTimeMillis
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -52,8 +53,9 @@ class DownloadQueueService : Service() {
         const val DOWNLOAD_QUEUE_CHANNEL_NAME = "Download queue service"
         const val DOWNLOAD_QUEUE_CHANNEL_DESCRIPTION = "App download queue notification."
         const val DOWNLOAD_QUEUE_NOTIFICATION_ID = 917194232 // Random unique
-        @Volatile
-        var isRunning = false
+        internal val activeInstance = AtomicReference<DownloadQueueService?>(null)
+        val isRunning: Boolean
+            get() = activeInstance.get() != null
 
         fun getIntent(
             context: Context,
@@ -80,6 +82,9 @@ class DownloadQueueService : Service() {
                 }
     }
 
+
+    @Volatile
+    private var stoppedByTimeout = false
 
     private val baseNotification by lazy {
         val intent = Intent(this, MainActivity::class.java)
@@ -143,7 +148,8 @@ class DownloadQueueService : Service() {
 
     @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
     override fun onCreate() {
-        isRunning = true
+        stoppedByTimeout = false
+        activeInstance.set(this)
         val context: Context = this // To make code more readable
 
         Log.d(TAG, "Download queue service started.")
@@ -198,8 +204,8 @@ class DownloadQueueService : Service() {
                     }
                 }
                 .takeWhile { (instances, queue) ->
-                    // Stop if destroyed
-                    isRunning
+                    // Stop if destroyed or superseded by a newer instance
+                    activeInstance.get() === this@DownloadQueueService
                             // Run as long as there is a queue to process
                             && (instances.isNotEmpty() || queue.isNotEmpty())
                             // Run as long as there are no app crashes
@@ -261,8 +267,11 @@ class DownloadQueueService : Service() {
     override fun onDestroy() {
         Log.d(TAG, "Download queue service stopped.")
         downloadEvent -= downloadEventListener
-        isRunning = false
+        activeInstance.compareAndSet(this, null)
         super.onDestroy()
+        if (!stoppedByTimeout && lastError == null && DownloadQueueManager.queue.value.isNotEmpty()) {
+            DownloadQueueManager.startQueueService(applicationContext)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -272,6 +281,7 @@ class DownloadQueueService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTimeout(reason: Int) {
+        stoppedByTimeout = true
         stopSelf()
         Log.e(TAG, "Service stopped due to timeout: $reason")
     }
