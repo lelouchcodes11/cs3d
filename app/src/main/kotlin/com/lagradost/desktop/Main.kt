@@ -78,17 +78,19 @@ fun main(args: Array<String>) {
     // a restarted instance waits for the previous process to exit (lock, data directory, ports)
     com.lagradost.desktop.platform.AppRestart.awaitPreviousInstance()
 
-    // Single instance check: if an instance is already running, open a second window or forward args and exit
+    // Atomically bind the primary IPC socket before any initialization; if another instance holds it,
+    // claim a secondary window slot or forward arguments to the running primary instance and exit.
     // (a plain start while the app runs opens a second window of its own, see MultiInstance; a link always goes to the first one)
-    when (resolveStartupInstance(args)) {
-        StartupInstanceAction.START_SECOND_WINDOW -> {
+    if (!SingleInstanceIpc.startServer()) {
+        if (com.lagradost.desktop.platform.MultiInstance.becomeSecondWindow(args)) {
             println("CloudStream is running: starting window ${com.lagradost.desktop.platform.MultiInstance.number}.")
-        }
-        StartupInstanceAction.FORWARDED -> {
+        } else if (SingleInstanceIpc.sendArgsToExistingInstance(args)) {
             println("Forwarded arguments to running CloudStream instance.")
             exitProcess(0)
+        } else if (!SingleInstanceIpc.startServer()) {
+            System.err.println("CloudStream IPC port is occupied and the running instance did not respond; exiting.")
+            exitProcess(1)
         }
-        StartupInstanceAction.START_PRIMARY -> Unit
     }
 
     // "Reset app" (Settings > Updates & backup): the reset the last run asked for happens before a setting, the log or an extension is opened
@@ -194,8 +196,8 @@ fun main(args: Array<String>) {
     // (the first window owns the tray icon and the new-episode checks)
     if (com.lagradost.desktop.platform.MultiInstance.number == 1) DesktopTrayNotifications.init { DesktopUiHost.window }
 
-    // Start single instance IPC listener (WP10.2)
-    SingleInstanceIpc.startServer { receivedArgs ->
+    // Attach UI callback to the already-bound single instance IPC listener (WP10.2) and drain any queued arguments
+    SingleInstanceIpc.setOnArgsReceived { receivedArgs ->
         EventQueue.invokeLater {
             DesktopUiHost.window?.let { w ->
                 w.isVisible = true

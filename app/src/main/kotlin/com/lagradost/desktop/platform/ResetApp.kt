@@ -64,10 +64,15 @@ object ResetApp {
             System.err.println("ResetApp: ignored (scope=$scope, folder=$dir)")
             return
         }
+        if (MultiInstance.otherWindowsRunning()) {
+            System.err.println("ResetApp: aborted ($scope) because another CloudStream window is running")
+            return
+        }
         val left = when (scope) {
             Scope.Settings -> resetSettings(dir)
             Scope.Everything -> eraseEverything(dir)
         }
+        if (scope == Scope.Everything) SingleInstanceIpc.ensureTokenFile()
         System.err.println("ResetApp: $scope done" + if (left > 0) ", $left items could not be deleted (in use)" else "")
     }
 

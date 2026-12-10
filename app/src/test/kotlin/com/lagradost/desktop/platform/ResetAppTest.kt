@@ -1,6 +1,10 @@
 package com.lagradost.desktop.platform
 
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -13,21 +17,31 @@ class ResetAppTest {
     private lateinit var root: File
     private lateinit var data: File
     private lateinit var keep: File
+    private var previousKeep: String? = null
+    private var previousData: String? = null
+    private var previousIpcPort: String? = null
 
     @BeforeTest
     fun setUp() {
+        previousKeep = System.getProperty("cloudstream.keep")
+        previousData = System.getProperty("cloudstream.data")
+        previousIpcPort = System.getProperty("cloudstream.ipcport")
         root = File.createTempFile("resetapp", "").also { it.delete(); it.mkdirs() }
         data = File(root, "data").also { it.mkdirs() }
         keep = File(root, "keep").also { it.mkdirs() }
         System.setProperty("cloudstream.keep", keep.absolutePath)
         System.setProperty("cloudstream.data", data.absolutePath)
+        MultiInstance.resetForTest()
         fill()
     }
 
     @AfterTest
     fun tearDown() {
-        System.clearProperty("cloudstream.keep")
-        System.clearProperty("cloudstream.data")
+        SingleInstanceIpc.stopServer()
+        MultiInstance.resetForTest()
+        if (previousKeep != null) System.setProperty("cloudstream.keep", previousKeep) else System.clearProperty("cloudstream.keep")
+        if (previousData != null) System.setProperty("cloudstream.data", previousData) else System.clearProperty("cloudstream.data")
+        if (previousIpcPort != null) System.setProperty("cloudstream.ipcport", previousIpcPort) else System.clearProperty("cloudstream.ipcport")
         root.deleteRecursively()
     }
 
@@ -111,5 +125,49 @@ class ResetAppTest {
         File(other, "reset.pending").writeText(ResetApp.Scope.Everything.name)
         ResetApp.applyPending()
         assertTrue(File(other, "thesis.docx").isFile)
+    }
+
+    @Test
+    fun resetAbortsWhenAnotherWindowHoldsABoundSlot() {
+        ServerSocket(MultiInstance.portOf(2), 50, InetAddress.getByName("127.0.0.1")).use {
+            assertFalse(ResetApp.canRequest(), "canRequest must fail while another window slot is bound")
+
+            mark(ResetApp.Scope.Everything)
+            ResetApp.applyPending()
+            assertTrue(File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.xml").isFile, "settings must stay intact")
+            assertTrue(File(data, "shared_prefs/rebuild_preference.xml").isFile, "user data must stay intact")
+            assertTrue(File(data, "files/graphics.txt").isFile)
+            assertTrue(File(keep, "shared_prefs/rebuild_preference.xml").isFile, "keep backup must stay intact")
+            assertFalse(File(data, "reset.pending").exists(), "pending marker is consumed")
+
+            mark(ResetApp.Scope.Settings)
+            ResetApp.applyPending()
+            assertTrue(File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.xml").isFile, "settings reset must also abort")
+            assertTrue(File(data, "window.properties").isFile)
+        }
+    }
+
+    @Test
+    fun eraseEverythingRecreatesIpcTokenFileWhenServerIsBound() {
+        val ipcPort = ServerSocket(0).use { it.localPort }
+        System.setProperty("cloudstream.ipcport", ipcPort.toString())
+        assertTrue(SingleInstanceIpc.startServer(ipcPort))
+        val tokenFile = File(data, "ipc-$ipcPort.token")
+        assertTrue(tokenFile.isFile, "token file must exist before reset")
+
+        mark(ResetApp.Scope.Everything)
+        ResetApp.applyPending()
+
+        assertFalse(File(data, "shared_prefs").exists(), "user data must be wiped")
+        assertFalse(File(keep, "shared_prefs").exists(), "keep backup must be wiped")
+        assertTrue(tokenFile.isFile, "IPC token file must be recreated after wipe")
+        assertEquals(listOf(tokenFile), data.listFiles().orEmpty().toList(), "only recreated IPC token file should exist")
+
+        val got = CountDownLatch(1)
+        var received: List<String> = emptyList()
+        SingleInstanceIpc.setOnArgsReceived { received = it; got.countDown() }
+        assertTrue(SingleInstanceIpc.sendArgsToExistingInstance(arrayOf("cloudstreamapp://after-reset"), targetPort = ipcPort))
+        assertTrue(got.await(3, TimeUnit.SECONDS))
+        assertEquals(listOf("cloudstreamapp://after-reset"), received)
     }
 }
