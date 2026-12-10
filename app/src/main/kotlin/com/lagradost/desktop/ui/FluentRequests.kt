@@ -118,7 +118,7 @@ private fun showSelection(r: DesktopDialogs.Request.Selection) {
                     Box(Modifier.height(8.dp))
                 }
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                    itemsIndexed(r.items) { index, item ->
+                    itemsIndexed(r.items, key = { index, item -> "$index:$item" }) { index, item ->
                         val source = rememberInteraction()
                         val hovered by source.collectIsHoveredAsState()
                         val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.row)

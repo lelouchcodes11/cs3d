@@ -493,7 +493,7 @@ private fun <T> DropdownList(items: List<T>, selected: T?, label: (T) -> String,
         } else {
             LaunchedEffect(index) { runCatching { list.animateScrollToItem((index - 3).coerceAtLeast(0)) } }
             LazyColumn(state = list, contentPadding = PaddingValues(vertical = 4.dp)) {
-                itemsIndexed(items) { i, item -> Row(i, item) }
+                itemsIndexed(items, key = { i, item -> "$i:${label(item)}" }) { i, item -> Row(i, item) }
             }
         }
     }

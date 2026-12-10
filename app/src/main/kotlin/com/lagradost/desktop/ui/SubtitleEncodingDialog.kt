@@ -62,7 +62,7 @@ fun showSubtitleEncodingDialog(onApplied: () -> Unit = {}) {
                 )
                 Box(Modifier.height(10.dp))
                 LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                    items(entries) { (name, value) ->
+                    items(entries, key = { (_, value) -> value }) { (name, value) ->
                         val source = rememberInteraction()
                         val hovered by source.collectIsHoveredAsState()
                         val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.row)

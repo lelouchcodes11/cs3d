@@ -115,8 +115,9 @@ fun ProviderSelector(modifier: Modifier = Modifier) {
 }
 
 private sealed interface Row2 {
-    class Header(val text: String) : Row2
-    class Item(val name: String) : Row2
+    val key: String
+    class Header(val text: String, override val key: String) : Row2
+    class Item(val name: String, override val key: String) : Row2
 }
 
 @Composable
@@ -135,10 +136,17 @@ private fun ExtensionPanel(names: List<String>, random: String, selected: String
         val stremio = unpinned.filter { APIHolder.getApiFromNameNull(it) is StremioApi }
         val others = unpinned - stremio.toSet()
         buildList<Row2> {
-            if (q.isEmpty() || random.lowercase().contains(q)) add(Row2.Item(random))
-            if (pinned.isNotEmpty()) { add(Row2.Header("Pinned · ${pinned.size}")); pinned.forEach { add(Row2.Item(it)) } }
-            if (others.isNotEmpty()) { add(Row2.Header("Extensions · ${others.size}")); others.forEach { add(Row2.Item(it)) } }
-            if (stremio.isNotEmpty()) { add(Row2.Header("Stremio add-ons · ${stremio.size}")); stremio.forEach { add(Row2.Item(it)) } }
+            val seen = HashMap<String, Int>()
+            fun addItem(name: String) {
+                val base = "i:$name"
+                val n = seen[base] ?: 0
+                seen[base] = n + 1
+                add(Row2.Item(name, if (n == 0) base else "$base#$n"))
+            }
+            if (q.isEmpty() || random.lowercase().contains(q)) addItem(random)
+            if (pinned.isNotEmpty()) { add(Row2.Header("Pinned · ${pinned.size}", "h:pinned")); pinned.forEach(::addItem) }
+            if (others.isNotEmpty()) { add(Row2.Header("Extensions · ${others.size}", "h:extensions")); others.forEach(::addItem) }
+            if (stremio.isNotEmpty()) { add(Row2.Header("Stremio add-ons · ${stremio.size}", "h:stremio")); stremio.forEach(::addItem) }
         }
     }
     val items = remember(rows) { rows.filterIsInstance<Row2.Item>() }
@@ -170,7 +178,7 @@ private fun ExtensionPanel(names: List<String>, random: String, selected: String
             )
             Box(Modifier.height(6.dp))
             LazyColumn(Modifier.heightIn(max = 440.dp), state = state) {
-                itemsIndexed(rows) { _, row ->
+                itemsIndexed(rows, key = { _, row -> row.key }) { _, row ->
                     when (row) {
                         is Row2.Header -> FText(
                             row.text, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1,

@@ -1432,7 +1432,12 @@ private fun FailureOverlay(s: PlayerSession) {
 /** The sources found so far, to pick one by hand while the player is still looking (or after it gave up) */
 @Composable
 internal fun SourcesPanel(s: PlayerSession, onClose: () -> Unit, modifier: Modifier = Modifier) {
-    val items = s.sources().filter { it.usable || it.current }
+    val items = remember(s.sourcesVersion) { s.sources().filter { it.usable || it.current } }
+    val keyedItems = remember(items) {
+        com.lagradost.desktop.ui.fluent.withUniqueKeys(items) { src ->
+            "${src.link.first?.url ?: src.link.second?.uri ?: ""}|${src.link.first?.source ?: ""}|${src.name}|${src.quality}"
+        }
+    }
     val shape = RoundedCornerShape(18.dp)
     Column(
         modifier.width(420.dp).heightIn(max = 460.dp).clip(shape).background(Color(0xF0101114), shape)
@@ -1448,7 +1453,7 @@ internal fun SourcesPanel(s: PlayerSession, onClose: () -> Unit, modifier: Modif
         }
         LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 8.dp)) {
             if (items.isEmpty()) item { FText("Nothing yet…", Modifier.padding(horizontal = 18.dp, vertical = 12.dp), style = Fluent.type.caption, color = Color(0x99FFFFFF)) }
-            itemsIndexed(items) { _, src ->
+            itemsIndexed(keyedItems, key = { _, (k, _) -> k }) { _, (_, src) ->
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
                 val rowShape = RoundedCornerShape(10.dp)
@@ -1897,16 +1902,17 @@ private fun EpisodesPanel(s: PlayerSession, onClose: () -> Unit) {
     val listState = rememberLazyListState()
     // the list is one for every season (a long series has hundreds of episodes): a season at a time, the one that plays first, and a range of
     // 25 inside a season that is longer than 60 episodes
-    val currentItem = items.firstOrNull { it.current }
-    val seasonNumbers = items.map { it.episode.season ?: 0 }.distinct().sorted()
+    val currentItem = remember(items) { items.firstOrNull { it.current } }
+    val seasonNumbers = remember(items) { items.map { it.episode.season ?: 0 }.distinct().sorted() }
     var seasonPick by remember { mutableStateOf<Int?>(null) }
     var rangePick by remember { mutableStateOf<Int?>(null) }
     val season = (seasonPick ?: currentItem?.episode?.season ?: 0).takeIf { it in seasonNumbers } ?: seasonNumbers.firstOrNull() ?: 0
-    val inSeason = items.filter { (it.episode.season ?: 0) == season }
+    val inSeason = remember(items, season) { items.filter { (it.episode.season ?: 0) == season } }
     val rangeSize = 25
-    val ranges = if (inSeason.size > 60) (0 until (inSeason.size + rangeSize - 1) / rangeSize).toList() else emptyList()
-    val range = if (ranges.isEmpty()) 0 else (rangePick ?: inSeason.indexOfFirst { it.current }.takeIf { it >= 0 }?.div(rangeSize) ?: 0).coerceIn(0, ranges.lastIndex)
-    val shown = if (ranges.isEmpty()) inSeason else inSeason.drop(range * rangeSize).take(rangeSize)
+    val ranges = remember(inSeason) { if (inSeason.size > 60) (0 until (inSeason.size + rangeSize - 1) / rangeSize).toList() else emptyList() }
+    val currentInSeasonIdx = remember(inSeason) { inSeason.indexOfFirst { it.current } }
+    val range = if (ranges.isEmpty()) 0 else (rangePick ?: currentInSeasonIdx.takeIf { it >= 0 }?.div(rangeSize) ?: 0).coerceIn(0, ranges.lastIndex)
+    val shown = remember(inSeason, ranges, range) { if (ranges.isEmpty()) inSeason else inSeason.drop(range * rangeSize).take(rangeSize) }
     LaunchedEffect(items.isNotEmpty(), season, range) { shown.indexOfFirst { it.current }.takeIf { it >= 0 }?.let { listState.scrollToItem((it - 1).coerceAtLeast(0)) } ?: listState.scrollToItem(0) }
     // a card that floats at the right edge (it slides in, see the caller)
     val panelShape = RoundedCornerShape(18.dp)
@@ -1937,10 +1943,11 @@ private fun EpisodesPanel(s: PlayerSession, onClose: () -> Unit) {
                 PanelChip("$first–$last", r == range) { rangePick = r }
             }
         }
-        val currentIdx = items.indexOfFirst { it.current }
+        val currentIdx = remember(items) { items.indexOfFirst { it.current } }
+        val firstUnwatched = remember(items) { items.indexOfFirst { it.fraction <= 0f && it.episode.videoWatchState != com.lagradost.cloudstream3.ui.result.VideoWatchState.Watched } }
         val uncoveredIds = remember { mutableStateListOf<Int>() }
         LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f)) {
-            itemsIndexed(shown) { _, item ->
+            itemsIndexed(shown, key = { _, item -> "ep:${item.episode.id}:${item.index}" }) { _, item ->
                 // the place in the whole list (the episodes ahead of the one that plays are the ones covered, whatever season is shown)
                 val index = item.index
                 val ep = item.episode
@@ -1948,10 +1955,7 @@ private fun EpisodesPanel(s: PlayerSession, onClose: () -> Unit) {
                 val hovered by source.collectIsHoveredAsState()
                 val shape = RoundedCornerShape(6.dp)
 
-                val isAfterCurrent = if (currentIdx >= 0) index > currentIdx else {
-                    val firstUnwatched = items.indexOfFirst { it.fraction <= 0f && it.episode.videoWatchState != com.lagradost.cloudstream3.ui.result.VideoWatchState.Watched }
-                    firstUnwatched >= 0 && index > firstUnwatched
-                }
+                val isAfterCurrent = if (currentIdx >= 0) index > currentIdx else firstUnwatched >= 0 && index > firstUnwatched
                 val isUnviewed = item.fraction <= 0f && ep.videoWatchState != com.lagradost.cloudstream3.ui.result.VideoWatchState.Watched
                 val spoilerAhead = Appearance.hideSpoilers && isAfterCurrent && isUnviewed
                 val isCovered = spoilerAhead && (ep.id !in uncoveredIds)
@@ -2001,6 +2005,8 @@ private fun EpisodesPanel(s: PlayerSession, onClose: () -> Unit) {
 
 // ------------------------------------------------------------------------------------------------
 
+private val SUBTITLE_SIGNS_REGEX = Regex("""signs?\s*(&|and|/|-)?\s*songs?|\bsigns?\b|\bsongs?\b|\bforced\b|\bs\s*&\s*s\b|typeset|\bfx\b""", RegexOption.IGNORE_CASE)
+
 /** Online subtitle search across the subtitle providers (OpenSubtitles, SubDL, ...) */
 internal fun openSubtitleSearch(s: PlayerSession) {
     com.lagradost.desktop.ui.fluent.Overlays.show(
@@ -2041,13 +2047,19 @@ internal fun openSubtitleSearch(s: PlayerSession) {
                 if (busy) ProgressBar(null, Modifier.fillMaxWidth())
                 if (!busy && searched && results.isEmpty()) FText("No subtitles found. Try another language or a shorter title.", color = c.textSecondary)
                 // what kind of track: the full dialogue, or only the signs, songs and forced lines (the on-screen text of an anime)
-                val signsRegex = remember { Regex("""signs?\s*(&|and|/|-)?\s*songs?|\bsigns?\b|\bsongs?\b|\bforced\b|\bs\s*&\s*s\b|typeset|\bfx\b""", RegexOption.IGNORE_CASE) }
                 var kind by remember { mutableStateOf(0) }
                 val chosen = remember { mutableStateListOf<com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleEntity>() }
-                val shown = when (kind) {
-                    1 -> results.filter { !signsRegex.containsMatchIn(it.name) }
-                    2 -> results.filter { signsRegex.containsMatchIn(it.name) }
-                    else -> results
+                val shown = remember(results, kind) {
+                    when (kind) {
+                        1 -> results.filter { !SUBTITLE_SIGNS_REGEX.containsMatchIn(it.name) }
+                        2 -> results.filter { SUBTITLE_SIGNS_REGEX.containsMatchIn(it.name) }
+                        else -> results
+                    }
+                }
+                val keyedShown = remember(shown) {
+                    com.lagradost.desktop.ui.fluent.withUniqueKeys(shown) { e ->
+                        "${e.idPrefix}|${e.data}|${e.name}|${e.lang}|${e.epNumber}"
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     com.lagradost.desktop.ui.fluent.Chip("All", kind == 0, { kind = 0 })
@@ -2057,7 +2069,7 @@ internal fun openSubtitleSearch(s: PlayerSession) {
                     if (results.isNotEmpty()) FText("${shown.size} of ${results.size}", style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
                 }
                 LazyColumn(Modifier.heightIn(max = 340.dp)) {
-                    itemsIndexed(shown) { _, entity ->
+                    itemsIndexed(keyedShown, key = { _, (k, _) -> k }) { _, (_, entity) ->
                         val source = rememberInteraction()
                         val hovered by source.collectIsHoveredAsState()
                         val shape = RoundedCornerShape(4.dp)
@@ -2075,7 +2087,7 @@ internal fun openSubtitleSearch(s: PlayerSession) {
                             })
                             Column(Modifier.weight(1f)) {
                                 FText(entity.name, maxLines = 2)
-                                FText(listOfNotNull(entity.source, entity.lang, entity.epNumber?.let { "E$it" }, if (signsRegex.containsMatchIn(entity.name)) "Signs & songs" else null, if (entity.isHearingImpaired) "Hearing impaired" else null).joinToString("  ·  "), style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
+                                FText(listOfNotNull(entity.source, entity.lang, entity.epNumber?.let { "E$it" }, if (SUBTITLE_SIGNS_REGEX.containsMatchIn(entity.name)) "Signs & songs" else null, if (entity.isHearingImpaired) "Hearing impaired" else null).joinToString("  ·  "), style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
                             }
                             Icon(Icons.Download, size = 14.dp, tint = c.textSecondary)
                         }

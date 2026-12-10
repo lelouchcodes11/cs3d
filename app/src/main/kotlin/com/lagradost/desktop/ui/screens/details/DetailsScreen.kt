@@ -3,6 +3,7 @@ package com.lagradost.desktop.ui.screens.details
 import com.lagradost.desktop.ui.fluent.shown
 import com.lagradost.desktop.ui.fluent.hairBorder
 
+import com.lagradost.desktop.ui.fluent.collectIsHoveredWhenStillAsState
 import com.lagradost.desktop.ui.fluent.smoothWheel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,8 +25,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import com.lagradost.desktop.ui.fluent.TouchLazyColumn as LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -218,7 +221,7 @@ private fun showSelectPopup(p: SelectPopup) {
             onClose = { if (!done) { done = true; p.callback(null) } },
         ) { dismiss ->
             LazyColumn(Modifier.fillMaxWidth()) {
-                items(options.size) { i ->
+                items(options.size, key = { i -> "$i:${options[i]}" }) { i ->
                     val source = rememberInteraction()
                     val hovered by source.collectIsHoveredAsState()
                     val shape = RoundedCornerShape(FluentShapes.row)
@@ -499,15 +502,23 @@ internal suspend fun <T> loadTmdbSeasons(
     return collected.toMap()
 }
 
+private val PACK_BRACKET_REGEX = Regex("""\[([^\]]*)]\s*$""")
+private val PACK_ARCHIVE_EXT_REGEX = Regex("""(?i)\.(zip|rar|7z)\s*$""")
+private val PACK_DOMAIN_SUFFIX_REGEX = Regex("""(?i)[-_ ]*[a-z0-9]+\.(com|net|org|in|co|me|to)\s*$""")
+private val PACK_SEASON_RELEASE_REGEX = Regex("""(?i)[. ]S\d{1,2}(?:E\d{1,3})?[. ](.+)$""")
+private val PACK_H26X_REGEX = Regex("""(?i)\bH\.(26[45])\b""")
+private val PACK_ISOLATED_DOT_REGEX = Regex("""(?<!\d)\.|\.(?!\d)""")
+private val PACK_WHITESPACE_REGEX = Regex("""\s+""")
+
 /** The release part of a pack's file name and what its brackets say: "1080p NF WEB-DL Multi DDP5.1 HDR-DV H.265" to ["1080p", "36.56 GB"] */
 internal fun packParts(name: String): Pair<String, List<String>> {
-    val bracket = Regex("""\[([^\]]*)]\s*$""").find(name)
+    val bracket = PACK_BRACKET_REGEX.find(name)
     val meta = bracket?.groupValues?.get(1)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
     var t = (if (bracket != null) name.substring(0, bracket.range.first) else name).trim()
-    t = t.replace(Regex("""(?i)\.(zip|rar|7z)\s*$"""), "").replace(Regex("""(?i)[-_ ]*[a-z0-9]+\.(com|net|org|in|co|me|to)\s*$"""), "")
+    t = t.replace(PACK_ARCHIVE_EXT_REGEX, "").replace(PACK_DOMAIN_SUFFIX_REGEX, "")
     // the part after the show's name and its season tag: "Show.Name.S01.<release>"
-    val release = Regex("""(?i)[. ]S\d{1,2}(?:E\d{1,3})?[. ](.+)$""").find(t)?.groupValues?.get(1) ?: t
-    val spaced = release.replace(Regex("""(?i)\bH\.(26[45])\b"""), "H\u0001$1").replace(Regex("""(?<!\d)\.|\.(?!\d)"""), " ").replace('\u0001', '.').replace(Regex("""\s+"""), " ").trim()
+    val release = PACK_SEASON_RELEASE_REGEX.find(t)?.groupValues?.get(1) ?: t
+    val spaced = release.replace(PACK_H26X_REGEX, "H\u0001$1").replace(PACK_ISOLATED_DOT_REGEX, " ").replace('\u0001', '.').replace(PACK_WHITESPACE_REGEX, " ").trim()
     return spaced.ifBlank { name } to meta
 }
 
@@ -593,6 +604,13 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
         // episode cards per row from the room there is
         val columns = ((maxWidth - gutter * 2 + 18.dp) / (250.dp + 18.dp)).toInt().coerceIn(1, 6)
         val pageWidth = maxWidth
+        val pageGutter = gutter
+        val posterWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width
+        val posterPerRow = ((pageWidth - pageGutter * 2 + 16.dp) / (posterWidth + 16.dp)).toInt().coerceAtLeast(2)
+        val relatedRows = remember(related, posterPerRow) { related.chunked(posterPerRow) }
+        val anilistRecRows = remember(anilistRecs, posterPerRow) { anilistRecs.chunked(posterPerRow) }
+        var addedAnilist by remember(route.url) { mutableStateOf(setOf<Int>()) }
+        val anilistScope = androidx.compose.runtime.rememberCoroutineScope()
 
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize().smoothWheel(listState), contentPadding = PaddingValues(bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current)) {
             item(key = "header") {
@@ -700,51 +718,35 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
                         }
                     }
                 }
-                DetailsTab.Related -> item(key = "related") {
-                    val w = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width
-                    val perRow = ((pageWidth - gutter * 2 + 16.dp) / (w + 16.dp)).toInt().coerceAtLeast(2)
-                    Column(Modifier.padding(horizontal = gutter), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                        related.chunked(perRow).forEach { row ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                                row.forEachIndexed { i, r -> Box(Modifier.reveal("related/" + r.card.url, i * 45)) { PosterCard(r.card, { openRelated(r.card, route.apiName) }, w, subtitle = r.detail, menu = relatedMenu(r.card, route.apiName)) } }
-                            }
-                        }
-                    }
-                }
+                DetailsTab.Related -> relatedPosterRows(
+                    rows = relatedRows,
+                    width = posterWidth,
+                    gutter = pageGutter,
+                    open = { openRelated(it, route.apiName) },
+                    menu = { relatedMenu(it, route.apiName) },
+                )
                 DetailsTab.More -> {
-                if (anilistRecs.isNotEmpty()) item(key = "anilist-recs") {
-                    val w = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width
-                    val perRow = ((pageWidth - gutter * 2 + 16.dp) / (w + 16.dp)).toInt().coerceAtLeast(2)
-                    var added by remember { mutableStateOf(setOf<Int>()) }
-                    val scope = androidx.compose.runtime.rememberCoroutineScope()
-                    Column(Modifier.padding(horizontal = gutter).padding(bottom = if (recs.isNotEmpty()) 36.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
-                        com.lagradost.desktop.ui.fluent.RichSectionHeader("Recommended on AniList")
-                        anilistRecs.chunked(perRow).forEach { row ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
-                                row.forEach { r ->
-                                    Column(Modifier.width(w), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        PosterCard(r.card, { openRelated(r.card, route.apiName) }, w, subtitle = r.detail, menu = relatedMenu(r.card, route.apiName))
-                                        val done = r.order in added
-                                        Button(
-                                            if (done) "On your Planning list" else "Add to Planning",
-                                            {
-                                                if (!done) scope.launch {
-                                                    val ok = runCatching { AnimeRelations.addToPlanning(r.order) }.getOrDefault(false)
-                                                    if (ok) added = added + r.order
-                                                    Toasts.show(if (ok) "Added to your Planning list on AniList" else "Sign in to AniList in Settings first", !ok)
-                                                }
-                                            },
-                                            kind = ButtonKind.Standard, icon = if (done) Icons.Check else Icons.Add, height = 30.dp, modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
+                    if (anilistRecRows.isNotEmpty()) {
+                        anilistRecPosterRows(
+                            rows = anilistRecRows,
+                            width = posterWidth,
+                            gutter = pageGutter,
+                            hasMoreRecs = recs.isNotEmpty(),
+                            added = { addedAnilist },
+                            onAdd = { order ->
+                                anilistScope.launch {
+                                    val ok = runCatching { AnimeRelations.addToPlanning(order) }.getOrDefault(false)
+                                    if (ok) addedAnilist = addedAnilist + order
+                                    Toasts.show(if (ok) "Added to your Planning list on AniList" else "Sign in to AniList in Settings first", !ok)
                                 }
-                            }
-                        }
+                            },
+                            open = { openRelated(it, route.apiName) },
+                            menu = { relatedMenu(it, route.apiName) },
+                        )
                     }
-                }
-                if (recs.isNotEmpty()) item(key = "recs") {
-                    MoreLikeThis(d.title, recs, pageWidth, gutter, { openRelated(it, route.apiName) }, { relatedMenu(it, route.apiName) })
-                }
+                    if (recs.isNotEmpty()) {
+                        moreLikeThisRows(d.title, recs, posterWidth, pageWidth, pageGutter, { openRelated(it, route.apiName) }, { relatedMenu(it, route.apiName) })
+                    }
                 }
                 DetailsTab.About -> tmdb?.let { t ->
                     item(key = "about") { TmdbStrip(t, pageWidth) }
@@ -774,6 +776,64 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
                     }
                 }
                 null -> {}
+            }
+        }
+    }
+}
+
+internal fun LazyListScope.relatedPosterRows(
+    rows: List<List<RelatedTitle>>,
+    width: Dp,
+    gutter: Dp,
+    open: (com.lagradost.cloudstream3.SearchResponse) -> Unit,
+    menu: (com.lagradost.cloudstream3.SearchResponse) -> (() -> List<MenuEntry>),
+) {
+    itemsIndexed(rows, key = { r, row -> "related-row-$r-${row.firstOrNull()?.card?.url.orEmpty()}" }) { r, row ->
+        Row(
+            Modifier.padding(horizontal = gutter).padding(bottom = if (r < rows.lastIndex) 20.dp else 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            row.forEachIndexed { i, item ->
+                Box(Modifier.reveal("related/" + item.card.url, i * 45)) {
+                    PosterCard(item.card, { open(item.card) }, width, subtitle = item.detail, menu = menu(item.card))
+                }
+            }
+        }
+    }
+}
+
+internal fun LazyListScope.anilistRecPosterRows(
+    rows: List<List<RelatedTitle>>,
+    width: Dp,
+    gutter: Dp,
+    hasMoreRecs: Boolean,
+    added: () -> Set<Int>,
+    onAdd: (Int) -> Unit,
+    open: (com.lagradost.cloudstream3.SearchResponse) -> Unit,
+    menu: (com.lagradost.cloudstream3.SearchResponse) -> (() -> List<MenuEntry>),
+) {
+    item(key = "anilist-recs-head") {
+        Box(Modifier.padding(horizontal = gutter).padding(bottom = 22.dp)) {
+            com.lagradost.desktop.ui.fluent.RichSectionHeader("Recommended on AniList")
+        }
+    }
+    itemsIndexed(rows, key = { r, row -> "anilist-rec-row-$r-${row.firstOrNull()?.order ?: r}" }) { r, row ->
+        Row(
+            Modifier.padding(horizontal = gutter).padding(bottom = if (r < rows.lastIndex) 22.dp else if (hasMoreRecs) 36.dp else 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            val addedSet = added()
+            row.forEach { item ->
+                Column(Modifier.width(width), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PosterCard(item.card, { open(item.card) }, width, subtitle = item.detail, menu = menu(item.card))
+                    val done = item.order in addedSet
+                    Button(
+                        if (done) "On your Planning list" else "Add to Planning",
+                        { if (!done) onAdd(item.order) },
+                        kind = ButtonKind.Standard, icon = if (done) Icons.Check else Icons.Add, height = 30.dp, modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }
@@ -1107,11 +1167,12 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
     var uncovered by remember(ep.id) { mutableStateOf(false) }
     val covered = spoiler && !uncovered && !pack
     // a season pack (see isSeasonPack): its file name, quality and size instead of a still; a click shows its links, it is no film to play
-    val packInfo = if (pack) packParts(ep.name.orEmpty()) else null
+    val packInfo = remember(pack, ep.name) { if (pack) packParts(ep.name.orEmpty()) else null }
     val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
-    val lift by androidx.compose.animation.core.animateFloatAsState(if (hovered && com.lagradost.desktop.ui.fluent.Appearance.hoverZoomOn) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(220))
-    val glow by androidx.compose.animation.core.animateFloatAsState(if (hovered) 1f else 0f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(200))
+    val hovered by source.collectIsHoveredWhenStillAsState()
+    val liftState = androidx.compose.animation.core.animateFloatAsState(if (hovered && com.lagradost.desktop.ui.fluent.Appearance.hoverZoomOn) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(220), label = "epLift")
+    val glowState = androidx.compose.animation.core.animateFloatAsState(if (hovered) 1f else 0f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(200), label = "epGlow")
+    val showGlow by remember { derivedStateOf { glowState.value > 0.01f } }
     val shape = RoundedCornerShape(FluentShapes.card)
     val progress = if (ep.duration > 0) (ep.position.toFloat() / ep.duration).coerceIn(0f, 1f) else 0f
     val watched = ep.videoWatchState == com.lagradost.cloudstream3.ui.result.VideoWatchState.Watched || progress > 0.95f
@@ -1154,7 +1215,11 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
         Column(Modifier.fillMaxWidth().hoverable(source).fluentClickable(source, true, shape, Role.Button) { vm.handleAction(EpisodeClickEvent(if (pack) ACTION_SHOW_OPTIONS else ACTION_CLICK_DEFAULT, ep)) }) {
             Box(
                 Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-                    .graphicsLayer { scaleX = lift; scaleY = lift }
+                    .graphicsLayer {
+                        val s = liftState.value
+                        scaleX = s
+                        scaleY = s
+                    }
                     .clip(shape).background(c.card),
             ) {
                 if (pack) {
@@ -1189,7 +1254,7 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
                     FText(badge, style = Fluent.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold), color = Color.White, maxLines = 1, softWrap = false)
                 }
                 if (watched) Box(Modifier.align(Alignment.TopEnd).padding(10.dp).size(24.dp).background(c.success, CircleShape), contentAlignment = Alignment.Center) { Icon(Icons.Check, size = 12.dp, tint = Color.Black) }
-                if (glow > 0.01f && !covered) Box(Modifier.matchParentSize().graphicsLayer { alpha = glow }.background(Color(0x4D000000)), contentAlignment = Alignment.Center) {
+                if (showGlow && !covered) Box(Modifier.matchParentSize().graphicsLayer { alpha = glowState.value }.background(Color(0x4D000000)), contentAlignment = Alignment.Center) {
                     Box(Modifier.size(48.dp).background(Color(0x33FFFFFF), CircleShape).hairBorder(Color(0x66FFFFFF), CircleShape), contentAlignment = Alignment.Center) { Icon(if (pack) Icons.Link else Icons.Play, size = 18.dp, tint = Color.White) }
                 }
                 ep.runTime?.takeIf { it > 0 && !pack }?.let { rt ->

@@ -272,29 +272,40 @@ private fun tier(w: Int?, h: Int?): String? {
     }
 }
 
+private val SOURCES_WHITESPACE_REGEX = Regex("""\s+""")
+
 @Composable
 private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchOpen: (Boolean) -> Unit) {
-    val all = s.sources()
-    val usable = all.filter { it.usable || it.current }
+    val all = remember(s.sourcesVersion) { s.sources() }
+    val usable = remember(all) { all.filter { it.usable || it.current } }
     val hidden = all.size - usable.size
     var sort by remember { mutableStateOf(com.lagradost.desktop.net.LastSource.sort) }
     var lastFirst by remember { mutableStateOf(com.lagradost.desktop.net.LastSource.enabled) }
-    val hasSizes = usable.any { it.sizeGb != null }
-    val hasSeeders = usable.any { it.seeders != null }
+    val hasSizes = remember(usable) { usable.any { it.sizeGb != null } }
+    val hasSeeders = remember(usable) { usable.any { it.seeders != null } }
     // "Best" keeps the profile order (the one the automatic choice uses); the others are for picking by hand
-    val ordered = when (sort) {
-        com.lagradost.desktop.net.LastSource.Sort.Best -> usable
-        com.lagradost.desktop.net.LastSource.Sort.Quality -> usable.sortedByDescending { it.qualityValue }
-        com.lagradost.desktop.net.LastSource.Sort.Size -> usable.sortedByDescending { it.sizeGb ?: -1.0 }
-        com.lagradost.desktop.net.LastSource.Sort.Seeders -> usable.sortedByDescending { it.seeders ?: -1 }
+    val byUse = remember(usable, sort, lastFirst) {
+        val ordered = when (sort) {
+            com.lagradost.desktop.net.LastSource.Sort.Best -> usable
+            com.lagradost.desktop.net.LastSource.Sort.Quality -> usable.sortedByDescending { it.qualityValue }
+            com.lagradost.desktop.net.LastSource.Sort.Size -> usable.sortedByDescending { it.sizeGb ?: -1.0 }
+            com.lagradost.desktop.net.LastSource.Sort.Seeders -> usable.sortedByDescending { it.seeders ?: -1 }
+        }
+        if (lastFirst) ordered.sortedBy { if (it.lastUsed) 0 else 1 } else ordered
     }
-    val byUse = if (lastFirst) ordered.sortedBy { if (it.lastUsed) 0 else 1 } else ordered
     // the search: every word has to be in the name, the quality, the site's name or the address (hundreds of sources come from some extensions)
     var query by remember { mutableStateOf("") }
-    val words = query.trim().lowercase().split(Regex("""\s+""")).filter { it.isNotEmpty() }
-    val sources = if (words.isEmpty()) byUse else byUse.filter { src ->
-        val hay = (src.name + " " + src.quality + " " + (src.link.first?.source ?: "") + " " + (src.link.first?.url ?: "")).lowercase()
-        words.all { it in hay }
+    val words = remember(query) { query.trim().lowercase().split(SOURCES_WHITESPACE_REGEX).filter { it.isNotEmpty() } }
+    val sources = remember(byUse, words) {
+        if (words.isEmpty()) byUse else byUse.filter { src ->
+            val hay = (src.name + " " + src.quality + " " + (src.link.first?.source ?: "") + " " + (src.link.first?.url ?: "")).lowercase()
+            words.all { it in hay }
+        }
+    }
+    val keyedSources = remember(sources) {
+        com.lagradost.desktop.ui.fluent.withUniqueKeys(sources) { src ->
+            "${src.link.first?.url ?: src.link.second?.uri ?: ""}|${src.link.first?.source ?: ""}|${src.name}|${src.quality}"
+        }
     }
     val state = rememberLazyListState(initialFirstVisibleItemIndex = (sources.indexOfFirst { it.current } - 2).coerceAtLeast(0))
     val showSearch = all.size > 4
@@ -321,7 +332,7 @@ private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchO
             MenuChip("Last used first", lastFirst) { lastFirst = !lastFirst; com.lagradost.desktop.net.LastSource.enabled = lastFirst }
         }
         LazyColumn(Modifier.fillMaxWidth().scrollIndicator(state), state = state) {
-            itemsIndexed(sources) { _, src ->
+            itemsIndexed(keyedSources, key = { _, (k, _) -> k }) { _, (_, src) ->
                 val detail = listOfNotNull(
                     src.quality.takeIf { it.isNotBlank() },
                     src.sizeGb?.let { if (it >= 1.0) "%.1f GB".format(it) else "%d MB".format((it * 1024).toInt()) },
@@ -478,9 +489,9 @@ private fun ScreenTextPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
         item { ActionRow(Icons.Language, if (ScreenText.state is ScreenText.State.Idle) "Translate this picture now" else "Put the translation away") { onPage(null); s.toggleScreenText() } }
         item { Note("Translates writing in the picture (signs, titles, game text) and shows it over the video. Press T. Playing or seeking hides it.") }
         item { SectionLabel("The writing is in") }
-        items(ScreenText.sources) { (name, tag) -> CheckRow(name, ScreenText.from() == tag) { ScreenText.setFrom(tag) } }
+        items(ScreenText.sources, key = { (_, tag) -> "src:$tag" }) { (name, tag) -> CheckRow(name, ScreenText.from() == tag) { ScreenText.setFrom(tag) } }
         item { SectionLabel("Translate it into") }
-        items(ScreenText.targets) { (name, code) -> CheckRow(name, ScreenText.to() == code) { ScreenText.setTo(code) } }
+        items(ScreenText.targets, key = { (_, code) -> "dst:$code" }) { (name, code) -> CheckRow(name, ScreenText.to() == code) { ScreenText.setTo(code) } }
     }
 }
 
@@ -489,11 +500,11 @@ private fun ScreenTextPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
 private fun TranslateSubtitlePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
     val last = prefs.getString("subtitle_translate_to", null)
-    val langs = ScreenText.targets.sortedBy { if (it.second == last) 0 else 1 }
+    val langs = remember(last) { ScreenText.targets.sortedBy { if (it.second == last) 0 else 1 } }
     val listState = rememberLazyListState()
     LazyColumn(Modifier.fillMaxWidth().scrollIndicator(listState), state = listState) {
         item { Note(s.currentSubtitle()?.let { "Translates \"${it.originalName.trim().lineSequence().first()}\" and shows it instead. Every line keeps its timing." } ?: "Choose a subtitle first, then translate it.") }
-        items(langs) { (name, code) ->
+        items(langs, key = { (_, code) -> "tr:$code" }) { (name, code) ->
             CheckRow(name, code == last) {
                 prefs.edit().putString("subtitle_translate_to", code).apply()
                 onPage(null)
@@ -533,8 +544,12 @@ private fun SubtitlesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     var pickState by remember { mutableStateOf(s.currentSubtitle()) }
     LaunchedEffect(Unit) { s.subtitleMenuOpened() }
     var groupOpen by remember { mutableStateOf(pickState?.originalName) }
-    remember(s.listsVersion) { 0 } // subtitles that arrive while the menu is open: read again
-    val groups = s.subtitles().groupBy { it.originalName }.entries.map { (name, list) -> name to list.sortedBy { it.nameSuffix.toIntOrNull() ?: 0 } }
+    val groups = remember(s.listsVersion) {
+        s.subtitles().groupBy { it.originalName }.entries.map { (name, list) ->
+            val sorted = list.sortedBy { it.nameSuffix.toIntOrNull() ?: 0 }
+            name to com.lagradost.desktop.ui.fluent.withUniqueKeys(sorted) { sub -> "o:$name:${sub.getId()}" }
+        }
+    }
     // what the check of each online file found ("Fits this video", "Maybe another cut" ...), next to where it comes from
     val fit = remember(s.listsVersion) { s.subtitleFitNotes() }
     fun detailOf(sub: SubtitleData) = listOfNotNull(originLabel(sub), fit[sub.getId()]).joinToString(" · ")
@@ -557,13 +572,13 @@ private fun SubtitlesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
         for ((name, list) in groups) {
             val inGroup = pickState?.originalName == name
             item(key = "g:$name") {
-                CheckRow(name.trim(), inGroup, detail = if (list.size > 1) "${list.size} files" + list.count { fit[it.getId()] == "Fits this video" }.let { ok -> if (ok == 0) "" else " · $ok fit${if (ok == 1) "s" else ""} this video" } else detailOf(list.first()), trailing = if (list.size > 1) (if (groupOpen == name) Icons.ChevronUp else Icons.ChevronDown) else null) {
+                CheckRow(name.trim(), inGroup, detail = if (list.size > 1) "${list.size} files" + list.count { fit[it.second.getId()] == "Fits this video" }.let { ok -> if (ok == 0) "" else " · $ok fit${if (ok == 1) "s" else ""} this video" } else detailOf(list.first().second), trailing = if (list.size > 1) (if (groupOpen == name) Icons.ChevronUp else Icons.ChevronDown) else null) {
                     groupOpen = if (groupOpen == name && inGroup) null else name
-                    if (!inGroup) pick(list.first())
+                    if (!inGroup) pick(list.first().second)
                 }
             }
             if (list.size > 1 && groupOpen == name) {
-                itemsIndexed(list, key = { i, _ -> "o:$name:$i" }) { i, sub ->
+                itemsIndexed(list, key = { _, (k, _) -> k }) { i, (_, sub) ->
                     CheckRow(sub.nameSuffix.trim().ifBlank { "File ${i + 1}" }, pickState == sub, detail = detailOf(sub), indent = 24.dp) { if (pickState != sub) pick(sub) }
                 }
             }
@@ -621,7 +636,7 @@ private fun SubtitleTimingPage(s: PlayerSession, onDelayEditing: (Boolean) -> Un
 private fun ChoicePage(labels: List<String>, selected: Int, details: List<String?>? = null, onPick: (Int) -> Unit) {
     val state = rememberLazyListState(initialFirstVisibleItemIndex = (selected - 2).coerceAtLeast(0))
     LazyColumn(Modifier.fillMaxWidth().scrollIndicator(state), state = state) {
-        itemsIndexed(labels) { i, label -> CheckRow(label, i == selected, detail = details?.getOrNull(i)) { onPick(i) } }
+        itemsIndexed(labels, key = { i, label -> "$i:$label" }) { i, label -> CheckRow(label, i == selected, detail = details?.getOrNull(i)) { onPick(i) } }
     }
 }
 

@@ -128,7 +128,7 @@ private fun AlertBody(
             val checked = remember { mutableStateListOf<Boolean>().apply { addAll(checkedInitial.ifEmpty { items.map { false } }) } }
             var selected by remember { mutableStateOf(checkedItem) }
             LazyColumn(Modifier.heightIn(max = 400.dp)) {
-                itemsIndexed(items) { index, text ->
+                itemsIndexed(items, key = { index, text -> "$index:$text" }) { index, text ->
                     val source = rememberInteraction()
                     val hovered by source.collectIsHoveredAsState()
                     val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.row)

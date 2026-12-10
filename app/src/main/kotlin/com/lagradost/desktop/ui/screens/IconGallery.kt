@@ -26,7 +26,7 @@ fun IconGalleryPage(startHex: String) {
         GridCells.Adaptive(76.dp), Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 60.dp, bottom = 16.dp),
     ) {
-        items(codes) { cp ->
+        items(codes, key = { it }) { cp ->
             Column(Modifier.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(String(Character.toChars(cp)), size = 28.dp)
                 FText("%04X".format(cp), style = Fluent.type.caption, color = Fluent.colors.textSecondary)

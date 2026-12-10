@@ -173,24 +173,30 @@ fun PosterCard(
     }
     val c = Fluent.colors
     val source = rememberInteraction()
-    val pointerOn by source.collectIsHoveredAsState()
     // not while the page is moving under the pointer (see ScrollActivity); only the card under the pointer re-composes when that changes
-    val hovered by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { pointerOn && !ScrollActivity.active } }
+    val hovered by source.collectIsHoveredWhenStillAsState()
     val zoomOn = Appearance.hoverZoomOn
     val pressed by source.collectIsPressedAsState()
     // the card rises on a spring when the pointer comes (a little overshoot) and gives way under a press
     val liftSpec = FluentMotion.springSoft<Float>()
-    val lift by animateFloatAsState(if (pressed) 0.975f else if (hovered && zoomOn) 1.05f else 1f, liftSpec, label = "lift")
+    val liftState = animateFloatAsState(if (pressed) 0.975f else if (hovered && zoomOn) 1.05f else 1f, liftSpec, label = "lift")
     // the info that comes up on the card (title, play / add / more, score, year): a tween, so it never overshoots
-    val info by animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(200), label = "cardInfo")
+    val infoState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(200), label = "cardInfo")
+    val showInfo by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { infoState.value > 0.01f } }
     val shape = RoundedCornerShape(FluentShapes.card)
+    val hasLightShadow = !c.dark && !Appearance.light
     // a flat hairline gives the poster an edge on the black page (brighter under the pointer)
     val edge = Color.White.copy(alpha = if (hovered) 0.28f else 0.1f)
     // the list a title is on is read only while the pointer is on it (a database read per card otherwise)
     // only a title of an extension can be put on the library here (an AniList entry is already on a list, a TMDB title belongs to no extension)
     val owned = item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard && com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(item.apiName) != null
-    val savedInLibrary = androidx.compose.runtime.remember(item.url, hovered) {
-        hovered && owned && runCatching { CardLibrary.status(item) != com.lagradost.cloudstream3.ui.WatchType.NONE }.getOrDefault(false)
+    var savedInLibrary by androidx.compose.runtime.remember(item.url) { androidx.compose.runtime.mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(item.url, hovered) {
+        if (hovered && owned) {
+            savedInLibrary = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { CardLibrary.status(item) != com.lagradost.cloudstream3.ui.WatchType.NONE }.getOrDefault(false)
+            }
+        }
     }
     // the mark follows a click at once (the library answers a moment later)
     var flipped by androidx.compose.runtime.remember(item.url, hovered) { androidx.compose.runtime.mutableStateOf<Boolean?>(null) }
@@ -208,8 +214,27 @@ fun PosterCard(
                 Modifier
                     .fillMaxWidth()
                     .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
-                    .graphicsLayer { scaleX = lift; scaleY = lift }
-                    .let { if (info > 0.05f) it.shadow((16 * info).dp, shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black) else it.lightShadow(shape, 4.dp) }
+                    .graphicsLayer {
+                        val s = liftState.value
+                        scaleX = s
+                        scaleY = s
+                        val i = infoState.value
+                        if (i > 0.05f) {
+                            shadowElevation = (16f * i).dp.toPx()
+                            this.shape = shape
+                            clip = false
+                            ambientShadowColor = Color.Black
+                            spotShadowColor = Color.Black
+                        } else if (hasLightShadow) {
+                            shadowElevation = 4.dp.toPx()
+                            this.shape = shape
+                            clip = false
+                            ambientShadowColor = Color(0x12000000)
+                            spotShadowColor = Color(0x26000000)
+                        } else {
+                            shadowElevation = 0f
+                        }
+                    }
                     .clip(shape)
                     .hairBorder(edge, shape),
             ) {
@@ -224,10 +249,10 @@ fun PosterCard(
                 }
                 episodeCount(item)?.let { n ->
                     // it fades as the play / add buttons come up in the same corner (half of "6 eps" showed beside the play button)
-                    Box(Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (item.watchedFraction() != null) 10.dp else 6.dp).graphicsLayer { alpha = 1f - info }) { Overlay(if (n == 1) "1 ep" else "$n eps") }
+                    Box(Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (item.watchedFraction() != null) 10.dp else 6.dp).graphicsLayer { alpha = 1f - infoState.value }) { Overlay(if (n == 1) "1 ep" else "$n eps") }
                 }
-                if (info > 0.01f) {
-                    Box(Modifier.fillMaxSize().graphicsLayer { alpha = info }) {
+                if (showInfo) {
+                    Box(Modifier.fillMaxSize().graphicsLayer { alpha = infoState.value }) {
                         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color(0xB3000000))))
                         CardInfoPanel(item, width, subtitle, owned, saved, onPlay ?: onClick, onClick) {
                             flipped = !saved
@@ -338,6 +363,9 @@ fun <T> Shelf(
     val shown = androidx.compose.runtime.remember(items, key) {
         if (key == null) items else HashSet<Any>().let { seen -> items.filter { seen.add(key(it)) } }
     }
+    val keyedFallback = androidx.compose.runtime.remember(shown, key) {
+        if (key != null) emptyList() else withUniqueKeys(shown) { it?.toString() ?: "" }
+    }
     // a list keeps the item it is showing in place: a title that comes in at the front (the film you have just watched in Continue watching) would
     // wait out of sight at the left of a row that was scrolled. When the first item changes the row goes back to its start.
     val firstKey = shown.firstOrNull()?.let { if (key != null) key(it) else it }
@@ -374,7 +402,7 @@ fun <T> Shelf(
         ) {
             // the first cards of a shelf arrive one after the other (fade and rise, once per card and run of the app); rows without a gutter are chips and stay still
             if (key != null) itemsIndexed(shown, key = { _, item -> key(item) }) { i, item -> ShelfCard(gutter != 0.dp, key(item), i) { content(item) } }
-            else itemsIndexed(shown) { i, item -> ShelfCard(gutter != 0.dp, item as Any? ?: i, i) { content(item) } }
+            else itemsIndexed(keyedFallback, key = { _, (k, _) -> k }) { i, (k, item) -> ShelfCard(gutter != 0.dp, k, i) { content(item) } }
         }
         val canBack = state.canScrollBackward
         val canForward = state.canScrollForward

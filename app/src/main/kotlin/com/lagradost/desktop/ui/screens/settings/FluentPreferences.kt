@@ -187,7 +187,7 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
                             }
                             Box(Modifier.size(8.dp))
                             LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                                items(keys) { k -> CheckBox(k in working, { on -> if (on) working.add(k) else working.remove(k) }, Modifier.fillMaxWidth().padding(vertical = 6.dp), label = item.entries[k] ?: k.toString()) }
+                                items(keys, key = { k -> k?.let { "${it::class.java.name}:$it" } ?: "<null>" }) { k -> CheckBox(k in working, { on -> if (on) working.add(k) else working.remove(k) }, Modifier.fillMaxWidth().padding(vertical = 6.dp), label = item.entries[k] ?: k.toString()) }
                             }
                         }
                     },

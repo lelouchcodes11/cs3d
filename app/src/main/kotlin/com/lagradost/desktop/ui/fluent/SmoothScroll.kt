@@ -2,7 +2,11 @@ package com.lagradost.desktop.ui.fluent
 
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,6 +84,34 @@ object WheelLog {
  */
 object ScrollActivity {
     var active by mutableStateOf(false)
+}
+
+/**
+ * Like [collectIsHoveredAsState], but false while a wheel glide is active ([ScrollActivity.active]).
+ * Reading [collectIsHoveredAsState]'s [State.value] inside [derivedStateOf] ensures cards not under
+ * the pointer do not subscribe to [ScrollActivity.active] or recompose when scrolling starts/stops.
+ */
+@Composable
+fun InteractionSource.collectIsHoveredWhenStillAsState(): State<Boolean> {
+    val pointerOn = collectIsHoveredAsState()
+    return remember(this) { derivedStateOf { pointerOn.value && !ScrollActivity.active } }
+}
+
+/**
+ * Pairs each item with a collision-safe lazy-list key derived from [baseKey].
+ * Unique items keep their exact [baseKey]; duplicates get a deterministic `#n` suffix so Compose
+ * lazy lists preserve row identity without throwing duplicate-key exceptions.
+ */
+internal fun <T> withUniqueKeys(items: List<T>, baseKey: (T) -> String): List<Pair<String, T>> {
+    if (items.isEmpty()) return emptyList()
+    val counts = HashMap<String, Int>(items.size)
+    return items.map { item ->
+        val raw = baseKey(item)
+        val seen = counts[raw] ?: 0
+        counts[raw] = seen + 1
+        val unique = if (seen == 0) raw else "$raw#$seen"
+        unique to item
+    }
 }
 
 private class WheelGlide(private val state: ScrollableState, private val scope: CoroutineScope) {
