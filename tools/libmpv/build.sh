@@ -1,6 +1,11 @@
 #!/bin/bash
-# (Not what ships since 2026-10-11: the full libmpv is back, see docs/PLAN.md 49f.) Playback-only libmpv for CloudStream desktop: everything static in one mpv-2.dll, no Vulkan / encoders / scripts / disc formats.
-# Same mpv (a1bf4b655) and FFmpeg (7e1f63d5d) as the full build it replaces; the other libraries are taken as of that date.
+# NOTE: Since 2026-10-11, releases ship the full 121 MB GPL-3.0 mpv-2.dll build (mpv commit a1bf4b655 from
+# https://github.com/mpv-player/mpv, FFmpeg commit 7e1f63d5d from https://github.com/FFmpeg/FFmpeg, with
+# Vulkan/libplacebo/OpenGL and full hardware decoder support, linked against vulkan-1.dll; see
+# app/native/windows-x64/mpv-2.NOTICE.txt and CHANGELOG.md).
+# This script builds the optional slim playback-only libmpv for CloudStream desktop (everything static in one
+# mpv-2.dll, no Vulkan / encoders / scripts / disc formats) pinned to the same mpv (a1bf4b655) and FFmpeg
+# (7e1f63d5d) commits, with GPL-3.0 flags (--enable-gpl --enable-version3, -Dgpl=true) and dependencies as of 2026-09-27.
 # Needs MSYS2 (https://www.msys2.org) with: pacman -S git make diffutils patch autoconf automake libtool mingw-w64-ucrt-x86_64-{gcc,meson,ninja,pkgconf,nasm,cmake,python-jinja,shaderc,spirv-cross,zlib,uchardet}
 # Usage (UCRT64 shell): bash tools/libmpv/build.sh [stage...]   stages: fetch deps ffmpeg mpv (default: all); work folder ~/mpvbuild
 # Result: ~/mpvbuild/mpv-2.dll -> app/native/windows-x64/mpv-2.dll

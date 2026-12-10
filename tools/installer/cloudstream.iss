@@ -62,6 +62,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutDir}
 OutputBaseFilename=CloudStream-{#AppVersion}-windows-x64-setup
+LicenseFile=..\..\LICENSE
 SetupIconFile=..\..\app\src\main\icons\icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppNameValue}

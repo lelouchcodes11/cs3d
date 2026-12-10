@@ -1,0 +1,9 @@
+WebView2Loader.dll is the redistributable native loader library from the Microsoft Edge WebView2 SDK
+(Microsoft.Web.WebView2, Copyright (c) Microsoft Corporation).
+
+It is distributed under the Microsoft Edge WebView2 SDK License (Microsoft Software License Terms):
+https://www.nuget.org/packages/Microsoft.Web.WebView2
+https://learn.microsoft.com/en-us/microsoft-edge/webview2/
+
+This DLL is a thin loader that connects CloudStream Desktop to the Microsoft Edge WebView2 Runtime
+already present on Windows; it does not bundle Chromium or install system components.

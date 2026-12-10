@@ -954,6 +954,12 @@ fun trainStartupArchive(root: File) {
     }.onFailure { println("start-up archive: start-up archive skipped: $it") }
 }
 
+// Compose Desktop's createDistributable can stay UP-TO-DATE when only files in app/native change:
+// track app/native explicitly so updated DLLs and companion NOTICE files always bundle into app/resources.
+tasks.matching { it.name == "createDistributable" || it.name == "prepareAppResources" }.configureEach {
+    inputs.dir(layout.projectDirectory.dir("native"))
+}
+
 // Portable build: ./gradlew :app:portableDist -> dist/CloudStream-Portable/CloudStream.exe
 // Nothing to install; because of portable.txt everything the app stores goes to the data folder next to the exe.
 tasks.register<Copy>("portableDist") {
@@ -963,6 +969,7 @@ tasks.register<Copy>("portableDist") {
     val target = rootProject.layout.projectDirectory.dir("dist/CloudStream-Portable")
     from(layout.buildDirectory.dir("compose/binaries/main/app/CloudStream"))
     from("src/main/splash") { into("app") }
+    from(rootProject.layout.projectDirectory.file("LICENSE"))
     into(target)
     doFirst {
         // an older copy must not leave stale jars behind; the data folder stays
@@ -1006,6 +1013,7 @@ tasks.register<Tar>("linuxTar") {
     into("CloudStream") {
         from(layout.buildDirectory.dir("compose/binaries/main/app/CloudStream"))
         from("src/main/splash") { into("lib/app") }
+        from(rootProject.layout.projectDirectory.file("LICENSE"))
         from(rootProject.layout.projectDirectory.file("tools/linux/README-LINUX.txt"))
         from(rootProject.layout.projectDirectory.file("tools/linux/install-desktop-entry.sh")) { filePermissions { unix("755") } }
     }
@@ -1026,6 +1034,7 @@ tasks.register("installerMsi") {
     val staging = layout.buildDirectory.dir("installer")
     val splash = layout.projectDirectory.dir("src/main/splash")
     val icon = layout.projectDirectory.file("src/main/icons/icon.ico")
+    val license = rootProject.layout.projectDirectory.file("LICENSE")
     val dest = rootProject.layout.projectDirectory.dir("dist/release")
     val version = desktopVersion
     doLast {
@@ -1033,12 +1042,14 @@ tasks.register("installerMsi") {
         val root = File(stage, "CloudStream")
         image.get().asFile.copyRecursively(root, overwrite = true)
         splash.asFile.copyRecursively(File(root, "app"), overwrite = true)
+        license.asFile.copyTo(File(root, "LICENSE"), overwrite = true)
         compressRuntime(root)
         trainStartupArchive(root)
         val jpackage = File(System.getProperty("java.home"), "bin/jpackage.exe")
         val command = listOf(
             jpackage.absolutePath, "--type", "msi", "--app-image", root.absolutePath, "--dest", stage.absolutePath,
             "--name", "CloudStream", "--app-version", version, "--vendor", "CloudStream Desktop", "--description", "CloudStream for desktop",
+            "--license-file", license.asFile.absolutePath,
             "--icon", icon.asFile.absolutePath, "--win-per-user-install", "--win-menu", "--win-menu-group", "CloudStream",
             "--win-shortcut", "--win-dir-chooser", "--win-upgrade-uuid", "8f7a1c2e-8d5a-4b1e-9f0e-6f1c9d3a2b7c",
         )

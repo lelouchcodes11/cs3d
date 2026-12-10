@@ -31,6 +31,49 @@ jobs:
       - name: Build MSI installer and Portable ZIP
         run: ./gradlew :app:installerMsi :app:portableZip --no-daemon
 
+      - name: Verify bundled license and native notices
+        shell: pwsh
+        run: |
+          $required = @(
+            "LICENSE",
+            "app/resources/WebView2Loader.NOTICE.txt",
+            "app/resources/mpv-2.NOTICE.txt",
+            "app/resources/vulkan-1.NOTICE.txt"
+          )
+
+          foreach ($dir in @("dist/CloudStream-Portable", "app/build/installer/CloudStream")) {
+            if (-not (Test-Path $dir -PathType Container)) {
+              throw "Expected output directory missing: $dir"
+            }
+            foreach ($rel in $required) {
+              $path = Join-Path $dir $rel
+              if (-not (Test-Path $path -PathType Leaf)) {
+                throw "Missing required license/notice file in ${dir}: $rel"
+              }
+            }
+          }
+
+          $zips = @(Get-ChildItem "dist/release/CloudStream-*-windows-x64-portable.zip" -ErrorAction SilentlyContinue)
+          if ($zips.Count -eq 0) {
+            throw "Expected portable ZIP archive missing in dist/release/"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($zip in $zips) {
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+            try {
+              $entries = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+              foreach ($rel in $required) {
+                if ($entries -notcontains $rel) {
+                  throw "Missing required license/notice file in $($zip.Name): $rel"
+                }
+              }
+            } finally {
+              $archive.Dispose()
+            }
+          }
+          Write-Host "Verified LICENSE and native NOTICE files in portable folder, MSI staging directory, and portable ZIP."
+
       - name: Build Inno Setup installer (-setup.exe)
         shell: pwsh
         run: |

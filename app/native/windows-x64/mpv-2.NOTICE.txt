@@ -1,0 +1,14 @@
+mpv-2.dll is a full Windows x64 build of libmpv (mpv with FFmpeg and supporting media libraries),
+licensed under the GNU General Public License, Version 3 or later (GPL-3.0-or-later). A verbatim copy
+of the GPL-3.0 license is provided in the LICENSE file in the application root directory.
+
+Build configuration and pinned upstream sources:
+- mpv:    commit a1bf4b655 (https://github.com/mpv-player/mpv, built with -Dgpl=true)
+- FFmpeg: commit 7e1f63d5d (https://github.com/FFmpeg/FFmpeg, built with --enable-gpl --enable-version3)
+- Linked against vulkan-1.dll (Khronos Vulkan Loader, Apache-2.0; see vulkan-1.NOTICE.txt).
+
+Corresponding Source Offer (GPL-3.0 Section 6):
+The complete Corresponding Source code for mpv-2.dll, including the pinned upstream mpv and FFmpeg
+revisions and the repository build script (tools/libmpv/build.sh), is available from the upstream
+repositories above and from the CloudStream Desktop repository at:
+https://github.com/lelouchcodes11/cs3d
