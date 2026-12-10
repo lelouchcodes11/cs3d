@@ -67,4 +67,41 @@ class DataKeepTest {
         DataKeep.restoreIfFresh(data)
         assertFalse(File(data, "shared_prefs").exists())
     }
+
+    @Test
+    fun prefsBackupSnapshotAndDataKeepMirrorContainLatestWalCommittedKeys() {
+        val prevDataProp = System.getProperty("cloudstream.data")
+        val prevDataDir = if (com.lagradost.desktop.runtime.AndroidRuntime.isInitialized) com.lagradost.desktop.runtime.AndroidRuntime.dataDir else null
+        System.clearProperty("cloudstream.data")
+        try {
+            val data = File(root, "data").also { it.mkdirs() }
+            com.lagradost.desktop.runtime.AndroidRuntime.init(data)
+            val prefsFile = File(data, "shared_prefs/rebuild_preference.xml")
+            val prefs = com.lagradost.desktop.runtime.SharedPreferencesImpl(prefsFile)
+            prefs.edit()
+                .putString("PLUGINS_KEY", "[{\"name\":\"demo\"}]")
+                .putString("REPOSITORIES_KEY", "[{\"url\":\"https://example.test\"}]")
+                .commit()
+            // Subsequent single-key commit lands in rebuild_preference.xml.wal only
+            prefs.edit().putLong("0/VIDEO_POS_DUR/42", 98765L).commit()
+            val wal = File(data, "shared_prefs/rebuild_preference.xml.wal")
+            assertTrue(wal.isFile && wal.length() > 0L, "Expected latest commit to be in WAL before backup")
+
+            PrefsBackup.snapshotNow("wal-backup-test")
+
+            assertEquals(0L, wal.length(), "flushAll during snapshotNow should compact and truncate WAL")
+            val backupDir = File(data, "backups").listFiles { f -> f.isDirectory && f.name.startsWith("prefs-") }?.singleOrNull()
+            assertTrue(backupDir != null, "Expected PrefsBackup snapshot folder")
+            val snapXml = File(backupDir, "rebuild_preference.xml")
+            assertTrue(snapXml.isFile, "Expected rebuild_preference.xml in PrefsBackup snapshot")
+            assertEquals(98765L, com.lagradost.desktop.runtime.SharedPreferencesImpl(snapXml).getLong("0/VIDEO_POS_DUR/42", -1L))
+
+            val mirrorXml = File(keep, "shared_prefs/rebuild_preference.xml")
+            assertTrue(mirrorXml.isFile, "Expected rebuild_preference.xml in DataKeep mirror")
+            assertEquals(98765L, com.lagradost.desktop.runtime.SharedPreferencesImpl(mirrorXml).getLong("0/VIDEO_POS_DUR/42", -1L))
+        } finally {
+            if (prevDataProp != null) System.setProperty("cloudstream.data", prevDataProp)
+            prevDataDir?.let { com.lagradost.desktop.runtime.AndroidRuntime.init(it) }
+        }
+    }
 }

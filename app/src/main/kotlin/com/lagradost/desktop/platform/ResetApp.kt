@@ -73,7 +73,16 @@ object ResetApp {
 
     private fun resetSettings(dir: File): Int {
         var left = 0
-        for (f in listOf(File(dir, "shared_prefs/$SETTINGS_FILE"), File(dir, "window.properties"), File(dir, "single-instance.txt"), File(dir, "files/graphics.txt"), File(dir, "shaders"))) {
+        val settingsLock = SETTINGS_FILE.removeSuffix(".xml") + ".lock"
+        for (f in listOf(
+            File(dir, "shared_prefs/$SETTINGS_FILE"),
+            File(dir, "shared_prefs/$SETTINGS_FILE.wal"),
+            File(dir, "shared_prefs/$settingsLock"),
+            File(dir, "window.properties"),
+            File(dir, "single-instance.txt"),
+            File(dir, "files/graphics.txt"),
+            File(dir, "shaders"),
+        )) {
             if (f.exists() && !f.deleteRecursively()) left++
         }
         return left

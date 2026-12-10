@@ -135,8 +135,14 @@ class ContextImpl private constructor(
     override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = sharedPreferences(name)
 
     override fun deleteSharedPreferences(name: String): Boolean {
-        prefs.remove(name)?.edit()?.clear()?.commit()
-        return File(AndroidRuntime.sharedPrefsDir(), "$name.xml").delete()
+        prefs.remove(name)?.let { sp ->
+            sp.edit().clear().commit()
+            sp.closeAndUnregister()
+        }
+        val dir = AndroidRuntime.sharedPrefsDir()
+        File(dir, "$name.xml.wal").delete()
+        File(dir, "$name.lock").delete()
+        return File(dir, "$name.xml").delete()
     }
 
     override fun openFileInput(name: String): FileInputStream = FileInputStream(File(filesDir, name))

@@ -58,6 +58,261 @@ class SharedPreferencesImplTest {
         }
         assertEquals(2, seen)
     }
+
+    @Test
+    fun crashTruncatedWalTailIsIgnoredAndSubsequentAppendsRecover() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "store.xml")
+        val wal = File(dir, "store.xml.wal")
+        val writer = SharedPreferencesImpl(file)
+        writer.edit().putString("base", "v0").commit()
+        writer.edit().putString("k1", "v1").commit()
+        writer.edit().putInt("k2", 42).commit()
+        assertTrue(wal.isFile && wal.length() > 0L, "WAL should hold appended deltas")
+
+        // Simulate abrupt crash leaving a truncated/corrupted tail record (partial header + garbage bytes)
+        wal.appendBytes(byteArrayOf(0x57, 0x41, 0x4C, 0x31, 0x00, 0x00, 0x01, 0x00, 0x12, 0x34))
+
+        val recovered = SharedPreferencesImpl(file)
+        assertEquals("v0", recovered.getString("base", null))
+        assertEquals("v1", recovered.getString("k1", null))
+        assertEquals(42, recovered.getInt("k2", 0))
+
+        // Appending after recovery must truncate the corrupt tail and remain readable by future instances
+        recovered.edit().putString("k3", "after-crash").commit()
+        val after = SharedPreferencesImpl(file)
+        assertEquals("v1", after.getString("k1", null))
+        assertEquals(42, after.getInt("k2", 0))
+        assertEquals("after-crash", after.getString("k3", null))
+    }
+
+    @Test
+    fun corruptedCrcTailIsIgnored() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "store.xml")
+        val wal = File(dir, "store.xml.wal")
+        val writer = SharedPreferencesImpl(file)
+        writer.edit().putString("base", "ok").commit()
+        writer.edit().putString("good", "yes").commit()
+        val goodLen = wal.length().toInt()
+        writer.edit().putString("bad", "corrupt").commit()
+
+        // Flip a byte inside the second WAL record payload so its CRC32 fails
+        val bytes = wal.readBytes()
+        bytes[bytes.size - 1] = (bytes[bytes.size - 1].toInt() xor 0xFF).toByte()
+        wal.writeBytes(bytes)
+
+        val reader = SharedPreferencesImpl(file)
+        assertEquals("ok", reader.getString("base", null))
+        assertEquals("yes", reader.getString("good", null))
+        assertNull(reader.getString("bad", null))
+        assertTrue(goodLen > 0)
+    }
+
+    @Test
+    fun concurrentMultiInstanceWalAppendsDoNotLoseKeys() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "concurrent.xml")
+        val seed = SharedPreferencesImpl(file)
+        seed.edit().putString("seed", "1").commit()
+
+        val workers = 4
+        val perWorker = 25
+        val threads = (0 until workers).map { w ->
+            Thread {
+                val prefs = SharedPreferencesImpl(file)
+                for (i in 0 until perWorker) {
+                    prefs.edit().putInt("w${w}_k$i", i).commit()
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+
+        val reader = SharedPreferencesImpl(file)
+        assertEquals("1", reader.getString("seed", null))
+        for (w in 0 until workers) {
+            for (i in 0 until perWorker) {
+                assertEquals(i, reader.getInt("w${w}_k$i", -1), "Missing key w${w}_k$i")
+            }
+        }
+    }
+
+    @Test
+    fun automaticCompactionTriggersAtSizeThreshold() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "compact_size.xml")
+        val wal = File(dir, "compact_size.xml.wal")
+        val prefs = SharedPreferencesImpl(file)
+        prefs.edit().putString("init", "0").commit()
+
+        val bigVal = "x".repeat(4096)
+        var compacted = false
+        for (i in 0 until 25) {
+            prefs.edit().putString("k$i", bigVal).commit()
+            if (wal.length() == 0L && i > 0) {
+                compacted = true
+                break
+            }
+        }
+        assertTrue(compacted, "WAL should automatically compact once it exceeds COMPACT_MAX_BYTES")
+        assertTrue(file.readText().contains("k0"), "Compacted XML must contain committed keys")
+    }
+
+    @Test
+    fun automaticCompactionTriggersAtRecordThreshold() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "compact_records.xml")
+        val wal = File(dir, "compact_records.xml.wal")
+        val prefs = SharedPreferencesImpl(file)
+        prefs.edit().putInt("init", 0).commit()
+
+        for (i in 1 until SharedPreferencesImpl.COMPACT_MAX_RECORDS) {
+            prefs.edit().putInt("r", i).commit()
+        }
+        assertTrue(wal.length() > 0L, "WAL should still be non-empty just before record threshold")
+
+        // The COMPACT_MAX_RECORDS-th WAL record should trigger compaction
+        prefs.edit().putInt("r", SharedPreferencesImpl.COMPACT_MAX_RECORDS).commit()
+        assertEquals(0L, wal.length(), "WAL should be truncated to 0 after record-threshold compaction")
+        assertTrue(file.readText().contains("value=\"${SharedPreferencesImpl.COMPACT_MAX_RECORDS}\""))
+    }
+
+    @Test
+    fun flushAllMaterializesWalIntoXmlAndTruncatesWal() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "flush_test.xml")
+        val wal = File(dir, "flush_test.xml.wal")
+        val prefs = SharedPreferencesImpl(file)
+        prefs.edit().putString("initial", "a").commit()
+        prefs.edit().putString("latest", "from-wal").putLong("pos", 123456L).commit()
+        assertTrue(wal.length() > 0L, "Delta should be in WAL before flushAll")
+        assertFalse(file.readText().contains("from-wal"), "Base XML should not yet be rewritten")
+
+        SharedPreferencesImpl.flushAll()
+
+        assertEquals(0L, wal.length(), "WAL should be truncated after flushAll")
+        val xml = file.readText()
+        assertTrue(xml.contains("from-wal"), "Base XML must contain flushed WAL keys")
+        assertTrue(xml.contains("123456"), "Base XML must contain flushed long value")
+    }
+
+    @Test
+    fun tenSingleKeyCommitsOnTwoThousandKeyStoreWriteUnder16KbAndDoNotRewriteXml() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "rebuild_preference.xml")
+        val wal = File(dir, "rebuild_preference.xml.wal")
+        val prefs = SharedPreferencesImpl(file)
+
+        // Seed a 2,000-key store (~348 KB XML)
+        val payload = "v".repeat(120)
+        val editor = prefs.edit()
+        for (i in 0 until 2000) {
+            editor.putString("0/bookmark/item_$i", "{\"id\":$i,\"data\":\"$payload\"}")
+        }
+        editor.commit()
+        SharedPreferencesImpl.flushAll()
+        assertTrue(file.length() > 250_000L, "Seeded XML should be large (${file.length()} bytes)")
+
+        val xmlMtimeBefore = file.lastModified()
+        val xmlLenBefore = file.length()
+        val xmlBytesBefore = file.readBytes()
+
+        for (i in 0 until 10) {
+            prefs.edit().putLong("0/VIDEO_POS_DUR/12345", (i + 1) * 5000L).commit()
+        }
+
+        val walBytesWritten = wal.length()
+        assertTrue(walBytesWritten > 0L, "Commits should be recorded in the WAL")
+        assertTrue(walBytesWritten < 16 * 1024L, "10 single-key commits wrote $walBytesWritten bytes, expected < 16384")
+        assertEquals(xmlMtimeBefore, file.lastModified(), "Base XML mtime should not change before compaction")
+        assertEquals(xmlLenBefore, file.length(), "Base XML length should not change before compaction")
+        assertTrue(xmlBytesBefore.contentEquals(file.readBytes()), "Base XML content should not be rewritten before compaction")
+
+        val reader = SharedPreferencesImpl(file)
+        assertEquals(50_000L, reader.getLong("0/VIDEO_POS_DUR/12345", -1L))
+        assertEquals(2001, reader.all.size)
+    }
+
+    @Test
+    fun allValueTypesIncludingLargeStringsRoundTripThroughWal() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "types.xml")
+        val prefs = SharedPreferencesImpl(file)
+        prefs.edit().putString("seed", "1").commit()
+
+        val largeString = "L".repeat(80_000) // > 64 KB UTF-8 (exceeds DataOutputStream.writeUTF limit)
+        prefs.edit()
+            .putString("str", "hello\nworld & <xml>")
+            .putBoolean("bool", true)
+            .putInt("int", -99)
+            .putLong("long", 9_876_543_210L)
+            .putFloat("float", 3.5f)
+            .putStringSet("set", setOf("a", "b", "c"))
+            .commit()
+
+        val reader = SharedPreferencesImpl(file)
+        assertEquals("hello\nworld & <xml>", reader.getString("str", null))
+        assertEquals(true, reader.getBoolean("bool", false))
+        assertEquals(-99, reader.getInt("int", 0))
+        assertEquals(9_876_543_210L, reader.getLong("long", 0L))
+        assertEquals(3.5f, reader.getFloat("float", 0f))
+        assertEquals(setOf("a", "b", "c"), reader.getStringSet("set", null))
+
+        // Large string (> 64 KB) triggers compaction and round-trips cleanly
+        prefs.edit().putString("big", largeString).commit()
+        assertEquals(largeString, SharedPreferencesImpl(file).getString("big", null))
+    }
+
+    @Test
+    fun manualExternalXmlEditWithUtf8BomIsDetected() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "manual.xml")
+        val wal = File(dir, "manual.xml.wal")
+        val prefs = SharedPreferencesImpl(file)
+        prefs.edit().putString("k", "from-app").commit()
+        prefs.edit().putString("k", "from-wal").commit()
+        assertTrue(wal.length() > 0L)
+
+        // Simulate user manually editing the XML file with a UTF-8 BOM after the WAL write
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        val xml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"k\">edited-by-user</string>\n</map>\n"
+        file.writeBytes(bom + xml.toByteArray(Charsets.UTF_8))
+        file.setLastModified(wal.lastModified() + 5000L)
+
+        val reader = SharedPreferencesImpl(file)
+        assertEquals("edited-by-user", reader.getString("k", null))
+    }
+
+    @Test
+    fun perFileLockIsUsedAndDeleteSharedPreferencesCleansCompanionFiles() {
+        val prevDataDir = if (AndroidRuntime.isInitialized) AndroidRuntime.dataDir else null
+        val root = folder()
+        try {
+            AndroidRuntime.init(root)
+            val ctx = ContextImpl.create()
+            val p1 = ctx.getSharedPreferences("alpha", 0)
+            val p2 = ctx.getSharedPreferences("beta", 0)
+            p1.edit().putString("a", "1").commit()
+            p1.edit().putString("a", "2").commit()
+            p2.edit().putString("b", "1").commit()
+
+            val prefsDir = AndroidRuntime.sharedPrefsDir()
+            assertTrue(File(prefsDir, "alpha.lock").exists(), "Per-file lock should exist for alpha")
+            assertTrue(File(prefsDir, "beta.lock").exists(), "Per-file lock should exist for beta")
+            assertFalse(File(root, ".prefs.lock").exists(), "Legacy global .prefs.lock must not be created")
+            assertTrue(File(prefsDir, "alpha.xml.wal").exists())
+
+            assertTrue(ctx.deleteSharedPreferences("alpha"))
+            assertFalse(File(prefsDir, "alpha.xml").exists())
+            assertFalse(File(prefsDir, "alpha.xml.wal").exists())
+            assertFalse(File(prefsDir, "alpha.lock").exists())
+            // beta must remain untouched
+            assertTrue(File(prefsDir, "beta.xml").exists())
+        } finally {
+            prevDataDir?.let { AndroidRuntime.init(it) }
+        }
+    }
 }
 
 /** A sync extension that lists the folder while the app saves must never find the profile missing */
