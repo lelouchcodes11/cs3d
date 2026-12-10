@@ -2,11 +2,26 @@ package com.lagradost.desktop.isolate
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.lagradost.cloudstream3.ErrorLoadingException
+import com.lagradost.cloudstream3.mapper
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.throwAbleToResource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.io.ByteArrayOutputStream
+import java.io.FilterOutputStream
+import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -17,17 +32,65 @@ import kotlin.test.assertTrue
 class RpcPeerTest {
     private val peers = mutableListOf<RpcPeer>()
 
-    private fun connect(serve: suspend (RpcPeer.Incoming) -> JsonNode?): RpcPeer {
+    private class RecordingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+        val frames = CopyOnWriteArrayList<String>()
+        val writesAfterClose = AtomicInteger()
+        private val closed = AtomicBoolean()
+        private val lineBuffer = ByteArrayOutputStream()
+
+        @Synchronized
+        override fun write(b: Int) {
+            if (closed.get()) writesAfterClose.incrementAndGet()
+            if (b == '\n'.code) {
+                frames += lineBuffer.toString(Charsets.UTF_8)
+                lineBuffer.reset()
+            } else {
+                lineBuffer.write(b)
+            }
+            out.write(b)
+        }
+
+        @Synchronized
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (closed.get()) writesAfterClose.incrementAndGet()
+            for (i in off until off + len) {
+                val byte = b[i]
+                if (byte == '\n'.code.toByte()) {
+                    frames += lineBuffer.toString(Charsets.UTF_8)
+                    lineBuffer.reset()
+                } else {
+                    lineBuffer.write(byte.toInt())
+                }
+            }
+            out.write(b, off, len)
+        }
+
+        override fun close() {
+            closed.set(true)
+            super.close()
+        }
+    }
+
+    private data class PairPeers(
+        val caller: RpcPeer,
+        val server: RpcPeer,
+        val serverOut: RecordingOutputStream,
+    )
+
+    private fun connectPair(serve: suspend (RpcPeer.Incoming) -> JsonNode?): PairPeers {
         val toServer = PipedOutputStream()
         val serverIn = PipedInputStream(toServer, 1 shl 16)
         val toCaller = PipedOutputStream()
         val callerIn = PipedInputStream(toCaller, 1 shl 16)
+        val recordedToCaller = RecordingOutputStream(toCaller)
         val caller = RpcPeer("caller", callerIn, toServer) { null }
-        val server = RpcPeer("server", serverIn, toCaller, serve = serve)
+        val server = RpcPeer("server", serverIn, recordedToCaller, serve = serve)
         peers += caller; peers += server
         caller.start(); server.start()
-        return caller
+        return PairPeers(caller, server, recordedToCaller)
     }
+
+    private fun connect(serve: suspend (RpcPeer.Incoming) -> JsonNode?): RpcPeer = connectPair(serve).caller
 
     @AfterTest
     fun tearDown() = peers.forEach { it.close("test over") }
@@ -69,5 +132,90 @@ class RpcPeerTest {
         val caller = connect { throw IllegalArgumentException("bad input") }
         val failure = assertFailsWith<IllegalStateException> { caller.call("search", null, 10_000) }
         assertEquals("bad input", failure.message)
+    }
+
+    @Test
+    fun localHandlerTimeoutFailsCallerImmediately() = runBlocking {
+        val caller = connect {
+            withTimeout(50) {
+                delay(5_000)
+                null
+            }
+        }
+        val startNanos = System.nanoTime()
+        val failure = assertFailsWith<IllegalStateException> { caller.call("op", null, 10_000) }
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000
+        assertTrue(elapsedMs < 1_000, "expected fast failure on local timeout, took ${elapsedMs}ms")
+        assertTrue(!failure.message.isNullOrBlank(), "expected non-blank failure message")
+    }
+
+    @Test
+    fun localHandlerJobCancellationFailsCallerImmediately() = runBlocking {
+        val caller = connect {
+            currentCoroutineContext()[Job]?.cancel()
+            awaitCancellation()
+        }
+        val startNanos = System.nanoTime()
+        val failure = assertFailsWith<IllegalStateException> { caller.call("op", null, 10_000) }
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000
+        assertTrue(elapsedMs < 1_000, "expected fast failure on local job cancellation, took ${elapsedMs}ms")
+        assertTrue(!failure.message.isNullOrBlank(), "expected non-blank failure message")
+    }
+
+    @Test
+    fun remoteCallerCancellationCancelsHandlerWithoutReplyFrame() = runBlocking {
+        val handlerStarted = CompletableDeferred<Unit>()
+        val handlerCancelled = CompletableDeferred<Unit>()
+        val pair = connectPair { incoming ->
+            if (incoming.op == "ping") return@connectPair null
+            handlerStarted.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                handlerCancelled.complete(Unit)
+            }
+        }
+
+        val callJob = launch { pair.caller.call("op", null, 10_000) }
+        withTimeout(5_000) { handlerStarted.await() }
+        callJob.cancelAndJoin()
+        withTimeout(5_000) { handlerCancelled.await() }
+        delay(50)
+        // Round-trip a second request to confirm the peer remains healthy and no reply was sent for request 1.
+        pair.caller.call("ping", null, 5_000)
+
+        val replyForCancelledOp = pair.serverOut.frames
+            .map { mapper.readTree(it) }
+            .filter { it.get("k")?.asText() == "r" && it.get("i")?.asLong() == 1L }
+        assertTrue(replyForCancelledOp.isEmpty(), "expected no reply frame for remotely cancelled request, got: $replyForCancelledOp")
+    }
+
+    @Test
+    fun closingPeerDuringActiveHandlerDoesNotWriteReplyFrame() = runBlocking {
+        val handlerStarted = CompletableDeferred<Unit>()
+        val handlerCancelled = CompletableDeferred<Unit>()
+        val pair = connectPair {
+            handlerStarted.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                handlerCancelled.complete(Unit)
+            }
+        }
+
+        val callJob = launch {
+            runCatching { pair.caller.call("op", null, 10_000) }
+        }
+        withTimeout(5_000) { handlerStarted.await() }
+        pair.server.close("test shutdown")
+        withTimeout(5_000) { handlerCancelled.await() }
+        callJob.join()
+        delay(50)
+
+        val replyFrames = pair.serverOut.frames
+            .map { mapper.readTree(it) }
+            .filter { it.get("k")?.asText() == "r" }
+        assertTrue(replyFrames.isEmpty(), "expected no reply frames on peer close, got: $replyFrames")
+        assertEquals(0, pair.serverOut.writesAfterClose.get(), "expected no writes to closed output stream")
     }
 }

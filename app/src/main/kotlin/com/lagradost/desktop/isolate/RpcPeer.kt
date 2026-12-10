@@ -41,6 +41,7 @@ class RpcPeer(
     private val ids = AtomicLong()
     private val pending = ConcurrentHashMap<Long, Call>()
     private val running = ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
+    private val remoteCancelled: MutableSet<Long> = ConcurrentHashMap.newKeySet()
     private val closed = AtomicBoolean()
     private val writeLock = Any()
 
@@ -117,18 +118,28 @@ class RpcPeer(
                         val result = serve(incoming)
                         send("r", id, null, ok = true, body = result)
                     } catch (t: kotlinx.coroutines.CancellationException) {
+                        if (!closed.get() && id !in remoteCancelled) {
+                            send("r", id, null, ok = false, error = (t.message ?: t.javaClass.simpleName).take(500), failure = t)
+                        }
                         throw t
                     } catch (t: Throwable) {
                         send("r", id, null, ok = false, error = (t.message ?: t.javaClass.simpleName).take(500), failure = t)
                     }
                 }
                 running[id] = job
-                job.invokeOnCompletion { running.remove(id) }
+                job.invokeOnCompletion {
+                    running.remove(id)
+                    remoteCancelled.remove(id)
+                }
                 job.start()
             }
             // the other side no longer waits for this request (its caller was cancelled or ran out of time)
             "x" -> {
-                running[id]?.cancel()
+                running[id]?.let { job ->
+                    remoteCancelled.add(id)
+                    job.cancel()
+                    if (job.isCompleted) remoteCancelled.remove(id)
+                }
             }
             "r" -> pending.remove(id)?.let { call ->
                 val finish = Runnable {
