@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,9 +21,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -33,7 +32,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -82,7 +80,8 @@ internal val SkinRowOverlap: Dp = 96.dp
  * seconds (the pointer on the billboard holds it); small marks show which one is up.
  */
 @Composable
-internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width: Dp, scroll: () -> Float) {
+internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width: Dp, scroll: () -> Float, onCompose: (() -> Unit)? = null) {
+    if (onCompose != null) SideEffect(onCompose)
     val c = Fluent.colors
     val gutter = 36.dp + LocalDockStart.current
     val items = remember(all, all.size) { all.take(8) }
@@ -96,6 +95,7 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
         if (items.size <= 1 || hovered || !active) return@LaunchedEffect
         while (progress.floatValue < 1f) {
             kotlinx.coroutines.delay(HERO_TICK_MS.toLong())
+            waitWhileHeroIdle()
             progress.floatValue = (progress.floatValue + HERO_TICK_MS / HERO_MS.toFloat()).coerceAtMost(1f)
         }
         progress.floatValue = 0f
@@ -142,9 +142,7 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
         ) {
             items.forEachIndexed { i, _ ->
                 Box(Modifier.size(width = if (i == index) 26.dp else 14.dp, height = 14.dp).clickableNoRipple { progress.floatValue = 0f; index = i }, contentAlignment = Alignment.Center) {
-                    Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x4DFFFFFF))) {
-                        if (i == index) Box(Modifier.fillMaxHeight().fillMaxWidth(if (hovered) 1f else progress.floatValue).background(Color.White))
-                    }
+                    HeroProgressSegment(active = i == index, progress = { if (hovered) 1f else progress.floatValue })
                 }
             }
         }

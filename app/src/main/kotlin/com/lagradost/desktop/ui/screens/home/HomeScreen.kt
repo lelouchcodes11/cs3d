@@ -510,7 +510,8 @@ private fun HeroSkeleton(height: Dp) {
 }
 
 @Composable
-private fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, width: Dp, scroll: () -> Float) {
+internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, width: Dp, scroll: () -> Float, onCompose: (() -> Unit)? = null) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     // as many titles as the strip has room for (the slices stay clear of the buttons at the left), at most the eight the page loads
     val cap = if (compact) 8 else (((width - gutter * 2 - 300.dp - 168.dp) / 62.dp).toInt() + 1).coerceIn(3, 8)
     val items = remember(all, all.size, cap) { all.take(cap) }
@@ -531,7 +532,7 @@ private fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, widt
             kotlinx.coroutines.delay(HERO_TICK_MS.toLong())
             // and while nobody uses the app (no press, wheel or key for a minute): the progress line redrew the whole window 8 times a second,
             // most of what an app left open on Home cost (about 2 s of processor time a minute). It goes on at the next input
-            while (System.currentTimeMillis() - maxOf(com.lagradost.desktop.ui.fluent.InputMode.lastInputAt, heroShownSince) > 60_000L) kotlinx.coroutines.delay(1_000)
+            waitWhileHeroIdle()
             progress.floatValue = (progress.floatValue + HERO_TICK_MS / HERO_MS.toFloat()).coerceAtMost(1f)
         }
         progress.floatValue = 0f
@@ -573,9 +574,7 @@ private fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, widt
                     items.forEachIndexed { i, _ ->
                         val w by androidx.compose.animation.core.animateDpAsState(if (i == index) 34.dp else 18.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(320), label = "seg")
                         Box(Modifier.size(w, 14.dp).clickableNoRipple { progress.floatValue = 0f; index = i }, contentAlignment = Alignment.Center) {
-                            Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x4DFFFFFF))) {
-                                if (i == index) Box(Modifier.fillMaxHeight().fillMaxWidth(if (hovered) 1f else progress.floatValue).background(Color.White))
-                            }
+                            HeroProgressSegment(active = i == index, progress = { if (hovered) 1f else progress.floatValue })
                         }
                     }
                 }
@@ -597,11 +596,41 @@ private fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, widt
 
 // how long a banner slide stays: each change redraws the whole window for about a second (0.9 s fade), the main cost of an idle Home (measured:
 // about 8-10 % of a core at 9 s, 2 % with the slides held; 15 s: 7.7 %, A/B on one build), so 15 s; -Dcloudstream.heroms=<ms> for A/B
-internal val HERO_MS = System.getProperty("cloudstream.heroms")?.toIntOrNull()?.coerceAtLeast(2000) ?: 15_000
+internal var HERO_MS = System.getProperty("cloudstream.heroms")?.toIntOrNull()?.coerceAtLeast(2000) ?: 15_000
 internal const val HERO_TICK_MS = 120
 
+internal const val HERO_IDLE_MS = 60_000L
+internal const val HERO_IDLE_POLL_MS = 1_000L
+
 /** When Home was first shown: the hero counts the minute without input from then (each slide restarts its own timer) */
-private val heroShownSince = System.currentTimeMillis()
+internal var heroShownSince = System.currentTimeMillis()
+
+internal fun isHeroIdle(now: Long = System.currentTimeMillis()): Boolean =
+    now - maxOf(com.lagradost.desktop.ui.fluent.InputMode.lastInputAt, heroShownSince) > HERO_IDLE_MS
+
+internal suspend fun waitWhileHeroIdle() {
+    while (isHeroIdle()) kotlinx.coroutines.delay(HERO_IDLE_POLL_MS)
+}
+
+/** Slim 3 dp rounded hero progress bar whose active fill reads [progress] in the draw phase so 120 ms ticks do not recompose the hero. */
+@Composable
+internal fun HeroProgressSegment(active: Boolean, progress: () -> Float, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .fillMaxWidth()
+            .height(3.dp)
+            .drawBehind {
+                val radius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
+                drawRoundRect(Color(0x4DFFFFFF), cornerRadius = radius)
+                if (active) {
+                    val fraction = progress().coerceIn(0f, 1f)
+                    if (fraction > 0f) {
+                        drawRoundRect(Color.White, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height), cornerRadius = radius)
+                    }
+                }
+            },
+    )
+}
 
 @Composable
 private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =
