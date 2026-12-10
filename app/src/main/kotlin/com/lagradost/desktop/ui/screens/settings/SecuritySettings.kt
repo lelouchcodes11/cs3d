@@ -105,13 +105,20 @@ private fun showBlocked() {
             val format = SimpleDateFormat("HH:mm:ss")
             Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (events.isEmpty()) FText("Nothing was blocked in this run.", color = c.textSecondary, style = Fluent.type.body)
-                for (name in events.map { it.plugin }.distinct().filter { it != "an extension" }) {
+                val uniquePlugins = events.filter { it.plugin != "an extension" }.distinctBy { Triple(it.plugin.lowercase(), it.url?.lowercase(), it.sha256?.lowercase()) }
+                for (ev in uniquePlugins) {
+                    val entry = PluginSandbox.TrustedExtension(name = ev.plugin, url = ev.url, sha256 = ev.sha256)
+                    val isTrusted = PluginSandbox.trustedEntries().any { it.matches(ev.plugin, ev.url, ev.sha256) }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FText(name, style = Fluent.type.bodyStrong, modifier = Modifier.weight(1f))
-                        if (PluginSandbox.isTrusted(name)) FText("Trusted", color = c.textSecondary, style = Fluent.type.body)
+                        Column(Modifier.weight(1f)) {
+                            FText(ev.plugin, style = Fluent.type.bodyStrong)
+                            val detail = ev.url ?: ev.sha256?.let { "SHA-256: ${it.take(16)}…" }
+                            if (detail != null) FText(detail, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
+                        }
+                        if (isTrusted) FText("Trusted", color = c.textSecondary, style = Fluent.type.body)
                         else Button("Trust", {
-                            PluginSandbox.trust(name)
-                            com.lagradost.desktop.ui.Toasts.show(com.lagradost.desktop.i18n.Tr.f("{0} is trusted now.", name), false)
+                            PluginSandbox.trust(entry)
+                            com.lagradost.desktop.ui.Toasts.show(com.lagradost.desktop.i18n.Tr.f("{0} is trusted now.", ev.plugin), false)
                             changed++
                         }, kind = ButtonKind.Standard)
                     }
@@ -130,16 +137,20 @@ private fun showTrusted() {
     Overlays.show(
         Overlays.Dialog(title = "Trusted extensions", close = "Close", width = 480.dp) {
             val c = Fluent.colors
-            var names by remember { mutableStateOf(PluginSandbox.trustedList()) }
+            var entries by remember { mutableStateOf(PluginSandbox.trustedEntries()) }
             Column(Modifier.fillMaxWidth().heightIn(max = 380.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (names.isEmpty()) FText("No extension is trusted.", color = c.textSecondary, style = Fluent.type.body)
-                for (name in names) {
+                if (entries.isEmpty()) FText("No extension is trusted.", color = c.textSecondary, style = Fluent.type.body)
+                for (entry in entries) {
                     Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FText(name, style = Fluent.type.bodyStrong, modifier = Modifier.weight(1f))
+                        Column(Modifier.weight(1f)) {
+                            FText(entry.name, style = Fluent.type.bodyStrong)
+                            val detail = entry.url ?: entry.sha256?.let { "SHA-256: ${it.take(16)}…" }
+                            if (detail != null) FText(detail, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
+                        }
                         Button("Stop trusting", {
-                            PluginSandbox.untrust(name)
-                            com.lagradost.desktop.ui.Toasts.show(com.lagradost.desktop.i18n.Tr.f("{0} is not trusted any more.", name), false)
-                            names = PluginSandbox.trustedList()
+                            PluginSandbox.untrust(entry)
+                            com.lagradost.desktop.ui.Toasts.show(com.lagradost.desktop.i18n.Tr.f("{0} is not trusted any more.", entry.name), false)
+                            entries = PluginSandbox.trustedEntries()
                         }, kind = ButtonKind.Standard)
                     }
                 }

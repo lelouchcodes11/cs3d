@@ -2,15 +2,20 @@ package com.lagradost.desktop.sandbox
 
 import android.util.Log
 import androidx.preference.PreferenceManager
+import com.lagradost.cloudstream3.plugins.PluginData
+import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.runtime.AndroidRuntime
 import dalvik.system.BaseDexClassLoader
 import java.io.File
 import java.security.AllPermission
+import java.security.MessageDigest
 import java.security.Permission
 import java.security.PermissionCollection
 import java.security.Policy
 import java.security.ProtectionDomain
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.function.Supplier
 
 /**
  * The extension sandbox. Extensions are code that anybody can publish and that runs inside the app with the rights of the user. This stops that code
@@ -41,7 +46,14 @@ object PluginSandbox {
     private var decided = false
 
     /** One thing an extension tried that is on the deny-list */
-    class Event(val time: Long, val plugin: String, val what: String, val blocked: Boolean)
+    class Event(
+        val time: Long,
+        val plugin: String,
+        val what: String,
+        val blocked: Boolean,
+        val url: String? = null,
+        val sha256: String? = null,
+    )
 
     private val recent = ArrayDeque<Event>()
     private val told = ConcurrentHashMap.newKeySet<String>()
@@ -50,28 +62,217 @@ object PluginSandbox {
     /** The latest things that were refused (or would have been, in audit mode), newest last */
     fun events(): List<Event> = synchronized(recent) { recent.toList() }
 
-    // ---- trusted extensions: the sandbox leaves these alone (the user's choice, from the list of what was blocked) --------------------------------------
+    // ---- trusted extensions: the sandbox leaves these alone (the user's choice, bound to URL or file SHA-256) ------------------------------------------
 
-    private const val TRUST_KEY = "desktop_extension_sandbox_trusted"
-    private val trustedNames: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /**
+     * Identity of a user-trusted extension. Bound to [url] (for repository extensions) and/or file [sha256]
+     * so another repository cannot spoof a trusted extension's [name].
+     */
+    data class TrustedExtension(
+        val name: String,
+        val url: String? = null,
+        val sha256: String? = null,
+    ) {
+        val normalizedName: String get() = name.trim().lowercase()
+        val normalizedUrl: String? get() = url?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
+        val normalizedSha256: String? get() = sha256?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
 
-    private fun loadTrusted() {
-        runCatching {
-            PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context).getString(TRUST_KEY, "")?.split('\n')?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.let { trustedNames.addAll(it) }
+        /** True when this trust record is bound to a repository URL or file SHA-256 (not a legacy name-only entry) */
+        val hasStrongIdentity: Boolean
+            get() = normalizedUrl != null || normalizedSha256 != null
+
+        /** Stable serialized line stored in preferences */
+        val id: String
+            get() = buildString {
+                append(normalizedName.replace("\n", "").replace("\r", ""))
+                normalizedUrl?.let { append("|url=").append(it.replace("\n", "").replace("\r", "")) }
+                normalizedSha256?.let { append("|sha256=").append(it.replace("\n", "").replace("\r", "")) }
+            }
+
+        fun matches(name: String, url: String?, sha256: String?): Boolean {
+            if (normalizedName != name.trim().lowercase()) return false
+            normalizedUrl?.let { expected ->
+                val actual = url?.trim()?.takeIf { it.isNotEmpty() }?.lowercase() ?: return false
+                if (expected != actual) return false
+            }
+            normalizedSha256?.let { expected ->
+                val actual = sha256?.trim()?.takeIf { it.isNotEmpty() }?.lowercase() ?: return false
+                if (expected != actual) return false
+            }
+            return true
+        }
+
+        companion object {
+            fun parse(line: String): TrustedExtension? {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) return null
+                var rest = trimmed
+                var sha: String? = null
+                var url: String? = null
+                val shaIdx = rest.indexOf("|sha256=")
+                if (shaIdx >= 0) {
+                    sha = rest.substring(shaIdx + "|sha256=".length).trim().takeIf { it.isNotEmpty() }
+                    rest = rest.substring(0, shaIdx)
+                }
+                val urlIdx = rest.indexOf("|url=")
+                if (urlIdx >= 0) {
+                    url = rest.substring(urlIdx + "|url=".length).trim().takeIf { it.isNotEmpty() }
+                    rest = rest.substring(0, urlIdx)
+                }
+                val name = rest.trim()
+                if (name.isEmpty()) return null
+                return TrustedExtension(name = name, url = url, sha256 = sha)
+            }
         }
     }
 
+    private const val TRUST_KEY = "desktop_extension_sandbox_trusted"
+    private val trustLock = Any()
+    private val trustedMap = ConcurrentHashMap<String, TrustedExtension>()
+    @Volatile private var trustedLoaded = false
+
+    private data class KnownPlugin(val name: String, val url: String?)
+    private val knownPlugins = ConcurrentHashMap<String, KnownPlugin>()
+
+    private fun pathKey(file: File): String {
+        val resolved = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        return if (DesktopPlatform.isWindows) resolved.lowercase(Locale.ROOT) else resolved
+    }
+
+    private fun ensureTrustedLoaded() {
+        if (trustedLoaded) return
+        synchronized(trustLock) {
+            if (trustedLoaded || !AndroidRuntime.isInitialized) return
+            if (loadTrusted()) trustedLoaded = true
+        }
+    }
+
+    private fun loadTrusted(): Boolean = runCatching {
+        SandboxGate.run(Supplier {
+            PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
+                .getString(TRUST_KEY, "")
+                ?.split('\n')
+                ?.mapNotNull { TrustedExtension.parse(it) }
+                ?.forEach { trustedMap[it.id] = it }
+        })
+        true
+    }.getOrDefault(false)
+
+    /** Records the repository URL of a loaded plugin file so runtime sandbox checks can verify its identity without disk/pref lookups */
+    fun registerPluginIdentity(filePath: String, internalName: String, url: String?) {
+        knownPlugins[pathKey(File(filePath))] = KnownPlugin(internalName, url)
+    }
+
+    private fun sha256Of(file: File?): String? {
+        if (file == null) return null
+        return runCatching {
+            SandboxGate.run(Supplier {
+                if (!file.isFile) return@Supplier null
+                val digest = MessageDigest.getInstance("SHA-256")
+                file.inputStream().use { input ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        digest.update(buffer, 0, n)
+                    }
+                }
+                digest.digest().joinToString("") { "%02x".format(it) }
+            })
+        }.getOrNull()
+    }
+
+    private fun isHttpUrl(url: String?): Boolean =
+        url != null && (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))
+
+    /** Builds an identity-bound trust record for [data]/[file] (returns null if neither an HTTP(S) URL nor a readable file hash is available) */
+    fun identityFor(data: PluginData, file: File? = File(data.filePath)): TrustedExtension? {
+        val url = data.url?.trim()?.takeIf { isHttpUrl(it) }
+        if (url != null) return TrustedExtension(name = data.internalName, url = url)
+        val sha = sha256Of(file) ?: return null
+        return TrustedExtension(name = data.internalName, sha256 = sha)
+    }
+
+    /** All trusted extension records (sorted by name, then id) */
+    fun trustedEntries(): List<TrustedExtension> {
+        ensureTrustedLoaded()
+        return trustedMap.values.sortedWith(compareBy<TrustedExtension> { it.normalizedName }.thenBy { it.id })
+    }
+
     /** The extensions the user trusts, by name */
-    fun trustedList(): List<String> = trustedNames.sorted()
+    fun trustedList(): List<String> = trustedEntries().map { it.normalizedName }.distinct()
 
-    fun isTrusted(name: String): Boolean = name.lowercase() in trustedNames
+    /** Checks legacy name-only trust (used by the Java sandbox when no file/URL identity is available) */
+    fun isTrusted(name: String): Boolean {
+        ensureTrustedLoaded()
+        val key = name.trim().lowercase()
+        return trustedMap.values.any { !it.hasStrongIdentity && it.normalizedName == key }
+    }
 
-    fun trust(name: String) { trustedNames += name.lowercase(); saveTrusted() }
+    /**
+     * Checks whether [data]/[file] is explicitly trusted by a strong identity (repository URL or file SHA-256).
+     * Name-only entries do not satisfy this check, preventing another repository from spoofing a trusted extension's name.
+     */
+    fun isTrusted(data: PluginData, file: File? = File(data.filePath)): Boolean {
+        ensureTrustedLoaded()
+        val name = data.internalName.trim().lowercase()
+        val candidates = trustedMap.values.filter { it.hasStrongIdentity && it.normalizedName == name }
+        if (candidates.isEmpty()) return false
+        val needsHash = candidates.any { it.normalizedSha256 != null }
+        val sha = if (needsHash) sha256Of(file) else null
+        return candidates.any { it.matches(data.internalName, data.url, sha) }
+    }
 
-    fun untrust(name: String) { trustedNames -= name.lowercase(); saveTrusted() }
+    fun trust(entry: TrustedExtension) {
+        ensureTrustedLoaded()
+        trustedMap[entry.id] = entry
+        saveTrusted()
+    }
+
+    fun trust(data: PluginData, file: File? = File(data.filePath)): TrustedExtension? {
+        val entry = identityFor(data, file) ?: return null
+        trust(entry)
+        return entry
+    }
+
+    fun trust(name: String) {
+        trust(TrustedExtension(name = name))
+    }
+
+    fun untrust(entry: TrustedExtension) {
+        ensureTrustedLoaded()
+        trustedMap.remove(entry.id)
+        saveTrusted()
+    }
+
+    fun untrust(data: PluginData, file: File? = File(data.filePath)) {
+        ensureTrustedLoaded()
+        val name = data.internalName.trim().lowercase()
+        val sha = sha256Of(file)
+        val toRemove = trustedMap.values.filter { it.hasStrongIdentity && it.matches(name, data.url, sha) }.map { it.id }
+        if (toRemove.isNotEmpty()) {
+            toRemove.forEach { trustedMap.remove(it) }
+            saveTrusted()
+        }
+    }
+
+    fun untrust(name: String) {
+        ensureTrustedLoaded()
+        val key = name.trim().lowercase()
+        val toRemove = trustedMap.values.filter { it.normalizedName == key }.map { it.id }
+        if (toRemove.isNotEmpty()) {
+            toRemove.forEach { trustedMap.remove(it) }
+            saveTrusted()
+        }
+    }
 
     private fun saveTrusted() {
-        runCatching { PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context).edit().putString(TRUST_KEY, trustedNames.sorted().joinToString("\n")).apply() }
+        runCatching {
+            PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
+                .edit()
+                .putString(TRUST_KEY, trustedMap.keys.sorted().joinToString("\n"))
+                .apply()
+        }
     }
 
     fun summary(): String = when (state) {
@@ -123,7 +324,7 @@ object PluginSandbox {
             val property = System.getProperty("cloudstream.sandbox")
             if (property == "off" || (property == null && !enabledSetting())) { state = State.Off; return }
             val audit = property == "audit"
-            loadTrusted()
+            ensureTrustedLoaded()
             runCatching {
                 // a permissive policy: nothing in the JDK that asks the AccessController directly is refused for the app's own code
                 Policy.setPolicy(object : Policy() {
@@ -216,7 +417,23 @@ object PluginSandbox {
     }
 
     /** The name of the extension whose code is running (on this thread's stack), or null: for the app's own gates (a link that an extension opens) */
-    fun extensionOnStack(): String? = if (state == State.Off || state == State.Unavailable) null else inspect().loader?.let(::nameOf)?.takeUnless { isTrusted(it) }
+    fun extensionOnStack(): String? = if (state == State.Off || state == State.Unavailable) null else inspect().loader?.takeUnless(::isLoaderTrusted)?.let(::nameOf)
+
+    private fun fileOf(loader: BaseDexClassLoader): File? =
+        loader.dexPath?.substringBefore(File.pathSeparator)?.takeIf { it.isNotBlank() }?.let { File(it) }
+
+    private fun isLoaderTrusted(loader: BaseDexClassLoader): Boolean {
+        ensureTrustedLoaded()
+        val file = fileOf(loader)
+        val known = file?.let { knownPlugins[pathKey(it)] }
+        val name = known?.name ?: nameOf(loader)
+        if (file == null) return isTrusted(name)
+        val candidates = trustedMap.values.filter { it.hasStrongIdentity && it.normalizedName == name.trim().lowercase(Locale.ROOT) }
+        if (candidates.isEmpty()) return false
+        val needsHash = candidates.any { it.normalizedSha256 != null }
+        val sha = if (needsHash) sha256Of(file) else null
+        return candidates.any { it.matches(name, known?.url, sha) }
+    }
 
     /** "StreamPlay.798583540.cs3" is the extension StreamPlay */
     private fun nameOf(loader: BaseDexClassLoader): String =
@@ -227,13 +444,17 @@ object PluginSandbox {
         walker.walk { frames -> frames.filter { !isInternal(it.className) }.limit(4).map { it.className.substringAfterLast('.') + "." + it.methodName }.toList() }.joinToString(" < ")
     }.getOrDefault("")
 
-    private fun record(plugin: String, what: String, blocked: Boolean) {
+    private fun record(plugin: String, what: String, blocked: Boolean, loader: BaseDexClassLoader? = null) {
         blockedCount.incrementAndGet()
         val now = System.currentTimeMillis()
+        val file = loader?.let(::fileOf)
+        val known = file?.let { knownPlugins[pathKey(it)] }
+        val url = known?.url?.takeIf(::isHttpUrl)
+        val sha = if (url == null) sha256Of(file) else null
         val duplicate = synchronized(recent) {
             val last = recent.lastOrNull { it.plugin == plugin && it.what == what }
             val dup = last != null && now - last.time < 5_000
-            if (!dup) { recent.addLast(Event(now, plugin, what, blocked)); while (recent.size > 100) recent.removeFirst() }
+            if (!dup) { recent.addLast(Event(now, plugin, what, blocked, url, sha)); while (recent.size > 100) recent.removeFirst() }
             dup
         }
         if (duplicate) return
@@ -263,13 +484,13 @@ object PluginSandbox {
                 if (SandboxGate.isTrusted()) return
                 val seen = inspect()
                 val loader = seen.loader ?: return
-                if (isTrusted(nameOf(loader))) return
+                if (isLoaderTrusted(loader)) return
                 val what = when (verdict) {
                     is SandboxRules.Verdict.Denied -> verdict.what
                     is SandboxRules.Verdict.DeniedIfDirect -> if (seen.direct) verdict.what else return
                     else -> return
                 }
-                record(nameOf(loader), what, blocked = !audit)
+                record(nameOf(loader), what, blocked = !audit, loader = loader)
                 if (!audit) throw SecurityException("CloudStream's extension sandbox refused: ${nameOf(loader)} tried to $what")
             } finally {
                 flag[0] = false
@@ -293,8 +514,8 @@ object PluginSandbox {
                 // only the extension's own code: the app's libraries use JNA and Unsafe with an extension further down the stack
                 val seen = inspect()
                 val loader = seen.loader ?: return
-                if (!seen.direct || isTrusted(nameOf(loader))) return
-                record(nameOf(loader), "use the internals of the system ($pkg)", blocked = !audit)
+                if (!seen.direct || isLoaderTrusted(loader)) return
+                record(nameOf(loader), "use the internals of the system ($pkg)", blocked = !audit, loader = loader)
                 if (!audit) throw SecurityException("CloudStream's extension sandbox refused: ${nameOf(loader)} tried to use $pkg")
             } finally {
                 flag[0] = false

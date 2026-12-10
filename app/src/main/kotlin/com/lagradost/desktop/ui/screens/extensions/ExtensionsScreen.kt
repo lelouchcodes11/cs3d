@@ -365,10 +365,27 @@ private fun PluginCard(item: PluginViewData, vm: PluginsViewModel, repos: List<R
     // what makes an extension safe: the page says which ones are in it)
     val about = p.description?.takeIf { it.isNotBlank() && !it.endsWith(".cs3", true) && !it.endsWith(".jar", true) } ?: (p.tvTypes?.take(5)?.joinToString(" · ") ?: "")
     val sources = remember(item) { if (item.isDownloaded) com.lagradost.cloudstream3.APIHolder.allProviders.count { it.sourcePlugin == p.url } else 0 }
+    val installedData = remember(item, local) {
+        if (!item.isDownloaded) null
+        else (PluginManager.getPluginsOnline() + PluginManager.getPluginsLocal()).firstOrNull {
+            it.filePath == p.url || it.url == p.url
+        }
+    }
+    val installedFile = remember(installedData) { installedData?.filePath?.let { java.io.File(it) } }
+    val isSyncExtension = (installedData?.internalName ?: p.internalName).equals("ultima", ignoreCase = true)
+    var trusted by remember(item, installedData) {
+        mutableStateOf(installedData != null && com.lagradost.desktop.sandbox.PluginSandbox.isTrusted(installedData, installedFile))
+    }
+    val syncData = installedData?.takeIf {
+        item.isDownloaded && isSyncExtension && !trusted &&
+            com.lagradost.desktop.DesktopPlatform.isWindows &&
+            com.lagradost.desktop.isolate.Isolation.enabledSetting()
+    }
+    val effectivePath = installedData?.filePath ?: sandboxed ?: p.url
     val runs = when {
         !item.isDownloaded -> ""
-        com.lagradost.desktop.isolate.Isolation.whereIs(p.url) == com.lagradost.desktop.isolate.Isolation.Where.Sandbox -> com.lagradost.desktop.i18n.Tr.t("Runs in the Windows sandbox")
-        else -> com.lagradost.desktop.isolate.Isolation.reasonInApp(p.url)?.let { com.lagradost.desktop.i18n.Tr.f("Not in the sandbox: {0}", it) } ?: ""
+        com.lagradost.desktop.isolate.Isolation.whereIs(effectivePath) == com.lagradost.desktop.isolate.Isolation.Where.Sandbox -> com.lagradost.desktop.i18n.Tr.t("Runs in the Windows sandbox")
+        else -> com.lagradost.desktop.isolate.Isolation.reasonInApp(effectivePath)?.let { com.lagradost.desktop.i18n.Tr.f("Not in the sandbox: {0}", it) } ?: ""
     }
     val counts = when { sources == 1 -> com.lagradost.desktop.i18n.Tr.t("1 source"); sources > 1 -> com.lagradost.desktop.i18n.Tr.f("{0} sources", sources); else -> "" }
     // one compact row: the icon, title + version inline, subtitle, and buttons at the right
@@ -395,6 +412,14 @@ private fun PluginCard(item: PluginViewData, vm: PluginsViewModel, repos: List<R
             val author = p.authors.takeIf { it.isNotEmpty() }?.joinToString(", ")?.let { "by $it" }
             val line = listOfNotNull(author, about.ifBlank { counts }.takeIf { it.isNotBlank() }, runs.takeIf { it.isNotBlank() }).joinToString(" · ")
             if (line.isNotBlank()) FText(line, style = Fluent.type.caption.copy(lineHeight = 17.sp), color = c.textSecondary, maxLines = 2)
+            if (syncData != null) {
+                FText(
+                    com.lagradost.desktop.i18n.Tr.t("Runs in the sandbox by default. Trust this extension to let it sync your library and app data."),
+                    style = Fluent.type.caption.copy(lineHeight = 17.sp),
+                    color = c.caution,
+                    maxLines = 2,
+                )
+            }
             val language = p.language?.takeIf { it.isNotBlank() }
             val type = p.tvTypes?.firstOrNull()
             if (language != null || type != null || p.status == PROVIDER_STATUS_DOWN) {
@@ -404,6 +429,28 @@ private fun PluginCard(item: PluginViewData, vm: PluginsViewModel, repos: List<R
                     type?.let { Badge(it) }
                 }
             }
+        }
+        if (syncData != null) {
+            Button(com.lagradost.desktop.i18n.Tr.t("Trust"), {
+                val identity = com.lagradost.desktop.sandbox.PluginSandbox.identityFor(syncData, installedFile)
+                val sourceLabel = identity?.url ?: identity?.sha256?.let { "SHA-256: ${it.take(16)}…" } ?: syncData.filePath
+                Overlays.message(
+                    com.lagradost.desktop.i18n.Tr.f("Trust {0}?", syncData.internalName),
+                    com.lagradost.desktop.i18n.Tr.f(
+                        "Trusted extensions run in the app outside the Windows sandbox so they can access app data for sync.\n\nSource: {0}\n\nOnly trust an extension from a repository you recognize. Takes effect after restarting the app.",
+                        sourceLabel,
+                    ),
+                    primary = com.lagradost.desktop.i18n.Tr.t("Trust"),
+                    onPrimary = {
+                        if (com.lagradost.desktop.sandbox.PluginSandbox.trust(syncData, installedFile) != null) {
+                            trusted = true
+                            Toasts.show(com.lagradost.desktop.i18n.Tr.f("{0} is trusted now. Restart the app for it to run with app data access.", syncData.internalName), false)
+                        } else {
+                            Toasts.show(com.lagradost.desktop.i18n.Tr.t("Could not verify this extension's identity."), true)
+                        }
+                    },
+                )
+            }, kind = ButtonKind.Standard, height = 34.dp)
         }
         if (hasSettings) IconButton(Icons.Settings, {
             if (instance?.openSettings != null) {
