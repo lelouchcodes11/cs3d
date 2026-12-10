@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.player.ScreenText
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
@@ -105,7 +106,7 @@ private fun Problem(st: ScreenText.State.Problem) {
             FText(st.detail, style = Fluent.type.caption, color = Color(0xB3FFFFFF), maxLines = 12)
             if (!st.autoClose) {
                 Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (st.openLanguages) PillButton("Open Windows language settings") {
+                    if (DesktopPlatform.isWindows && st.openLanguages) PillButton("Open Windows language settings") {
                         runCatching { ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", "ms-settings:regionlanguage").start() }
                     }
                     PillButton("Close") { ScreenText.clear() }

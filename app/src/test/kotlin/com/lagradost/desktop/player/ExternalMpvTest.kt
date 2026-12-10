@@ -297,6 +297,77 @@ class ExternalMpvTest {
     }
 
     @Test
+    fun findUnixMpvFindsExecutableOnPathAndSkipsNonExecutableAndDirectories() {
+        if (System.getProperty("os.name").startsWith("Windows")) return
+        val dir = Files.createTempDirectory("unix-mpv-path-test").toFile()
+        try {
+            val dirWithSubdir = File(dir, "bin1").apply { mkdirs() }
+            File(dirWithSubdir, "mpv").mkdirs() // directory named mpv must be skipped
+
+            val dirWithNonExec = File(dir, "bin2").apply { mkdirs() }
+            val nonExec = File(dirWithNonExec, "mpv").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(false, false)
+            }
+
+            val dirWithExec = File(dir, "bin3").apply { mkdirs() }
+            val execMpv = File(dirWithExec, "mpv").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(true)
+            }
+
+            val pathEnv = listOf(dirWithSubdir.absolutePath, dirWithNonExec.absolutePath, dirWithExec.absolutePath)
+                .joinToString(File.pathSeparator)
+
+            val found = ExternalPlayers.findUnixMpv(pathEnv = pathEnv, home = dir.absolutePath, standardDirs = emptyList())
+            assertEquals(execMpv.absolutePath, found?.absolutePath)
+
+            // Non-executable file is rejected by ExternalPlayerHints.isValidMpvBinary on non-Windows, accepted as file on Windows
+            assertFalse(com.lagradost.desktop.ui.ExternalPlayerHints.isValidMpvBinary(nonExec, isWindows = false))
+            assertTrue(com.lagradost.desktop.ui.ExternalPlayerHints.isValidMpvBinary(execMpv, isWindows = false))
+            assertTrue(com.lagradost.desktop.ui.ExternalPlayerHints.isValidMpvBinary(nonExec, isWindows = true))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun findUnixMpvFallsBackToHomeLocalBinAndStandardDirs() {
+        if (System.getProperty("os.name").startsWith("Windows")) return
+        val dir = Files.createTempDirectory("unix-mpv-fallback-test").toFile()
+        try {
+            val fakeHome = File(dir, "home").apply { mkdirs() }
+            val stdDir = File(dir, "usr-bin").apply { mkdirs() }
+
+            // Nothing exists yet
+            assertEquals(null, ExternalPlayers.findUnixMpv(pathEnv = "", home = fakeHome.absolutePath, standardDirs = listOf(stdDir.absolutePath)))
+
+            // Standard dir fallback
+            val stdMpv = File(stdDir, "mpv").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(true)
+            }
+            assertEquals(
+                stdMpv.absolutePath,
+                ExternalPlayers.findUnixMpv(pathEnv = "", home = fakeHome.absolutePath, standardDirs = listOf(stdDir.absolutePath))?.absolutePath,
+            )
+
+            // ~/.local/bin takes precedence over standardDirs
+            val localBin = File(fakeHome, ".local/bin").apply { mkdirs() }
+            val localMpv = File(localBin, "mpv").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(true)
+            }
+            assertEquals(
+                localMpv.absolutePath,
+                ExternalPlayers.findUnixMpv(pathEnv = "", home = fakeHome.absolutePath, standardDirs = listOf(stdDir.absolutePath))?.absolutePath,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun mpvAndVlcCommandsSanitizeCrLfAndNulInHeadersAndValidateHeaderNames() {
         val headers = linkedMapOf(
             "User-Agent" to "TestUA\r\nX-Canary-UA: 1\u0000tail",

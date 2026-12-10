@@ -37,10 +37,19 @@ object ExternalPlayers {
     }
 
     /** The mpv to use: the one chosen in Settings (while it exists), else the first one found where mpv is usually installed; null when there is none */
-    fun mpvPath(): File? = chosenMpv().takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile } ?: findMpv()
+    fun mpvPath(): File? = chosenMpv().takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && (DesktopPlatform.isWindows || it.canExecute()) } ?: findMpv()
 
-    /** mpv.exe in the registry's App Paths, on PATH, and where winget, scoop, Chocolatey and the zip builds put it; mpv.net as the last resort */
+    private val UNIX_MPV_DIRS = listOf(
+        "/usr/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/snap/bin",
+        "/var/lib/flatpak/exports/bin",
+    )
+
+    /** On Windows: mpv.exe in the registry's App Paths, on PATH, and standard install folders; on Unix: executable mpv on PATH or standard binary directories */
     fun findMpv(): File? {
+        if (!DesktopPlatform.isWindows) return findUnixMpv()
         val names = listOf("mpv.exe", "mpvnet.exe")
         val candidates = ArrayList<File>()
         runCatching {
@@ -62,6 +71,24 @@ object ExternalPlayers {
         )
         for (root in roots) names.forEach { candidates += File(root, it) }
         return candidates.firstOrNull { it.isFile }
+    }
+
+    /** Searches [pathEnv], ~/.local/bin, and [standardDirs] for an executable `mpv` binary on non-Windows hosts */
+    internal fun findUnixMpv(
+        pathEnv: String? = System.getenv("PATH"),
+        home: String? = System.getProperty("user.home"),
+        standardDirs: List<String> = UNIX_MPV_DIRS,
+    ): File? {
+        val candidates = ArrayList<File>()
+        pathEnv?.split(File.pathSeparator)?.forEach { raw ->
+            val dir = raw.trim().trim('"')
+            if (dir.isNotBlank()) candidates += File(dir, "mpv")
+        }
+        home?.takeIf { it.isNotBlank() }?.let { candidates += File(File(it, ".local/bin"), "mpv") }
+        for (dir in standardDirs) {
+            if (dir.isNotBlank()) candidates += File(dir, "mpv")
+        }
+        return candidates.firstOrNull { it.isFile && it.canExecute() }
     }
 
     private const val HEADER_NAME_SYMBOLS = "!#\$%&'*+-.^_`|~"

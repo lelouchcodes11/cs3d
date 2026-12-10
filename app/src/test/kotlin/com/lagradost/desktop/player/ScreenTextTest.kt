@@ -70,6 +70,40 @@ class ScreenTextTest {
     }
 
     @Test
+    fun nonWindowsProblemForReturnsPlainProblemWithOpenLanguagesFalse() {
+        val noEngine = ScreenText.problemFor("no-engine", "en-US", "ja", isWindows = false) as ScreenText.State.Problem
+        assertEquals(false, noEngine.openLanguages)
+        assertEquals(false, noEngine.autoClose)
+        assertTrue(noEngine.title.contains("Windows"))
+
+        val other = ScreenText.problemFor("unexpected", "", "ja", isWindows = false) as ScreenText.State.Problem
+        assertEquals(false, other.openLanguages)
+
+        // Windows behavior remains unchanged
+        val winNoEngine = ScreenText.problemFor("no-engine", "en-US", "ja", isWindows = true) as ScreenText.State.Problem
+        assertEquals(true, winNoEngine.openLanguages)
+    }
+
+    @Test
+    fun nonWindowsReadReturnsPlainProblemWithoutInvokingPowerShell() {
+        val state = kotlinx.coroutines.runBlocking { ScreenText.read(0L, isWindows = false) }
+        val problem = state as ScreenText.State.Problem
+        assertEquals(false, problem.openLanguages)
+        assertEquals(false, problem.autoClose)
+    }
+
+    @Test
+    fun portableChromeResizeMinSizeUsesPositiveBoundsAndFallsBackTo480x320() {
+        assertEquals(java.awt.Dimension(480, 320), com.lagradost.desktop.ui.shell.effectiveResizeMinSize(java.awt.Dimension(480, 320)))
+        assertEquals(java.awt.Dimension(500, 360), com.lagradost.desktop.ui.shell.effectiveResizeMinSize(java.awt.Dimension(500, 360)))
+        assertEquals(java.awt.Dimension(400, 280), com.lagradost.desktop.ui.shell.effectiveResizeMinSize(java.awt.Dimension(400, 280)))
+        assertEquals(java.awt.Dimension(480, 320), com.lagradost.desktop.ui.shell.effectiveResizeMinSize(java.awt.Dimension(0, 0)))
+        assertEquals(java.awt.Dimension(480, 320), com.lagradost.desktop.ui.shell.effectiveResizeMinSize(null))
+        assertEquals(java.awt.Dimension(600, 320), com.lagradost.desktop.ui.shell.effectiveResizeMinSize(java.awt.Dimension(600, 0)))
+        assertEquals(java.awt.Dimension(480, 350), com.lagradost.desktop.ui.shell.effectiveResizeMinSize(java.awt.Dimension(-10, 350)))
+    }
+
+    @Test
     fun ocrScriptIgnoresPreExistingSameLengthTamperedFile() {
         val expected = ScreenText::class.java.getResourceAsStream("/ocr.ps1")!!.use { it.readBytes() }
         val dir = Files.createTempDirectory("cs3d-screen-text-test").toFile()

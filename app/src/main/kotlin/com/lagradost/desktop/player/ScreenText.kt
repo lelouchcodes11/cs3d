@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.lagradost.cloudstream3.app
+import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.runtime.AndroidRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -108,7 +109,8 @@ object ScreenText {
         state = State.Idle
     }
 
-    private suspend fun read(positionMs: Long): State {
+    internal suspend fun read(positionMs: Long, isWindows: Boolean = DesktopPlatform.isWindows): State {
+        if (!isWindows) return nonWindowsProblem()
         val player = MpvPlayer.active ?: return State.Problem("Nothing is playing", "Start a video first.", autoClose = true)
         // the pause settles: the frame is the one the viewer sees
         delay(150)
@@ -143,7 +145,14 @@ object ScreenText {
         }
     }
 
-    private fun problemFor(error: String, available: String, from: String): State {
+    internal fun nonWindowsProblem(): State.Problem = State.Problem(
+        "On-screen text translation requires Windows",
+        "Reading text from the video picture uses Windows built-in OCR, which is not available on this OS.",
+        openLanguages = false,
+    )
+
+    internal fun problemFor(error: String, available: String, from: String, isWindows: Boolean = DesktopPlatform.isWindows): State {
+        if (!isWindows) return nonWindowsProblem()
         return if (error == "no-engine") {
             val name = sources.firstOrNull { it.second == from }?.first ?: from
             State.Problem(

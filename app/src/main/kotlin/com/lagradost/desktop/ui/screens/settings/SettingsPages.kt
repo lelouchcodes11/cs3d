@@ -283,16 +283,25 @@ private fun GroupBuilder.mpvItem() {
     }
     val chosen = lookup?.first.orEmpty()
     val found = lookup?.second
+    val isWindows = DesktopPlatform.isWindows
     val about = when {
-        lookup == null -> "Looking for mpv.exe…"
-        found == null -> "mpv.exe was not found. Install it (mpv.io or winget install mpv) or choose it here."
+        lookup == null -> if (isWindows) "Looking for mpv.exe…" else "Looking for mpv…"
+        found == null -> if (isWindows) {
+            "mpv.exe was not found. Install it (mpv.io or winget install mpv) or choose it here."
+        } else {
+            "mpv was not found. Install it from your package manager (or mpv.io) or choose it here."
+        }
         chosen.isBlank() -> "Found: ${found.absolutePath}. Pick mpv as the preferred video player, or use Open in mpv in the player's menu."
         else -> "Your choice: ${found.absolutePath}"
     }
-    card("External mpv", about, "mpv.exe mpvnet player open with play in", glyph = com.lagradost.desktop.ui.fluent.Icons.Video) {
+    card("External mpv", about, "mpv mpv.exe mpvnet player open with play in", glyph = com.lagradost.desktop.ui.fluent.Icons.Video) {
         androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
             if (chosen.isNotBlank()) com.lagradost.desktop.ui.fluent.Button("Find automatically", { com.lagradost.desktop.player.ExternalPlayers.setMpvPath(null) }, kind = com.lagradost.desktop.ui.fluent.ButtonKind.Subtle)
-            com.lagradost.desktop.ui.fluent.Button("Choose mpv.exe…", { com.lagradost.desktop.ui.ExternalPlayerHints.chooseMpv() }, icon = com.lagradost.desktop.ui.fluent.Icons.Folder)
+            com.lagradost.desktop.ui.fluent.Button(
+                if (isWindows) "Choose mpv.exe…" else "Choose mpv…",
+                { com.lagradost.desktop.ui.ExternalPlayerHints.chooseMpv() },
+                icon = com.lagradost.desktop.ui.fluent.Icons.Folder,
+            )
         }
     }
 }

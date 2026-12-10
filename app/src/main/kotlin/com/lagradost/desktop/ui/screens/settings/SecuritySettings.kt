@@ -17,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.i18n.Tr
 import com.lagradost.desktop.sandbox.PluginSandbox
 import com.lagradost.desktop.ui.fluent.Button
@@ -32,12 +33,23 @@ import java.util.Date
 /** Settings > General > Security: the extension sandbox. Each line of a description is a text of its own, so it can be translated. */
 @Composable
 fun GroupBuilder.securityItems() {
+    val isWindows = DesktopPlatform.isWindows
     // one switch for both layers: the Windows sandbox (the process the OS locks down) and the Java guard that covers the few extensions that must run in the app
-    var on by remember { mutableStateOf(com.lagradost.desktop.isolate.Isolation.enabledSetting() || PluginSandbox.enabledSetting()) }
+    var on by remember {
+        mutableStateOf(
+            if (isWindows) com.lagradost.desktop.isolate.Isolation.enabledSetting() || PluginSandbox.enabledSetting()
+            else PluginSandbox.enabledSetting(),
+        )
+    }
     card(
         "Sandbox for extensions",
-        "Extensions run in a locked-down Windows process. They cannot read your files, start programs or reach your home network.\n" +
-            "Applies from the next start.",
+        if (isWindows) {
+            "Extensions run in a locked-down Windows process. They cannot read your files, start programs or reach your home network.\n" +
+                "Applies from the next start."
+        } else {
+            "Extensions run in the app under the Java security guard. They cannot read your files, start programs or reach your home network.\n" +
+                "Applies from the next start."
+        },
         "sandbox appcontainer isolate isolation process windows security malware plugins extensions harm protect virus safe permissions java",
     ) {
         ToggleSwitch(on, {
@@ -46,18 +58,25 @@ fun GroupBuilder.securityItems() {
             PluginSandbox.setEnabled(it)
         })
     }
-    var fallback by remember { mutableStateOf(com.lagradost.desktop.isolate.Isolation.fallbackAllowed()) }
-    card(
-        "Run extensions in the app if the sandbox cannot start",
-        "Not safe. If the sandbox cannot start on this PC, extensions run in the app with a weaker guard.",
-        "sandbox fallback unsafe insecure app run anyway cannot start blocked not loaded",
-    ) {
-        ToggleSwitch(fallback, {
-            fallback = it
-            com.lagradost.desktop.isolate.Isolation.setFallbackAllowed(it)
-        })
+    if (isWindows) {
+        var fallback by remember { mutableStateOf(com.lagradost.desktop.isolate.Isolation.fallbackAllowed()) }
+        card(
+            "Run extensions in the app if the sandbox cannot start",
+            "Not safe. If the sandbox cannot start on this PC, extensions run in the app with a weaker guard.",
+            "sandbox fallback unsafe insecure app run anyway cannot start blocked not loaded",
+        ) {
+            ToggleSwitch(fallback, {
+                fallback = it
+                com.lagradost.desktop.isolate.Isolation.setFallbackAllowed(it)
+            })
+        }
     }
-    link("Where extensions run", "Which extensions run in the sandbox and which in the app.", "sandbox isolated app extensions list where status") { showWhereExtensionsRun() }
+    link(
+        "Where extensions run",
+        if (isWindows) "Which extensions run in the sandbox and which in the app."
+        else "Which extensions are running in the app under the Java security guard.",
+        "sandbox isolated app extensions list where status",
+    ) { showWhereExtensionsRun() }
     link("Blocked by the sandbox", "What the sandbox stopped in this run. Look here if an extension stops working.", "log blocked refused denied extension tried") { showBlocked() }
     link(
         "Trusted extensions",
@@ -72,16 +91,21 @@ private fun showWhereExtensionsRun() {
             val c = Fluent.colors
             val providers = com.lagradost.cloudstream3.APIHolder.allProviders.toList().filter { it.sourcePlugin != null }.groupBy { it.sourcePlugin!! }
             Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FText(
-                    com.lagradost.desktop.isolate.IsolatedHost.let {
-                        if (it.running()) Tr.t("The Windows sandbox is running.")
-                        else it.lastError?.let { e -> Tr.f("The Windows sandbox is not running: {0}", e) } ?: Tr.t("The Windows sandbox is not running (it starts with the first extension).")
-                    },
-                    color = c.textSecondary, style = Fluent.type.body,
-                )
-                com.lagradost.desktop.isolate.IsolatedHost.startFailure()?.let { why -> FText(Tr.f("The sandbox could not start: {0}", why), color = c.accent, style = Fluent.type.body) }
-                com.lagradost.desktop.isolate.Isolation.blockedNames().takeIf { it.isNotEmpty() }?.let { names -> FText(Tr.f("Not loaded, because the sandbox could not start: {0}", names.joinToString(", ")), color = c.accent, style = Fluent.type.body) }
-                if (providers.keys.any { com.lagradost.desktop.isolate.Isolation.reasonInApp(it) != null || providers[it]!!.first() !is com.lagradost.desktop.isolate.RemoteMainAPI }) FText(PluginSandbox.statusLine(), color = c.textSecondary, style = Fluent.type.body)
+                if (DesktopPlatform.isWindows) {
+                    FText(
+                        com.lagradost.desktop.isolate.IsolatedHost.let {
+                            if (it.running()) Tr.t("The Windows sandbox is running.")
+                            else it.lastError?.let { e -> Tr.f("The Windows sandbox is not running: {0}", e) } ?: Tr.t("The Windows sandbox is not running (it starts with the first extension).")
+                        },
+                        color = c.textSecondary, style = Fluent.type.body,
+                    )
+                    com.lagradost.desktop.isolate.IsolatedHost.startFailure()?.let { why -> FText(Tr.f("The sandbox could not start: {0}", why), color = c.accent, style = Fluent.type.body) }
+                    com.lagradost.desktop.isolate.Isolation.blockedNames().takeIf { it.isNotEmpty() }?.let { names -> FText(Tr.f("Not loaded, because the sandbox could not start: {0}", names.joinToString(", ")), color = c.accent, style = Fluent.type.body) }
+                    if (providers.keys.any { com.lagradost.desktop.isolate.Isolation.reasonInApp(it) != null || providers[it]!!.first() !is com.lagradost.desktop.isolate.RemoteMainAPI }) FText(PluginSandbox.statusLine(), color = c.textSecondary, style = Fluent.type.body)
+                } else {
+                    FText(PluginSandbox.statusLine(), color = c.textSecondary, style = Fluent.type.body)
+                    FText(Tr.t("OS process isolation requires Windows. On this OS, extensions run in the app under the Java security guard."), color = c.textSecondary, style = Fluent.type.body)
+                }
                 for ((path, apis) in providers.entries.sortedBy { it.value.first().name.lowercase() }) {
                     val sandboxed = apis.first() is com.lagradost.desktop.isolate.RemoteMainAPI
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

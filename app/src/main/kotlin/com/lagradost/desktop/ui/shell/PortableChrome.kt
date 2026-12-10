@@ -43,6 +43,19 @@ fun BoxScope.PortableResizeEdges() {
     Box(Modifier.align(Alignment.BottomEnd).size(corner).resizer(frame, Cursor.SE_RESIZE_CURSOR, r = true, b = true))
 }
 
+internal const val FALLBACK_MIN_WIDTH = 480
+internal const val FALLBACK_MIN_HEIGHT = 320
+
+/** Minimum size for frameless edge resizing: uses [minimumSize] when positive, falling back to 480x320 (matching NativeApp). */
+internal fun effectiveResizeMinSize(minimumSize: java.awt.Dimension?): java.awt.Dimension {
+    val w = minimumSize?.width ?: 0
+    val h = minimumSize?.height ?: 0
+    return java.awt.Dimension(
+        if (w > 0) w else FALLBACK_MIN_WIDTH,
+        if (h > 0) h else FALLBACK_MIN_HEIGHT,
+    )
+}
+
 private fun Modifier.resizer(frame: Frame, cursor: Int, l: Boolean = false, t: Boolean = false, r: Boolean = false, b: Boolean = false): Modifier =
     this.pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(cursor))).pointerInput(frame, cursor) {
         awaitPointerEventScope {
@@ -52,7 +65,7 @@ private fun Modifier.resizer(frame: Frame, cursor: Int, l: Boolean = false, t: B
                 down.changes.forEach { it.consume() }
                 val start = MouseInfo.getPointerInfo()?.location ?: continue
                 val from = Rectangle(frame.bounds)
-                val min = frame.minimumSize.let { java.awt.Dimension(maxOf(it.width, 640), maxOf(it.height, 420)) }
+                val min = effectiveResizeMinSize(frame.minimumSize)
                 while (true) {
                     val e = awaitPointerEvent(PointerEventPass.Initial)
                     e.changes.forEach { it.consume() }
