@@ -139,11 +139,29 @@ object BackupUtils {
 
         // desktop: not a preference, the list of installed extensions travels in the backup under this key and is read on restore
         BACKUP_PLUGINS_KEY,
+
+        // desktop: device-local security controls, executable paths, and binary verification hashes
+        "desktop_extension_isolation",
+        "desktop_sandbox_fallback_in_app",
+        "desktop_isolation_in_app_v2",
+        "desktop_extension_sandbox",
+        "desktop_extension_sandbox_trusted",
+        "external_mpv_path_key",
+        "desktop_torrent_sha256",
+    )
+
+    /** desktop: security preference prefixes that must never be exported or restored */
+    private val nonTransferablePrefixes = listOf(
+        "desktop_extension_isolation",
+        "desktop_sandbox_",
+        "desktop_isolation_",
+        "desktop_extension_sandbox",
     )
 
     /** false if key should not be contained in backup */
-    private fun String.isTransferable(): Boolean {
-        return !nonTransferableKeys.any { this.contains(it) }
+    internal fun String.isTransferable(): Boolean {
+        return !nonTransferableKeys.any { this.contains(it) } &&
+            !nonTransferablePrefixes.any { this.startsWith(it) }
     }
 
     private var restoreFileSelector: ActivityResultLauncher<Array<String>>? = null
@@ -166,7 +184,7 @@ object BackupUtils {
     )
 
     @Suppress("UNCHECKED_CAST")
-    private fun getBackup(context: Context): BackupFile {
+    internal fun getBackup(context: Context): BackupFile {
         val allData = context.getSharedPrefs().all.filter { it.key.isTransferable() }
         val allSettings = context.getDefaultSharedPrefs().all.filter { it.key.isTransferable() }
 
