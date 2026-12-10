@@ -43,11 +43,21 @@ class RemoteBrowserTest {
         if (::root.isInitialized) root.deleteRecursively()
     }
 
+    private suspend fun launchSandbox(): RpcPeer {
+        val activity = DesktopBootstrap.init(File(root, "app"))
+        DesktopBootstrap.onCreate(activity, loadPlugins = false, activityLifecycle = false)
+        val (process, rpc) = IsolatedHost.launch(File(root, "box"))
+        child = process
+        RemoteBrowserHost.rpcProvider = { rpc }
+        RemoteBrowserHost.owns = { it == "probe-extension" }
+        rpc.call("ping", null, 90_000)
+        return rpc
+    }
+
     @Test
     fun aBrowserViewInTheSandboxIsAPageOfTheApp() = runBlocking {
         // the app's side: its engine, and a page on this PC's loopback (the sandbox cannot reach it, the app's page can)
-        val activity = DesktopBootstrap.init(File(root, "app"))
-        DesktopBootstrap.onCreate(activity, loadPlugins = false, activityLifecycle = false)
+        val rpc = launchSandbox()
         val http = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
         http.createContext("/page") { ex ->
             val html = "<html><head><title>hello</title></head><body><script>console.log('from-page');</script></body></html>".toByteArray()
@@ -58,12 +68,7 @@ class RemoteBrowserTest {
         http.start()
         server = http
 
-        val (process, rpc) = IsolatedHost.launch(File(root, "box"))
-        child = process
-        RemoteBrowserHost.rpcProvider = { rpc }
-        RemoteBrowserHost.owns = { it == "probe-extension" }
         com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
-        rpc.call("ping", null, 90_000)
         val body = mapper.createObjectNode().put("webUrl", "http://127.0.0.1:${http.address.port}/page").put("webAs", "probe-extension")
         val r = rpc.call("probe", body, 150_000)
         val web = r.get("web").asText()
@@ -74,5 +79,63 @@ class RemoteBrowserTest {
         assertTrue("finished" in web, "the page finished: $web")
         assertTrue("bridge:hi" in web, "the page called the extension's object: $web")
         assertTrue("eval:\"hello|pong-hi\"" in web, "the extension's script ran in the page and got the object's answer: $web")
+    }
+
+    @Test
+    fun inlineHtmlViaLoadDataRunsScriptsAndBridge() = runBlocking {
+        val rpc = launchSandbox()
+        val html = "<html><head><title>inline-data</title></head><body><script>console.log('from-loadData');</script></body></html>"
+        val body = mapper.createObjectNode()
+            .put("webMode", "loadData")
+            .put("webData", html)
+            .put("webMime", "text/html")
+            .put("webEncoding", "utf-8")
+            .put("webAs", "probe-extension")
+        val web = rpc.call("probe", body, 150_000).get("web").asText()
+        println("remote browser loadData: $web")
+        assertTrue(web.startsWith("allowed"), "inline loadData page was made: $web")
+        assertTrue("console:from-loadData" in web, "console message received: $web")
+        assertTrue("finished" in web, "page finished: $web")
+        assertTrue("bridge:hi" in web, "JavascriptInterface called: $web")
+        assertTrue("eval:\"inline-data|pong-hi\"" in web, "evaluateJavascript returned title and bridge result: $web")
+    }
+
+    @Test
+    fun inlineHtmlViaLoadDataWithNullBaseRunsScriptsAndBridge() = runBlocking {
+        val rpc = launchSandbox()
+        val html = "<html><head><title>inline-null-base</title></head><body><script>console.log('from-null-base');</script></body></html>"
+        val body = mapper.createObjectNode()
+            .put("webMode", "loadDataWithNullBase")
+            .put("webData", html)
+            .put("webMime", "text/html")
+            .put("webEncoding", "utf-8")
+            .put("webAs", "probe-extension")
+        val web = rpc.call("probe", body, 150_000).get("web").asText()
+        println("remote browser loadDataWithNullBase: $web")
+        assertTrue(web.startsWith("allowed"), "inline loadDataWithBaseURL(null) page was made: $web")
+        assertTrue("console:from-null-base" in web, "console message received: $web")
+        assertTrue("finished" in web, "page finished: $web")
+        assertTrue("bridge:hi" in web, "JavascriptInterface called: $web")
+        assertTrue("eval:\"inline-null-base|pong-hi\"" in web, "evaluateJavascript returned title and bridge result: $web")
+    }
+
+    @Test
+    fun rejectedLoadsDeliverOnReceivedError() = runBlocking {
+        val rpc = launchSandbox()
+        val fileBody = mapper.createObjectNode()
+            .put("webUrl", "file:///C:/Windows/win.ini")
+            .put("webAs", "probe-extension")
+        val fileWeb = rpc.call("probe", fileBody, 150_000).get("web").asText()
+        println("remote browser file:// rejection: $fileWeb")
+        assertTrue(fileWeb.startsWith("allowed"), "probe completed: $fileWeb")
+        assertTrue("error:-1:" in fileWeb, "file:// rejection delivered onReceivedError: $fileWeb")
+
+        val oversizedBody = mapper.createObjectNode()
+            .put("webUrl", "data:text/html," + "a".repeat(4_000_000))
+            .put("webAs", "probe-extension")
+        val oversizedWeb = rpc.call("probe", oversizedBody, 150_000).get("web").asText()
+        println("remote browser oversized data: rejection: $oversizedWeb")
+        assertTrue(oversizedWeb.startsWith("allowed"), "probe completed: $oversizedWeb")
+        assertTrue("error:-1:" in oversizedWeb, "oversized data: rejection delivered onReceivedError: $oversizedWeb")
     }
 }

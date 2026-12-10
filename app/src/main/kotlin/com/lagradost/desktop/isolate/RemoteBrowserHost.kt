@@ -140,8 +140,10 @@ object RemoteBrowserHost {
             // the address is checked and pre-resolved here, off the UI thread (its name look-up can take seconds)
             "load" -> {
                 val url = b.get("url")?.asText().orEmpty()
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { requireWeb(url) }
-                onMain { load(page, b, url) }
+                val isData = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    validateLoad(url, b.hasNonNull("post"))
+                }
+                onMain { load(page, b, url, isData) }
                 null
             }
             "loadData" -> {
@@ -196,6 +198,18 @@ object RemoteBrowserHost {
         return mapper.createObjectNode().put("ok", made)
     }
 
+    internal fun validateLoad(url: String, hasPost: Boolean): Boolean {
+        val isData = url.startsWith("data:", ignoreCase = true)
+        if (isData) {
+            require(url.length <= MAX_DATA) { "too much data" }
+            require(!hasPost) { "post is not allowed for data URIs" }
+            require(PrivateNetworkGuard.isAllowed(url)) { "that address is not allowed" }
+            return true
+        }
+        requireWeb(url)
+        return false
+    }
+
     private fun requireWeb(url: String) {
         require(url.length <= 8_000 && (url.startsWith("https://") || url.startsWith("http://") || url == "about:blank")) { "not a web address" }
         // not this PC, not the local network: the sandbox may not use the app's browser to get there
@@ -214,10 +228,14 @@ object RemoteBrowserHost {
         }
     }
 
-    private fun host(url: String): String? = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull()
+    internal fun host(url: String): String? = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull()
 
-    private fun load(page: Page, b: JsonNode, url: String) {
+    private fun load(page: Page, b: JsonNode, url: String, isData: Boolean) {
         applySettings(page.view, b.get("settings"))
+        if (isData) {
+            page.view.loadUrl(url, emptyMap())
+            return
+        }
         // the cookies the extension holds for this site go into the app's jar, for this site only
         val site = host(url)
         b.get("cookies")?.takeIf { it.isArray }?.take(200)?.forEach { c ->

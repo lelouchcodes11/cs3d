@@ -39,12 +39,36 @@ internal object SandboxProbe {
                 "${done.get()} of $n answered"
             })
         }
-        b.get("webUrl")?.asText()?.let { url -> out.put("web", attempt { webPage(url, b.get("webAs")?.asText().orEmpty(), b.get("webDialogSeconds")?.asInt() ?: 0) }) }
+        val webMode = b.get("webMode")?.asText()
+        if (b.hasNonNull("webUrl") || webMode != null) {
+            out.put(
+                "web",
+                attempt {
+                    webPage(
+                        url = b.get("webUrl")?.asText().orEmpty(),
+                        asExtension = b.get("webAs")?.asText().orEmpty(),
+                        dialogSeconds = b.get("webDialogSeconds")?.asInt() ?: 0,
+                        mode = webMode ?: "url",
+                        data = b.get("webData")?.asText().orEmpty(),
+                        mime = b.get("webMime")?.asText(),
+                        encoding = b.get("webEncoding")?.asText(),
+                    )
+                },
+            )
+        }
         return out
     }
 
     /** A browser view as an extension builds it: a page with a script, a console line and an object the page calls; what happened, in order */
-    private fun webPage(url: String, asExtension: String, dialogSeconds: Int): String {
+    private fun webPage(
+        url: String,
+        asExtension: String,
+        dialogSeconds: Int,
+        mode: String = "url",
+        data: String = "",
+        mime: String? = null,
+        encoding: String? = null,
+    ): String {
         ExtensionWorker.probeExtension = asExtension
         val log = java.util.concurrent.CopyOnWriteArrayList<String>()
         val done = java.util.concurrent.CountDownLatch(1)
@@ -68,8 +92,17 @@ internal object SandboxProbe {
                     log += "finished"
                     view?.evaluateJavascript("document.title + '|' + Bridge.ping('hi')") { result -> log += "eval:$result"; done.countDown() }
                 }
+
+                override fun onReceivedError(view: android.webkit.WebView, request: android.webkit.WebResourceRequest, error: android.webkit.WebResourceError) {
+                    log += "error:${error.getErrorCode()}:${error.getDescription()}"
+                    done.countDown()
+                }
             })
-            view.loadUrl(url)
+            when (mode) {
+                "loadData" -> view.loadData(data, mime ?: "text/html", encoding ?: "utf-8")
+                "loadDataWithNullBase" -> view.loadDataWithBaseURL(null, data, mime ?: "text/html", encoding ?: "utf-8", null)
+                else -> view.loadUrl(url)
+            }
             // an extension's challenge dialog: the page in a dialog; the app shows it in a window of its own
             if (dialogSeconds > 0) {
                 val ctx = com.lagradost.desktop.runtime.AndroidRuntime.context

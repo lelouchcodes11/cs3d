@@ -39,7 +39,22 @@ internal class WorkerBrowser(private val rpc: () -> RpcPeer?, private val extens
             runCatching {
                 queue.execute {
                     val peer = rpc() ?: return@execute
-                    runCatching { runBlocking { peer.call("wv", request, 30_000) } }.onFailure { Log.w(TAG, "page $id: $op failed: $it") }
+                    runCatching { runBlocking { peer.call("wv", request, 30_000) } }.onFailure { err ->
+                        Log.w(TAG, "page $id: $op failed: $err")
+                        if (op == "load" || op == "loadData") {
+                            val url = if (op == "load") request.get("url")?.asText().orEmpty() else request.get("base")?.asText().orEmpty()
+                            val method = if (op == "load" && request.hasNonNull("post")) "POST" else "GET"
+                            val error = JSONObject()
+                                .put("url", url)
+                                .put("method", method)
+                                .put("main", true)
+                                .put("redirect", false)
+                                .put("gesture", false)
+                                .put("code", android.webkit.WebViewClient.ERROR_UNKNOWN)
+                                .put("description", (err.message ?: err.toString()).take(300))
+                            runCatching { RemoteBrowsers.deliver(id, "error", error) }
+                        }
+                    }
                 }
             }
             if (op == "destroy") queue.shutdown()
