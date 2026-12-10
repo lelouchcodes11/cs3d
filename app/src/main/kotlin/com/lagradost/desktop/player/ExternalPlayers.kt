@@ -121,16 +121,9 @@ object ExternalPlayers {
             ?.takeIf { it.isNotBlank() }
             ?: sanitizeHeaderValue(linkReferer).takeIf { it.isNotBlank() }
 
-    /** Only http:// and https:// URLs without leading '-', NUL, or newlines may be handed to external players */
-    internal fun isAllowedPlaybackUrl(url: String): Boolean {
-        if (url.isBlank() || url.startsWith("-")) return false
-        if (url.any { it == '\u0000' || it == '\r' || it == '\n' }) return false
-        val lower = url.lowercase(java.util.Locale.ROOT)
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-        val schemeEnd = url.indexOf("://")
-        val afterScheme = url.substring(schemeEnd + 3)
-        return afterScheme.isNotBlank() && !afterScheme.startsWith("/")
-    }
+    /** Only allowed http:// and https:// URLs without leading '-', NUL, or newlines may be handed to external players */
+    internal fun isAllowedPlaybackUrl(url: String): Boolean =
+        com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(url, allowOwnTorrent = true)
 
     /** What mpv can play: plain files, HLS and DASH (no protected streams) */
     fun mpvCanPlay(link: ExtractorLink): Boolean =
@@ -357,7 +350,9 @@ object ExternalPlayers {
 
     /** What Energy can play: plain files and HLS (no DASH, no protected streams) */
     fun energyCanPlay(link: ExtractorLink): Boolean =
-        (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink
+        (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8) &&
+            link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
+            isAllowedPlaybackUrl(link.url)
 
     /** Whether the link needs headers sent with it (anything but the default user agent): Energy can not send any, so the app's proxy must */
     fun needsHeaders(link: ExtractorLink): Boolean =
@@ -393,6 +388,7 @@ object ExternalPlayers {
      * Links that need headers or a video interceptor go through the app's HLS or range server, which Energy can reach only once it is exempted from loopback isolation.
      */
     fun openInEnergy(link: ExtractorLink, title: String?): Outcome {
+        if (!isAllowedPlaybackUrl(link.url)) return Outcome(false, "Energy can only open public http and https links")
         if (!energyInstalledCheck()) return Outcome(false, "Energy Media Player is not installed")
         if (!energyCanPlay(link)) return Outcome(false, "Energy can not play this kind of link (DASH or protected streams). Use the in-app player.")
         val interceptor = VideoProxyRouter.resolveInterceptor(link)

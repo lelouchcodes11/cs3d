@@ -53,6 +53,24 @@ object PrivateNetworkHttp {
         return PrivateNetworkGuard.isAllowedHostSyntax(url.host)
     }
 
+    /**
+     * Shared playback/recording/external-player URL validator.
+     * Permits [url] only when it has no NUL/CR/LF characters, does not start with `-`, uses an explicit `http://` or `https://` scheme
+     * with a non-empty authority, and satisfies either [isAllowedHttpUrl] or (when [allowOwnTorrent] is true) [com.lagradost.desktop.torrent.TorrentEngine.isOwnAddress].
+     */
+    fun isAllowedPlaybackUrl(url: String, allowOwnTorrent: Boolean = true): Boolean {
+        if (url.isBlank() || url.startsWith("-")) return false
+        if (url.any { it == '\u0000' || it == '\r' || it == '\n' }) return false
+        val lower = url.lowercase(java.util.Locale.ROOT)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        val schemeEnd = url.indexOf("://")
+        val afterScheme = url.substring(schemeEnd + 3)
+        if (afterScheme.isBlank() || afterScheme.startsWith("/")) return false
+        val encoded = UrlFix.encode(url)
+        if (allowOwnTorrent && com.lagradost.desktop.torrent.TorrentEngine.isOwnAddress(encoded)) return true
+        return isAllowedHttpUrl(encoded)
+    }
+
     /** Throws [PrivateNetworkBlockedException] if [url] is not an allowed HTTP/HTTPS URL. */
     fun requireAllowedHttpUrl(url: String): HttpUrl {
         val httpUrl = url.trim().toHttpUrlOrNull()

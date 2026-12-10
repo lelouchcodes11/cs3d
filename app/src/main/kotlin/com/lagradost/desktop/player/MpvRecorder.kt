@@ -25,6 +25,10 @@ object MpvRecorder {
      * saved and the length of the video. [control]: "run", "pause" or "stop", asked every half second.
      */
     fun record(link: ExtractorLink, out: File, progress: (done: Double, total: Double) -> Unit, control: () -> String): Result {
+        if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
+            Log.w(TAG, "refused disallowed recording URL (${link.name}): ${link.url.take(120).replace('\n', ' ').replace('\r', ' ')}")
+            return Result(false, reason = "blocked disallowed playback URL")
+        }
         val mpv = runCatching { Mpv.INSTANCE }.getOrElse { return Result(false, reason = "the video library is missing: ${it.message}") }
         val ctx = mpv.mpv_create() ?: return Result(false, reason = "the video library could not start")
         var proxied: String? = null
@@ -66,7 +70,11 @@ object MpvRecorder {
             proxied = if (com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)) {
                 runCatching { proxyUrlFor(link, headers, language) }.getOrNull()
             } else null
-            val target = proxied ?: address
+            val target = proxied ?: if (com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
+                address
+            } else {
+                return Result(false, reason = "blocked disallowed playback URL")
+            }
             Log.i(TAG, "recording ${link.name} into ${out.name}")
             if (mpv.mpv_command(ctx, arrayOf("loadfile", target, null)) < 0) return Result(false, reason = "the video could not be opened")
 

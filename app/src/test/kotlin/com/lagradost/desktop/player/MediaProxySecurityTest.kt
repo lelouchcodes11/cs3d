@@ -317,4 +317,62 @@ class MediaProxySecurityTest {
         val r1 = URI.create(RangeProxy.wrap(url, emptyMap())).path.removePrefix("/m/").substringBefore("/")
         assertTrue(r1.matches(Regex("[0-9a-f]{32}")), "RangeProxy session ID should be 32 hex chars: $r1")
     }
+
+    @Test
+    fun mpvPlayerLoadPlayerRefusesDisallowedLinksAndAudioTracksWithoutLoading() {
+        val (canary, hits) = startCanary()
+        val prevHeadless = MpvPlayer.headless
+        MpvPlayer.headless = true
+        val player = MpvPlayer()
+        val errors = java.util.concurrent.CopyOnWriteArrayList<com.lagradost.cloudstream3.ui.player.ErrorEvent>()
+        val latchRef = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch>()
+        player.initCallbacks(eventHandler = { ev ->
+            if (ev is com.lagradost.cloudstream3.ui.player.ErrorEvent) {
+                errors.add(ev)
+                latchRef.get()?.countDown()
+            }
+        })
+        try {
+            val ctx = com.lagradost.desktop.runtime.ContextImpl.create()
+            val blockedUrls = listOf(
+                "http://127.0.0.1:${canary.address.port}/canary.mp4",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/internal.mp4",
+                "file:///etc/passwd",
+            )
+            for (bad in blockedUrls) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                latchRef.set(latch)
+                val link = kotlinx.coroutines.runBlocking {
+                    com.lagradost.cloudstream3.utils.newExtractorLink(
+                        "test", "Blocked", bad, com.lagradost.cloudstream3.utils.ExtractorLinkType.VIDEO,
+                    )
+                }
+                player.loadPlayer(ctx, sameEpisode = false, link = link, data = null, startPosition = null, subtitles = emptySet(), subtitle = null)
+                assertTrue(latch.await(3, java.util.concurrent.TimeUnit.SECONDS), "Expected ErrorEvent for blocked URL: $bad")
+            }
+
+            // Public video URL with a disallowed audio track must also be refused
+            val audioLatch = java.util.concurrent.CountDownLatch(1)
+            latchRef.set(audioLatch)
+            val linkWithBadAudio = kotlinx.coroutines.runBlocking {
+                com.lagradost.cloudstream3.utils.newExtractorLink(
+                    "test", "BadAudio", "https://cdn.example.invalid/video.mp4", com.lagradost.cloudstream3.utils.ExtractorLinkType.VIDEO,
+                ) {
+                    audioTracks = listOf(
+                        com.lagradost.cloudstream3.newAudioFile("http://127.0.0.1:${canary.address.port}/audio.m4a"),
+                    )
+                }
+            }
+            player.loadPlayer(ctx, sameEpisode = false, link = linkWithBadAudio, data = null, startPosition = null, subtitles = emptySet(), subtitle = null)
+            assertTrue(audioLatch.await(3, java.util.concurrent.TimeUnit.SECONDS), "Expected ErrorEvent for disallowed audio track URL")
+
+            assertEquals(blockedUrls.size + 1, errors.size, "Every disallowed load should post an ErrorEvent")
+            assertEquals(0, hits.get(), "Canary server must receive 0 hits from MpvPlayer.loadPlayer")
+        } finally {
+            player.release()
+            MpvPlayer.headless = prevHeadless
+            canary.stop(0)
+        }
+    }
 }

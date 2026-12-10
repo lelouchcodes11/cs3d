@@ -143,6 +143,14 @@ object NetProxy {
         if (!testAllowed && !PrivateNetworkGuard.isAllowedHostSyntax(normalized)) {
             throw PrivateNetworkBlockedException("Blocked private-network host: $host")
         }
+        PrivateNetworkGuard.testResolver?.let { resolver ->
+            val found = resolver.invoke(normalized).toList()
+            if (found.isEmpty()) throw java.net.UnknownHostException(host)
+            if (!testAllowed && found.any { PrivateNetworkGuard.isPrivate(it) }) {
+                throw PrivateNetworkBlockedException("Blocked private-network address for $host")
+            }
+            return found.sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
         val now = System.currentTimeMillis()
         dnsCache[normalized]?.let { (at, list) ->
             if (now - at < DNS_TTL_MS) {

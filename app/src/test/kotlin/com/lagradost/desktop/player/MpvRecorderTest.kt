@@ -67,4 +67,38 @@ class MpvRecorderTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun recordRejectsLoopbackPrivateLinkLocalAndFileUrls() {
+        val hits = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/") { ex ->
+            hits.incrementAndGet()
+            ex.sendResponseHeaders(200, 0)
+            ex.close()
+        }
+        server.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = emptySet()
+        val outFile = java.io.File.createTempFile("mpv-recorder-test-", ".mkv")
+        try {
+            val blocked = listOf(
+                "http://127.0.0.1:${server.address.port}/canary.mp4",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/stream.m3u8",
+                "file:///etc/passwd",
+            )
+            for (url in blocked) {
+                val link = runBlocking { newExtractorLink("test", "Blocked", url, ExtractorLinkType.VIDEO) }
+                val res = MpvRecorder.record(link, outFile, { _, _ -> }, { "stop" })
+                kotlin.test.assertFalse(res.ok, "MpvRecorder.record must reject: $url")
+                kotlin.test.assertNotNull(res.reason, "MpvRecorder.record must provide a failure reason for: $url")
+            }
+            assertEquals(0, hits.get(), "Canary server must receive 0 hits from MpvRecorder.record")
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            outFile.delete()
+            server.stop(0)
+        }
+    }
 }

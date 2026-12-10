@@ -11,6 +11,7 @@ import java.net.Socket
 import java.net.URI
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -164,6 +165,31 @@ class NetProxyTest {
         }
     }
 
+    private fun sendProxyRequest(rawRequest: String): String {
+        val proxyAddr = assertNotNull(NetProxy.address, "NetProxy should start")
+        val proxyUri = URI(proxyAddr)
+        val authHeader = proxyAuthHeader(proxyUri)
+        val authedRequest = if (rawRequest.contains("\r\n\r\n")) {
+            rawRequest.replaceFirst("\r\n\r\n", "\r\n$authHeader\r\n")
+        } else {
+            rawRequest
+        }
+        Socket(proxyUri.host, proxyUri.port).use { client ->
+            client.soTimeout = 5_000
+            val out = client.getOutputStream()
+            val input = BufferedInputStream(client.getInputStream())
+            out.write(authedRequest.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            val headerBuf = StringBuilder()
+            while (!headerBuf.endsWith("\r\n\r\n")) {
+                val b = input.read()
+                if (b < 0) break
+                headerBuf.append(b.toChar())
+            }
+            return headerBuf.toString()
+        }
+    }
+
     @Test
     fun rejectsUnauthenticatedAndInvalidCredentialRequestsWith407() {
         val canaryHit = AtomicBoolean(false)
@@ -203,6 +229,54 @@ class NetProxyTest {
         } finally {
             runCatching { canary.close() }
             canaryThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun blocksPrivateLoopbackLinkLocalAndDnsRebindingRequests() {
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        val prevResolver = PrivateNetworkGuard.testResolver
+        PrivateNetworkGuard.testAllowedHosts = emptySet()
+        val canaryHits = AtomicInteger(0)
+        val canary = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (!canary.isClosed) {
+                val sock = try { canary.accept() } catch (_: Throwable) { break }
+                canaryHits.incrementAndGet()
+                runCatching { sock.close() }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            val port = canary.localPort
+            val connectLoopback = sendProxyRequest("CONNECT 127.0.0.1:$port HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+            assertTrue(connectLoopback.startsWith("HTTP/1.1 403"), "Expected 403 for CONNECT 127.0.0.1, got: $connectLoopback")
+
+            val connectLocalhost = sendProxyRequest("CONNECT localhost:$port HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")
+            assertTrue(connectLocalhost.startsWith("HTTP/1.1 403"), "Expected 403 for CONNECT localhost, got: $connectLocalhost")
+
+            val connectMetadata = sendProxyRequest("CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\r\n")
+            assertTrue(connectMetadata.startsWith("HTTP/1.1 403"), "Expected 403 for CONNECT metadata IP, got: $connectMetadata")
+
+            val getLoopback = sendProxyRequest("GET http://127.0.0.1:$port/secret HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+            assertTrue(getLoopback.startsWith("HTTP/1.1 403"), "Expected 403 for HTTP GET 127.0.0.1, got: $getLoopback")
+
+            val getPrivate = sendProxyRequest("GET http://10.0.0.1/secret HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n")
+            assertTrue(getPrivate.startsWith("HTTP/1.1 403"), "Expected 403 for HTTP GET 10.0.0.1, got: $getPrivate")
+
+            // DNS rebinding: public hostname resolving to 127.0.0.1 must be blocked
+            PrivateNetworkGuard.testResolver = { arrayOf(InetAddress.getByName("127.0.0.1")) }
+            val rebindConnect = sendProxyRequest("CONNECT rebind.example.invalid:$port HTTP/1.1\r\nHost: rebind.example.invalid:$port\r\n\r\n")
+            assertTrue(rebindConnect.startsWith("HTTP/1.1 403"), "Expected 403 for DNS rebinding CONNECT, got: $rebindConnect")
+
+            val rebindGet = sendProxyRequest("GET http://rebind.example.invalid:$port/secret HTTP/1.1\r\nHost: rebind.example.invalid:$port\r\n\r\n")
+            assertTrue(rebindGet.startsWith("HTTP/1.1 403"), "Expected 403 for DNS rebinding GET, got: $rebindGet")
+
+            assertEquals(0, canaryHits.get(), "Canary must receive 0 connections through NetProxy")
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            PrivateNetworkGuard.testResolver = prevResolver
+            runCatching { canary.close() }
+            acceptThread.join(1_000)
         }
     }
 

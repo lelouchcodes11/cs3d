@@ -297,6 +297,59 @@ class ExternalMpvTest {
     }
 
     @Test
+    fun privateNetworkLoopbackUncFileAndCrlfUrlsAreRejectedAcrossAllExternalPlayers() {
+        val dummyInterceptor = okhttp3.Interceptor { chain -> chain.proceed(chain.request()) }
+        val origInstalled = ExternalPlayers.energyInstalledCheck
+        val origLoopback = ExternalPlayers.energyLoopbackCheck
+        val origActivator = ExternalPlayers.energyActivator
+        var energyActivated = false
+        try {
+            ExternalPlayers.energyInstalledCheck = { true }
+            ExternalPlayers.energyLoopbackCheck = { true }
+            ExternalPlayers.energyActivator = { _, _ -> energyActivated = true }
+
+            val blockedUrls = listOf(
+                "http://127.0.0.1:18080/canary.mp4",
+                "http://localhost:8080/canary.mp4",
+                "http://[::1]:8080/canary.mp4",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/internal.mp4",
+                "http://172.16.0.1/internal.mp4",
+                "http://192.168.1.1/internal.mp4",
+                "\\\\server\\share\\video.mp4",
+                "file:///tmp/canary-marker\r\n#EXTINF:-1,injected\r\nhttp://127.0.0.1:18080/injected.mp4",
+                "http://127.0.0.1:${com.lagradost.desktop.torrent.TorrentEngine.port}/torrents",
+                "http://127.0.0.1:${com.lagradost.desktop.torrent.TorrentEngine.port}/stream/../torrents",
+            )
+            for (bad in blockedUrls) {
+                val badLink = link(bad, headers = mapOf("Cookie" to "a=b"))
+                assertFalse(ExternalPlayers.isAllowedPlaybackUrl(bad), "isAllowedPlaybackUrl must reject: $bad")
+                assertFalse(ExternalPlayers.mpvCanPlay(badLink), "mpvCanPlay must reject: $bad")
+                assertFalse(ExternalPlayers.vlcCanPlay(badLink), "vlcCanPlay must reject: $bad")
+                assertFalse(ExternalPlayers.energyCanPlay(badLink), "energyCanPlay must reject: $bad")
+                assertFailsWith<IllegalArgumentException>("mpvCommand must reject: $bad") {
+                    ExternalPlayers.mpvCommand(exe, badLink, "CanaryTitle", emptyList(), null, emptyList(), dummyInterceptor)
+                }
+                assertFailsWith<IllegalArgumentException>("vlcCommand must reject: $bad") {
+                    ExternalPlayers.vlcCommand(vlcExe, badLink, "CanaryTitle", null, null, emptyList(), dummyInterceptor)
+                }
+                assertFalse(ExternalPlayers.openInMpv(badLink, "CanaryTitle", exe = exe).ok, "openInMpv must reject: $bad")
+                assertFalse(ExternalPlayers.openInVlc(badLink, "CanaryTitle", exe = vlcExe).ok, "openInVlc must reject: $bad")
+                assertFalse(ExternalPlayers.openInEnergy(badLink, "CanaryTitle").ok, "openInEnergy must reject: $bad")
+            }
+            assertFalse(energyActivated, "energyActivator must never be invoked for rejected URLs")
+
+            // Own TorrentEngine stream URL remains allowed
+            val torrentUrl = "http://127.0.0.1:${com.lagradost.desktop.torrent.TorrentEngine.port}/stream/movie.mkv"
+            assertTrue(ExternalPlayers.isAllowedPlaybackUrl(torrentUrl), "Own TorrentEngine stream URL should be allowed")
+        } finally {
+            ExternalPlayers.energyInstalledCheck = origInstalled
+            ExternalPlayers.energyLoopbackCheck = origLoopback
+            ExternalPlayers.energyActivator = origActivator
+        }
+    }
+
+    @Test
     fun findUnixMpvFindsExecutableOnPathAndSkipsNonExecutableAndDirectories() {
         if (System.getProperty("os.name").startsWith("Windows")) return
         val dir = Files.createTempDirectory("unix-mpv-path-test").toFile()

@@ -1553,6 +1553,25 @@ open class MpvPlayer internal constructor(
         autoPlay: Boolean?,
         preview: Boolean
     ) {
+        if (link != null) {
+            // a source that answers with a web page instead of a video address (JIO TV's playlist service sends a decoy video page when it refuses
+            // a request): mpv would take the page for a file name and sit there for 30 s, so the player says what happened at once
+            if (link.url.trimStart().let { it.startsWith("<") || it.contains('\n') }) {
+                Log.w(TAG, "the source gave a web page instead of a video address (${link.name}): ${link.url.take(80).replace('\n', ' ')}")
+                postEvent(ErrorEvent(androidx.media3.common.PlaybackException("The source returned a web page instead of a video address", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+                return
+            }
+            if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
+                Log.w(TAG, "refused disallowed playback URL (${link.name}): ${link.url.take(120).replace('\n', ' ').replace('\r', ' ')}")
+                postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Blocked disallowed playback URL", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+                return
+            }
+            if (link.audioTracks.any { !com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(it.url) }) {
+                Log.w(TAG, "refused disallowed audio track URL (${link.name})")
+                postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Blocked disallowed audio track URL", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+                return
+            }
+        }
         initMpvIfNeeded()
         currentContext = context
         // a DASH manifest is looked at first, off this thread: an on-demand one (one file per quality) is played as its files, which
@@ -1613,13 +1632,6 @@ open class MpvPlayer internal constructor(
         // does not have, so they fail like an unsupported scheme and the UI moves to the next link
         val drm = link as? com.lagradost.cloudstream3.utils.DrmExtractorLink
         Log.i(TAG, "load ${link?.type} ${link?.name}: drm=${drm?.uuid} key=${drm?.key != null} license=${drm?.licenseUrl != null} url=${link?.url?.take(1500)} referer=${link?.referer} headers=${link?.headers}")
-        // a source that answers with a web page instead of a video address (JIO TV's playlist service sends a decoy video page when it refuses
-        // a request): mpv would take the page for a file name and sit there for 30 s, so the player says what happened at once
-        if (link != null && link.url.trimStart().let { it.startsWith("<") || it.contains('\n') }) {
-            Log.w(TAG, "the source gave a web page instead of a video address (${link.name}): ${link.url.take(80).replace('\n', ' ')}")
-            postEvent(ErrorEvent(androidx.media3.common.PlaybackException("The source returned a web page instead of a video address", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
-            return
-        }
         if (drm != null && drm.uuid != com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID) {
             postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Unsupported DRM scheme ${drm.uuid}", null, androidx.media3.common.PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED)))
             return
@@ -1736,7 +1748,12 @@ open class MpvPlayer internal constructor(
                     )
                     if (!isDash(link)) hlsAddress = wrapped
                     wrapped
-                } else address
+                } else if (com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
+                    address
+                } else {
+                    postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Blocked disallowed playback URL", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+                    return
+                }
             }
             data != null -> data.uri.toString()
             else -> null
@@ -1794,7 +1811,7 @@ open class MpvPlayer internal constructor(
             // (only the reader is chosen: demuxer-lavf-format=hls also applied to the subtitle files added later and every SRT failed to open, MovieBox)
             val forceHls = onDemandFiles?.video?.contains("/gen/") == true
             // a source with video only (YouTube's adaptive streams) names its sound as a separate file: opened beside the video
-            val soundFile = onDemandFiles?.audio ?: link?.audioTracks?.firstOrNull()?.url?.takeIf { it.startsWith("http", ignoreCase = true) }
+            val soundFile = onDemandFiles?.audio ?: link?.audioTracks?.firstOrNull()?.url?.takeIf { com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(it) }
             val sidAtOpen = openWithSid?.also { openWithSid = null }
             val options = listOfNotNull(audioId?.let { "aid=$it" }, sidAtOpen?.let { "sid=$it" }, soundFile?.let { "audio-files-append=%${it.toByteArray().size}%$it" }, if (forceHls) "demuxer=lavf" else null)
             if (options.isNotEmpty()) mpvCommandAsync("loadfile", url, "replace", "-1", options.joinToString(",")) else mpvCommandAsync("loadfile", url, "replace")
