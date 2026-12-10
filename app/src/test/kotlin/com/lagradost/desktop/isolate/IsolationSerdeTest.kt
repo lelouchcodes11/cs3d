@@ -1,16 +1,27 @@
 package com.lagradost.desktop.isolate
 
+import com.fasterxml.jackson.databind.node.ObjectNode
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.newAudioFile
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
+import com.lagradost.cloudstream3.utils.DrmExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
+import com.lagradost.cloudstream3.utils.newDrmExtractorLink
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.runBlocking
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvType
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -75,7 +86,167 @@ class IsolationSerdeTest {
     @Test
     fun aSearchResultWithAnUnknownClassNameIsRefused() = runBlocking {
         val node = IsolationSerde.write(api.newMovieSearchResponse("x", "https://example.test/x", TvType.Movie), SearchResponse::class.java)
-        (node as com.fasterxml.jackson.databind.node.ObjectNode).put("cls", "java.lang.ProcessBuilder")
+        (node as ObjectNode).put("cls", "java.lang.ProcessBuilder")
         assertNull(IsolationSerde.read(node, SearchResponse::class.java), "a class outside the library is never built")
+    }
+
+    @Test
+    fun aPlainExtractorLinkComesBackWhole() = runBlocking {
+        val track = newAudioFile("https://example.test/audio.m4a") {
+            headers = mapOf("X-Audio" to "1")
+        }
+        val link = newExtractorLink("Src", "1080p", "https://example.test/video.m3u8", ExtractorLinkType.M3U8) {
+            referer = "https://example.test/"
+            quality = Qualities.P1080.value
+            headers = mapOf("User-Agent" to "TestAgent", "Authorization" to "Bearer abc")
+            extractorData = "ext-data"
+            audioTracks = listOf(track)
+        }
+
+        val node = IsolationSerde.write(link, ExtractorLink::class.java)
+        val back = IsolationSerde.read(node, ExtractorLink::class.java)
+
+        assertNotNull(back)
+        assertFalse(back is DrmExtractorLink)
+        assertEquals("Src", back.source)
+        assertEquals("1080p", back.name)
+        assertEquals("https://example.test/video.m3u8", back.url)
+        assertEquals(ExtractorLinkType.M3U8, back.type)
+        assertEquals("https://example.test/", back.referer)
+        assertEquals(Qualities.P1080.value, back.quality)
+        assertEquals(mapOf("User-Agent" to "TestAgent", "Authorization" to "Bearer abc"), back.headers)
+        assertEquals("ext-data", back.extractorData)
+        assertEquals(1, back.audioTracks.size)
+        assertEquals("https://example.test/audio.m4a", back.audioTracks[0].url)
+        assertEquals(mapOf("X-Audio" to "1"), back.audioTracks[0].headers)
+    }
+
+    @Test
+    fun aClearKeyDrmLinkWithInlineKeyAndAudioTracksComesBackWhole() = runBlocking {
+        val track = newAudioFile("https://example.test/en.m4a") {
+            headers = mapOf("Accept" to "audio/*")
+        }
+        val link = newDrmExtractorLink(
+            source = "ClearKeySource",
+            name = "Channel HD",
+            url = "https://example.test/stream.mpd",
+            type = ExtractorLinkType.DASH,
+            uuid = CLEARKEY_DRM_UUID
+        ) {
+            referer = "https://example.test/watch"
+            quality = Qualities.P1080.value
+            headers = mapOf("Origin" to "https://example.test")
+            extractorData = "drm-ext"
+            kid = "0123456789abcdef0123456789abcdef"
+            key = "fedcba9876543210fedcba9876543210"
+            kty = "oct"
+            audioTracks = listOf(track)
+        }
+
+        val node = IsolationSerde.write(link, ExtractorLink::class.java)
+        val back = IsolationSerde.read(node, ExtractorLink::class.java)
+
+        assertNotNull(back)
+        assertTrue(back is DrmExtractorLink)
+        assertEquals("ClearKeySource", back.source)
+        assertEquals("Channel HD", back.name)
+        assertEquals("https://example.test/stream.mpd", back.url)
+        assertEquals(ExtractorLinkType.DASH, back.type)
+        assertEquals("https://example.test/watch", back.referer)
+        assertEquals(Qualities.P1080.value, back.quality)
+        assertEquals(mapOf("Origin" to "https://example.test"), back.headers)
+        assertEquals("drm-ext", back.extractorData)
+        assertEquals(CLEARKEY_DRM_UUID, back.uuid)
+        assertEquals("0123456789abcdef0123456789abcdef", back.kid)
+        assertEquals("fedcba9876543210fedcba9876543210", back.key)
+        assertEquals("oct", back.kty)
+        assertNull(back.licenseUrl)
+        assertTrue(back.keyRequestParameters.isEmpty())
+        assertEquals(1, back.audioTracks.size)
+        assertEquals("https://example.test/en.m4a", back.audioTracks[0].url)
+        assertEquals(mapOf("Accept" to "audio/*"), back.audioTracks[0].headers)
+    }
+
+    @Test
+    fun aClearKeyDrmLinkWithLicenseUrlAndKeyRequestParametersComesBackWhole() = runBlocking {
+        val link = newDrmExtractorLink(
+            source = "LicenseSource",
+            name = "Live TV",
+            url = "https://example.test/live.mpd",
+            type = ExtractorLinkType.DASH,
+            uuid = CLEARKEY_DRM_UUID
+        ) {
+            licenseUrl = "https://license.example.test/clearkey?token=xyz"
+            keyRequestParameters = hashMapOf("X-Token" to "secret", "X-Device" to "desktop")
+        }
+
+        val node = IsolationSerde.write(link, ExtractorLink::class.java)
+        val back = IsolationSerde.read(node, ExtractorLink::class.java)
+
+        assertNotNull(back)
+        assertTrue(back is DrmExtractorLink)
+        assertEquals(CLEARKEY_DRM_UUID, back.uuid)
+        assertEquals("https://license.example.test/clearkey?token=xyz", back.licenseUrl)
+        assertEquals(hashMapOf("X-Token" to "secret", "X-Device" to "desktop"), back.keyRequestParameters)
+        assertNull(back.kid)
+        assertNull(back.key)
+        assertEquals("oct", back.kty)
+        assertNull(back.extractorData)
+        assertTrue(back.headers.isEmpty())
+        assertTrue(back.audioTracks.isEmpty())
+    }
+
+    @Test
+    fun aWidevineDrmLinkWithNullOptionalsAndEmptyMapsComesBackWhole() = runBlocking {
+        val link = newDrmExtractorLink(
+            source = "WidevineSource",
+            name = "Protected",
+            url = "https://example.test/wv.mpd",
+            type = ExtractorLinkType.DASH,
+            uuid = WIDEVINE_DRM_UUID
+        ) {
+            kty = null
+            kid = null
+            key = null
+            licenseUrl = null
+            extractorData = null
+            headers = emptyMap()
+            keyRequestParameters = hashMapOf()
+            audioTracks = emptyList()
+        }
+
+        val node = IsolationSerde.write(link, ExtractorLink::class.java)
+        val back = IsolationSerde.read(node, ExtractorLink::class.java)
+
+        assertNotNull(back)
+        assertTrue(back is DrmExtractorLink)
+        assertEquals(WIDEVINE_DRM_UUID, back.uuid)
+        assertNull(back.kty)
+        assertNull(back.kid)
+        assertNull(back.key)
+        assertNull(back.licenseUrl)
+        assertNull(back.extractorData)
+        assertTrue(back.headers.isEmpty())
+        assertTrue(back.keyRequestParameters.isEmpty())
+        assertTrue(back.audioTracks.isEmpty())
+    }
+
+    @Test
+    fun aDrmLinkWithMalformedOrNonStringUuidIsRefused() = runBlocking {
+        val link = newDrmExtractorLink(
+            source = "Src",
+            name = "Bad",
+            url = "https://example.test/bad.mpd",
+            type = ExtractorLinkType.DASH,
+            uuid = CLEARKEY_DRM_UUID
+        )
+
+        val badString = IsolationSerde.write(link, ExtractorLink::class.java) as ObjectNode
+        (badString.get("json") as ObjectNode).put("uuid", "not-a-valid-uuid")
+        assertNull(IsolationSerde.read(badString, ExtractorLink::class.java), "malformed uuid string must be rejected")
+
+        val nonString = IsolationSerde.write(link, ExtractorLink::class.java) as ObjectNode
+        (nonString.get("json") as ObjectNode).put("uuid", 12345)
+        assertNull(IsolationSerde.read(nonString, ExtractorLink::class.java), "non-string uuid must be rejected")
     }
 }
