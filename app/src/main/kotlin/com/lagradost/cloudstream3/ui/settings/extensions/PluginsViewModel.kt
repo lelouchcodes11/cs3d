@@ -24,12 +24,20 @@ import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.Coroutines.main
 import com.lagradost.cloudstream3.utils.Coroutines.runOnMainThread
 import com.lagradost.cloudstream3.utils.Levenshtein
+import kotlinx.coroutines.Job
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The boolean signifies if the plugin list should be scrolled to the top, used for searching.
  * */
 typealias PluginViewDataUpdate = Pair<Boolean, List<PluginViewData>>
+
+sealed class PluginLoadState {
+    data object Loading : PluginLoadState()
+    data object Ready : PluginLoadState()
+    data class Error(val problem: String?) : PluginLoadState()
+}
 
 class PluginsViewModel : ViewModel() {
 
@@ -55,9 +63,38 @@ class PluginsViewModel : ViewModel() {
     private var _filteredPlugins = MutableLiveData<PluginViewDataUpdate>()
     var filteredPlugins: LiveData<PluginViewDataUpdate> = _filteredPlugins
 
+    private val _loadState = MutableLiveData<PluginLoadState>()
+    val loadState: LiveData<PluginLoadState> = _loadState
+
+    private val loadLock = Any()
+    private val loadGeneration = AtomicLong(0L)
+    private var activeLoadJob: Job? = null
+
     val tvTypes = mutableListOf<String>()
     var selectedLanguages = listOf<String>()
     private var currentQuery: String? = null
+
+    private fun nextLoadGeneration(): Long = synchronized(loadLock) {
+        activeLoadJob?.cancel()
+        activeLoadJob = null
+        loadGeneration.incrementAndGet()
+    }
+
+    private fun registerLoadJob(generation: Long, job: Job) {
+        synchronized(loadLock) {
+            if (loadGeneration.get() == generation) {
+                activeLoadJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    internal fun currentLoadGeneration(): Long = loadGeneration.get()
+
+    fun cancelLoad() {
+        nextLoadGeneration()
+    }
 
     companion object {
         // desktop: written by the page and by "Install all" at the same time (two threads): a concurrent map
@@ -72,30 +109,37 @@ class PluginsViewModel : ViewModel() {
             return getPluginPath(context, pluginName, repositoryUrl).exists()
         }
 
+        internal fun clearCache() {
+            repositoryCache.clear()
+        }
+
         private suspend fun getPlugins(
             repository: RepositoryData,
             canUseCache: Boolean = true
-        ): List<PluginWrapper> {
+        ): List<PluginWrapper>? {
             Log.i(TAG, "getPlugins = $repository")
-            if (canUseCache && repositoryCache.containsKey(repository.url)) {
+            if (canUseCache) {
                 repositoryCache[repository.url]?.let {
                     return it
                 }
+            } else {
+                repositoryCache.remove(repository.url)
             }
 
             // desktop: an empty answer (every plugin list of the repository timed out or failed once) is not kept: it was, and the repository showed
             // "No extensions found" until the app was restarted
-            return RepositoryManager.getRepoPlugins(repository)
-                ?.also { if (it.isNotEmpty()) repositoryCache[repository.url] = it } ?: emptyList()
+            return RepositoryManager.getRepoPlugins(repository, bypassCache = !canUseCache)
+                ?.also { if (it.isNotEmpty()) repositoryCache[repository.url] = it }
         }
 
         /**
          * @param viewModel optional, updates the plugins livedata for that viewModel if included
          * */
-        fun downloadAll(activity: Activity?, repository: RepositoryData, viewModel: PluginsViewModel?) =
-            ioSafe {
+        fun downloadAll(activity: Activity?, repository: RepositoryData, viewModel: PluginsViewModel?): Job {
+            val generation = viewModel?.currentLoadGeneration()
+            return ioSafe {
                 if (activity == null) return@ioSafe
-                val plugins = getPlugins(repository)
+                val plugins = getPlugins(repository).orEmpty()
 
                 plugins.filter { pluginWrapper ->
                     !isDownloaded(
@@ -145,12 +189,19 @@ class PluginsViewModel : ViewModel() {
                             ),
                             Toast.LENGTH_SHORT
                         )
-                        viewModel?.updatePluginListPrivate(activity, listOf(repository))
+                        if (generation != null) {
+                            viewModel.updatePluginListPrivate(
+                                activity,
+                                listOf(repository),
+                                expectedGeneration = generation
+                            )
+                        }
                     } else if (list.isNotEmpty()) {
                         showToast(R.string.download_failed, Toast.LENGTH_SHORT)
                     }
                 }
             }
+        }
     }
 
     /**
@@ -162,70 +213,105 @@ class PluginsViewModel : ViewModel() {
         repositoryUrls: List<RepositoryData>,
         pluginWrapper: PluginWrapper,
         isLocal: Boolean
-    ) = ioSafe {
-        Log.i(TAG, "handlePluginAction = ${repositoryUrls}, $pluginWrapper, $isLocal")
+    ): Job {
+        val generation = loadGeneration.get()
+        return ioSafe {
+            Log.i(TAG, "handlePluginAction = ${repositoryUrls}, $pluginWrapper, $isLocal")
 
-        if (activity == null) return@ioSafe
-        val (_, repositoryData, metadata) = pluginWrapper
+            if (activity == null) return@ioSafe
+            val (_, repositoryData, metadata) = pluginWrapper
 
-        val file = if (isLocal) File(pluginWrapper.plugin.url) else getPluginPath(
-            activity,
-            pluginWrapper.plugin.internalName,
-            pluginWrapper.repositoryData.url
-        )
-
-        val (success, message) = if (file.exists()) {
-            PluginManager.deletePlugin(file) to R.string.plugin_deleted
-        } else {
-            val isEnabled = pluginWrapper.plugin.status != PROVIDER_STATUS_DOWN
-            val message = if (isEnabled) R.string.plugin_loaded else R.string.plugin_downloaded
-            PluginManager.downloadPlugin(
+            val file = if (isLocal) File(pluginWrapper.plugin.url) else getPluginPath(
                 activity,
-                metadata.url,
-                metadata.fileHash,
-                metadata.internalName,
-                repositoryData.url,
-                isEnabled
-            ) to message
-        }
+                pluginWrapper.plugin.internalName,
+                pluginWrapper.repositoryData.url
+            )
 
-        runOnMainThread {
-            if (success)
-                showToast(message, Toast.LENGTH_SHORT)
-            else
-                showToast(R.string.error, Toast.LENGTH_SHORT)
-        }
+            val (success, message) = if (file.exists()) {
+                PluginManager.deletePlugin(file) to R.string.plugin_deleted
+            } else {
+                val isEnabled = pluginWrapper.plugin.status != PROVIDER_STATUS_DOWN
+                val message = if (isEnabled) R.string.plugin_loaded else R.string.plugin_downloaded
+                PluginManager.downloadPlugin(
+                    activity,
+                    metadata.url,
+                    metadata.fileHash,
+                    metadata.internalName,
+                    repositoryData.url,
+                    isEnabled
+                ) to message
+            }
 
-        if (success)
-            if (isLocal)
-                updatePluginListLocal()
-            else
-                updatePluginListPrivate(activity, repositoryUrls)
+            runOnMainThread {
+                if (success)
+                    showToast(message, Toast.LENGTH_SHORT)
+                else
+                    showToast(R.string.error, Toast.LENGTH_SHORT)
+            }
+
+            if (success && loadGeneration.get() == generation) {
+                if (isLocal) {
+                    updatePluginListLocalPrivate(expectedGeneration = generation)
+                } else {
+                    updatePluginListPrivate(
+                        activity,
+                        repositoryUrls,
+                        expectedGeneration = generation
+                    )
+                }
+            }
+        }
     }
 
-    private suspend fun updatePluginListPrivate(context: Context, repositories: List<RepositoryData>) {
+    private suspend fun updatePluginListPrivate(
+        context: Context,
+        repositories: List<RepositoryData>,
+        expectedGeneration: Long,
+        forceRefresh: Boolean = false
+    ) {
+        if (loadGeneration.get() != expectedGeneration) return
+
         val isAdult = PreferenceManager.getDefaultSharedPreferences(context)
             .getStringSet(context.getString(R.string.prefer_media_type_key), emptySet())
             ?.contains(TvType.NSFW.ordinal.toString()) == true
 
-        val plugins = repositories.flatMap { repositoryUrl ->
-            getPlugins(repositoryUrl).also { wrappers ->
+        var anySucceeded = false
+        val loadedPlugins = mutableListOf<PluginWrapper>()
+        for (repositoryUrl in repositories) {
+            if (loadGeneration.get() != expectedGeneration) return
+            val wrappers = getPlugins(repositoryUrl, canUseCache = !forceRefresh)
+            if (wrappers != null) {
+                anySucceeded = true
                 // files that are on the disk but missing in the list of installed extensions are taken back (else they showed as installed here and nowhere else)
                 runCatching { PluginManager.adoptDownloadedPlugins(context, repositoryUrl.url, wrappers.map { it.plugin }) }
+                loadedPlugins.addAll(wrappers)
             }
         }
 
-        val list = plugins.filter {
+        if (loadGeneration.get() != expectedGeneration) return
+
+        if (repositories.isNotEmpty() && !anySucceeded) {
+            val problem = repositories.firstNotNullOfOrNull { RepositoryManager.problems[it.url] }
+            this.plugins = emptyList()
+            _filteredPlugins.postValue(false to emptyList())
+            _loadState.postValue(PluginLoadState.Error(problem))
+            return
+        }
+
+        val list = loadedPlugins.filter {
             // Show all non-nsfw plugins or all if nsfw is enabled
             it.plugin.tvTypes?.contains(TvType.NSFW.name) != true || isAdult
         }.map { plugin ->
             PluginViewData(plugin, isDownloaded(context, plugin.plugin.internalName, plugin.repositoryData.url))
         }
 
+        if (loadGeneration.get() != expectedGeneration) return
+
         this.plugins = list
         _filteredPlugins.postValue(
             false to list.filterTvTypes().filterLang().sortByQuery(currentQuery)
         )
+        _loadState.postValue(PluginLoadState.Ready)
     }
 
     // Perhaps can be optimized?
@@ -287,12 +373,32 @@ class PluginsViewModel : ViewModel() {
         )
     }
 
-    fun updatePluginList(context: Context?, repositories: List<RepositoryData>) =
-        viewModelScope.launchSafe {
-            if (context == null) return@launchSafe
-            Log.i(TAG, "updatePluginList = $repositories")
-            updatePluginListPrivate(context, repositories)
+    fun resetQuery() {
+        currentQuery = null
+    }
+
+    fun updatePluginList(
+        context: Context?,
+        repositories: List<RepositoryData>,
+        forceRefresh: Boolean = false
+    ): Job {
+        val generation = nextLoadGeneration()
+        if (context == null) {
+            return viewModelScope.launchSafe {}
         }
+        _loadState.postValue(PluginLoadState.Loading)
+        val job = viewModelScope.launchSafe {
+            Log.i(TAG, "updatePluginList = $repositories")
+            updatePluginListPrivate(
+                context,
+                repositories,
+                expectedGeneration = generation,
+                forceRefresh = forceRefresh
+            )
+        }
+        registerLoadJob(generation, job)
+        return job
+    }
 
     fun search(query: String?) {
         currentQuery = query
@@ -301,21 +407,32 @@ class PluginsViewModel : ViewModel() {
         )
     }
 
-    /**
-     * Update the list but only with the local data. Used for file management.
-     * */
-    fun updatePluginListLocal() = viewModelScope.launchSafe {
-        Log.i(TAG, "updatePluginList = local")
-
+    private fun updatePluginListLocalPrivate(expectedGeneration: Long) {
         val downloadedPlugins = (PluginManager.getPluginsOnline() + PluginManager.getPluginsLocal())
             .distinctBy { it.filePath }
             .map {
                 PluginViewData(PluginWrapper.getLocalPluginWrapper(it.toSitePlugin()), true)
             }
 
+        if (loadGeneration.get() != expectedGeneration) return
         plugins = downloadedPlugins
         _filteredPlugins.postValue(
             false to downloadedPlugins.filterTvTypes().filterLang().sortByQuery(currentQuery)
         )
+        _loadState.postValue(PluginLoadState.Ready)
+    }
+
+    /**
+     * Update the list but only with the local data. Used for file management.
+     * */
+    fun updatePluginListLocal(): Job {
+        val generation = nextLoadGeneration()
+        _loadState.postValue(PluginLoadState.Loading)
+        val job = viewModelScope.launchSafe {
+            Log.i(TAG, "updatePluginList = local")
+            updatePluginListLocalPrivate(expectedGeneration = generation)
+        }
+        registerLoadJob(generation, job)
+        return job
     }
 }

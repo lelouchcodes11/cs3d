@@ -55,6 +55,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.RepositoryManager
 import com.lagradost.cloudstream3.ui.settings.extensions.ExtensionsViewModel
+import com.lagradost.cloudstream3.ui.settings.extensions.PluginLoadState
 import com.lagradost.cloudstream3.ui.settings.extensions.PluginViewData
 import com.lagradost.cloudstream3.ui.settings.extensions.PluginsViewModel
 import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
@@ -101,6 +102,7 @@ fun ExtensionsScreen() {
     val repos by ext.repositories.observeAsState()
     val stats by ext.pluginStats.observeAsState()
     val list by plugins.filteredPlugins.observeAsState()
+    val loadState by plugins.loadState.observeAsState()
     // what is installed, counted like the Installed list (one per file): the repository statistics counted an extension once per repository that
     // lists it, so the header said 29 while the list below showed 26
     val installedCount = remember(stats, list) {
@@ -109,6 +111,7 @@ fun ExtensionsScreen() {
     // the page opens on what is installed (it opened on the first repository when the list of repositories was already there, and showed that repository's one extension)
     var selected by remember { mutableStateOf<String?>(INSTALLED) }
     var query by remember { mutableStateOf("") }
+    var retryNonce by remember(selected) { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
         ext.loadRepositories()
@@ -117,17 +120,22 @@ fun ExtensionsScreen() {
         com.lagradost.desktop.net.ExtensionIcons.start()
     }
     val repoList = repos.orEmpty()
-    LaunchedEffect(selected, repoList.size) {
+    LaunchedEffect(selected, repoList.size, retryNonce) {
         query = ""
-        plugins.search(null)
+        plugins.resetQuery()
         val sel = selected ?: return@LaunchedEffect
         if (sel == INSTALLED) plugins.updatePluginListLocal()
-        else if (sel == STREMIO) { /* Stremio page manages its own data */ }
-        else {
+        else if (sel == STREMIO) {
+            plugins.cancelLoad()
+            /* Stremio page manages its own data */
+        } else {
             val repo = repoList.firstOrNull { it.url == sel }
-            if (repo != null) plugins.updatePluginList(ctx, listOf(repo))
+            if (repo != null) plugins.updatePluginList(ctx, listOf(repo), forceRefresh = retryNonce > 0)
             // the shown repository was removed: the page goes back to what is installed
-            else if (repos != null) selected = INSTALLED
+            else if (repos != null) {
+                plugins.cancelLoad()
+                selected = INSTALLED
+            }
         }
     }
 
@@ -241,21 +249,31 @@ fun ExtensionsScreen() {
                         }
                         Box(Modifier.height(16.dp))
                         val items = list?.second.orEmpty()
-                        if (sel == null || (list == null)) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
-                        } else if (items.isEmpty()) {
-                            EmptyPlugins(sel == INSTALLED)
-                        } else {
-                            val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-                            val columns = ((this@BoxWithConstraints.maxWidth - (if (compact) 250.dp else 320.dp) - 44.dp) / 410.dp).toInt().coerceIn(1, 3)
-                            val rows = items.chunked(columns)
-                            Box(Modifier.fillMaxSize()) {
-                                FluentScrollbar(listState)
-                                LazyColumn(Modifier.fillMaxSize().smoothWheel(listState), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 32.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current, end = 12.dp)) {
-                                    items(rows.size, key = { i -> rows[i].joinToString("|") { it.pluginWrapper.plugin.url + "|" + it.pluginWrapper.plugin.internalName } }) { i ->
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            rows[i].forEach { item -> Box(Modifier.weight(1f)) { PluginCard(item, plugins, repo?.let { listOf(it) } ?: emptyList(), sel == INSTALLED) } }
-                                            repeat(columns - rows[i].size) { Box(Modifier.weight(1f)) }
+                        when (val state = loadState) {
+                            null, PluginLoadState.Loading -> {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
+                            }
+                            is PluginLoadState.Error -> {
+                                RepositoryLoadError(state.problem) { retryNonce++ }
+                            }
+                            PluginLoadState.Ready -> {
+                                if (sel == null) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
+                                } else if (items.isEmpty()) {
+                                    EmptyPlugins(sel == INSTALLED, query.isNotBlank())
+                                } else {
+                                    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                                    val columns = ((this@BoxWithConstraints.maxWidth - (if (compact) 250.dp else 320.dp) - 44.dp) / 410.dp).toInt().coerceIn(1, 3)
+                                    val rows = items.chunked(columns)
+                                    Box(Modifier.fillMaxSize()) {
+                                        FluentScrollbar(listState)
+                                        LazyColumn(Modifier.fillMaxSize().smoothWheel(listState), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 32.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current, end = 12.dp)) {
+                                            items(rows.size, key = { i -> rows[i].joinToString("|") { it.pluginWrapper.plugin.url + "|" + it.pluginWrapper.plugin.internalName } }) { i ->
+                                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                    rows[i].forEach { item -> Box(Modifier.weight(1f)) { PluginCard(item, plugins, repo?.let { listOf(it) } ?: emptyList(), sel == INSTALLED) } }
+                                                    repeat(columns - rows[i].size) { Box(Modifier.weight(1f)) }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -282,11 +300,31 @@ private fun StatTile(glyph: String, value: String, label: String) {
 }
 
 @Composable
-private fun EmptyPlugins(installed: Boolean) {
+private fun RepositoryLoadError(problem: String?, onRetry: () -> Unit) {
+    val (title, detail) = when (problem) {
+        "gone" -> "Repository not found" to "The repository address returned not found. It may have moved or been removed."
+        "broken" -> "Repository could not be read" to "The address did not return a valid repository list."
+        else -> "Repository did not answer" to "Could not reach this repository. Check your connection and try again."
+    }
+    com.lagradost.desktop.ui.fluent.EmptyState(Icons.Warning, title, detail) {
+        Button("Try again", onRetry, kind = ButtonKind.Accent, icon = Icons.Refresh, height = 36.dp)
+    }
+}
+
+@Composable
+private fun EmptyPlugins(installed: Boolean, filtered: Boolean) {
     com.lagradost.desktop.ui.fluent.EmptyState(
-        Icons.Extensions,
-        if (installed) "No extensions installed" else "No extensions found",
-        if (installed) "Pick a repository on the left and install providers." else "This repository is empty, still loading, or filtered out.",
+        if (filtered) Icons.Search else Icons.Extensions,
+        when {
+            filtered -> "No matching extensions"
+            installed -> "No extensions installed"
+            else -> "No extensions in this repository"
+        },
+        when {
+            filtered -> "Try a different filter or clear the search box."
+            installed -> "Pick a repository on the left and install providers."
+            else -> "This repository does not list any extensions."
+        },
     )
 }
 

@@ -16,6 +16,7 @@ import com.lagradost.cloudstream3.plugins.PluginManager.getPluginSanitizedFileNa
 import com.lagradost.cloudstream3.plugins.PluginManager.unloadPlugin
 import com.lagradost.cloudstream3.ui.settings.extensions.REPOSITORIES_KEY
 import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerialName
@@ -183,19 +184,40 @@ object RepositoryManager {
      */
     val problems = androidx.compose.runtime.mutableStateMapOf<String, String>()
 
-    suspend fun parseRepository(url: String): Repository? {
+    suspend fun parseRepository(url: String, bypassCache: Boolean = false): Repository? {
         var status: String? = "unreachable"
-        return safeAsync {
+        val repo = try {
             // Take manifestVersion and such into account later
-            val r = app.get(convertRawGitUrl(url), headers = FILE_HEADERS, cacheTime = 15, cacheUnit = TimeUnit.MINUTES)
+            val r = app.get(
+                convertRawGitUrl(url),
+                headers = FILE_HEADERS,
+                cacheTime = if (bypassCache) 0 else 15,
+                cacheUnit = TimeUnit.MINUTES,
+            )
             r.parsedSafe<Repository>().also { status = if (it != null) null else if (r.code in 400..499) "gone" else "broken" }
-        }.also { runCatching { if (status == null) problems.remove(url) else problems[url] = status!! } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            logError(t)
+            null
+        }
+        runCatching { if (status == null) problems.remove(url) else problems[url] = status!! }
+        return repo
     }
 
-    private suspend fun parsePlugins(pluginUrls: String): List<SitePlugin> {
+    private suspend fun parsePlugins(pluginUrls: String, bypassCache: Boolean = false): List<SitePlugin> {
         // Take manifestVersion and such into account later
         return try {
-            parsePluginList(app.get(convertRawGitUrl(pluginUrls), headers = FILE_HEADERS, cacheTime = 15, cacheUnit = TimeUnit.MINUTES).text)
+            parsePluginList(
+                app.get(
+                    convertRawGitUrl(pluginUrls),
+                    headers = FILE_HEADERS,
+                    cacheTime = if (bypassCache) 0 else 15,
+                    cacheUnit = TimeUnit.MINUTES,
+                ).text
+            )
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             logError(t)
             emptyList()
@@ -222,10 +244,10 @@ object RepositoryManager {
     /**
      * Gets all plugins from repositories and pairs them with the repository url
      */
-    suspend fun getRepoPlugins(repositoryData: RepositoryData): List<PluginWrapper>? {
-        val repo = parseRepository(repositoryData.url) ?: return null
+    suspend fun getRepoPlugins(repositoryData: RepositoryData, bypassCache: Boolean = false): List<PluginWrapper>? {
+        val repo = parseRepository(repositoryData.url, bypassCache = bypassCache) ?: return null
         val list = repo.pluginLists.amap { url ->
-            parsePlugins(url).map {
+            parsePlugins(url, bypassCache = bypassCache).map {
                 PluginWrapper(repo, repositoryData, it)
             }
         }.flatten()
