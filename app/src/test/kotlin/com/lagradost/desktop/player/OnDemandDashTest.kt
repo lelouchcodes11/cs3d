@@ -1,5 +1,6 @@
 package com.lagradost.desktop.player
 
+import com.lagradost.desktop.net.PrivateNetworkBlockedException
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.sun.net.httpserver.HttpServer
 import okhttp3.Interceptor
@@ -10,7 +11,9 @@ import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class OnDemandDashTest {
@@ -184,6 +187,240 @@ class OnDemandDashTest {
             PrivateNetworkGuard.testAllowedHosts = prevAllowed
             files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun segmentTemplateRejectsBlockedBaseUrlInitMediaAndInjectionsWithAndWithoutInterceptor() {
+        val manifests = mapOf(
+            "/base-loopback.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <BaseURL>http://127.0.0.2:18080/</BaseURL>
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="canary-init.mp4" media="canary-${'$'}Number${'$'}.m4s"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/base-metadata.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <BaseURL>http://169.254.169.254/latest/</BaseURL>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="meta-data/init.mp4" media="meta-data/${'$'}Number${'$'}.m4s"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/base-file.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <BaseURL>file:///etc/</BaseURL>
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="passwd" media="hosts-${'$'}Number${'$'}"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/init-loopback.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="http://127.0.0.2:18080/init.mp4" media="seg-${'$'}Number${'$'}.m4s"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/init-file.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="file:///etc/passwd" media="seg-${'$'}Number${'$'}.m4s"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/media-metadata.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="init.mp4" media="http://169.254.169.254/latest/meta-data/${'$'}Number${'$'}"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/media-file.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="init.mp4" media="file:///etc/passwd"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/init-quote-newline.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="init.mp4&quot;&#10;#EXT-X-KEY:METHOD=AES-128,URI=&quot;http://127.0.0.2/k" media="seg-${'$'}Number${'$'}.m4s"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+            "/media-newline.mpd" to """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1" duration="4" initialization="init.mp4" media="seg-${'$'}Number${'$'}.m4s&#10;http://127.0.0.2/secret"/>
+   <Representation id="v1" bandwidth="1000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""",
+        )
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/") { ex ->
+            val xml = manifests[ex.requestURI.path]?.toByteArray()
+            if (xml == null) {
+                ex.sendResponseHeaders(404, -1)
+            } else {
+                ex.sendResponseHeaders(200, xml.size.toLong())
+                ex.responseBody.write(xml)
+            }
+            ex.close()
+        }
+        server.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        // Allow only 127.0.0.1 to simulate a public manifest host; 127.0.0.2 and 169.254.169.254 remain blocked.
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            for (path in manifests.keys) {
+                val url = "$base$path"
+                val withoutInterceptor = OnDemandDash.resolve(url, emptyMap(), null)
+                assertNull(withoutInterceptor, "Expected null without interceptor for $path")
+                val withInterceptor = OnDemandDash.resolve(url, emptyMap(), authInterceptor)
+                assertNull(withInterceptor, "Expected null with interceptor for $path")
+            }
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun segmentTemplateWithoutInterceptorRoutesRelativeSegmentsThroughHlsProxy() {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/") { ex ->
+            val body = when (ex.requestURI.path) {
+                "/template.mpd" -> """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <BaseURL>media/</BaseURL>
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1000" initialization="v_init.mp4" media="v_seg_${'$'}Number${'$'}.m4s" duration="4000" startNumber="1"/>
+   <Representation id="v1" bandwidth="2000000" height="720" codecs="avc1.64001f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+                else -> "body:${ex.requestURI.path}".toByteArray()
+            }
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        server.start()
+        var files: OnDemandDash.Files? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/template.mpd"
+            files = OnDemandDash.resolve(url, emptyMap(), null)
+            assertNotNull(files)
+            assertTrue(files.video.contains("/gen/"), "Video playlist should be served via HlsProxy.serve: ${files.video}")
+
+            val client = OkHttpClient()
+            val playlist = client.newCall(Request.Builder().url(files.video).build()).execute().use { r ->
+                assertEquals(200, r.code)
+                r.body.string()
+            }
+            val mapLine = playlist.lineSequence().first { it.startsWith("#EXT-X-MAP:") }
+            val initProxyUrl = Regex("""URI="([^"]+)"""").find(mapLine)!!.groupValues[1]
+            val segProxyUrl = playlist.lineSequence().first { !it.startsWith("#") && it.isNotBlank() }
+            assertTrue(initProxyUrl.contains("/seg?h="), "Init segment must route through /seg even without interceptor: $initProxyUrl")
+            assertTrue(segProxyUrl.contains("/seg?h="), "Media segment must route through /seg even without interceptor: $segProxyUrl")
+
+            client.newCall(Request.Builder().url(initProxyUrl).build()).execute().use { r ->
+                assertEquals(200, r.code)
+                assertEquals("body:/media/v_init.mp4", r.body.string())
+            }
+            client.newCall(Request.Builder().url(segProxyUrl).build()).execute().use { r ->
+                assertEquals(200, r.code)
+                assertEquals("body:/media/v_seg_1.m4s", r.body.string())
+            }
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            files?.let { HlsProxy.cancel(it.video); HlsProxy.cancel(it.audio) }
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun hlsProxyServeWithoutInterceptorRejectsBlockedUrisAndPreservesDataKeyUri() {
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        var servedUrl: String? = null
+        try {
+            val blockedPlaylists = listOf(
+                """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:4
+                #EXTINF:4.000,
+                http://127.0.0.2:18080/seg1.m4s
+                #EXT-X-ENDLIST
+                """.trimIndent(),
+                """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:4
+                #EXT-X-MAP:URI="http://169.254.169.254/latest/meta-data/"
+                #EXTINF:4.000,
+                http://127.0.0.1:18080/seg1.m4s
+                #EXT-X-ENDLIST
+                """.trimIndent(),
+                """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:4
+                #EXT-X-KEY:METHOD=AES-128,URI="file:///etc/passwd"
+                #EXTINF:4.000,
+                http://127.0.0.1:18080/seg1.m4s
+                #EXT-X-ENDLIST
+                """.trimIndent(),
+            )
+            for (playlist in blockedPlaylists) {
+                assertFailsWith<PrivateNetworkBlockedException> {
+                    HlsProxy.serve(playlist, emptyMap(), null)
+                }
+            }
+
+            val dataKeyPlaylist = """
+                #EXTM3U
+                #EXT-X-TARGETDURATION:4
+                #EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,QUFBQUFBQUFBQUFBQUFBQQ=="
+                #EXTINF:4.000,
+                http://127.0.0.1:18080/seg1.m4s
+                #EXT-X-ENDLIST
+            """.trimIndent()
+            servedUrl = HlsProxy.serve(dataKeyPlaylist, emptyMap(), null)
+            val fetched = OkHttpClient().newCall(Request.Builder().url(servedUrl).build()).execute().use { r ->
+                assertEquals(200, r.code)
+                r.body.string()
+            }
+            assertTrue(fetched.contains("""URI="data:text/plain;base64,QUFBQUFBQUFBQUFBQUFBQQ==""""), "data: key URI must be preserved")
+            val segLine = fetched.lineSequence().first { !it.startsWith("#") && it.isNotBlank() }
+            assertTrue(segLine.contains("/seg?h="), "Segment URI must be rewritten through /seg: $segLine")
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            HlsProxy.cancel(servedUrl)
         }
     }
 }

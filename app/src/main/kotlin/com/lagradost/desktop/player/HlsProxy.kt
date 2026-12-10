@@ -759,6 +759,7 @@ object HlsProxy {
             eldest?.key?.let { key ->
                 headersById.remove(key)
                 interceptorsById.remove(key)
+                allowedSegmentsById.remove(key)
             }
             return true
         }
@@ -771,14 +772,14 @@ object HlsProxy {
         interceptor: okhttp3.Interceptor? = null,
     ): String {
         val id = PrivateNetworkHttp.newSessionId()
-        if (headers.isNotEmpty()) headersById[id] = headers
-        val served = if (interceptor != null) {
-            headersById[id] = headers
-            interceptorsById[id] = interceptor
+        val served = try {
             rewriteGenerated(playlist, id)
-        } else {
-            playlist
+        } catch (t: Throwable) {
+            allowedSegmentsById.remove(id)
+            throw t
         }
+        headersById[id] = headers
+        if (interceptor != null) interceptorsById[id] = interceptor
         generatedById[id] = served
         return "http://127.0.0.1:${server.address.port}/gen/$id.m3u8"
     }
@@ -786,9 +787,9 @@ object HlsProxy {
     private fun rewriteGenerated(playlist: String, id: String): String {
         val uriAttribute = Regex("""URI="([^"]*)"""")
         val viaProxy = { absolute: String ->
-            PrivateNetworkHttp.requireAllowedHttpUrl(absolute)
-            allowSegment(id, absolute)
-            "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(absolute, "UTF-8")}"
+            val validated = PrivateNetworkHttp.requireAllowedHttpUrl(absolute).toString()
+            allowSegment(id, validated)
+            "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(validated, "UTF-8")}"
         }
         val out = StringBuilder(playlist.length + 256)
         for (raw in playlist.lineSequence()) {
@@ -797,9 +798,10 @@ object HlsProxy {
                 line.isBlank() -> out.append(line)
                 line.startsWith("#") -> {
                     out.append(
-                        if (line.startsWith("#EXT-X-MAP") || line.startsWith("#EXT-X-KEY")) {
+                        if (line.contains("URI=\"")) {
                             uriAttribute.replace(line) { m ->
-                                if (m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(m.groupValues[1]) + "\""
+                                val rawUri = m.groupValues[1]
+                                if (rawUri.startsWith("data:", true)) m.value else "URI=\"" + viaProxy(rawUri) + "\""
                             }
                         } else {
                             line

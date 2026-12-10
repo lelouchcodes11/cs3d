@@ -69,22 +69,27 @@ object OnDemandDash {
         val templated = doc.getElementsByTagName("SegmentTemplate").length > 0
         val totalSeconds = parseDuration(period.getAttribute("duration")) ?: parseDuration(mpd.getAttribute("mediaPresentationDuration"))
 
-        val base = listOf(mpd, period).fold(finalUrl) { acc, e -> e.baseUrl()?.let { resolveUrl(acc, it) } ?: acc }
+        var base = finalUrl
+        for (e in listOf(mpd, period)) {
+            val rawBase = e.baseUrl()
+            if (rawBase != null) {
+                base = resolveUrl(base, rawBase) ?: return null
+            }
+        }
         val videos = ArrayList<Rep>()
         val audios = ArrayList<Rep>()
         for (set in period.children("AdaptationSet")) {
-            val setBase = set.baseUrl()?.let { resolveUrl(base, it) } ?: base
+            val setBase = set.baseUrl()?.let { resolveUrl(base, it) ?: return null } ?: base
             val setType = set.getAttribute("contentType").ifEmpty { set.getAttribute("mimeType").substringBefore('/') }
             for (rep in set.children("Representation")) {
                 val type = setType.ifEmpty { rep.getAttribute("mimeType").substringBefore('/') }
                 if (type != "video" && type != "audio") continue
-                val repBase = rep.baseUrl()?.let { resolveUrl(setBase, it) } ?: setBase
+                val repBase = rep.baseUrl()?.let { resolveUrl(setBase, it) ?: return null } ?: setBase
                 val target = if (templated) {
                     val playlist = hlsOf(rep, set, repBase, totalSeconds) ?: return null
                     playlist
                 } else {
-                    val fileUrl = rep.baseUrl()?.let { resolveUrl(setBase, it) } ?: return null
-                    if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(fileUrl)) return null
+                    val fileUrl = rep.baseUrl()?.let { resolveAllowedUrl(setBase, it) } ?: return null
                     fileUrl
                 }
                 val codecs = rep.getAttribute("codecs").ifEmpty { set.getAttribute("codecs") }
@@ -175,10 +180,14 @@ object OnDemandDash {
 
         val sb = StringBuilder("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n")
         sb.append("#EXT-X-TARGETDURATION:").append(kotlin.math.ceil(segments.maxOf { it.second }.toDouble() / timescale).toLong()).append('\n')
-        if (init.isNotEmpty()) sb.append("#EXT-X-MAP:URI=\"").append(resolveUrl(base, fill(init, startNumber, segments.first().first))).append("\"\n")
+        if (init.isNotEmpty()) {
+            val initUrl = resolveAllowedUrl(base, fill(init, startNumber, segments.first().first)) ?: return null
+            sb.append("#EXT-X-MAP:URI=\"").append(initUrl).append("\"\n")
+        }
         for ((i, seg) in segments.withIndex()) {
+            val segUrl = resolveAllowedUrl(base, fill(media, startNumber + i, seg.first)) ?: return null
             sb.append("#EXTINF:").append(String.format(java.util.Locale.ROOT, "%.3f", seg.second.toDouble() / timescale)).append(",\n")
-            sb.append(resolveUrl(base, fill(media, startNumber + i, seg.first))).append('\n')
+            sb.append(segUrl).append('\n')
         }
         sb.append("#EXT-X-ENDLIST\n")
         return sb.toString()
@@ -192,7 +201,16 @@ object OnDemandDash {
         return total.takeIf { it > 0 }
     }
 
-    private fun resolveUrl(base: String, ref: String): String = base.toHttpUrlOrNull()?.resolve(ref.trim())?.toString() ?: ref.trim()
+    private fun resolveUrl(base: String, ref: String): String? = base.toHttpUrlOrNull()?.resolve(ref.trim())?.toString()
+
+    private fun resolveAllowedUrl(base: String, ref: String): String? {
+        val trimmed = ref.trim()
+        if (trimmed.isEmpty() || trimmed.any { it == '\r' || it == '\n' || it == '"' }) return null
+        val resolved = resolveUrl(base, trimmed) ?: return null
+        if (resolved.any { it == '\r' || it == '\n' || it == '"' }) return null
+        if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(resolved)) return null
+        return resolved
+    }
 
     private fun Element.children(name: String): List<Element> {
         val out = ArrayList<Element>()
