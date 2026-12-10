@@ -70,10 +70,17 @@ object DataKeep {
                 val files = source.listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return@runCatching
                 // nothing worth keeping yet (a first start that has not been set up): the copy of an earlier run stays
                 val main = File(source, MARKER)
-                if (!main.exists() || runCatching { main.readText().let { "REPOSITORIES_KEY" in it || "PLUGINS_KEY" in it } }.getOrDefault(false).not()) return@runCatching
+                val hasMarkerKeys = main.exists() && SharedPreferencesImpl.withFileLock(main) {
+                    main.exists() && runCatching { main.readText().let { "REPOSITORIES_KEY" in it || "PLUGINS_KEY" in it } }.getOrDefault(false)
+                }
+                if (!hasMarkerKeys) return@runCatching
                 val keep = folder ?: return@runCatching
                 val target = File(keep, "shared_prefs").apply { mkdirs() }
-                for (f in files) f.copyTo(File(target, f.name), overwrite = true)
+                for (f in files) {
+                    SharedPreferencesImpl.withFileLock(f) {
+                        if (f.isFile) f.copyTo(File(target, f.name), overwrite = true)
+                    }
+                }
                 File(keep, "version.txt").writeText(AppInfo.version)
             }.onFailure { Log.w(TAG, "copy failed: ${it.message}") }
         })

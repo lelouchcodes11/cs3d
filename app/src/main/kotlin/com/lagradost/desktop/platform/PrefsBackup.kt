@@ -48,7 +48,11 @@ object PrefsBackup {
                 val root = File(data, "backups").apply { mkdirs() }
                 val folder = File(root, "prefs-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date(now)))
                 folder.mkdirs()
-                for (f in files) f.copyTo(File(folder, f.name), overwrite = true)
+                for (f in files) {
+                    SharedPreferencesImpl.withFileLock(f) {
+                        if (f.isFile) f.copyTo(File(folder, f.name), overwrite = true)
+                    }
+                }
                 // oldest first (the names sort by time)
                 // (the newest copy that still has the extension list is never deleted: a sync that empties the store would otherwise push the
                 // last good copy out within a few starts: 2026-10-14, a profile tombstone from another device wiped the list)

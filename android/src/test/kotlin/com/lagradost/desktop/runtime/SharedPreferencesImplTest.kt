@@ -313,6 +313,172 @@ class SharedPreferencesImplTest {
             prevDataDir?.let { AndroidRuntime.init(it) }
         }
     }
+
+    private fun updateWalBaseHeader(wal: File, xml: File) {
+        val bytes = wal.readBytes()
+        val buf = java.nio.ByteBuffer.wrap(bytes)
+        assertEquals(0x57414C42, buf.int, "Expected WALB base header")
+        buf.putLong(xml.lastModified())
+        buf.putLong(xml.length())
+        wal.writeBytes(bytes)
+    }
+
+    @Test
+    fun corruptBaseXmlDuringFullReloadWithNonEmptyWalAbortsWithoutWipingAndRecovers() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "corrupt_reload.xml")
+        val wal = File(dir, "corrupt_reload.xml.wal")
+        val prefs = SharedPreferencesImpl(file)
+        try {
+            prefs.edit()
+                .putString("base_1", "v1")
+                .putString("base_2", "v2")
+                .commit()
+            prefs.edit().putString("wal_1", "from-wal").commit()
+            assertTrue(wal.isFile && wal.length() > 0L)
+
+            val originalXml = file.readBytes()
+            val corruptXml = "<map><string name=\"broken\">unterminated".toByteArray(Charsets.UTF_8)
+            file.writeBytes(corruptXml)
+            file.setLastModified(file.lastModified() + 2000L)
+            updateWalBaseHeader(wal, file)
+            val walBytesBefore = wal.readBytes()
+
+            // refreshFromDisk() must catch IOException, keep in-memory state intact, and not throw
+            prefs.refreshFromDisk()
+            assertEquals("v1", prefs.getString("base_1", null))
+            assertEquals("v2", prefs.getString("base_2", null))
+            assertEquals("from-wal", prefs.getString("wal_1", null))
+
+            // commit() must not wipe in-memory keys or overwrite disk; edit remains queued
+            prefs.edit().putString("queued", "pending-val").commit()
+            assertEquals("v1", prefs.getString("base_1", null))
+            assertEquals("v2", prefs.getString("base_2", null))
+            assertEquals("from-wal", prefs.getString("wal_1", null))
+            assertEquals("pending-val", prefs.getString("queued", null))
+            assertTrue(corruptXml.contentEquals(file.readBytes()), "Corrupt XML must not be overwritten with a wiped map on commit")
+            assertTrue(walBytesBefore.contentEquals(wal.readBytes()), "WAL must not be truncated on aborted commit")
+
+            // flushAndCompact() must also abort without overwriting XML or truncating WAL
+            prefs.flushAndCompact()
+            assertEquals("v1", prefs.getString("base_1", null))
+            assertEquals("v2", prefs.getString("base_2", null))
+            assertEquals("from-wal", prefs.getString("wal_1", null))
+            assertEquals("pending-val", prefs.getString("queued", null))
+            assertTrue(corruptXml.contentEquals(file.readBytes()), "Corrupt XML must not be overwritten on aborted flushAndCompact")
+            assertTrue(wal.length() > 0L, "WAL must not be truncated on aborted flushAndCompact")
+
+            // Once XML is readable again, flushAndCompact() recovers and persists base + WAL + queued edit
+            file.writeBytes(originalXml)
+            file.setLastModified(file.lastModified() + 4000L)
+            updateWalBaseHeader(wal, file)
+
+            prefs.flushAndCompact()
+            assertEquals(0L, wal.length(), "WAL should be truncated after recovery compaction")
+
+            val recovered = SharedPreferencesImpl(file)
+            try {
+                assertEquals("v1", recovered.getString("base_1", null))
+                assertEquals("v2", recovered.getString("base_2", null))
+                assertEquals("from-wal", recovered.getString("wal_1", null))
+                assertEquals("pending-val", recovered.getString("queued", null))
+            } finally {
+                recovered.closeAndUnregister()
+            }
+        } finally {
+            prefs.closeAndUnregister()
+        }
+    }
+
+    @Test
+    fun missingBaseXmlWithNonEmptyWalAbortsFullReloadWithoutWiping() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "missing_reload.xml")
+        val wal = File(dir, "missing_reload.xml.wal")
+        val prefs = SharedPreferencesImpl(file)
+        try {
+            prefs.edit()
+                .putString("base_1", "v1")
+                .putString("base_2", "v2")
+                .commit()
+            prefs.edit().putString("wal_1", "from-wal").commit()
+            assertTrue(wal.isFile && wal.length() > 20L)
+
+            val originalXml = file.readBytes()
+            // Convert WAL to legacy format (no WALB header) so readWalFrom(0L) returns deltas while XML is missing
+            val walWithoutBaseHeader = wal.readBytes().copyOfRange(20, wal.length().toInt())
+            wal.writeBytes(walWithoutBaseHeader)
+            assertTrue(file.delete())
+
+            prefs.refreshFromDisk()
+            assertEquals("v1", prefs.getString("base_1", null))
+            assertEquals("v2", prefs.getString("base_2", null))
+            assertEquals("from-wal", prefs.getString("wal_1", null))
+
+            prefs.edit().putString("queued", "after-missing").commit()
+            assertFalse(file.exists(), "Aborted commit must not write a wiped XML")
+            assertTrue(wal.length() > 0L, "Aborted commit must not truncate WAL")
+
+            prefs.flushAndCompact()
+            assertFalse(file.exists(), "Aborted flushAndCompact must not write a wiped XML")
+            assertTrue(wal.length() > 0L, "Aborted flushAndCompact must not truncate WAL")
+
+            // Restore base XML and verify full recovery including queued edit
+            file.writeBytes(originalXml)
+            wal.setLastModified(file.lastModified() + 5000L)
+            prefs.flushAndCompact()
+            assertEquals(0L, wal.length(), "WAL should be truncated after recovery")
+
+            val recovered = SharedPreferencesImpl(file)
+            try {
+                assertEquals("v1", recovered.getString("base_1", null))
+                assertEquals("v2", recovered.getString("base_2", null))
+                assertEquals("from-wal", recovered.getString("wal_1", null))
+                assertEquals("after-missing", recovered.getString("queued", null))
+            } finally {
+                recovered.closeAndUnregister()
+            }
+        } finally {
+            prefs.closeAndUnregister()
+        }
+    }
+
+    @Test
+    fun withFileLockSerializesConcurrentAccess() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "locked.xml")
+        val enteredFirst = java.util.concurrent.CountDownLatch(1)
+        val releaseFirst = java.util.concurrent.CountDownLatch(1)
+        val secondEnteredWhileFirstHeld = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstHolding = java.util.concurrent.atomic.AtomicBoolean(false)
+        val secondDone = java.util.concurrent.CountDownLatch(1)
+
+        val t1 = Thread {
+            SharedPreferencesImpl.withFileLock(file) {
+                firstHolding.set(true)
+                enteredFirst.countDown()
+                releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                firstHolding.set(false)
+            }
+        }
+        val t2 = Thread {
+            enteredFirst.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            SharedPreferencesImpl.withFileLock(file) {
+                if (firstHolding.get()) secondEnteredWhileFirstHeld.set(true)
+            }
+            secondDone.countDown()
+        }
+        t1.start()
+        t2.start()
+        assertTrue(enteredFirst.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(100)
+        assertFalse(secondDone.count == 0L, "Second thread must block while first holds withFileLock")
+        releaseFirst.countDown()
+        t1.join(5000)
+        t2.join(5000)
+        assertTrue(secondDone.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse(secondEnteredWhileFirstHeld.get(), "withFileLock must provide mutual exclusion")
+    }
 }
 
 /** A sync extension that lists the folder while the app saves must never find the profile missing */

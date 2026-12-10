@@ -11,6 +11,7 @@ import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.StringWriter
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -37,9 +38,6 @@ import kotlin.concurrent.write
  */
 class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     private val walFile: File = File(file.path + ".wal")
-    private val lockFile: File = file.parentFile?.let { File(it, "${file.nameWithoutExtension}.lock") }
-        ?: File("${file.nameWithoutExtension}.lock")
-    private val fileLockKey: String = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
 
     private val lock = ReentrantReadWriteLock()
     private var map: MutableMap<String, Any?> = HashMap()
@@ -78,6 +76,12 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     private data class DiskStamp(val xml: FileStamp, val wal: FileStamp)
 
     private data class WalReadResult(val deltas: List<Delta>, val validEndOffset: Long, val recordCount: Int, val stale: Boolean = false)
+
+    private sealed class XmlReadResult {
+        object Missing : XmlReadResult()
+        class Loaded(val map: MutableMap<String, Any?>) : XmlReadResult()
+        class Unreadable(val cause: Throwable) : XmlReadResult()
+    }
 
     companion object {
         private val NO_FILE = FileStamp(0L, -1L)
@@ -136,6 +140,34 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         private fun walLengthOf(f: File): Long = if (f.isFile) f.length() else 0L
 
         private fun fileLockFor(key: String): ReentrantLock = fileLocks.computeIfAbsent(key) { ReentrantLock() }
+
+        private fun lockFileFor(file: File): File =
+            file.parentFile?.let { File(it, "${file.nameWithoutExtension}.lock") }
+                ?: File("${file.nameWithoutExtension}.lock")
+
+        private fun lockKeyFor(file: File): String =
+            runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+
+        /** Runs [block] with [file]'s per-file lock held across threads and processes (when the OS lock cannot be had it runs with the in-process lock) */
+        fun <T> withFileLock(file: File, block: () -> T): T = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+            val processFileLock = fileLockFor(lockKeyFor(file))
+            processFileLock.lock()
+            var channel: FileChannel? = null
+            var held: java.nio.channels.FileLock? = null
+            try {
+                try {
+                    file.parentFile?.mkdirs()
+                    channel = FileChannel.open(lockFileFor(file).toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                    held = channel.lock()
+                } catch (_: Throwable) {
+                }
+                block()
+            } finally {
+                runCatching { held?.release() }
+                runCatching { channel?.close() }
+                processFileLock.unlock()
+            }
+        })
     }
 
     init {
@@ -155,25 +187,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     })
 
     /** Runs [block] with this preference file's per-file lock held across threads and processes (when the OS lock cannot be had it runs with the in-process lock) */
-    private fun <T> exclusive(block: () -> T): T = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
-        val processFileLock = fileLockFor(fileLockKey)
-        processFileLock.lock()
-        var channel: FileChannel? = null
-        var held: java.nio.channels.FileLock? = null
-        try {
-            try {
-                file.parentFile?.mkdirs()
-                channel = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
-                held = channel.lock()
-            } catch (_: Throwable) {
-            }
-            block()
-        } finally {
-            runCatching { held?.release() }
-            runCatching { channel?.close() }
-            processFileLock.unlock()
-        }
-    })
+    private fun <T> exclusive(block: () -> T): T = withFileLock(file, block)
 
     /** True when `<name>.xml` was modified externally after the last WAL was created (checked via WAL base-XML stamp when present, falling back to mtime for legacy WALs) */
     private fun isWalStaleExclusive(): Boolean {
@@ -260,14 +274,14 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         }
     }
 
-    /** The file as it is now, null when it is not there or cannot be read (nothing is changed on the disk) */
-    private fun readIfReadable(): MutableMap<String, Any?>? {
+    /** Reads the file as it is now without modifying it (distinguishing missing from unreadable) */
+    private fun readIfReadable(): XmlReadResult {
         settleOldBackup()
-        if (!file.exists()) return null
+        if (!file.exists()) return XmlReadResult.Missing
         return try {
-            FileInputStream(file).use { stream -> parse(stream) }
+            XmlReadResult.Loaded(FileInputStream(file).use { stream -> parse(stream) })
         } catch (t: Throwable) {
-            null
+            XmlReadResult.Unreadable(t)
         }
     }
 
@@ -651,12 +665,25 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         }
 
         // Full reload: another process compacted, the WAL shrank/had a corrupt tail, or the XML file was edited externally
-        val base = readIfReadable()
+        val baseResult = readIfReadable()
+        if (baseResult is XmlReadResult.Unreadable) {
+            throw IOException("Failed to read ${file.name} during full reload", baseResult.cause)
+        }
         val staleWal = isWalStaleExclusive()
         val wal = if (!staleWal && currentWalLen > 0L) readWalFrom(0L) else WalReadResult(emptyList(), 0L, 0, stale = staleWal)
-        val changed = if (base != null || wal.deltas.isNotEmpty()) {
+        val base = when (baseResult) {
+            is XmlReadResult.Loaded -> baseResult.map
+            is XmlReadResult.Missing -> {
+                if (wal.deltas.isNotEmpty()) {
+                    throw IOException("Base XML ${file.name} is missing while WAL contains ${wal.deltas.size} delta(s)")
+                }
+                null
+            }
+            is XmlReadResult.Unreadable -> throw IOException("Failed to read ${file.name} during full reload", baseResult.cause)
+        }
+        val changed = if (base != null) {
             lock.write {
-                val merged: MutableMap<String, Any?> = if (base != null) HashMap(base) else HashMap()
+                val merged: MutableMap<String, Any?> = HashMap(base)
                 for (d in wal.deltas) applyDelta(merged, d.clear, d.del, d.put)
                 if (ownDelta != null) applyDelta(merged, ownDelta.clear, ownDelta.del, ownDelta.put)
                 applyDelta(merged, pendingClear, pendingDel, pendingPut)
@@ -771,14 +798,19 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     }
 
     /** Takes over what another process wrote to the file or journal (the timer calls this every second) */
-    private fun refreshFromDisk() {
+    internal fun refreshFromDisk() {
         if (!loaded || currentDiskStamp() == diskStamp) return
         var changed: List<String?> = emptyList()
-        synchronized(this) {
-            exclusive {
-                if (currentDiskStamp() == diskStamp) return@exclusive
-                changed = syncFromDiskExclusive(null)
+        try {
+            synchronized(this) {
+                exclusive {
+                    if (currentDiskStamp() == diskStamp) return@exclusive
+                    changed = syncFromDiskExclusive(null)
+                }
             }
+        } catch (e: IOException) {
+            android.util.Log.w("SharedPreferences", "Failed to refresh ${file.name}: ${e.message}")
+            return
         }
         notifyListeners(changed)
     }
