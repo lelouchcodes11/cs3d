@@ -45,7 +45,33 @@ open class MpvPlayer internal constructor(
         /** How much earlier CNCVerse whole-file subtitles are shown (see shiftedStreamSubtitle) */
         private const val STREAM_SUB_SHIFT_MS = 850L
         /** The most an online subtitle download is read (a zip of a whole season is a few MB) */
-        private const val SUBTITLE_DOWNLOAD_LIMIT = 24 * 1024 * 1024
+        internal const val SUBTITLE_DOWNLOAD_LIMIT = 24 * 1024 * 1024
+
+        /** Guarded OkHttpClient for host-side subtitle downloads (blocks loopback/private IPs, DNS rebinding, and private redirects). */
+        internal fun subtitleHttpClient(timeoutSeconds: Long): okhttp3.OkHttpClient {
+            val base = com.lagradost.cloudstream3.app.baseClient
+            return com.lagradost.desktop.net.PrivateNetworkHttp.guard(
+                base.newBuilder()
+                    .callTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+                    .connectTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS),
+                base.dns,
+            ).build()
+        }
+
+        /** Builds a subtitle HTTP GET request preserving [headers] and falling back to the app default User-Agent. */
+        internal fun buildSubtitleRequest(httpUrl: okhttp3.HttpUrl, headers: Map<String, String> = emptyMap()): okhttp3.Request {
+            val builder = okhttp3.Request.Builder().url(httpUrl).get()
+            var hasUserAgent = false
+            for ((k, v) in headers) {
+                if (k.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+                runCatching { builder.header(k, v) }
+            }
+            if (!hasUserAgent) {
+                builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
+            }
+            return builder.build()
+        }
 
         /** A live seek stops this far (s) before the newest buffered picture: a reserve for segments that come late */
         const val LIVE_MARGIN_S = 6.0
@@ -1126,7 +1152,9 @@ open class MpvPlayer internal constructor(
         }
     }
 
-    fun mpvCommandResult(vararg args: String): Int = withCoreLease { ctx ->
+    open fun mpvErrorString(code: Int): String? = mpv.mpv_error_string(code)
+
+    open fun mpvCommandResult(vararg args: String): Int = withCoreLease { ctx ->
         val arr = arrayOfNulls<String>(args.size + 1)
         for (i in args.indices) arr[i] = args[i]
         arr[args.size] = null
@@ -1885,7 +1913,7 @@ open class MpvPlayer internal constructor(
                 Log.i(TAG, "stream subtitles in the chosen language added after ${System.currentTimeMillis() - started} ms")
                 syncSubtitles()
             }
-            val file = runCatching { files[i].get(30, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() ?: sub.url
+            val file = runCatching { files[i].get(30, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() ?: continue
             addStreamSubtitleIfAbsent(
                 file = file,
                 existingFiles = existingFiles,
@@ -1901,22 +1929,40 @@ open class MpvPlayer internal constructor(
     /**
      * CNCVerse's whole-file subtitles (no X-TIMESTAMP-MAP) are timed ~0.85 s later than their streams: measured against the speech onsets of the
      * audio (Netflix Squid Game: 0.71-0.93 s over 5 lines, Prime Sardar 2: 0.75-1.0 s; the same with the previous libmpv). The file is fetched once
-     * and added with its cues moved earlier by that much; null = could not be fetched (the link is added as it is).
+     * through the guarded HTTP client and saved locally (with cues shifted when needed); null = blocked or could not be fetched (never passed raw to mpv).
      */
-    private fun shiftedStreamSubtitle(url: String): String? = shiftedStreamSubs.getOrPut(url) {
+    internal fun shiftedStreamSubtitle(url: String): String? = shiftedStreamSubs.getOrPut(url) {
         runCatching {
-            val text = kotlinx.coroutines.runBlocking { com.lagradost.cloudstream3.app.get(url, timeout = 15).text }
-            if (!text.trimStart().startsWith("WEBVTT") || text.contains("X-TIMESTAMP-MAP")) return@runCatching ""
-            val time = Regex("(?:(\\d+):)?(\\d{2}):(\\d{2})\\.(\\d{3})")
-            val shifted = text.lineSequence().joinToString("\n") { line ->
-                if (!line.contains("-->")) line else time.replace(line) { m ->
-                    val (h, mi, s, ms) = m.destructured
-                    val t = ((h.ifEmpty { "0" }.toLong() * 3600 + mi.toLong() * 60 + s.toLong()) * 1000 + ms.toLong() - STREAM_SUB_SHIFT_MS).coerceAtLeast(0)
-                    "%02d:%02d:%02d.%03d".format(t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
+            val httpUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
+            val client = subtitleHttpClient(timeoutSeconds = 15)
+            client.newCall(buildSubtitleRequest(httpUrl)).execute().use { response ->
+                if (!response.isSuccessful) return@runCatching ""
+                val bytes = response.body.byteStream().use { it.readNBytes(SUBTITLE_DOWNLOAD_LIMIT + 1) }
+                if (bytes.isEmpty() || bytes.size > SUBTITLE_DOWNLOAD_LIMIT) return@runCatching ""
+                val text = String(bytes, Charsets.UTF_8)
+                val cacheDir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache").also { it.mkdirs() }
+                if (text.trimStart().startsWith("WEBVTT") && !text.contains("X-TIMESTAMP-MAP")) {
+                    val time = Regex("(?:(\\d+):)?(\\d{2}):(\\d{2})\\.(\\d{3})")
+                    val shifted = text.lineSequence().joinToString("\n") { line ->
+                        if (!line.contains("-->")) line else time.replace(line) { m ->
+                            val (h, mi, s, ms) = m.destructured
+                            val t = ((h.ifEmpty { "0" }.toLong() * 3600 + mi.toLong() * 60 + s.toLong()) * 1000 + ms.toLong() - STREAM_SUB_SHIFT_MS).coerceAtLeast(0)
+                            "%02d:%02d:%02d.%03d".format(t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
+                        }
+                    }
+                    java.io.File.createTempFile("streamsub-", ".vtt", cacheDir).apply { deleteOnExit(); writeText(shifted) }.absolutePath
+                } else {
+                    val ext = if (text.trimStart().startsWith("WEBVTT")) ".vtt" else ".srt"
+                    java.io.File.createTempFile("streamsub-", ext, cacheDir).apply { deleteOnExit(); writeBytes(bytes) }.absolutePath
                 }
             }
-            java.io.File.createTempFile("streamsub-", ".vtt", java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache").also { it.mkdirs() }).apply { deleteOnExit(); writeText(shifted) }.absolutePath
-        }.onFailure { Log.w(TAG, "stream subtitle not fetched: ${it.message}") }.getOrDefault("")
+        }.onFailure { err ->
+            if (err is com.lagradost.desktop.net.PrivateNetworkBlockedException) {
+                Log.w(TAG, "stream subtitle blocked: ${err.message}")
+            } else {
+                Log.w(TAG, "stream subtitle not fetched: ${err.message}")
+            }
+        }.getOrDefault("")
     }.takeIf { it.isNotEmpty() }
 
     private val shiftedStreamSubs = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -1968,15 +2014,38 @@ open class MpvPlayer internal constructor(
         return if (generation == fileGeneration) runCatching { task.get() }.getOrNull() else null
     }
 
-    private fun addExternal(sub: SubtitleData, generation: Int): Int? {
-        var url = com.lagradost.desktop.net.UrlFix.encode(sub.getFixedUrl())
+    internal fun addExternal(sub: SubtitleData, generation: Int = fileGeneration): Int? {
+        var url = com.lagradost.desktop.net.UrlFix.encode(sub.getFixedUrl().trim())
         if (url.isBlank()) return null
-        // file: URIs (Java writes file:/C:/...) become plain paths, which is what mpv opens
-        if (url.startsWith("file:", ignoreCase = true)) url = runCatching { java.io.File(java.net.URI(url)).path }.getOrDefault(url)
+        val isHttp = url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+        if (!isHttp) {
+            if (sub.origin != SubtitleOrigin.DOWNLOADED_FILE) {
+                Log.w(TAG, "sub-add ${sub.name}: blocked non-HTTP subtitle for origin ${sub.origin}")
+                synchronized(trackMapLock) {
+                    if (generation == fileGeneration) {
+                        externalTracks[sub.getId()] = -1
+                        externalFailedAt[sub.getId()] = System.currentTimeMillis()
+                    }
+                }
+                return null
+            }
+            // file: URIs (Java writes file:/C:/...) become plain paths, which is what mpv opens
+            if (url.startsWith("file:", ignoreCase = true)) {
+                url = runCatching { java.io.File(java.net.URI(url)).path }.getOrNull() ?: run {
+                    synchronized(trackMapLock) {
+                        if (generation == fileGeneration) {
+                            externalTracks[sub.getId()] = -1
+                            externalFailedAt[sub.getId()] = System.currentTimeMillis()
+                        }
+                    }
+                    return null
+                }
+            }
+        }
         fun addArgs(file: String) = arrayListOf("sub-add", file, "auto", sub.name.trim().ifBlank { "Subtitle" }).also { a -> sub.languageCode?.takeIf { it.isNotBlank() }?.let { a += it } }
         val link = url
         var webPage = false
-        if (url.startsWith("http", ignoreCase = true)) {
+        if (isHttp) {
             // the app's client (DNS over HTTPS, the link's headers) fetches it once and mpv opens the file: the subtitle then does not depend on the link
             // answering again when the track is switched away from and back to, or the video is reloaded
             val got = fetchOnce(sub, link)
@@ -1986,7 +2055,7 @@ open class MpvPlayer internal constructor(
         }
         if (generation != fileGeneration) return null // another file is playing now
         var result = if (webPage) -1 else mpvCommandResult(*addArgs(url).toTypedArray())
-        Log.i(TAG, "sub-add ${sub.name} (${url.take(160)}): ${if (webPage) "not a usable subtitle" else mpv.mpv_error_string(result)}")
+        Log.i(TAG, "sub-add ${sub.name} (${url.take(160)}): ${if (webPage) "not a usable subtitle" else mpvErrorString(result)}")
         synchronized(trackMapLock) {
             if (generation != fileGeneration) return null // another file is playing now
             if (result < 0) { externalTracks[sub.getId()] = -1; externalFailedAt[sub.getId()] = System.currentTimeMillis(); return null }
@@ -2002,7 +2071,7 @@ open class MpvPlayer internal constructor(
     }
 
     /** Fetches a subtitle file with the app's HTTP client into the cache folder; null when it is not a subtitle (a block page, an error) */
-    private class DownloadedSubtitle(val path: String?, val webPage: Boolean, val cues: Int = 0, val lastCueMs: Long = -1L, val profile: IntArray = IntArray(0), val firstCueMs: Long = -1L)
+    internal class DownloadedSubtitle(val path: String?, val webPage: Boolean, val cues: Int = 0, val lastCueMs: Long = -1L, val profile: IntArray = IntArray(0), val firstCueMs: Long = -1L)
 
     /** What looking at an online subtitle before it is chosen found: whether it is a subtitle at all, how many cues, where the last one ends */
     class SubtitleCheck(val usable: Boolean, val cues: Int, val lastCueMs: Long, val profile: IntArray = IntArray(0), val firstCueMs: Long = -1L)
@@ -2015,8 +2084,8 @@ open class MpvPlayer internal constructor(
      * first and leave the dead ones out. Null for what is not online. Call from a background thread.
      */
     fun checkSubtitle(sub: SubtitleData): SubtitleCheck? {
-        val url = com.lagradost.desktop.net.UrlFix.encode(sub.getFixedUrl())
-        if (!url.startsWith("http", ignoreCase = true)) return null
+        val url = com.lagradost.desktop.net.UrlFix.encode(sub.getFixedUrl().trim())
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return null
         subtitleChecks[url]?.let { return it }
         // one fetch per address: the check of the list and the automatic choice asked for the same file at the same moment, and it was fetched and read twice
         synchronized(fetchLocks.computeIfAbsent(url) { Any() }) {
@@ -2051,9 +2120,11 @@ open class MpvPlayer internal constructor(
         if (fileLoaded) subtitleTask { applySubtitleSelection() }
     }
 
-    private fun downloadSubtitle(sub: SubtitleData, url: String): DownloadedSubtitle = try {
-        kotlinx.coroutines.runBlocking {
-            var response = com.lagradost.cloudstream3.app.get(url, headers = sub.headers, timeout = 15)
+    internal fun downloadSubtitle(sub: SubtitleData, url: String): DownloadedSubtitle = try {
+        val httpUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
+        val client = subtitleHttpClient(timeoutSeconds = 15)
+        var response = client.newCall(buildSubtitleRequest(httpUrl, sub.headers)).execute()
+        try {
             // a subtitle on the video's own site that is refused (Movy: 403) is asked for again the way the video is (its headers, referer)
             val link = currentLink
             fun site(u: String?) = runCatching { java.net.URI(u!!.trim()).host?.lowercase()?.split('.')?.takeLast(2)?.joinToString(".") }.getOrNull()
@@ -2061,17 +2132,18 @@ open class MpvPlayer internal constructor(
                 val sent = buildMap { putAll(link.headers); if (link.referer.isNotBlank() && link.headers.keys.none { it.equals("Referer", true) }) put("Referer", link.referer); putAll(sub.headers) }
                 Log.i(TAG, "subtitle refused (${response.code}): again with the video's headers")
                 // the refused answer's body was never read or closed: its connection stayed taken (one per refused subtitle, dozens per title)
-                runCatching { response.okhttpResponse.close() }
-                response = com.lagradost.cloudstream3.app.get(url, headers = sent, timeout = 15)
+                runCatching { response.close() }
+                val retryUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
+                response = client.newCall(buildSubtitleRequest(retryUrl, sent)).execute()
             }
             // no more than a subtitle (or a zip of a season of them) can be: a "subtitle" link to a video or a large file was read whole into memory
-            val bytes = response.okhttpResponse.body.byteStream().use { it.readNBytes(SUBTITLE_DOWNLOAD_LIMIT + 1) }
+            val bytes = response.body.byteStream().use { it.readNBytes(SUBTITLE_DOWNLOAD_LIMIT + 1) }
             if (bytes.size > SUBTITLE_DOWNLOAD_LIMIT) {
                 Log.w(TAG, "subtitle download over ${SUBTITLE_DOWNLOAD_LIMIT / (1024 * 1024)} MB: not a subtitle")
-                return@runBlocking DownloadedSubtitle(null, false)
+                return DownloadedSubtitle(null, false)
             }
             val head = String(bytes, 0, minOf(bytes.size, 400), Charsets.UTF_8).trimStart()
-            val html = response.okhttpResponse.header("Content-Type")?.contains("html", true) == true || head.startsWith("<!") || head.startsWith("<html", true) || head.startsWith("<meta", true)
+            val html = response.header("Content-Type")?.contains("html", true) == true || head.startsWith("<!") || head.startsWith("<html", true) || head.startsWith("<meta", true)
             if (!response.isSuccessful || bytes.isEmpty() || html) {
                 Log.w(TAG, "subtitle download ${response.code} ${bytes.size} bytes, ${if (html) "an HTML page, not a subtitle" else "no subtitle"}: ${head.take(100).replace(Regex("[\\s]+"), " ").trim()}")
                 DownloadedSubtitle(null, html)
@@ -2086,7 +2158,12 @@ open class MpvPlayer internal constructor(
                     DownloadedSubtitle(java.io.File.createTempFile("subtitle-", clean.extension, java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache").also { it.mkdirs() }).apply { deleteOnExit(); writeBytes(clean.bytes) }.absolutePath, false, clean.cues, clean.lastCueMs, clean.profile, clean.firstCueMs)
                 }
             }
+        } finally {
+            runCatching { response.close() }
         }
+    } catch (e: com.lagradost.desktop.net.PrivateNetworkBlockedException) {
+        Log.w(TAG, "subtitle download blocked: ${e.message}")
+        DownloadedSubtitle(null, false)
     } catch (t: Throwable) {
         Log.w(TAG, "subtitle download failed: ${t.message}")
         DownloadedSubtitle(null, false)

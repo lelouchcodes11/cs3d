@@ -473,19 +473,47 @@ object ExternalPlayers {
     private fun subtitleFile(subtitles: List<SubtitleData>): File? = subtitleFiles(subtitles, 1).firstOrNull()
 
     /** Up to [max] subtitle files that download (local files, English first): what the other player is given with the video */
-    private fun subtitleFiles(subtitles: List<SubtitleData>, max: Int): List<File> {
+    internal fun subtitleFiles(subtitles: List<SubtitleData>, max: Int): List<File> {
         val ordered = subtitles.filter { it.origin != com.lagradost.cloudstream3.ui.player.SubtitleOrigin.EMBEDDED_IN_VIDEO }
             .sortedByDescending { (it.languageCode ?: "").startsWith("en", true) || it.originalName.contains("english", true) }
         val found = ArrayList<File>()
         for (sub in ordered.take(max + 4)) {
             if (found.size >= max) break
             val file = runCatching {
-                if (sub.url.startsWith("file:")) return@runCatching File(java.net.URI(sub.url))
-                val bytes = kotlinx.coroutines.runBlocking { com.lagradost.cloudstream3.app.get(sub.url, headers = sub.headers, timeout = 12).okhttpResponse.body.bytes() }
-                val head = String(bytes, 0, minOf(bytes.size, 200), Charsets.UTF_8).trimStart()
-                if (bytes.isEmpty() || head.startsWith("<")) return@runCatching null
-                val ext = when { sub.mimeType.contains("vtt") -> ".vtt"; sub.mimeType.contains("ass") || sub.mimeType.contains("ssa") -> ".ass"; else -> ".srt" }
-                File.createTempFile("subtitle-", ext).apply { deleteOnExit(); writeBytes(bytes) }
+                val rawUrl = com.lagradost.desktop.net.UrlFix.encode(sub.getFixedUrl().trim())
+                if (rawUrl.isBlank()) return@runCatching null
+                val isHttp = rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)
+                if (!isHttp) {
+                    if (sub.origin != com.lagradost.cloudstream3.ui.player.SubtitleOrigin.DOWNLOADED_FILE) {
+                        Log.w(TAG, "subtitle ${sub.name}: blocked non-HTTP subtitle for origin ${sub.origin}")
+                        return@runCatching null
+                    }
+                    return@runCatching if (rawUrl.startsWith("file:", ignoreCase = true)) {
+                        File(java.net.URI(rawUrl))
+                    } else {
+                        File(rawUrl)
+                    }
+                }
+                val httpUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(rawUrl)
+                val client = MpvPlayer.subtitleHttpClient(timeoutSeconds = 12)
+                val request = MpvPlayer.buildSubtitleRequest(httpUrl, sub.headers)
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@runCatching null
+                    val bytes = response.body.byteStream().use { it.readNBytes(MpvPlayer.SUBTITLE_DOWNLOAD_LIMIT + 1) }
+                    if (bytes.isEmpty() || bytes.size > MpvPlayer.SUBTITLE_DOWNLOAD_LIMIT) return@runCatching null
+                    val head = String(bytes, 0, minOf(bytes.size, 200), Charsets.UTF_8).trimStart()
+                    if (head.startsWith("<")) return@runCatching null
+                    val ext = when {
+                        sub.mimeType.contains("vtt") -> ".vtt"
+                        sub.mimeType.contains("ass") || sub.mimeType.contains("ssa") -> ".ass"
+                        else -> ".srt"
+                    }
+                    File.createTempFile("subtitle-", ext).apply { deleteOnExit(); writeBytes(bytes) }
+                }
+            }.onFailure { err ->
+                if (err is com.lagradost.desktop.net.PrivateNetworkBlockedException) {
+                    Log.w(TAG, "subtitle download blocked: ${err.message}")
+                }
             }.getOrNull()
             if (file != null && file !in found) found += file
         }
