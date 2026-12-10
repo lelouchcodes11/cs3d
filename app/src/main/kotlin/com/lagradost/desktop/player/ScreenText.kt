@@ -23,6 +23,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
@@ -111,7 +112,7 @@ object ScreenText {
         val player = MpvPlayer.active ?: return State.Problem("Nothing is playing", "Start a video first.", autoClose = true)
         // the pause settles: the frame is the one the viewer sees
         delay(150)
-        val dir = File(System.getProperty("java.io.tmpdir"), "cloudstream-desktop").apply { mkdirs() }
+        val dir = tempDir()
         val png = File(dir, "screen-text-${System.nanoTime()}.png")
         try {
             if (!player.captureFrame(png)) return State.Problem("Could not take the picture", "The player did not hand over the frame. Try again in a moment.", autoClose = true)
@@ -164,32 +165,50 @@ object ScreenText {
 
     class Ocr(val error: String?, val available: String, val w: Float, val h: Float, val lines: List<OcrLine>)
 
-    private val script: File by lazy {
-        val dir = File(System.getProperty("java.io.tmpdir"), "cloudstream-desktop").apply { mkdirs() }
-        val bytes = ScreenText::class.java.getResourceAsStream("/ocr.ps1")!!.use { it.readBytes() }
-        File(dir, "ocr-${bytes.contentHashCode().toUInt().toString(16)}.ps1").also { f -> if (!f.exists() || f.length() != bytes.size.toLong()) f.writeBytes(bytes) }
+    private val scriptBytes: ByteArray by lazy {
+        ScreenText::class.java.getResourceAsStream("/ocr.ps1")!!.use { it.readBytes() }
+    }
+
+    internal fun tempDir(): File = File(System.getProperty("java.io.tmpdir"), "cloudstream-desktop").apply { mkdirs() }
+
+    /** Writes the bundled OCR script to a fresh temporary file inside the host-only denied directory so no pre-existing or modified script is ever executed */
+    internal fun createScriptFile(dir: File = tempDir()): File {
+        dir.mkdirs()
+        val path = Files.createTempFile(dir.toPath(), "ocr-", ".ps1")
+        try {
+            Files.write(path, scriptBytes)
+            return path.toFile()
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(path) }
+            throw t
+        }
     }
 
     /** Windows' own OCR through PowerShell (the Windows.Media.Ocr classes are WinRT; ~0.7 s for a 1080p picture) */
     private suspend fun recognise(png: File, from: String): Ocr = withContext(Dispatchers.IO) {
         val langs = if (from == "profile") "profile" else from
         val powershell = File(System.getenv("SystemRoot") ?: "C:\\Windows", "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
-        val p = ProcessBuilder(
-            powershell.path, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script.path, "-Image", png.absolutePath, "-Langs", langs,
-        ).redirectErrorStream(false).start()
+        val scriptFile = createScriptFile()
         try {
-            p.outputStream.close()
-            val out = CompletableFuture.supplyAsync { p.inputStream.readBytes() }
-            val err = CompletableFuture.supplyAsync { runCatching { p.errorStream.readBytes() }.getOrDefault(ByteArray(0)) }
-            if (!p.waitFor(30, TimeUnit.SECONDS)) {
-                p.destroyForcibly()
-                throw IllegalStateException("Windows did not answer in time")
+            val p = ProcessBuilder(
+                powershell.path, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptFile.path, "-Image", png.absolutePath, "-Langs", langs,
+            ).redirectErrorStream(false).start()
+            try {
+                p.outputStream.close()
+                val out = CompletableFuture.supplyAsync { p.inputStream.readBytes() }
+                val err = CompletableFuture.supplyAsync { runCatching { p.errorStream.readBytes() }.getOrDefault(ByteArray(0)) }
+                if (!p.waitFor(30, TimeUnit.SECONDS)) {
+                    p.destroyForcibly()
+                    throw IllegalStateException("Windows did not answer in time")
+                }
+                val text = String(out.get(5, TimeUnit.SECONDS), Charsets.UTF_8).trim().trimStart('\uFEFF')
+                if (text.isBlank()) throw IllegalStateException("Windows OCR gave no answer " + String(err.get(2, TimeUnit.SECONDS), Charsets.UTF_8).take(300))
+                parse(text)
+            } finally {
+                if (p.isAlive) p.destroyForcibly()
             }
-            val text = String(out.get(5, TimeUnit.SECONDS), Charsets.UTF_8).trim().trimStart('\uFEFF')
-            if (text.isBlank()) throw IllegalStateException("Windows OCR gave no answer " + String(err.get(2, TimeUnit.SECONDS), Charsets.UTF_8).take(300))
-            parse(text)
         } finally {
-            if (p.isAlive) p.destroyForcibly()
+            runCatching { scriptFile.delete() }
         }
     }
 

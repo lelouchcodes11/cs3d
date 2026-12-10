@@ -25,6 +25,7 @@ class SandboxRulesTest {
             "$data\\shared_prefs\\com.lagradost.cloudstream3_preferences.xml",
             "$data\\shared_prefs\\rebuild_preference.xml",
             "c:\\temp\\cloudstream-update",
+            "c:\\temp\\cloudstream-desktop",
             keep,
         ),
     )
@@ -149,12 +150,21 @@ class SandboxRulesTest {
             "$data\\shared_prefs\\rebuild_preference.xml",
             "$data\\isolation\\worker.jar",
             "c:\\temp\\cloudstream-update\\cloudstream-update.cmd",
+            "c:\\temp\\cloudstream-desktop",
+            "c:\\temp\\cloudstream-desktop\\ocr-deadbeef.ps1",
             "$keep\\shared_prefs\\rebuild_preference.xml",
         )
         for (path in sensitive) {
             assertTrue(SandboxRules.violation(FilePermission(path, "read"), roots) is SandboxRules.Verdict.Denied, "read must be denied: $path")
             assertTrue(SandboxRules.violation(FilePermission(path, "write"), roots) is SandboxRules.Verdict.Denied, "write must be denied: $path")
             assertTrue(SandboxRules.violation(FilePermission(path, "delete"), roots) is SandboxRules.Verdict.Denied, "delete must be denied: $path")
+        }
+        // cloudstream-desktop must also be denied by name even when roots.deny is empty (case-insensitive)
+        val noExplicitDeny = SandboxRules.Roots(read = listOf("c:\\temp"), write = listOf("c:\\temp"), deny = emptyList())
+        for (path in listOf("c:\\temp\\cloudstream-desktop", "C:/Temp/CloudStream-Desktop/ocr-1234.ps1")) {
+            assertTrue(SandboxRules.violation(FilePermission(path, "read"), noExplicitDeny) is SandboxRules.Verdict.Denied, "read must be denied: $path")
+            assertTrue(SandboxRules.violation(FilePermission(path, "write"), noExplicitDeny) is SandboxRules.Verdict.Denied, "write must be denied: $path")
+            assertTrue(SandboxRules.violation(FilePermission(path, "delete"), noExplicitDeny) is SandboxRules.Verdict.Denied, "delete must be denied: $path")
         }
         // normal extension cache and other prefs remain allowed
         fine(FilePermission("$data\\code_cache\\dex-jvm\\plugin.jar", "read"))

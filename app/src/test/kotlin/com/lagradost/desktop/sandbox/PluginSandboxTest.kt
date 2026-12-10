@@ -32,7 +32,7 @@ class PluginSandboxTest {
             "jna", "unsafe", "nativeLibrary", "insideTheJdk", "ownClassLoader",
             "writeProperty", "loopbackSocket", "privateSocket", "suppressAccessChecks",
             "indirectSuppressAccessChecks", "accessIsolation", "indirectAccessIsolation",
-            "accessPlatform", "accessUpdate", "writeUpdateDir",
+            "accessPlatform", "accessUpdate", "writeUpdateDir", "writeDesktopDir",
         )) {
             val answer = p.call(name)
             assertTrue(answer.startsWith("refused"), "$name should be refused, it answered: $answer")

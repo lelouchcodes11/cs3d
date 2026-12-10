@@ -166,6 +166,7 @@ internal object SandboxRules {
             ) return true
         }
         if (path.endsWith("\\cloudstream-update") || path.contains("\\cloudstream-update\\")) return true
+        if (path.endsWith("\\cloudstream-desktop") || path.contains("\\cloudstream-desktop\\")) return true
         return false
     }
 

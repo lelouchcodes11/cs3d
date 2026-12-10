@@ -413,6 +413,7 @@ object PluginSandbox {
             }
             if (tmpDir != null) {
                 norm(File(tmpDir, "cloudstream-update").path)?.let(::add)
+                norm(File(tmpDir, "cloudstream-desktop").path)?.let(::add)
             }
             runCatching { com.lagradost.desktop.platform.DataKeep.folder?.path }.getOrNull()?.let(::norm)?.let(::add)
         }.distinct()

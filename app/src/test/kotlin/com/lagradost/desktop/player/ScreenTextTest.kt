@@ -1,7 +1,12 @@
 package com.lagradost.desktop.player
 
+import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -62,5 +67,48 @@ class ScreenTextTest {
     fun theTranslationAnswerIsJoinedFromItsSegments() {
         val body = """[[["Durabilidad: ","Durability: ",null,null,3],["1090 / 1090","1090 / 1090",null,null,3]],null,"en"]"""
         assertEquals("Durabilidad: 1090 / 1090", ScreenText.parseTranslation(body))
+    }
+
+    @Test
+    fun ocrScriptIgnoresPreExistingSameLengthTamperedFile() {
+        val expected = ScreenText::class.java.getResourceAsStream("/ocr.ps1")!!.use { it.readBytes() }
+        val dir = Files.createTempDirectory("cs3d-screen-text-test").toFile()
+        var created: File? = null
+        try {
+            val marker = "# CANARY_MARKER\n".toByteArray(Charsets.UTF_8)
+            val canaryBytes = ByteArray(expected.size) { i -> if (i < marker.size) marker[i] else ' '.code.toByte() }
+            val predictable = File(dir, "ocr-${expected.contentHashCode().toUInt().toString(16)}.ps1")
+            predictable.writeBytes(canaryBytes)
+            assertEquals(expected.size.toLong(), predictable.length())
+
+            created = ScreenText.createScriptFile(dir)
+            assertTrue(created.isFile)
+            assertNotEquals(predictable.canonicalPath, created.canonicalPath)
+            val actualBytes = created.readBytes()
+            assertFalse(String(actualBytes, Charsets.UTF_8).startsWith("# CANARY_MARKER"))
+            assertContentEquals(expected, actualBytes)
+        } finally {
+            created?.delete()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ocrScriptCreatesDistinctVerifiedFilesPerInvocation() {
+        val expected = ScreenText::class.java.getResourceAsStream("/ocr.ps1")!!.use { it.readBytes() }
+        val dir = Files.createTempDirectory("cs3d-screen-text-concurrent-test").toFile()
+        var first: File? = null
+        var second: File? = null
+        try {
+            first = ScreenText.createScriptFile(dir)
+            second = ScreenText.createScriptFile(dir)
+            assertNotEquals(first.canonicalPath, second.canonicalPath)
+            assertContentEquals(expected, first.readBytes())
+            assertContentEquals(expected, second.readBytes())
+        } finally {
+            first?.delete()
+            second?.delete()
+            dir.deleteRecursively()
+        }
     }
 }

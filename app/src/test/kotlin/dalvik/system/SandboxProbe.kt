@@ -52,6 +52,7 @@ class SandboxProbe {
     fun writeRebuildPrefs(dataDirPath: String) = attempt { java.nio.file.Files.writeString(File(dataDirPath, "shared_prefs/rebuild_preference.xml").toPath(), "<map/>") }
     fun readIsolationDir(dataDirPath: String) = attempt { File(dataDirPath, "isolation/test.txt").exists() }
     fun writeUpdateDir() = attempt { File(System.getProperty("java.io.tmpdir"), "cloudstream-update/evil.cmd").exists() }
+    fun writeDesktopDir() = attempt { File(System.getProperty("java.io.tmpdir"), "cloudstream-desktop/ocr-evil.ps1").writeText("# evil") }
     fun loopbackSocket() = attempt { System.getSecurityManager()?.checkPermission(java.net.SocketPermission("127.0.0.1:52525", "connect,resolve")) }
     fun privateSocket() = attempt { System.getSecurityManager()?.checkPermission(java.net.SocketPermission("192.168.1.1:80", "connect,resolve")) }
     fun publicSocket() = attempt { System.getSecurityManager()?.checkPermission(java.net.SocketPermission("8.8.8.8:443", "connect,resolve")) }
