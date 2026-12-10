@@ -193,4 +193,106 @@ class ExternalMpvTest {
             dir.deleteRecursively()
         }
     }
+
+    private fun withInterceptedProvider(sourceName: String, block: () -> Unit) {
+        val provider = object : com.lagradost.cloudstream3.MainAPI() {
+            override var name = sourceName
+            override fun getVideoInterceptor(extractorLink: ExtractorLink): okhttp3.Interceptor =
+                okhttp3.Interceptor { chain -> chain.proceed(chain.request()) }
+        }
+        synchronized(com.lagradost.cloudstream3.APIHolder.allProviders) {
+            com.lagradost.cloudstream3.APIHolder.allProviders.add(provider)
+        }
+        try {
+            block()
+        } finally {
+            synchronized(com.lagradost.cloudstream3.APIHolder.allProviders) {
+                com.lagradost.cloudstream3.APIHolder.allProviders.remove(provider)
+            }
+        }
+    }
+
+    private fun linkForSource(source: String, url: String, type: ExtractorLinkType): ExtractorLink =
+        runBlocking { newExtractorLink(source, "Test", url, type) }
+
+    @Test
+    fun interceptedMpvLinksWrapInMatchingLoopbackProxy() {
+        val source = "ExternalMpvInterceptedProvider"
+        withInterceptedProvider(source) {
+            val videoCmd = ExternalPlayers.mpvCommand(exe, linkForSource(source, "https://cdn.example.invalid/v.mp4", ExtractorLinkType.VIDEO), "V")
+            val hlsCmd = ExternalPlayers.mpvCommand(exe, linkForSource(source, "https://cdn.example.invalid/v.m3u8", ExtractorLinkType.M3U8), "H")
+            val dashCmd = ExternalPlayers.mpvCommand(exe, linkForSource(source, "https://cdn.example.invalid/v.mpd", ExtractorLinkType.DASH), "D")
+            try {
+                assertEquals("--", videoCmd[videoCmd.size - 2])
+                assertEquals("--", hlsCmd[hlsCmd.size - 2])
+                assertEquals("--", dashCmd[dashCmd.size - 2])
+                assertTrue(videoCmd.last().startsWith("http://127.0.0.1:") && videoCmd.last().contains("/m/"), "VIDEO should use RangeProxy: ${videoCmd.last()}")
+                assertTrue(hlsCmd.last().startsWith("http://127.0.0.1:") && hlsCmd.last().contains("/pl?"), "M3U8 should use HlsProxy: ${hlsCmd.last()}")
+                assertTrue(dashCmd.last().startsWith("http://127.0.0.1:") && dashCmd.last().contains("/d/"), "DASH should use DashProxy: ${dashCmd.last()}")
+            } finally {
+                VideoProxyRouter.cancel(videoCmd.last())
+                VideoProxyRouter.cancel(hlsCmd.last())
+                VideoProxyRouter.cancel(dashCmd.last())
+            }
+        }
+    }
+
+    @Test
+    fun interceptedVlcLinksWrapInMatchingLoopbackProxy() {
+        val source = "ExternalVlcInterceptedProvider"
+        withInterceptedProvider(source) {
+            val videoCmd = ExternalPlayers.vlcCommand(vlcExe, linkForSource(source, "https://cdn.example.invalid/v.mp4", ExtractorLinkType.VIDEO), "V")
+            val hlsCmd = ExternalPlayers.vlcCommand(vlcExe, linkForSource(source, "https://cdn.example.invalid/v.m3u8", ExtractorLinkType.M3U8), "H")
+            try {
+                assertEquals("--", videoCmd[videoCmd.size - 2])
+                assertEquals("--", hlsCmd[hlsCmd.size - 2])
+                assertTrue(videoCmd.last().startsWith("http://127.0.0.1:") && videoCmd.last().contains("/m/"), "VLC VIDEO should use RangeProxy: ${videoCmd.last()}")
+                assertTrue(hlsCmd.last().startsWith("http://127.0.0.1:") && hlsCmd.last().contains("/pl?"), "VLC M3U8 should use HlsProxy: ${hlsCmd.last()}")
+            } finally {
+                VideoProxyRouter.cancel(videoCmd.last())
+                VideoProxyRouter.cancel(hlsCmd.last())
+            }
+        }
+    }
+
+    @Test
+    fun openInEnergyRequiresLoopbackForInterceptedLinksAndProxiesWhenAllowed() {
+        val source = "ExternalEnergyInterceptedProvider"
+        val origInstalled = ExternalPlayers.energyInstalledCheck
+        val origLoopback = ExternalPlayers.energyLoopbackCheck
+        val origActivator = ExternalPlayers.energyActivator
+        withInterceptedProvider(source) {
+            try {
+                ExternalPlayers.energyInstalledCheck = { true }
+                // 1. Missing loopback exemption -> ENERGY_LOOPBACK even without custom headers
+                ExternalPlayers.energyLoopbackCheck = { false }
+                val videoLink = linkForSource(source, "https://cdn.example.invalid/v.mp4", ExtractorLinkType.VIDEO)
+                val blocked = ExternalPlayers.openInEnergy(videoLink, "Episode 1")
+                assertFalse(blocked.ok)
+                assertEquals(ExternalPlayers.ENERGY_LOOPBACK, blocked.message)
+
+                // 2. Loopback allowed -> wraps VIDEO in RangeProxy and M3U8 in HlsProxy
+                ExternalPlayers.energyLoopbackCheck = { true }
+                var playlistText = ""
+                ExternalPlayers.energyActivator = { _, path -> playlistText = File(path).readText() }
+
+                val videoOutcome = ExternalPlayers.openInEnergy(videoLink, "Episode 1")
+                assertTrue(videoOutcome.ok)
+                val videoUrl = playlistText.lineSequence().last { it.isNotBlank() }
+                assertTrue(videoUrl.startsWith("http://127.0.0.1:") && videoUrl.contains("/m/"), "Energy VIDEO should use RangeProxy: $videoUrl")
+                VideoProxyRouter.cancel(videoUrl)
+
+                val hlsLink = linkForSource(source, "https://cdn.example.invalid/v.m3u8", ExtractorLinkType.M3U8)
+                val hlsOutcome = ExternalPlayers.openInEnergy(hlsLink, "Episode 1")
+                assertTrue(hlsOutcome.ok)
+                val hlsUrl = playlistText.lineSequence().last { it.isNotBlank() }
+                assertTrue(hlsUrl.startsWith("http://127.0.0.1:") && hlsUrl.contains("/pl?"), "Energy M3U8 should use HlsProxy: $hlsUrl")
+                VideoProxyRouter.cancel(hlsUrl)
+            } finally {
+                ExternalPlayers.energyInstalledCheck = origInstalled
+                ExternalPlayers.energyLoopbackCheck = origLoopback
+                ExternalPlayers.energyActivator = origActivator
+            }
+        }
+    }
 }

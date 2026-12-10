@@ -65,24 +65,36 @@ object DashProxy {
             entry.periodsMerged = true
             Log.i(TAG, "live manifest: ${Regex("<Period\\b").findAll(raw).count()} periods (ad markers) given to the player as one")
         }
-        val m = HEX_NUMBER.find(text) ?: return if (text === raw) bytes else text.toByteArray(Charsets.UTF_8)
-        entry.hexWidth = m.groupValues[1].toInt()
-        entry.hexUpper = m.groupValues[2] == "X"
-        val decimal = HEX_NUMBER.replace(text) { "\$Number%0${it.groupValues[1]}d\$" }
-        // The segments of such a manifest are on the CDNs its absolute BaseURLs name, and ffmpeg would fetch them from there itself, with
-        // decimal numbers. They are routed through here instead (as "b<n>/" next to the manifest), so that the numbers can be turned into hex.
-        return BASE_URL.replace(decimal) { b ->
-            val address = b.groupValues[2].trim()
-            if (!address.startsWith("http", ignoreCase = true)) return@replace b.value
+        val m = HEX_NUMBER.find(text)
+        val transformed = if (m != null) {
+            entry.hexWidth = m.groupValues[1].toInt()
+            entry.hexUpper = m.groupValues[2] == "X"
+            HEX_NUMBER.replace(text) { "\$Number%0${it.groupValues[1]}d\$" }
+        } else {
+            text
+        }
+        if (m == null && entry.interceptor == null) {
+            return if (text === raw) bytes else text.toByteArray(Charsets.UTF_8)
+        }
+        // The segments of a hex-numbered or intercepted manifest are on the CDNs its absolute BaseURLs name, and ffmpeg would fetch them from there itself.
+        // They are routed through here instead (as "b<n>/" or "b<n>" next to the manifest), so that hex numbers can be turned back or the interceptor can run on every segment.
+        return BASE_URL.replace(transformed) { b ->
+            val rawAddress = b.groupValues[2].trim().replace("&amp;", "&")
+            val address = when {
+                rawAddress.startsWith("http://", ignoreCase = true) || rawAddress.startsWith("https://", ignoreCase = true) -> rawAddress
+                rawAddress.startsWith("//") -> entry.baseDir.toHttpUrlOrNull()?.resolve(rawAddress)?.toString() ?: return@replace b.value
+                else -> return@replace b.value
+            }
             val i = entry.bases.indexOf(address).takeIf { it >= 0 } ?: run { entry.bases.add(address); entry.bases.size - 1 }
-            "${b.groupValues[1]}b$i/</BaseURL>"
+            val suffix = if (address.endsWith("/") && '?' !in address) "/" else ""
+            "${b.groupValues[1]}b$i$suffix</BaseURL>"
         }.toByteArray(Charsets.UTF_8)
     }
 
     private val BASE_URL = Regex("""(<BaseURL[^>]*>)([^<]*)</BaseURL>""")
 
-    /** "b3/video/00001.m4s" is the file video/00001.m4s under the fourth absolute BaseURL (see [normalize]) */
-    private val ROUTED = Regex("""^b(\d+)/""")
+    /** "b3/video/00001.m4s" or "b3" is under the fourth absolute BaseURL (see [normalize]) */
+    private val ROUTED = Regex("""^b(\d+)(?:/(.*))?$""")
 
     /** A segment fetched ahead of the player's request */
     private class Cached(val contentType: String?, val body: ByteArray)
@@ -127,7 +139,7 @@ object DashProxy {
         }
         entry.cookieFor(builder.build().url.host, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { builder.header("Cookie", it) }
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
-        val call = client.newCall(builder.build())
+        val call = entry.httpClient.newCall(builder.build())
         entry.activeCalls.add(call)
         try {
             call.execute().use { r ->
@@ -168,7 +180,23 @@ object DashProxy {
         return true
     }
 
-    private class Entry(val url: String, val headers: Map<String, String>, val name: String) {
+    private class Entry(
+        val url: String,
+        val headers: Map<String, String>,
+        val name: String,
+        val interceptor: okhttp3.Interceptor? = null,
+    ) {
+        val httpClient: okhttp3.OkHttpClient by lazy {
+            interceptor?.let {
+                client.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build()
+            } ?: client
+        }
+
+        val freshHttpClient: okhttp3.OkHttpClient by lazy {
+            interceptor?.let {
+                freshClient.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build()
+            } ?: freshClient
+        }
         /**
          * The address the relative segment addresses of the manifest are resolved against: where the manifest came from, after its
          * redirects (a channel address that sends the player on to a CDN with a token: the segments are on that CDN, not on the first host)
@@ -398,7 +426,7 @@ object DashProxy {
                 entry.cookieFor(builder.build().url.host, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { builder.header("Cookie", it) }
                 if (entry.headers.keys.none { it.equals("User-Agent", true) }) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
                 builder.cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
-                val call = client.newCall(builder.build())
+                val call = entry.httpClient.newCall(builder.build())
                 entry.activeCalls.add(call)
                 try {
                     if (entry.cancelled) {
@@ -496,11 +524,18 @@ object DashProxy {
     }
 
     /** Address to give the player instead of [url] (the manifest); segments are asked for next to it */
-    fun wrap(url: String, headers: Map<String, String>, maxBandwidth: Long = 0L, startBehindSeconds: Double = 0.0, exactBandwidth: Long = 0L): String {
+    fun wrap(
+        url: String,
+        headers: Map<String, String>,
+        maxBandwidth: Long = 0L,
+        startBehindSeconds: Double = 0.0,
+        exactBandwidth: Long = 0L,
+        interceptor: okhttp3.Interceptor? = null,
+    ): String {
         if (entries.size > 50) entries.clear()
         val id = Integer.toHexString(url.hashCode()) + "-" + System.nanoTime().toString(16)
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "manifest.mpd" }
-        entries[id] = Entry(url, headers, name).also {
+        entries[id] = Entry(url, headers, name, interceptor).also {
             it.maxBandwidth = maxBandwidth
             it.exactBandwidth = exactBandwidth
             // a live channel opened at a given distance behind its live edge (the player's seek past its memory, or another source): 0 is the default, 30 s
@@ -523,7 +558,7 @@ object DashProxy {
         ex.requestHeaders.getFirst("Range")?.let { builder.header("Range", it) }
         if (fresh) builder.header("Connection", "close")
         if (ex.requestMethod.equals("HEAD", true)) builder.head()
-        val call = (if (fresh) freshClient else client).newCall(builder.build())
+        val call = (if (fresh) entry.freshHttpClient else entry.httpClient).newCall(builder.build())
         entry.activeCalls.add(call)
         try {
             if (entry.cancelled) {
@@ -552,11 +587,20 @@ object DashProxy {
         }
         val asked = path.substringAfter('/', "")
         val isManifest = asked == entry.name
-        // a segment under one of the absolute BaseURLs the manifest named ("b0/..."), see normalize
-        val routed = if (isManifest) null else ROUTED.find(asked)?.let { m -> entry.bases.getOrNull(m.groupValues[1].toInt())?.let { it to asked.substring(m.range.last + 1) } }
+        // a segment under one of the absolute BaseURLs the manifest named ("b0/..." or "b0"), see normalize
+        val routed = if (isManifest) null else ROUTED.matchEntire(asked)?.let { m ->
+            entry.bases.getOrNull(m.groupValues[1].toInt())?.let { it to m.groupValues[2] }
+        }
         val rest = routed?.second ?: asked
         // a manifest that was reached through a redirect with a token in its address: the segments get the token too (as a cookie it is sent by itself)
-        val url = if (isManifest) entry.url else (routed?.first ?: entry.baseDir) + entry.serverPath(rest) + ((ex.requestURI.rawQuery ?: entry.tokenQuery)?.let { "?$it" } ?: "")
+        val serverRest = entry.serverPath(rest)
+        val targetBase = when {
+            routed == null -> entry.baseDir + serverRest
+            serverRest.isEmpty() -> routed.first
+            else -> routed.first.toHttpUrlOrNull()?.resolve(serverRest)?.toString() ?: (routed.first + serverRest)
+        }
+        val extraQuery = ex.requestURI.rawQuery ?: if (routed == null) entry.tokenQuery else null
+        val url = if (isManifest) entry.url else targetBase + (extraQuery?.let { if (targetBase.contains('?')) "&$it" else "?$it" } ?: "")
         // the segment's place in the live manifest: which stream, which number (or time)
         val matched = if (!isManifest && entry.live) entry.timeline?.match(rest + (ex.requestURI.rawQuery?.let { "?$it" } ?: "")) else null
         val trace = System.getProperty("cloudstream.dashtrace") != null
@@ -595,7 +639,7 @@ object DashProxy {
         if (matched != null && !ex.requestMethod.equals("HEAD", true)) {
             val pending = entry.ahead.remove(url)
             if (pending != null) {
-                val hit = runCatching { pending.get(15, TimeUnit.SECONDS) }.getOrNull()
+                val hit = runCatching { pending.get(if (entry.interceptor != null) 60 else 15, TimeUnit.SECONDS) }.getOrNull()
                 if (hit != null && !entry.cancelled && serveCached(ex, hit)) {
                     if (trace) Log.i(TAG, "TRACE from memory ${rest.takeLast(30)}")
                     if (key != null) { if (entry.last[key] != rest) entry.sentCount.merge(key, 1, Int::plus); entry.last[key] = rest }

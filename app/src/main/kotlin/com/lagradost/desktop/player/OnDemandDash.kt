@@ -33,10 +33,13 @@ object OnDemandDash {
     private class Rep(val url: String, val bandwidth: Long, val height: Int, val hasAudio: Boolean)
 
     /** What to play instead of the manifest at [url], or null when it is another kind of DASH (live, segment lists, DRM...) */
-    fun resolve(url: String, headers: Map<String, String>): Files? {
+    fun resolve(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null): Files? {
         val builder = Request.Builder().url(url)
         for ((k, v) in headers) if (!k.equals("Range", true)) com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
-        val (xml, finalUrl) = client.newCall(builder.build()).execute().use { r ->
+        val fetchClient = interceptor?.let {
+            client.newBuilder().callTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build()
+        } ?: client
+        val (xml, finalUrl) = fetchClient.newCall(builder.build()).execute().use { r ->
             if (!r.isSuccessful || r.body.contentLength() > (8L shl 20)) return null
             r.body.string() to r.request.url.toString()
         }
@@ -86,8 +89,19 @@ object OnDemandDash {
         val audio = if (video.hasAudio) null else audios.maxByOrNull { it.bandwidth }?.url
         val kind = if (templated) "segment template as HLS" else "on-demand files"
         Log.i(TAG, "static DASH ($kind): ${video.height}p of ${videos.map { it.height }.sorted()} (cap $cap), audio ${if (audio != null) "separate" else "in the video"}")
-        return if (templated) Files(HlsProxy.serve(video.url), audio?.let { HlsProxy.serve(it) }, video.height)
-        else Files(video.url, audio, video.height)
+        return when {
+            templated -> Files(
+                HlsProxy.serve(video.url, headers, interceptor),
+                audio?.let { HlsProxy.serve(it, headers, interceptor) },
+                video.height,
+            )
+            interceptor != null -> Files(
+                RangeProxy.wrap(video.url, headers, interceptor),
+                audio?.let { RangeProxy.wrap(it, headers, interceptor) },
+                video.height,
+            )
+            else -> Files(video.url, audio, video.height)
+        }
     }
 
     /**

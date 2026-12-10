@@ -82,8 +82,9 @@ object ExternalPlayers {
             isAllowedPlaybackUrl(link.url)
 
     /**
-     * The command line that starts mpv on [link]: the headers of the link go to mpv itself (it sends them with every request, segments included), so no
-     * helper server is needed as for VLC; every subtitle file is loaded, the title is shown, and it starts at [startSeconds].
+     * The command line that starts mpv on [link]: for unintercepted links the headers go to mpv itself (it sends them with every request, segments included),
+     * while intercepted links are routed through the matching local loopback proxy via [VideoProxyRouter]; every subtitle file is loaded, the title is shown,
+     * and it starts at [startSeconds].
      */
     @JvmOverloads
     fun mpvCommand(
@@ -93,27 +94,36 @@ object ExternalPlayers {
         subtitleFiles: List<File> = emptyList(),
         startSeconds: Double? = null,
         extraArgs: List<String> = emptyList(),
+        interceptor: okhttp3.Interceptor? = VideoProxyRouter.resolveInterceptor(link),
     ): List<String> {
         require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
         val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
         val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
+        val proxied = interceptor != null
+        val address = if (proxied) {
+            VideoProxyRouter.wrap(link, interceptor = interceptor)
+        } else {
+            com.lagradost.desktop.net.UrlFix.encode(link.url)
+        }
         val command = ArrayList<String>()
         command += exe.absolutePath
         command += "--no-terminal"
         // the link is the video: mpv's own hook must not hand it to yt-dlp first (a slow detour that can pick another stream)
         command += "--ytdl=no"
-        command += "--user-agent=$ua"
-        if (referer != null) command += "--referrer=$referer"
-        for ((name, value) in link.headers) {
-            if (name.equals("User-Agent", true) || name.equals("Referer", true) || value.isBlank()) continue
-            command += "--http-header-fields-append=$name: ${value.replace('\n', ' ')}"
+        if (!proxied) {
+            command += "--user-agent=$ua"
+            if (referer != null) command += "--referrer=$referer"
+            for ((name, value) in link.headers) {
+                if (name.equals("User-Agent", true) || name.equals("Referer", true) || value.isBlank()) continue
+                command += "--http-header-fields-append=$name: ${value.replace('\n', ' ')}"
+            }
         }
         title?.replace("\"", "'")?.takeIf { it.isNotBlank() }?.let { command += "--force-media-title=$it" }
         for (file in subtitleFiles) command += "--sub-file=${file.absolutePath}"
         if (startSeconds != null && startSeconds > 5) command += "--start=${startSeconds.toInt()}"
         command += extraArgs
         command += "--"
-        command += com.lagradost.desktop.net.UrlFix.encode(link.url)
+        command += address
         return command
     }
 
@@ -185,9 +195,30 @@ object ExternalPlayers {
         return command
     }
 
+    internal fun vlcCommand(
+        vlc: File,
+        link: ExtractorLink,
+        title: String?,
+        subtitleFile: File? = null,
+        startSeconds: Double? = null,
+        extraArgs: List<String> = emptyList(),
+        interceptor: okhttp3.Interceptor? = VideoProxyRouter.resolveInterceptor(link),
+    ): List<String> {
+        require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
+        val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
+        val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
+        val others = link.headers.filterKeys { !it.equals("User-Agent", true) && !it.equals("Referer", true) }
+        val address = if (others.isNotEmpty() || interceptor != null) {
+            VideoProxyRouter.wrap(link, interceptor = interceptor)
+        } else {
+            com.lagradost.desktop.net.UrlFix.encode(link.url)
+        }
+        return vlcCommand(vlc, address, ua, referer, title, subtitleFile, startSeconds, extraArgs)
+    }
+
     /**
-     * Starts VLC with [link] (its referer and user agent as VLC options; other headers through the app's own header-adding
-     * servers) and, when given, the first of [subtitles] that downloads.
+     * Starts VLC with [link] (its referer and user agent as VLC options; other headers or video interceptors through the app's own
+     * loopback proxies) and, when given, the first of [subtitles] that downloads.
      */
     @JvmOverloads
     fun openInVlc(
@@ -201,15 +232,7 @@ object ExternalPlayers {
         if (!isAllowedPlaybackUrl(link.url)) return Outcome(false, "VLC can only open http and https links")
         val vlc = exe ?: return Outcome(false, "VLC is not installed")
         if (!vlcCanPlay(link)) return Outcome(false, "VLC can not play this kind of link (DASH or protected streams). Use the in-app player.")
-        val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
-        val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
-        val others = link.headers.filterKeys { !it.equals("User-Agent", true) && !it.equals("Referer", true) }
-        var address = com.lagradost.desktop.net.UrlFix.encode(link.url)
-        if (others.isNotEmpty()) {
-            val all = buildMap { put("User-Agent", ua); putAll(link.headers); if (referer != null) put("Referer", referer) }
-            address = if (link.type == ExtractorLinkType.M3U8) HlsProxy.wrap(address, all) else RangeProxy.wrap(address, all)
-        }
-        val command = vlcCommand(vlc, address, ua, referer, title, subtitleFile(subtitles), startSeconds, extraArgs)
+        val command = vlcCommand(vlc, link, title, subtitleFile(subtitles), startSeconds, extraArgs)
         return try {
             Log.i(TAG, "VLC: ${command.drop(1).joinToString(" ").take(300)}")
             ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
@@ -292,30 +315,33 @@ object ExternalPlayers {
         r.toLong() > 32
     }.getOrDefault(false)
 
-    /** [Outcome.message] when the link needs headers and Windows keeps Energy off the app's servers ([com.lagradost.desktop.ui.ExternalPlayerHints.energyNeedsLoopback]) */
+    /** [Outcome.message] when the link needs headers or a video interceptor and Windows keeps Energy off the app's servers ([com.lagradost.desktop.ui.ExternalPlayerHints.energyNeedsLoopback]) */
     const val ENERGY_LOOPBACK = "energy-loopback"
+
+    internal var energyInstalledCheck: () -> Boolean = ::energyInstalled
+    internal var energyLoopbackCheck: () -> Boolean = ::energyLoopbackAllowed
+    internal var energyActivator: (String, String) -> Unit = { aumid, path -> WinActivation.activateForFile(aumid, path) }
 
     /**
      * Opens [link] in Energy Media Player. Energy takes no link on its command line, but it plays the entries of a playlist file it is opened with,
      * so the link goes into a one-line .m3u that Windows hands to Energy (IApplicationActivationManager.ActivateForFile with Energy's app id).
-     * Links that need headers go through the app's HLS or range server, which Energy can reach only once it is exempted from loopback isolation.
+     * Links that need headers or a video interceptor go through the app's HLS or range server, which Energy can reach only once it is exempted from loopback isolation.
      */
     fun openInEnergy(link: ExtractorLink, title: String?): Outcome {
-        if (!energyInstalled()) return Outcome(false, "Energy Media Player is not installed")
+        if (!energyInstalledCheck()) return Outcome(false, "Energy Media Player is not installed")
         if (!energyCanPlay(link)) return Outcome(false, "Energy can not play this kind of link (DASH or protected streams). Use the in-app player.")
-        var address = com.lagradost.desktop.net.UrlFix.encode(link.url)
-        if (needsHeaders(link)) {
-            if (!energyLoopbackAllowed()) return Outcome(false, ENERGY_LOOPBACK)
-            val ua = link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT
-            val referer = link.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value?.takeIf { it.isNotBlank() } ?: link.referer.takeIf { it.isNotBlank() }
-            val all = buildMap { put("User-Agent", ua); putAll(link.headers); if (referer != null) put("Referer", referer) }
-            address = if (link.type == ExtractorLinkType.M3U8) HlsProxy.wrap(address, all) else RangeProxy.wrap(address, all)
+        val interceptor = VideoProxyRouter.resolveInterceptor(link)
+        val address = if (needsHeaders(link) || interceptor != null) {
+            if (!energyLoopbackCheck()) return Outcome(false, ENERGY_LOOPBACK)
+            VideoProxyRouter.wrap(link, interceptor = interceptor)
+        } else {
+            com.lagradost.desktop.net.UrlFix.encode(link.url)
         }
         return try {
             val name = title?.replace('\n', ' ')?.replace('\r', ' ')?.takeIf { it.isNotBlank() } ?: "CloudStream"
             val playlist = File.createTempFile("energy-", ".m3u").apply { deleteOnExit(); writeText("#EXTM3U\r\n#EXTINF:-1,$name\r\n$address\r\n", Charsets.UTF_8) }
             Log.i(TAG, "Energy: ${address.take(300)}")
-            WinActivation.activateForFile(energyAumid(energyFamily() ?: ENERGY_FAMILY), playlist.absolutePath)
+            energyActivator(energyAumid(energyFamily() ?: ENERGY_FAMILY), playlist.absolutePath)
             Outcome(true)
         } catch (t: Throwable) {
             Log.w(TAG, "Energy did not start: $t")

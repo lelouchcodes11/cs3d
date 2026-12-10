@@ -45,25 +45,18 @@ object MpvRecorder {
             // test runs: -Dcloudstream.recordlimit=<s> saves only the first seconds (the end of a whole film is then checked in a minute)
             val limit = System.getProperty("cloudstream.recordlimit")?.toDoubleOrNull()
             limit?.let { opt("end", it.toString()) }
-            val headers = buildMap {
-                put("User-Agent", link.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT)
-                link.headers.forEach { (k, v) -> if (!k.equals("Range", true)) put(k, v) }
-                if (link.referer.isNotBlank() && link.headers.keys.none { it.equals("Referer", true) }) put("Referer", link.referer)
-            }
-            opt("user-agent", headers.getValue("User-Agent"))
+            val headers = VideoProxyRouter.normalizeHeaders(link)
+            opt("user-agent", headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: com.lagradost.cloudstream3.USER_AGENT)
             headers.entries.firstOrNull { it.key.equals("Referer", true) }?.let { opt("referrer", it.value) }
             if (mpv.mpv_initialize(ctx) < 0) return Result(false, reason = "the video library could not start")
             for ((k, v) in headers) if (!k.equals("User-Agent", true) && !k.equals("Referer", true)) mpv.mpv_command(ctx, arrayOf("change-list", "http-header-fields", "append", "$k: $v", null))
-            // the playlists come through the app (its DNS, the headers, one sound language), as when the video plays
+            // the playlists come through the app (its DNS, the headers, one sound language, and getVideoInterceptor), as when the video plays
             val address = com.lagradost.desktop.net.UrlFix.encode(link.url)
-            // an extension that fetches its videos its own way (getVideoInterceptor) does so here too, as in the player
-            val interceptor = runCatching { com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(link.source)?.getVideoInterceptor(link) }.getOrNull()
-            val dash = link.type == com.lagradost.cloudstream3.utils.ExtractorLinkType.DASH
             // the sound language the viewer plays in (the playlist server gives mpv one of them): a title watched in Hindi was saved with the default English
             val language = com.lagradost.cloudstream3.ui.player.CS3IPlayer.preferredAudioTrackLanguage ?: runCatching {
                 androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context).getString(com.lagradost.desktop.ui.screens.player.PlayerSession.AUDIO_LANG_KEY, null)
             }.getOrNull()
-            proxied = runCatching { if (dash) DashProxy.wrap(address, headers) else HlsProxy.wrap(address, headers, interceptor, audioLanguage = language) }.getOrNull()
+            proxied = runCatching { proxyUrlFor(link, headers, language) }.getOrNull()
             val target = proxied ?: address
             Log.i(TAG, "recording ${link.name} into ${out.name}")
             if (mpv.mpv_command(ctx, arrayOf("loadfile", target, null)) < 0) return Result(false, reason = "the video could not be opened")
@@ -111,9 +104,15 @@ object MpvRecorder {
         } finally {
             // the recording is finished and the file closed when the core goes
             runCatching { mpv.mpv_terminate_destroy(ctx) }
-            proxied?.let { runCatching { HlsProxy.cancel(it) }; runCatching { DashProxy.cancel(it) } }
+            proxied?.let { VideoProxyRouter.cancel(it) }
         }
     }
+
+    internal fun proxyUrlFor(
+        link: ExtractorLink,
+        headers: Map<String, String> = VideoProxyRouter.normalizeHeaders(link),
+        audioLanguage: String? = null,
+    ): String = VideoProxyRouter.wrap(link, headers = headers, audioLanguage = audioLanguage)
 
     private fun number(mpv: Mpv, ctx: Pointer, name: String): Double? {
         val p = mpv.mpv_get_property_string(ctx, name) ?: return null

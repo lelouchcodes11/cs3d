@@ -207,5 +207,114 @@ class DashProxyTest {
             mockServer.stop(0)
         }
     }
+
+    @Test
+    fun testDashProxyInterceptorAppliedToManifestRefreshReadAheadAndAbsoluteBaseUrlSegments() {
+        val manifestHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val segmentHits = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+        val missingAuth = java.util.concurrent.atomic.AtomicInteger(0)
+        val cdnServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val manifestServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val cdnBase = "http://127.0.0.1:${cdnServer.address.port}/cdn/"
+        // 0: 1000..1005 (initial); after refresh (>1s later), extends to 1007 so waitForListing succeeds
+        val timelineCount = java.util.concurrent.atomic.AtomicInteger(5)
+
+        manifestServer.createContext("/live.mpd") { ex ->
+            if (ex.requestHeaders.getFirst("X-Test-Auth") != "signed") {
+                missingAuth.incrementAndGet()
+                ex.sendResponseHeaders(403, -1)
+                ex.close()
+                return@createContext
+            }
+            val n = manifestHits.incrementAndGet()
+            if (n >= 2) timelineCount.set(7)
+            val r = timelineCount.get()
+            val body = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" availabilityStartTime="1970-01-01T00:00:00Z" minimumUpdatePeriod="PT1S" timeShiftBufferDepth="PT60S">
+ <Period id="1" start="PT0S">
+  <BaseURL>$cdnBase</BaseURL>
+  <AdaptationSet mimeType="video/mp4" contentType="video">
+   <SegmentTemplate timescale="1000" media="seg_${'$'}Time${'$'}.m4s" initialization="init.mp4">
+    <SegmentTimeline><S t="1000000000" d="2000" r="$r"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="v1" bandwidth="1000000" width="1280" height="720"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/dash+xml")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        cdnServer.createContext("/cdn/") { ex ->
+            if (ex.requestHeaders.getFirst("X-Test-Auth") != "signed") {
+                missingAuth.incrementAndGet()
+                ex.sendResponseHeaders(403, -1)
+                ex.close()
+                return@createContext
+            }
+            val segName = ex.requestURI.path.removePrefix("/cdn/")
+            segmentHits.computeIfAbsent(segName) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
+            val body = "seg:$segName".toByteArray()
+            ex.responseHeaders.add("Content-Type", "video/mp4")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        cdnServer.start()
+        manifestServer.start()
+        val interceptor = okhttp3.Interceptor { chain ->
+            chain.proceed(chain.request().newBuilder().header("X-Test-Auth", "signed").build())
+        }
+        var wrapped: String? = null
+        try {
+            wrapped = DashProxy.wrap("http://127.0.0.1:${manifestServer.address.port}/live.mpd", emptyMap(), interceptor = interceptor)
+            val client = okhttp3.OkHttpClient()
+            val base = wrapped.substringBeforeLast('/') + "/"
+
+            // 1. Manifest fetch must go through the interceptor and rewrite absolute <BaseURL> to b0/
+            val manifestXml = client.newCall(okhttp3.Request.Builder().url(wrapped).build()).execute().use { r ->
+                assertEquals(200, r.code)
+                r.body.string()
+            }
+            assertTrue(manifestXml.contains("<BaseURL>b0/</BaseURL>"), "Absolute BaseURL should be rewritten to b0/: $manifestXml")
+            assertFalse(manifestXml.contains(cdnBase), "Raw absolute BaseURL must not remain when interceptor is present")
+            assertEquals(1, manifestHits.get())
+
+            // 2. Segment fetch via b0/ routes through DashProxy.upstream with interceptor
+            val seg0 = "seg_1000000000.m4s"
+            client.newCall(okhttp3.Request.Builder().url("${base}b0/$seg0").build()).execute().use { r ->
+                assertEquals(200, r.code)
+                assertEquals("seg:$seg0", r.body.string())
+            }
+
+            // 3. Second segment triggers readAhead -> fetchWhole for following segments (1000004000, 1000006000)
+            val seg1 = "seg_1000002000.m4s"
+            client.newCall(okhttp3.Request.Builder().url("${base}b0/$seg1").build()).execute().use { r ->
+                assertEquals(200, r.code)
+                assertEquals("seg:$seg1", r.body.string())
+            }
+            val readAheadSeg = "seg_1000004000.m4s"
+            val deadline = System.currentTimeMillis() + 3000
+            while (System.currentTimeMillis() < deadline && (segmentHits[readAheadSeg]?.get() ?: 0) == 0) {
+                Thread.sleep(50)
+            }
+            assertTrue((segmentHits[readAheadSeg]?.get() ?: 0) >= 1, "Read-ahead fetchWhole should have fetched $readAheadSeg through the interceptor")
+
+            // 4. Requesting a segment past the initial timeline (>1s after initial manifest) triggers waitForListing -> refreshManifest with interceptor
+            Thread.sleep(1100)
+            val futureSeg = "seg_1000014000.m4s" // t = 1000000000 + 7 * 2000 (only listed after refreshManifest)
+            client.newCall(okhttp3.Request.Builder().url("${base}b0/$futureSeg").build()).execute().use { r ->
+                assertEquals(200, r.code)
+                assertEquals("seg:$futureSeg", r.body.string())
+            }
+            assertTrue(manifestHits.get() >= 2, "refreshManifest should have re-fetched the manifest through the interceptor")
+            assertEquals(0, missingAuth.get(), "Every upstream request must carry the interceptor header")
+        } finally {
+            DashProxy.cancel(wrapped)
+            manifestServer.stop(0)
+            cdnServer.stop(0)
+        }
+    }
 }
 

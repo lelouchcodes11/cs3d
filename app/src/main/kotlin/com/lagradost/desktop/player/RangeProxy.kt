@@ -127,7 +127,9 @@ object RangeProxy {
         if (range != null) builder.header("Range", range)
         if (fresh) builder.header("Connection", "close")
         // the extension's video interceptor (getVideoInterceptor) sees every request, as with ExoPlayer on Android
-        val client = (if (fresh) freshClient else sharedClient).let { c -> entry.interceptor?.let { c.newBuilder().addInterceptor(it).build() } ?: c }
+        val client = (if (fresh) freshClient else sharedClient).let { c ->
+            entry.interceptor?.let { c.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it).build() } ?: c
+        }
         val call = client.newCall(builder.build())
         entry.activeCalls.add(call)
         val started = System.nanoTime()

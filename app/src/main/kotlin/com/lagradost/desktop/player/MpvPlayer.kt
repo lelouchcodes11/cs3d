@@ -743,7 +743,10 @@ open class MpvPlayer : IPlayer {
                             val wrapper = failed?.url?.contains("enc-dec.app/api/parse-", ignoreCase = true) == true
                             if (failed != null && onDemand[failed.url]?.let { it !== NO_FILES } == true) {
                                 // the files of an on-demand manifest did not open: the manifest itself (playable, not seekable)
-                                onDemand[failed.url] = NO_FILES
+                                onDemand.put(failed.url, NO_FILES)?.takeIf { it !== NO_FILES }?.let { prev ->
+                                    VideoProxyRouter.cancel(prev.video)
+                                    VideoProxyRouter.cancel(prev.audio)
+                                }
                                 Log.i(TAG, "the files of the on-demand DASH manifest did not play ($message), trying the manifest")
                                 mainHandler.post {
                                     if (!isReleased && currentLink === failed) currentContext?.let { ctx -> loadPlayer(ctx, true, currentLink, currentUri, startPositionMs, activeSubtitles, preferredSubtitle, true, false) }
@@ -1089,6 +1092,10 @@ open class MpvPlayer : IPlayer {
     @Volatile
     private var playingAddress: String? = null
 
+    /** The separate audio track proxy address when playing an OnDemandDash stream */
+    @Volatile
+    private var playingAudioAddress: String? = null
+
     /** A live channel: a dynamic DASH manifest, an HLS playlist without an end, or a timeline that counts from the wall clock */
     @Volatile
     var liveStream = false
@@ -1403,17 +1410,20 @@ open class MpvPlayer : IPlayer {
         if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink && link.url.startsWith("http", ignoreCase = true) &&
             !link.url.contains("127.0.0.1") && !onDemand.containsKey(link.url)
         ) {
-            val headers = buildMap {
-                if (link.headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) put("User-Agent", defaultUserAgent)
-                putAll(link.headers)
-                if (link.referer.isNotBlank() && link.headers.keys.none { it.equals("Referer", ignoreCase = true) }) put("Referer", link.referer)
-            }
+            val headers = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
+            val interceptor = videoInterceptor(link)
             Thread({
-                val files = runCatching { OnDemandDash.resolve(com.lagradost.desktop.net.UrlFix.encode(link.url), headers) }
+                val files = runCatching { OnDemandDash.resolve(com.lagradost.desktop.net.UrlFix.encode(link.url), headers, interceptor) }
                     .onFailure { Log.w(TAG, "DASH manifest not read ahead: ${it.message}") }.getOrNull()
                 onDemand[link.url] = files ?: NO_FILES
                 mainHandler.post {
-                    if (generation == loadGeneration && !isReleased) loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
+                    if (generation == loadGeneration && !isReleased) {
+                        loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
+                    } else if (files != null) {
+                        onDemand.remove(link.url, files)
+                        VideoProxyRouter.cancel(files.video)
+                        VideoProxyRouter.cancel(files.audio)
+                    }
                 }
             }, "dash-probe").apply { isDaemon = true }.start()
             return
@@ -1554,18 +1564,23 @@ open class MpvPlayer : IPlayer {
                 val address = com.lagradost.desktop.net.UrlFix.encode(link.url)
                 // mpv fetches the files itself, with the headers set above
                 if (onDemandFiles != null) onDemandFiles.video
-                else if (useRangeProxy) RangeProxy.wrap(address, buildMap {
-                    if (link.headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) put("User-Agent", defaultUserAgent)
-                    putAll(link.headers)
-                    if (link.referer.isNotBlank() && link.headers.keys.none { it.equals("Referer", ignoreCase = true) }) put("Referer", link.referer)
-                }, videoInterceptor(link)) else if (useProxy) {
+                else if (useRangeProxy) {
+                    val sent = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
+                    VideoProxyRouter.wrap(link, headers = sent, interceptor = videoInterceptor(link))
+                } else if (useProxy) {
                     // the playlists (DASH: the manifest and the segments) are fetched with what mpv would have sent
-                    val sent = buildMap {
-                        if (link.headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) put("User-Agent", defaultUserAgent)
-                        putAll(link.headers)
-                        if (link.referer.isNotBlank() && link.headers.keys.none { it.equals("Referer", ignoreCase = true) }) put("Referer", link.referer)
-                    }
-                    if (isDash(link)) DashProxy.wrap(address, sent, dashCap[link.url] ?: System.getProperty("cloudstream.dashcap")?.toLongOrNull() ?: 0L, liveStartBehindS.also { liveStartBehindS = 0.0 }, dashExact[link.url] ?: 0L) else HlsProxy.wrap(address, sent, videoInterceptor(link), liveStartBehindS.also { liveStartBehindS = 0.0 }, hlsAudioLanguage).also { hlsAddress = it }
+                    val sent = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
+                    val wrapped = VideoProxyRouter.wrap(
+                        link = link,
+                        headers = sent,
+                        interceptor = videoInterceptor(link),
+                        dashMaxBandwidth = dashCap[link.url] ?: System.getProperty("cloudstream.dashcap")?.toLongOrNull() ?: 0L,
+                        dashExactBandwidth = dashExact[link.url] ?: 0L,
+                        startBehindSeconds = liveStartBehindS.also { liveStartBehindS = 0.0 },
+                        audioLanguage = hlsAudioLanguage,
+                    )
+                    if (!isDash(link)) hlsAddress = wrapped
+                    wrapped
                 } else address
             }
             data != null -> data.uri.toString()
@@ -1573,11 +1588,19 @@ open class MpvPlayer : IPlayer {
         }
         val oldAddr = playingAddress
         if (oldAddr != null && oldAddr != url) {
-            runCatching { DashProxy.cancel(oldAddr) }
-            runCatching { HlsProxy.cancel(oldAddr) }
-            runCatching { RangeProxy.cancel(oldAddr) }
+            VideoProxyRouter.cancel(oldAddr)
+            onDemand.entries.removeIf { (k, v) ->
+                (k != link?.url && v !== NO_FILES && v.video == oldAddr).also { matched ->
+                    if (matched) VideoProxyRouter.cancel(v.audio)
+                }
+            }
+        }
+        val oldAudio = playingAudioAddress
+        if (oldAudio != null && oldAudio != onDemandFiles?.audio) {
+            VideoProxyRouter.cancel(oldAudio)
         }
         playingAddress = url
+        playingAudioAddress = onDemandFiles?.audio
         // what a second headless mpv needs to open the same video for the previews above the seek bar (SeekThumbs)
         // not for a torrent: 72 places across the file made the engine fetch pieces all over it (for a 123 MB film more than the film), taking the speed
         // the playing part needs, and the previews' reads kept asking for a torrent the app had dropped
@@ -1633,8 +1656,7 @@ open class MpvPlayer : IPlayer {
     /** The video interceptor of the extension that made [link] (MainAPI.getVideoInterceptor), asked once per link like CS3IPlayer does */
     private fun videoInterceptor(link: ExtractorLink): okhttp3.Interceptor? {
         interceptorFor?.let { (url, interceptor) -> if (url == link.url) return interceptor }
-        val interceptor = runCatching { com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(link.source)?.getVideoInterceptor(link) }
-            .onFailure { Log.w(TAG, "getVideoInterceptor of ${link.source} failed: ${it.message}") }.getOrNull()
+        val interceptor = VideoProxyRouter.resolveInterceptor(link)
         if (interceptor != null) Log.i(TAG, "${link.source} has a video interceptor: its requests go through it")
         interceptorFor = link.url to interceptor
         return interceptor
@@ -2198,11 +2220,17 @@ open class MpvPlayer : IPlayer {
 
         val addr = playingAddress
         playingAddress = null
-        if (addr != null) {
-            runCatching { DashProxy.cancel(addr) }
-            runCatching { HlsProxy.cancel(addr) }
-            runCatching { RangeProxy.cancel(addr) }
+        VideoProxyRouter.cancel(addr)
+        val audioAddr = playingAudioAddress
+        playingAudioAddress = null
+        VideoProxyRouter.cancel(audioAddr)
+        for ((_, files) in onDemand) {
+            if (files !== NO_FILES) {
+                VideoProxyRouter.cancel(files.video)
+                VideoProxyRouter.cancel(files.audio)
+            }
         }
+        onDemand.clear()
         // Only this player's own stream (above): the page of the next video is made before the one that is left is let go of, and cancelling every stream
         // here cancelled the new video's first requests and took its playlist server away (it then played plain: no live start, no repairs).
 

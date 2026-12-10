@@ -126,7 +126,13 @@ object HlsProxy {
         }
     }
 
-    private fun idOf(address: String): String? = address.substringAfter("h=", "").substringBefore("&").takeIf { it.isNotEmpty() }
+    private fun idOf(address: String): String? {
+        address.substringAfter("h=", "").substringBefore("&").takeIf { it.isNotEmpty() }?.let { return it }
+        if (address.contains("/gen/")) {
+            return address.substringAfter("/gen/").substringBefore(".m3u8").substringBefore('?').takeIf { it.isNotEmpty() }
+        }
+        return null
+    }
 
     /** The quality a player plays best on this PC: the highest up to the screen (at least 1080 lines), else the richest */
     private fun bestFor(list: List<Variant>): Int? {
@@ -208,7 +214,8 @@ object HlsProxy {
     /** Cancels any in-flight prefetch futures, active network calls and drops registered headers for [address] */
     fun cancel(address: String?) {
         if (address == null) return
-        val id = address.substringAfter("h=", "").substringBefore("&")
+        val id = idOf(address) ?: return
+        generatedById.remove(id)
         if (id.isNotEmpty()) {
             headersById.remove(id)
             interceptorsById.remove(id)
@@ -244,6 +251,7 @@ object HlsProxy {
 
     /** Cancels all active prefetch futures, active network calls and clears proxy tables */
     fun cancelAll() {
+        generatedById.clear()
         headersById.clear()
         interceptorsById.clear()
         streamSubtitlesById.clear()
@@ -294,7 +302,8 @@ object HlsProxy {
                 for (attempt in 1..SEGMENT_RETRIES) {
                     if (incoming.cancelled) break
                     val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-                    val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                    val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
                         .apply { interceptor?.let { addInterceptor(it) } }.build()
                     call = client.newCall(requestFor(url, headers))
                     incoming.call = call
@@ -412,7 +421,13 @@ object HlsProxy {
         val interceptor = interceptorsById[id]
         for (attempt in 1..SEGMENT_RETRIES) {
             val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-            val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }.build()
+            val client = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                .apply {
+                    if (interceptor != null) {
+                        readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                        addInterceptor(interceptor)
+                    }
+                }.build()
             val call = client.newCall(req)
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
             var headersSent = false
@@ -685,14 +700,58 @@ object HlsProxy {
 
     // playlists made by the app (OnDemandDash: DASH segment templates as HLS), by id; the newest few are kept
     private val generatedById = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, String>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 16
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            if (size <= 16) return false
+            eldest?.key?.let { key ->
+                headersById.remove(key)
+                interceptorsById.remove(key)
+            }
+            return true
+        }
     })
 
     /** Serves [playlist] (an HLS playlist with absolute addresses) at a loopback address for mpv */
-    fun serve(playlist: String): String {
+    fun serve(
+        playlist: String,
+        headers: Map<String, String> = emptyMap(),
+        interceptor: okhttp3.Interceptor? = null,
+    ): String {
         val id = java.util.UUID.randomUUID().toString().take(12)
-        generatedById[id] = playlist
+        val served = if (interceptor != null) {
+            headersById[id] = headers
+            interceptorsById[id] = interceptor
+            rewriteGenerated(playlist, id)
+        } else {
+            playlist
+        }
+        generatedById[id] = served
         return "http://127.0.0.1:${server.address.port}/gen/$id.m3u8"
+    }
+
+    private fun rewriteGenerated(playlist: String, id: String): String {
+        val uriAttribute = Regex("""URI="([^"]*)"""")
+        val viaProxy = { absolute: String -> "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(absolute, "UTF-8")}" }
+        val out = StringBuilder(playlist.length + 256)
+        for (raw in playlist.lineSequence()) {
+            val line = raw.trimEnd('\r')
+            when {
+                line.isBlank() -> out.append(line)
+                line.startsWith("#") -> {
+                    out.append(
+                        if (line.startsWith("#EXT-X-MAP") || line.startsWith("#EXT-X-KEY")) {
+                            uriAttribute.replace(line) { m ->
+                                if (m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(m.groupValues[1]) + "\""
+                            }
+                        } else {
+                            line
+                        },
+                    )
+                }
+                else -> out.append(viaProxy(line.trim()))
+            }
+            out.append('\n')
+        }
+        return out.toString()
     }
 
     private fun generated(ex: HttpExchange) {
