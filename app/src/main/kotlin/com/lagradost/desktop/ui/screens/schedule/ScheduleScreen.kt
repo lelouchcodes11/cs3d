@@ -41,7 +41,7 @@ fun ScheduleScreen() {
     // new episodes of what you follow come first when there are any you have not seen, else the timetable
     var tab by remember { mutableStateOf(if (UpdateNotices.unread > 0) NOTICES else TIMETABLE) }
     val state = rememberLazyListState()
-    val tt = rememberTimetable()
+    val tt = rememberTimetable(active = tab == TIMETABLE)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         FluentScrollbar(state, TopBarHeight)
         LazyColumn(

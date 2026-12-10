@@ -2,7 +2,17 @@ package com.lagradost.desktop.notify
 
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * What airs in the coming days, from AniList's public airing schedule (GraphQL, no key). Marked "in your list" when the title is one the
@@ -23,8 +33,20 @@ object AiringSchedule {
         val inList: Boolean,
     )
 
-    private var cached: Pair<Long, List<Airing>>? = null
+    private class WindowCache(
+        val from: Long,
+        val to: Long,
+        val fetchedAt: Long,
+        val items: List<Airing>,
+    ) {
+        fun covers(reqFrom: Long, reqTo: Long, nowMs: Long): Boolean =
+            nowMs - fetchedAt < CACHE_MS && from <= reqFrom && to >= reqTo
+    }
+
+    @Volatile private var windowCache: WindowCache? = null
     private const val CACHE_MS = 20L * 60 * 1000
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<List<Airing>>>()
 
     private const val QUERY = "query(\$from:Int,\$to:Int,\$page:Int){Page(page:\$page,perPage:50){pageInfo{hasNextPage} " +
         "airingSchedules(airingAt_greater:\$from,airingAt_lesser:\$to,sort:TIME){airingAt episode media{id idMal title{romaji english} " +
@@ -51,45 +73,96 @@ object AiringSchedule {
 
     /** Episodes airing between now - 1 h and now + [days] days, soonest first */
     suspend fun upcoming(days: Int = 7, force: Boolean = false): List<Airing> {
-        val now = System.currentTimeMillis()
-        cached?.let { (at, list) -> if (!force && now - at < CACHE_MS) return list }
-        val out = fetch((now / 1000L - 3600L).toInt(), (now / 1000L + days * 86400L).toInt())
-        cached = now to out
-        return out
+        val nowSec = System.currentTimeMillis() / 1000L
+        return loadWindow(nowSec - 3600L, nowSec + days * 86400L, force)
     }
-
-    private var timetableCache: Triple<String, Long, List<Airing>>? = null
 
     /**
      * The timetable: every episode that airs on the [days] days from [first] (the viewer's own days, midnight to midnight, so what aired
      * earlier today is in it too), soonest first.
      */
-    suspend fun timetable(first: java.time.LocalDate, days: Int = 7, force: Boolean = false): List<Airing> {
-        val now = System.currentTimeMillis()
-        val zone = java.time.ZoneId.systemDefault()
-        val key = "$first/$days/$zone"
-        timetableCache?.let { (k, at, list) -> if (!force && k == key && now - at < CACHE_MS) return list }
+    suspend fun timetable(first: LocalDate, days: Int = 7, force: Boolean = false): List<Airing> {
+        val zone = ZoneId.systemDefault()
         // AniList's airingAt_greater leaves out the moment itself: an episode at midnight of the first day (00:00 in Japan, where many air) was missing
-        val from = first.atStartOfDay(zone).toEpochSecond().toInt() - 1
-        val to = first.plusDays(days.toLong()).atStartOfDay(zone).toEpochSecond().toInt()
-        val out = fetch(from, to)
-        timetableCache = Triple(key, now, out)
-        return out
+        val from = first.atStartOfDay(zone).toEpochSecond() - 1L
+        val to = first.plusDays(days.toLong()).atStartOfDay(zone).toEpochSecond()
+        return loadWindow(from, to, force)
+    }
+
+    private suspend fun loadWindow(reqFrom: Long, reqTo: Long, force: Boolean): List<Airing> {
+        val now = System.currentTimeMillis()
+        if (!force) {
+            windowCache?.takeIf { it.covers(reqFrom, reqTo, now) }?.let { cached ->
+                return cached.items.filter { it.airingAt > reqFrom && it.airingAt < reqTo }
+            }
+        }
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        // Canonical 7-day window covering both upcoming(7) and timetable(today, 7) (with 1h DST/midnight margin on both ends)
+        val canonicalFrom = today.atStartOfDay(zone).toEpochSecond() - 3600L
+        val canonicalTo = today.plusDays(8).atStartOfDay(zone).toEpochSecond() + 3600L
+        val (fetchFrom, fetchTo) = if (reqFrom >= canonicalFrom && reqTo <= canonicalTo) {
+            canonicalFrom to canonicalTo
+        } else {
+            reqFrom to reqTo
+        }
+        val key = "$fetchFrom:$fetchTo"
+        val deferred = startFetch(key, fetchFrom, fetchTo, force)
+        deferred.start()
+        val all = deferred.await()
+        return all.filter { it.airingAt > reqFrom && it.airingAt < reqTo }
+    }
+
+    private fun startFetch(key: String, fetchFrom: Long, fetchTo: Long, force: Boolean): Deferred<List<Airing>> {
+        if (force) {
+            val fresh = background.async(start = CoroutineStart.LAZY) {
+                val items = fetch(fetchFrom.toInt(), fetchTo.toInt(), force = true)
+                windowCache = WindowCache(fetchFrom, fetchTo, System.currentTimeMillis(), items)
+                items
+            }
+            inFlight[key] = fresh
+            fresh.invokeOnCompletion { inFlight.remove(key, fresh) }
+            return fresh
+        }
+        return inFlight.computeIfAbsent(key) {
+            background.async(start = CoroutineStart.LAZY) {
+                val items = fetch(fetchFrom.toInt(), fetchTo.toInt(), force = false)
+                windowCache = WindowCache(fetchFrom, fetchTo, System.currentTimeMillis(), items)
+                items
+            }.also { d ->
+                d.invokeOnCompletion { inFlight.remove(key, d) }
+            }
+        }
+    }
+
+    internal fun clearCacheForTest() {
+        windowCache = null
+        inFlight.clear()
     }
 
     // the reading of each page of the answer blocks its thread: on the UI thread (the page asks from a LaunchedEffect) that was a stall of 250 to 300 ms
     // when the timetable was opened for the first time
-    private suspend fun fetch(from: Int, to: Int): List<Airing> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        runCatching { AniListProgress.refresh() }
+    private suspend fun fetch(from: Int, to: Int, force: Boolean = false): List<Airing> = withContext(Dispatchers.IO) {
+        runCatching { AniListProgress.refresh(force = force) }
         val (ids, names) = followed()
         val out = ArrayList<Airing>()
         var page = 1
         // a whole week of episodes is 300 to 500 (AniList gives 50 a page)
         while (page <= 14) {
             val body = mapOf("query" to QUERY, "variables" to mapOf("from" to from, "to" to to, "page" to page))
-            val json = JSONObject(app.post("https://graphql.anilist.co", json = body, timeout = 20).text)
+            val res = app.post("https://graphql.anilist.co", json = body, timeout = 20)
+            val text = res.text
+            val json = runCatching { JSONObject(text) }.getOrNull()
             // AniList's own words when it answers without data (it was switched off in October 2026): the page then says so, and no empty timetable is kept as the answer
-            com.lagradost.desktop.net.ServiceOutage.requireData("AniList", json)
+            if (json != null) com.lagradost.desktop.net.ServiceOutage.requireData("AniList", json)
+            if (res.code !in 200..299) {
+                val why = com.lagradost.desktop.net.ServiceOutage.reason("AniList", res.code, text)
+                    ?: "AniList returned HTTP ${res.code}"
+                throw IllegalStateException(why)
+            }
+            if (json == null || !json.has("data") || json.isNull("data")) {
+                throw IllegalStateException("AniList returned no data")
+            }
             val data = json.optJSONObject("data")?.optJSONObject("Page") ?: break
             val arr = data.optJSONArray("airingSchedules") ?: break
             for (i in 0 until arr.length()) {

@@ -114,13 +114,16 @@ internal class TimetableState(val first: LocalDate, val zone: ZoneId) {
 }
 
 @Composable
-internal fun rememberTimetable(): TimetableState {
+internal fun rememberTimetable(active: Boolean = true): TimetableState {
     val zone = remember { ZoneId.systemDefault() }
     // the page left open past midnight moves on to the new day (it kept calling yesterday "Today", every episode of it aired, and the new
     // day's episodes stood under "Tomorrow")
     var today by remember { mutableStateOf(LocalDate.now(zone)) }
     val state = remember(today) { TimetableState(today, zone) }
-    LaunchedEffect(state, state.refresh) {
+    var activated by remember { mutableStateOf(active) }
+    if (active && !activated) activated = true
+    LaunchedEffect(state, state.refresh, activated) {
+        if (!activated) return@LaunchedEffect
         state.loaded = null
         // a load stopped by Reload (or by leaving) is not stored as a failure: it flashed "could not be loaded" before the new one came in
         val result = runCatching { AiringSchedule.timetable(state.first, 7, force = state.refresh > 0) }
