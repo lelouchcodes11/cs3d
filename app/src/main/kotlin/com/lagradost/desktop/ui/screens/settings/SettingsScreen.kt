@@ -148,9 +148,33 @@ fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
     var query by remember { mutableStateOf(view.query) }
     val scroll = rememberScrollState(view.scroll)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
     fun show(p: Page, q: String = "") {
         page = p; query = q; view.page = p.id; view.query = q
         scope.launch { scroll.scrollTo(0) }
+    }
+    if (!warming) {
+        androidx.compose.runtime.DisposableEffect(entryId) {
+            val unregister = Navigator.registerBackInterceptor(
+                enabled = { query.isNotBlank() || page != page.home() },
+                onBack = {
+                    when {
+                        query.isNotBlank() -> {
+                            query = ""
+                            view.query = ""
+                            scope.launch { scroll.scrollTo(0) }
+                            true
+                        }
+                        page != page.home() -> {
+                            show(page.home())
+                            true
+                        }
+                        else -> false
+                    }
+                },
+            )
+            onDispose { unregister() }
+        }
     }
     androidx.compose.runtime.LaunchedEffect(scroll) { androidx.compose.runtime.snapshotFlow { scroll.value }.collect { view.scroll = it } }
     androidx.compose.runtime.LaunchedEffect(SettingsNav.page) {
@@ -165,7 +189,14 @@ fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
             Column(Modifier.width(if (compact) 220.dp else 290.dp).fillMaxHeight().padding(start = 20.dp, end = 8.dp, top = 12.dp)) {
                 AccountHeader()
                 Box(Modifier.height(12.dp))
-                TextBox(query, { query = it; view.query = it; scope.launch { scroll.scrollTo(0) } }, Modifier.fillMaxWidth(), placeholder = "Search settings", leadingIcon = Icons.Search)
+                TextBox(
+                    query,
+                    { query = it; view.query = it; scope.launch { scroll.scrollTo(0) } },
+                    Modifier.fillMaxWidth(),
+                    placeholder = "Search settings",
+                    leadingIcon = Icons.Search,
+                    focusRequester = if (warming) null else com.lagradost.desktop.ui.shell.ShellState.settingsSearchFocus,
+                )
                 Box(Modifier.height(12.dp))
                 // a long list scrolls inside its own column: a short window must still reach About
                 Column(Modifier.weight(1f).verticalScroll(androidx.compose.foundation.rememberScrollState())) {

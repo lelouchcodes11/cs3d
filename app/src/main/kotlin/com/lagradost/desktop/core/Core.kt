@@ -158,10 +158,25 @@ object PlayerExit {
 }
 
 object Navigator {
+    class BackInterceptor(val enabled: () -> Boolean, val onBack: () -> Boolean)
+
     val stack = mutableStateListOf(Entry(Route.Home))
+    private val backInterceptors = mutableStateListOf<BackInterceptor>()
     val current: Entry get() = stack.last()
     // the first-run set-up sits on top of Home but is not a page to go back from: its own "Skip setup" is the way out (the Back buttons stay dim)
-    val canGoBack: Boolean get() = stack.size > 1 && stack.last().route !is Route.Setup
+    val canGoBack: Boolean
+        get() = stack.lastOrNull()?.route !is Route.Setup &&
+            (stack.size > 1 || backInterceptors.any { it.enabled() })
+
+    fun registerBackInterceptor(enabled: () -> Boolean = { true }, onBack: () -> Boolean): () -> Unit {
+        val interceptor = BackInterceptor(enabled, onBack)
+        backInterceptors.add(interceptor)
+        return { backInterceptors.remove(interceptor) }
+    }
+
+    internal fun clearBackInterceptors() {
+        backInterceptors.clear()
+    }
 
     /** The nav pane item that stays selected: the last top level page in the stack */
     val selectedTab: Tab get() = stack.asReversed().firstNotNullOfOrNull { it.route.tab() } ?: Tab.Home
@@ -256,6 +271,8 @@ object Navigator {
     }
 
     fun back(): Boolean {
+        if (com.lagradost.desktop.ui.shell.PinLock.covered) return false
+        if (com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty()) return false
         // an Android dialog of an extension (its settings, a prompt) has the Back key first, as on Android
         if (com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog()) return true
         // Back in the moment a video page is about to open: it does not open
@@ -264,11 +281,16 @@ object Navigator {
             enteringPlayer = false
             return true
         }
+        if (stack.lastOrNull()?.route is Route.Setup) return false
+        // LIFO local Back interceptors (e.g. nested Settings sub-pages or open Downloads folders) run before popping the route stack
+        for (interceptor in backInterceptors.asReversed().toList()) {
+            if (interceptor.enabled() && interceptor.onBack()) return true
+        }
         if (stack.size <= 1) return false
         val pop = {
             EventQueue.invokeLater {
                 flushEntering()
-                if (stack.size > 1) {
+                if (stack.size > 1 && stack.last().route !is Route.Setup) {
                     lastWasBack = true
                     stack.removeAt(stack.lastIndex).vms.clear()
                 }

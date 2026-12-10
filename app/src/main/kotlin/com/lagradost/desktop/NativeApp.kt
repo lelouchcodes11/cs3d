@@ -297,8 +297,13 @@ object NativeKeys {
         // a shortcut being recorded (Settings > Keyboard shortcuts) takes every key, also the ones the app uses
         com.lagradost.desktop.ui.screens.player.KeyRecorder.listener?.let { return it(e) }
         com.lagradost.desktop.ui.fluent.InputMode.lastInputAt = System.currentTimeMillis()
+        val locked = com.lagradost.desktop.ui.shell.PinLock.covered
         // keys held to play at 2x, and Ctrl tapped alone: the player needs to see them let go
-        if (e.type == KeyEventType.KeyUp) { val r = playerKey(e); com.lagradost.desktop.ui.screens.player.PlayerKeys.observe(e); return r }
+        if (e.type == KeyEventType.KeyUp) {
+            val r = if (locked) false else playerKey(e)
+            com.lagradost.desktop.ui.screens.player.PlayerKeys.observe(e)
+            return r
+        }
         com.lagradost.desktop.ui.screens.player.PlayerKeys.observe(e)
         if (e.type != KeyEventType.KeyDown) return false
         when (e.key) {
@@ -308,28 +313,36 @@ object NativeKeys {
         return when {
             // Esc closes the top dialog first, then home search, else leaves full screen (whatever has the keyboard focus)
             e.key == Key.Escape -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() ||
-                (ShellState.homeSearchOpen && run { ShellState.homeSearchOpen = false; true }) || run {
-                val host = com.lagradost.desktop.runtime.AndroidRuntime.host
-                if (host.isFullscreen()) { host.setFullscreen(false); true } else false
-            } || playerKey(e)
+                (!locked && ShellState.homeSearchOpen && run { ShellState.homeSearchOpen = false; true }) ||
+                (!locked && run {
+                    val host = com.lagradost.desktop.runtime.AndroidRuntime.host
+                    if (host.isFullscreen()) { host.setFullscreen(false); true } else false
+                }) || (!locked && playerKey(e))
             // Enter presses the main button of the top dialog, as in Windows (it did nothing); not while the keyboard moves the focus (Tab):
             // then the focused button takes it
             (e.key == Key.Enter || e.key == Key.NumPadEnter) && !InputMode.keyboard && Overlays.onEnter() -> true
-            // Alt+Left must not navigate the page behind an open modal dialog
-            !modalOpen && e.isAltPressed && e.key == Key.DirectionLeft -> Navigator.back()
-            // Ctrl+F too, as in a browser (not on the video page, where F is full screen, and not while a modal dialog is open)
-            !modalOpen && e.isCtrlPressed && (e.key == Key.K || e.key == Key.E || (e.key == Key.F && Navigator.current.route !is com.lagradost.desktop.core.Route.Player)) -> {
-                // the floating bar look has no search box in its bar: on Home the one of the extension shown there opens
-                if (Navigator.current.route is com.lagradost.desktop.core.Route.Home && (com.lagradost.desktop.ui.fluent.Appearance.navPosition == com.lagradost.desktop.ui.fluent.NavPosition.Floating || com.lagradost.desktop.ui.fluent.Skins.spec != null)) ShellState.homeSearchOpen = true
-                runCatching { ShellState.searchFocus.requestFocus() }
+            // Alt+Left must not navigate the page behind an open modal dialog or while PIN-locked
+            !locked && !modalOpen && e.isAltPressed && e.key == Key.DirectionLeft -> Navigator.back()
+            // Ctrl+F on Settings focuses the "Search settings" box instead of global media search
+            !locked && !modalOpen && e.isCtrlPressed && e.key == Key.F && Navigator.current.route is com.lagradost.desktop.core.Route.Settings -> {
+                runCatching { ShellState.settingsSearchFocus.requestFocus() }
                 true
             }
-            e.key == Key.F11 -> {
+            // Ctrl+F too, as in a browser (not on the video page, where F is full screen, and not while a modal dialog is open or PIN-locked)
+            !locked && !modalOpen && e.isCtrlPressed && (e.key == Key.K || e.key == Key.E || (e.key == Key.F && Navigator.current.route !is com.lagradost.desktop.core.Route.Player)) -> {
+                when {
+                    ShellState.hasMountedSearchFocus -> runCatching { ShellState.searchFocus.requestFocus() }
+                    ShellState.hasMountedExtensionSearch -> ShellState.homeSearchOpen = true
+                    else -> Navigator.goTab(com.lagradost.desktop.core.Tab.Search)
+                }
+                true
+            }
+            !locked && !modalOpen && e.key == Key.F11 -> {
                 val host = com.lagradost.desktop.runtime.AndroidRuntime.host
                 host.setFullscreen(!host.isFullscreen())
                 true
             }
-            else -> playerKey(e)
+            else -> !locked && playerKey(e)
         }
     }
 

@@ -506,6 +506,12 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
     // Ctrl+K reaches this box too: the one in the top bar is not shown on this page
     val focus = ShellState.searchFocus
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    if (!warming) {
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            val unregister = ShellState.registerSearchFocusTarget()
+            onDispose { unregister() }
+        }
+    }
     LaunchedEffect(Unit) { if (!warming) runCatching { focus.requestFocus() } }
     val filters = remember { com.lagradost.desktop.ui.screens.explore.ExploreFilters() }
     val rows = remember(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage, com.lagradost.desktop.tmdb.Tmdb.region, com.lagradost.desktop.tmdb.Tmdb.enabled) { com.lagradost.desktop.ui.screens.explore.ExploreClient.rows(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage) }

@@ -98,6 +98,25 @@ fun DownloadsScreen() {
     val free by vm.availableBytes.observeAsState()
     val downloaded by vm.downloadBytes.observeAsState()
     var folder by remember { mutableStateOf<VisualDownloadCached.Header?>(null) }
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+
+    if (!warming) {
+        DisposableEffect(Unit) {
+            val unregister = com.lagradost.desktop.core.Navigator.registerBackInterceptor(
+                enabled = { folder != null },
+                onBack = {
+                    if (folder != null) {
+                        folder = null
+                        vm.clearChildren()
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            onDispose { unregister() }
+        }
+    }
 
     LaunchedEffect(Unit) { vm.updateHeaderList(ctx) }
     val changes = remember { mutableStateOf(0) }

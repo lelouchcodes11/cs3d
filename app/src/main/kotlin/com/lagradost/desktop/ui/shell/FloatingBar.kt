@@ -136,6 +136,13 @@ internal fun FloatingTopBar() {
  */
 @Composable
 internal fun ExtensionSearch(provider: String?) {
+    val warming = LocalWarmup.current
+    if (!warming) {
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            val unregister = ShellState.registerExtensionSearchTarget()
+            onDispose { unregister() }
+        }
+    }
     if (ShellState.homeSearchOpen) {
         androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { ShellState.searchFocus.requestFocus() } }
         // it closes with its button, Esc, a search, or by itself when it loses the focus with nothing typed

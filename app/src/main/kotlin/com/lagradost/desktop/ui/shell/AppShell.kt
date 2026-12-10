@@ -114,6 +114,25 @@ object ShellState {
     var topBarSolid by mutableStateOf(true)
 
     val searchFocus = FocusRequester()
+    val settingsSearchFocus = FocusRequester()
+
+    private val searchFocusTargets = HashSet<Any>()
+    private val extensionSearchTargets = HashSet<Any>()
+
+    val hasMountedSearchFocus: Boolean get() = searchFocusTargets.isNotEmpty()
+    val hasMountedExtensionSearch: Boolean get() = extensionSearchTargets.isNotEmpty()
+
+    fun registerSearchFocusTarget(): () -> Unit {
+        val token = Any()
+        searchFocusTargets.add(token)
+        return { searchFocusTargets.remove(token) }
+    }
+
+    fun registerExtensionSearchTarget(): () -> Unit {
+        val token = Any()
+        extensionSearchTargets.add(token)
+        return { extensionSearchTargets.remove(token) }
+    }
 
     /** Home (floating bar look): the search of the extension shown there is open as a box instead of a button */
     var homeSearchOpen by mutableStateOf(false)
@@ -204,7 +223,10 @@ fun AppShell() {
     // 1 = the bottom dock is shown, 0 = it has slid away; a new page always shows it
     // (only when "Hide the dock while scrolling" is on in Settings)
     val dockShown by animateFloatAsState(if (Appearance.dockAutoHide && ShellState.dockHidden && !com.lagradost.desktop.ui.fluent.InputMode.touchUi) 0f else 1f, FluentMotion.tweenIn(220), label = "dockShown")
-    LaunchedEffect(Navigator.current.id) { ShellState.dockHidden = false }
+    LaunchedEffect(Navigator.current.id) {
+        ShellState.dockHidden = false
+        ShellState.homeSearchOpen = false
+    }
     // Arabic (and the other right-to-left languages): the screens are laid out from the right; the title bar above stays as Windows draws it
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalLayoutDirection provides if (com.lagradost.desktop.i18n.Tr.rtl) androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr,

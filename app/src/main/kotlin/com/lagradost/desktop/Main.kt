@@ -193,7 +193,12 @@ fun main(args: Array<String>) {
     // Mouse "back" button navigates back, like Android's back gesture
     Toolkit.getDefaultToolkit().addAWTEventListener({ event ->
         if (event is MouseEvent && event.id == MouseEvent.MOUSE_RELEASED && event.button == 4) {
-            com.lagradost.desktop.core.Navigator.back()
+            if (!com.lagradost.desktop.ui.shell.PinLock.covered &&
+                com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() &&
+                com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isEmpty()
+            ) {
+                com.lagradost.desktop.core.Navigator.back()
+            }
         }
     }, AWTEvent.MOUSE_EVENT_MASK)
 

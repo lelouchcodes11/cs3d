@@ -59,6 +59,14 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
     var focused by remember { mutableStateOf(false) }
     val hadFocus = remember { booleanArrayOf(false) }
     val text = ShellState.searchText
+    val warming = LocalWarmup.current
+
+    if (!warming) {
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            val unregister = ShellState.registerSearchFocusTarget()
+            onDispose { unregister() }
+        }
+    }
 
     LaunchedEffect(text) { vm.fetchSuggestions(text) }
     LaunchedEffect(focused) { if (focused) vm.updateHistory() }
