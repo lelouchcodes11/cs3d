@@ -8,6 +8,9 @@ import com.lagradost.cloudstream3.app
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -154,20 +157,32 @@ object Tmdb {
     }
 
     private val background = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<JSONObject?>>()
 
     private fun valid(j: JSONObject) = !(j.has("status_code") && !j.has("id") && !j.has("results"))
 
     private suspend fun fetch(url: String): JSONObject? {
         // the pages ask from a LaunchedEffect, i.e. on the UI thread: reading the body there was a stall of 40 to 100 ms per answer, and parsing it (a title's
         // page is ~100 KB) and writing it to the disk cache showed up in the UI thread's profile at start-up too. All of it runs on the IO pool.
-        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val text = runCatching { app.get(url, timeout = 20).text }.getOrNull() ?: return@withContext null
-            val j = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-            if (!valid(j)) return@withContext null
-            synchronized(cache) { cache[url] = System.currentTimeMillis() to j }
-            Disk.write(url, text)
-            j
+        val deferred = inFlight.computeIfAbsent(url) {
+            background.async(start = CoroutineStart.LAZY) {
+                val text = runCatching { app.get(url, timeout = 20).text }.getOrNull() ?: return@async null
+                val j = runCatching { JSONObject(text) }.getOrNull() ?: return@async null
+                if (!valid(j)) return@async null
+                synchronized(cache) { cache[url] = System.currentTimeMillis() to j }
+                Disk.write(url, text)
+                j
+            }.also { d ->
+                d.invokeOnCompletion { inFlight.remove(url, d) }
+            }
         }
+        deferred.start()
+        return deferred.await()
+    }
+
+    internal fun clearCacheForTest() {
+        synchronized(cache) { cache.clear() }
+        inFlight.clear()
     }
 
     suspend fun json(path: String, vararg params: Pair<String, String>): JSONObject? {

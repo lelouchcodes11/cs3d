@@ -4,8 +4,6 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.desktop.tmdb.Tmdb
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.time.LocalDate
 
@@ -56,13 +54,12 @@ object ComingSoon {
         cached?.let { if (!force && it.region == region && now - it.at < CACHE_MS) return it.items }
         val today = LocalDate.now()
         val until = today.plusDays(DAYS_AHEAD)
-        val gate = Semaphore(6)
         val failures = ArrayList<Throwable>()
         val parts = coroutineScope {
             listOf(
-                async { runCatching { movies(Channel.Cinema, today, until, gate) } },
-                async { runCatching { movies(Channel.Streaming, today, until, gate) } },
-                async { runCatching { series(today, until, gate) } },
+                async { runCatching { movies(Channel.Cinema, today, until) } },
+                async { runCatching { movies(Channel.Streaming, today, until) } },
+                async { runCatching { series(today, until) } },
                 async { runCatching { anime(today, until) } },
             ).map { it.await() }
         }
@@ -81,23 +78,7 @@ object ComingSoon {
     private fun genres(o: JSONObject): List<String> =
         o.optJSONArray("genre_ids")?.let { a -> (0 until a.length()).mapNotNull { genreNames[a.optInt(it)] } }.orEmpty()
 
-    /** The date the film reaches [types] (TMDB release types: 2 limited, 3 cinemas, 4 digital) in the viewer's country, the first one from [from] on */
-    private suspend fun regionalDate(id: Int, types: Set<Int>, from: LocalDate): LocalDate? {
-        val results = Tmdb.json("/movie/$id/release_dates")?.optJSONArray("results") ?: return null
-        val region = Tmdb.region
-        for (i in 0 until results.length()) {
-            val r = results.optJSONObject(i) ?: continue
-            if (r.optString("iso_3166_1") != region) continue
-            val list = r.optJSONArray("release_dates") ?: continue
-            return (0 until list.length()).mapNotNull { n ->
-                val e = list.optJSONObject(n) ?: return@mapNotNull null
-                if (e.optInt("type") !in types) null else date(e.optString("release_date"))
-            }.filter { !it.isBefore(from) }.minOrNull()
-        }
-        return null
-    }
-
-    private suspend fun movies(channel: Channel, from: LocalDate, to: LocalDate, gate: Semaphore): List<Item> {
+    private suspend fun movies(channel: Channel, from: LocalDate, to: LocalDate): List<Item> {
         val types = if (channel == Channel.Cinema) setOf(2, 3) else setOf(4)
         val j = Tmdb.json(
             "/discover/movie", "region" to Tmdb.region, "with_release_type" to types.sorted().joinToString("|"),
@@ -105,25 +86,25 @@ object ComingSoon {
         ) ?: return emptyList()
         val arr = j.optJSONArray("results") ?: return emptyList()
         val raw = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.filter { Tmdb.poster(it.optString("poster_path")) != null }.take(24)
-        return coroutineScope {
-            raw.mapIndexed { rank, o ->
-                async {
-                    val id = o.optInt("id")
-                    // the list shows the primary release date; the one that counts is the date in the viewer's country, for this kind of release
-                    val day = gate.withPermit { runCatching { regionalDate(id, types, from) }.getOrNull() } ?: date(o.optString("release_date")) ?: return@async null
-                    if (day.isBefore(from) || day.isAfter(to)) return@async null
-                    Item(
-                        "movie:${channel.name}:$id", Kind.Movie, channel, o.optString("title"), day, false,
-                        Tmdb.poster(o.optString("poster_path"), "w500"), Tmdb.poster(o.optString("backdrop_path"), "w1280"),
-                        o.optString("overview").takeIf { it.isNotBlank() }, o.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 },
-                        genres(o), null, rank,
-                    )
-                }
-            }.mapNotNull { it.await() }.filter { it.title.isNotBlank() }
-        }
+        return raw.mapIndexedNotNull { rank, o ->
+            val id = o.optInt("id")
+            val rawDay = date(o.optString("release_date")) ?: return@mapIndexedNotNull null
+            if (rawDay.isAfter(to)) return@mapIndexedNotNull null
+            val approx = channel == Channel.Streaming && rawDay.isBefore(from)
+            val day = if (approx) from else {
+                if (rawDay.isBefore(from)) return@mapIndexedNotNull null
+                rawDay
+            }
+            Item(
+                "movie:${channel.name}:$id", Kind.Movie, channel, o.optString("title"), day, approx,
+                Tmdb.poster(o.optString("poster_path"), "w500"), Tmdb.poster(o.optString("backdrop_path"), "w1280"),
+                o.optString("overview").takeIf { it.isNotBlank() }, o.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 },
+                genres(o), null, rank,
+            )
+        }.filter { it.title.isNotBlank() }
     }
 
-    private suspend fun series(from: LocalDate, to: LocalDate, gate: Semaphore): List<Item> {
+    private suspend fun series(from: LocalDate, to: LocalDate): List<Item> {
         val j = Tmdb.json(
             "/discover/tv", "first_air_date.gte" to from.toString(), "first_air_date.lte" to to.toString(), "sort_by" to "popularity.desc",
             // talk shows and news are not what this page is for
@@ -135,24 +116,16 @@ object ComingSoon {
             Tmdb.poster(o.optString("poster_path")) != null &&
                 !(o.optString("original_language") == "ja" && o.optJSONArray("genre_ids")?.let { g -> (0 until g.length()).any { g.optInt(it) == 16 } } == true)
         }.take(24)
-        return coroutineScope {
-            raw.mapIndexed { rank, o ->
-                async {
-                    val day = date(o.optString("first_air_date")) ?: return@async null
-                    val id = o.optInt("id")
-                    // the network or service it comes on
-                    val network = gate.withPermit {
-                        runCatching { Tmdb.json("/tv/$id")?.optJSONArray("networks")?.optJSONObject(0)?.optString("name")?.takeIf { it.isNotBlank() } }.getOrNull()
-                    }
-                    Item(
-                        "tv:$id", Kind.Series, Channel.Streaming, o.optString("name"), day, false,
-                        Tmdb.poster(o.optString("poster_path"), "w500"), Tmdb.poster(o.optString("backdrop_path"), "w1280"),
-                        o.optString("overview").takeIf { it.isNotBlank() }, o.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 },
-                        genres(o), network, rank,
-                    )
-                }
-            }.mapNotNull { it.await() }.filter { it.title.isNotBlank() }
-        }
+        return raw.mapIndexedNotNull { rank, o ->
+            val day = date(o.optString("first_air_date")) ?: return@mapIndexedNotNull null
+            val id = o.optInt("id")
+            Item(
+                "tv:$id", Kind.Series, Channel.Streaming, o.optString("name"), day, false,
+                Tmdb.poster(o.optString("poster_path"), "w500"), Tmdb.poster(o.optString("backdrop_path"), "w1280"),
+                o.optString("overview").takeIf { it.isNotBlank() }, o.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 },
+                genres(o), null, rank,
+            )
+        }.filter { it.title.isNotBlank() }
     }
 
     // ------------------------------------------------------------------ AniList
