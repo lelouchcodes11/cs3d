@@ -18,25 +18,27 @@ object TrustStore {
     private const val PASSWORD = "changeit"
 
     fun install(dataDir: File) {
-        try {
-            val file = File(dataDir, "cacerts-merged.p12")
-            // the one built in the background last time (see below) takes over, before anything has read the store
-            val next = File(dataDir, "cacerts-merged.next.p12")
-            if (next.isFile && next.length() > 0) { file.delete(); if (!next.renameTo(file)) next.delete() }
-            val fresh = file.isFile && System.currentTimeMillis() - file.lastModified() < 24L * 60 * 60 * 1000
-            // Building takes 0.6-0.8 s (the app and the extension sandbox each have one) and ran on the start-up path whenever the copy was a day
-            // old: on nearly every start of someone who opens the app once a day. A day-old copy is used as it is and the new one is built
-            // in the background, for the next start; only a first start (no copy at all) waits for it.
-            if (!file.isFile) build(file)
-            else if (!fresh) Thread({ runCatching { build(next) } }, "trust-store-refresh").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
-            if (file.isFile) {
-                System.setProperty("javax.net.ssl.trustStore", file.absolutePath)
-                System.setProperty("javax.net.ssl.trustStoreType", "PKCS12")
-                System.setProperty("javax.net.ssl.trustStorePassword", PASSWORD)
+        com.lagradost.desktop.sandbox.SandboxGate.run(Runnable {
+            try {
+                val file = File(dataDir, "cacerts-merged.p12")
+                // the one built in the background last time (see below) takes over, before anything has read the store
+                val next = File(dataDir, "cacerts-merged.next.p12")
+                if (next.isFile && next.length() > 0) { file.delete(); if (!next.renameTo(file)) next.delete() }
+                val fresh = file.isFile && System.currentTimeMillis() - file.lastModified() < 24L * 60 * 60 * 1000
+                // Building takes 0.6-0.8 s (the app and the extension sandbox each have one) and ran on the start-up path whenever the copy was a day
+                // old: on nearly every start of someone who opens the app once a day. A day-old copy is used as it is and the new one is built
+                // in the background, for the next start; only a first start (no copy at all) waits for it.
+                if (!file.isFile) build(file)
+                else if (!fresh) Thread({ runCatching { build(next) } }, "trust-store-refresh").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+                if (file.isFile) {
+                    System.setProperty("javax.net.ssl.trustStore", file.absolutePath)
+                    System.setProperty("javax.net.ssl.trustStoreType", "PKCS12")
+                    System.setProperty("javax.net.ssl.trustStorePassword", PASSWORD)
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Could not install the merged trust store: $t")
             }
-        } catch (t: Throwable) {
-            Log.e(TAG, "Could not install the merged trust store: $t")
-        }
+        })
     }
 
     private fun build(out: File) {

@@ -359,20 +359,26 @@ object PluginSandbox {
         Event(0L, "", "", false)
         for (p in listOf<Permission>(
             java.io.FilePermission("warm", "read"), java.io.FilePermission("warm", "execute"), RuntimePermission("exitVM.0"), RuntimePermission("accessDeclaredMembers"),
-            RuntimePermission("getClassLoader"), java.awt.AWTPermission("createRobot"), java.net.NetPermission("setProxySelector"), java.security.SecurityPermission("setPolicy"),
-            java.nio.file.LinkPermission("symbolic"), java.util.PropertyPermission("warm", "read"),
+            RuntimePermission("getClassLoader"), RuntimePermission("accessClassInPackage.com.lagradost.desktop.isolate"),
+            java.awt.AWTPermission("createRobot"), java.net.NetPermission("setProxySelector"), java.security.SecurityPermission("setPolicy"),
+            java.nio.file.LinkPermission("symbolic"), java.util.PropertyPermission("warm", "read"), java.util.PropertyPermission("warm", "write"),
+            java.lang.reflect.ReflectPermission("suppressAccessChecks"),
+            java.net.SocketPermission("127.0.0.1:80", "connect,resolve"), java.net.SocketPermission("8.8.8.8:443", "connect,resolve"),
         )) {
             SandboxRules.violation(p, roots)
             manager.checkPermission(p)
         }
         manager.checkPackageAccess("com.sun.jna")
+        manager.checkPackageAccess("com.lagradost.desktop.isolate")
     }
 
-    /** The folders extensions may read and write: the data folder and the temporary folder; read only: the app, the Java runtime, Windows */
+    /** The folders extensions may read and write: the data folder and the temporary folder (excluding sensitive host paths); read only: the app, the Java runtime, Windows */
     private fun computeRoots(): SandboxRules.Roots {
         fun norm(f: String?) = f?.let { SandboxRules.normalize(it) }
-        val data = norm(runCatching { AndroidRuntime.dataDir.absolutePath }.getOrNull())
-        val tmp = norm(System.getProperty("java.io.tmpdir"))
+        val dataDir = runCatching { AndroidRuntime.dataDir }.getOrNull()
+        val data = norm(dataDir?.absolutePath)
+        val tmpDir = System.getProperty("java.io.tmpdir")?.let { File(it) }
+        val tmp = norm(tmpDir?.path)
         val write = listOfNotNull(data, tmp)
         val read = LinkedHashSet<String>(write)
         listOf(System.getProperty("java.home"), System.getProperty("user.dir"), System.getenv("SystemRoot"), System.getenv("ProgramFiles"), System.getenv("ProgramFiles(x86)"), System.getenv("ProgramData"))
@@ -382,12 +388,35 @@ object PluginSandbox {
             norm(File(entry).absoluteFile.parent)?.let(read::add)
         }
         System.getProperty("jpackage.app-path")?.let { norm(File(it).absoluteFile.parent)?.let(read::add) }
-        // folders the app itself keeps files in and that code of the app writes while an extension is further down the stack: Skia's extracted library, the safety mirror of the settings
+        // folders the app itself keeps files in and that code of the app writes while an extension is further down the stack: Skia's extracted library
         val shared = listOfNotNull(
             System.getProperty("user.home")?.let { File(it, ".skiko").path },
-            runCatching { com.lagradost.desktop.platform.DataKeep.folder?.path }.getOrNull(),
         ).mapNotNull(::norm)
-        return SandboxRules.Roots((read + shared).distinct(), (write + shared).distinct())
+        // sensitive host files/directories that extensions must never read or write (host code accesses them through SandboxGate.run)
+        val deny = buildList {
+            if (dataDir != null) {
+                norm(File(dataDir, "isolation").path)?.let(::add)
+                norm(File(dataDir, "backups").path)?.let(::add)
+                val prefs = File(dataDir, "shared_prefs")
+                for (name in listOf(
+                    "com.lagradost.cloudstream3_preferences.xml",
+                    "com.lagradost.cloudstream3_preferences.xml.tmp",
+                    "com.lagradost.cloudstream3_preferences.xml.bak",
+                    "com.lagradost.cloudstream3_preferences.xml.wal",
+                    "com.lagradost.cloudstream3_preferences.lock",
+                    "rebuild_preference.xml",
+                    "rebuild_preference.xml.tmp",
+                    "rebuild_preference.xml.bak",
+                    "rebuild_preference.xml.wal",
+                    "rebuild_preference.lock",
+                )) norm(File(prefs, name).path)?.let(::add)
+            }
+            if (tmpDir != null) {
+                norm(File(tmpDir, "cloudstream-update").path)?.let(::add)
+            }
+            runCatching { com.lagradost.desktop.platform.DataKeep.folder?.path }.getOrNull()?.let(::norm)?.let(::add)
+        }.distinct()
+        return SandboxRules.Roots((read + shared).distinct(), (write + shared).distinct(), deny)
     }
 
     // ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -398,7 +427,14 @@ object PluginSandbox {
     private val walker: StackWalker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
 
     private fun isInternal(className: String): Boolean =
-        className.startsWith("java.") || className.startsWith("jdk.") || className.startsWith("sun.") || className.startsWith("com.lagradost.desktop.sandbox.")
+        className.startsWith("java.") ||
+            className.startsWith("javax.") ||
+            className.startsWith("jdk.") ||
+            className.startsWith("sun.") ||
+            className.startsWith("com.sun.") ||
+            className.startsWith("kotlin.") ||
+            className.startsWith("kotlinx.coroutines.") ||
+            className.startsWith("com.lagradost.desktop.sandbox.")
 
     internal fun inspect(): Inspection = walker.walk { frames ->
         var direct: Boolean? = null
@@ -407,10 +443,13 @@ object PluginSandbox {
         while (it.hasNext()) {
             val c = it.next().declaringClass
             val loader = c.classLoader
-            if (direct == null && !isInternal(c.name)) direct = loader is BaseDexClassLoader
             if (loader is BaseDexClassLoader) {
+                if (direct == null) direct = true
                 found = loader
-                if (direct != null) break
+                break
+            }
+            if (direct == null && !isInternal(c.name)) {
+                direct = false
             }
         }
         Inspection(found, direct == true)
@@ -479,12 +518,25 @@ object PluginSandbox {
             if (flag[0]) return
             flag[0] = true
             try {
-                val verdict = SandboxRules.violation(perm, roots)
-                if (verdict === SandboxRules.Verdict.Fine) return
-                if (SandboxGate.isTrusted()) return
-                val seen = inspect()
-                val loader = seen.loader ?: return
-                if (isLoaderTrusted(loader)) return
+                // SocketPermission evaluation resolves DNS via PrivateNetworkGuard; check stack first so host sockets never pay OS DNS overhead
+                val verdict: SandboxRules.Verdict
+                val seen: Inspection
+                val loader: BaseDexClassLoader
+                if (perm is java.net.SocketPermission) {
+                    if (SandboxGate.isTrusted()) return
+                    seen = inspect()
+                    loader = seen.loader ?: return
+                    if (isLoaderTrusted(loader)) return
+                    verdict = SandboxRules.violation(perm, roots)
+                    if (verdict === SandboxRules.Verdict.Fine) return
+                } else {
+                    verdict = SandboxRules.violation(perm, roots)
+                    if (verdict === SandboxRules.Verdict.Fine) return
+                    if (SandboxGate.isTrusted()) return
+                    seen = inspect()
+                    loader = seen.loader ?: return
+                    if (isLoaderTrusted(loader)) return
+                }
                 val what = when (verdict) {
                     is SandboxRules.Verdict.Denied -> verdict.what
                     is SandboxRules.Verdict.DeniedIfDirect -> if (seen.direct) verdict.what else return
@@ -511,10 +563,11 @@ object PluginSandbox {
             try {
                 if (!SandboxRules.isBlockedPackage(pkg)) return
                 if (SandboxGate.isTrusted()) return
-                // only the extension's own code: the app's libraries use JNA and Unsafe with an extension further down the stack
+                // host control packages are always refused when an extension is on the stack; JNA/Unsafe are only refused for direct extension calls
                 val seen = inspect()
                 val loader = seen.loader ?: return
-                if (!seen.direct || isLoaderTrusted(loader)) return
+                if (isLoaderTrusted(loader)) return
+                if (!seen.direct && !SandboxRules.isHostPackage(pkg)) return
                 record(nameOf(loader), "use the internals of the system ($pkg)", blocked = !audit, loader = loader)
                 if (!audit) throw SecurityException("CloudStream's extension sandbox refused: ${nameOf(loader)} tried to use $pkg")
             } finally {

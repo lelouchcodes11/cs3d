@@ -2,9 +2,12 @@ package com.lagradost.desktop.sandbox
 
 import java.awt.AWTPermission
 import java.io.FilePermission
+import java.lang.reflect.ReflectPermission
 import java.net.NetPermission
+import java.net.SocketPermission
 import java.nio.file.LinkPermission
 import java.security.SecurityPermission
+import java.util.PropertyPermission
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -13,9 +16,17 @@ import kotlin.test.assertTrue
 
 class SandboxRulesTest {
     private val data = "c:\\users\\me\\appdata\\roaming\\cloudstream"
+    private val keep = "c:\\users\\me\\appdata\\local\\cloudstream-keep"
     private val roots = SandboxRules.Roots(
         read = listOf(data, "c:\\temp", "c:\\program files\\cloudstream", "c:\\windows"),
         write = listOf(data, "c:\\temp"),
+        deny = listOf(
+            "$data\\isolation",
+            "$data\\shared_prefs\\com.lagradost.cloudstream3_preferences.xml",
+            "$data\\shared_prefs\\rebuild_preference.xml",
+            "c:\\temp\\cloudstream-update",
+            keep,
+        ),
     )
 
     private fun what(p: java.security.Permission): String? = when (val v = SandboxRules.violation(p, roots)) {
@@ -79,9 +90,9 @@ class SandboxRulesTest {
         fine(RuntimePermission("shutdownHooks"))
         fine(RuntimePermission("getenv.PATH"))
         fine(RuntimePermission("accessClassInPackage.org.mozilla.javascript"))
-        fine(java.lang.reflect.ReflectPermission("suppressAccessChecks"))
-        fine(java.net.SocketPermission("example.com:443", "connect,resolve"))
-        fine(java.util.PropertyPermission("user.dir", "read"))
+        fine(SocketPermission("example.com:443", "connect,resolve"))
+        fine(SocketPermission("8.8.8.8:443", "connect,resolve"))
+        fine(PropertyPermission("user.dir", "read"))
         fine(SecurityPermission("insertProvider.BC"))
         fine(NetPermission("getProxySelector"))
         fine(AWTPermission("showWindowWithoutWarningBanner"))
@@ -94,6 +105,90 @@ class SandboxRulesTest {
         assertTrue(SandboxRules.violation(RuntimePermission("createClassLoader"), roots) is SandboxRules.Verdict.DeniedIfDirect)
         assertTrue(SandboxRules.violation(RuntimePermission("loadLibrary.evil"), roots) is SandboxRules.Verdict.DeniedIfDirect)
         assertTrue(SandboxRules.violation(RuntimePermission("accessClassInPackage.sun.misc"), roots) is SandboxRules.Verdict.DeniedIfDirect)
+        assertTrue(SandboxRules.violation(ReflectPermission("suppressAccessChecks"), roots) is SandboxRules.Verdict.DeniedIfDirect)
+    }
+
+    @Test
+    fun writingSystemPropertiesIsRefusedWhileReadingIsAllowed() {
+        assertTrue(SandboxRules.violation(PropertyPermission("cloudstream.isolation", "write"), roots) is SandboxRules.Verdict.Denied)
+        assertTrue(SandboxRules.violation(PropertyPermission("cloudstream.sandbox", "write"), roots) is SandboxRules.Verdict.Denied)
+        assertTrue(SandboxRules.violation(PropertyPermission("*", "read,write"), roots) is SandboxRules.Verdict.Denied)
+        fine(PropertyPermission("cloudstream.isolation", "read"))
+        fine(PropertyPermission("java.version", "read"))
+    }
+
+    @Test
+    fun hostControlPackagesAreBlockedUnconditionally() {
+        for (pkg in listOf(
+            "com.lagradost.desktop.sandbox",
+            "com.lagradost.desktop.isolate",
+            "com.lagradost.desktop.isolate.sub",
+            "com.lagradost.desktop.platform",
+            "com.lagradost.desktop.update",
+        )) {
+            assertTrue(SandboxRules.isBlockedPackage(pkg), "$pkg should be blocked")
+            assertTrue(SandboxRules.isHostPackage(pkg), "$pkg should be a host package")
+            assertTrue(
+                SandboxRules.violation(RuntimePermission("accessClassInPackage.$pkg"), roots) is SandboxRules.Verdict.Denied,
+                "accessClassInPackage.$pkg must be unconditionally denied",
+            )
+        }
+        assertFalse(SandboxRules.isHostPackage("sun.misc"))
+        assertFalse(SandboxRules.isHostPackage("com.sun.jna"))
+    }
+
+    @Test
+    fun sensitiveHostPathsAreExcludedFromReadAndWrite() {
+        val sensitive = listOf(
+            "$data\\ipc-52525.token",
+            "$data\\cacerts-merged.p12",
+            "$data\\cacerts-merged.next.p12",
+            "$data\\cacerts-merged.p12.tmp",
+            "$data\\shared_prefs\\com.lagradost.cloudstream3_preferences.xml",
+            "$data\\shared_prefs\\rebuild_preference.xml",
+            "$data\\isolation\\worker.jar",
+            "c:\\temp\\cloudstream-update\\cloudstream-update.cmd",
+            "$keep\\shared_prefs\\rebuild_preference.xml",
+        )
+        for (path in sensitive) {
+            assertTrue(SandboxRules.violation(FilePermission(path, "read"), roots) is SandboxRules.Verdict.Denied, "read must be denied: $path")
+            assertTrue(SandboxRules.violation(FilePermission(path, "write"), roots) is SandboxRules.Verdict.Denied, "write must be denied: $path")
+            assertTrue(SandboxRules.violation(FilePermission(path, "delete"), roots) is SandboxRules.Verdict.Denied, "delete must be denied: $path")
+        }
+        // normal extension cache and other prefs remain allowed
+        fine(FilePermission("$data\\code_cache\\dex-jvm\\plugin.jar", "read"))
+        fine(FilePermission("$data\\shared_prefs\\other_plugin.xml", "read,write"))
+    }
+
+    @Test
+    fun loopbackLinkLocalAndPrivateSocketsAreRefused() {
+        for (target in listOf(
+            "127.0.0.1:52525",
+            "localhost:52525",
+            "[::1]:8080",
+            "0.0.0.0:80",
+            "10.0.0.5:443",
+            "172.16.0.9:80",
+            "192.168.1.1:80",
+            "169.254.169.254:80",
+            "100.64.0.1:80",
+            "[fe80::1]:80",
+            "[fd00::1]:80",
+            "printer.local:9100",
+        )) {
+            assertTrue(
+                SandboxRules.violation(SocketPermission(target, "connect,resolve"), roots) is SandboxRules.Verdict.Denied,
+                "connect to $target must be denied",
+            )
+            assertTrue(
+                SandboxRules.violation(SocketPermission(target, "accept,resolve"), roots) is SandboxRules.Verdict.Denied,
+                "accept from $target must be denied",
+            )
+        }
+        assertTrue(SandboxRules.violation(SocketPermission("localhost:8080", "listen"), roots) is SandboxRules.Verdict.Denied)
+        // public internet hosts remain allowed
+        fine(SocketPermission("93.184.216.34:443", "connect,resolve"))
+        fine(SocketPermission("[2606:4700:4700::1111]:443", "connect,resolve"))
     }
 
     @Test

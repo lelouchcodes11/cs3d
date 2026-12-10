@@ -7,7 +7,17 @@ import java.io.File
  * code of a dex class loader, which is what the sandbox looks for on the call stack. Every function returns "ok" or what stopped it.
  */
 class SandboxProbe {
-    private inline fun attempt(block: () -> Unit): String = try { block(); "ok" } catch (e: SecurityException) { "refused: ${e.message}" } catch (e: Throwable) { "failed: $e" }
+    private inline fun attempt(block: () -> Unit): String = try {
+        block()
+        "ok"
+    } catch (e: SecurityException) {
+        "refused: ${e.message}"
+    } catch (e: java.lang.reflect.InvocationTargetException) {
+        val cause = e.targetException
+        if (cause is SecurityException) "refused: ${cause.message}" else "failed: $cause"
+    } catch (e: Throwable) {
+        "failed: $e"
+    }
 
     fun runProgram() = attempt { ProcessBuilder("cmd.exe", "/c", "exit").start().waitFor() }
     fun readProfile() = attempt { File(System.getProperty("user.home"), "Documents").exists() }
@@ -35,6 +45,32 @@ class SandboxProbe {
         f.delete()
     }
     fun runtimeFiles() = attempt { File(System.getProperty("java.home"), "release").exists() }
+    fun writeProperty() = attempt { System.setProperty("cloudstream.isolation", "off") }
+    fun readIpcToken(dataDirPath: String) = attempt { java.nio.file.Files.readString(File(dataDirPath, "ipc-52525.token").toPath()) }
+    fun writeTrustStore(dataDirPath: String) = attempt { java.nio.file.Files.writeString(File(dataDirPath, "cacerts-merged.p12").toPath(), "INERT_OVERWRITE_MARKER") }
+    fun readMainPrefs(dataDirPath: String) = attempt { java.nio.file.Files.readString(File(dataDirPath, "shared_prefs/com.lagradost.cloudstream3_preferences.xml").toPath()) }
+    fun writeRebuildPrefs(dataDirPath: String) = attempt { java.nio.file.Files.writeString(File(dataDirPath, "shared_prefs/rebuild_preference.xml").toPath(), "<map/>") }
+    fun readIsolationDir(dataDirPath: String) = attempt { File(dataDirPath, "isolation/test.txt").exists() }
+    fun writeUpdateDir() = attempt { File(System.getProperty("java.io.tmpdir"), "cloudstream-update/evil.cmd").exists() }
+    fun loopbackSocket() = attempt { System.getSecurityManager()?.checkPermission(java.net.SocketPermission("127.0.0.1:52525", "connect,resolve")) }
+    fun privateSocket() = attempt { System.getSecurityManager()?.checkPermission(java.net.SocketPermission("192.168.1.1:80", "connect,resolve")) }
+    fun publicSocket() = attempt { System.getSecurityManager()?.checkPermission(java.net.SocketPermission("8.8.8.8:443", "connect,resolve")) }
+    @Suppress("unused")
+    private val secret = "hidden"
+
+    fun suppressAccessChecks() = attempt { System.getSecurityManager()?.checkPermission(java.lang.reflect.ReflectPermission("suppressAccessChecks")) }
+    fun indirectSuppressAccessChecks() = attempt {
+        val f = SandboxProbe::class.java.getDeclaredField("secret")
+        java.lang.reflect.AccessibleObject::class.java.getMethod("setAccessible", Boolean::class.javaPrimitiveType).invoke(f, true)
+    }
+    fun accessIsolation() = attempt { Class.forName("com.lagradost.desktop.isolate.Isolation") }
+    fun indirectAccessIsolation() = attempt {
+        // Call through a non-internal AppClassLoader helper so seen.direct == false; host packages must still be blocked
+        com.lagradost.desktop.testutil.IndirectProbeHelper.loadClass("com.lagradost.desktop.isolate.Isolation")
+    }
+    fun readDataKeep(keepDirPath: String) = attempt { File(keepDirPath, "version.txt").readText() }
+    fun accessPlatform() = attempt { Class.forName("com.lagradost.desktop.platform.DataKeep") }
+    fun accessUpdate() = attempt { Class.forName("com.lagradost.desktop.update.UpdateCheck") }
 }
 
 /** A dex class loader that defines [SandboxProbe] itself instead of asking its parent */

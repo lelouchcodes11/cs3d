@@ -89,7 +89,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     }
 
     /** Runs [block] with the file shared by all processes of the app locked (when the lock cannot be had it runs without) */
-    private fun <T> exclusive(block: () -> T): T {
+    private fun <T> exclusive(block: () -> T): T = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
         processLock.lock()
         var channel: FileChannel? = null
         var held: java.nio.channels.FileLock? = null
@@ -101,13 +101,13 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                 held = channel.lock()
             } catch (_: Throwable) {
             }
-            return block()
+            block()
         } finally {
             runCatching { held?.release() }
             runCatching { channel?.close() }
             processLock.unlock()
         }
-    }
+    })
 
     private fun ensureLoaded() {
         if (loaded) return

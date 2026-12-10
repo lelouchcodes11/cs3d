@@ -38,25 +38,27 @@ object PrefsBackup {
 
     private fun copyNow(reason: String, now: Long) {
         runCatching {
-            // what is still waiting for its delayed write belongs in the copy
-            SharedPreferencesImpl.flushAll()
-            val data = AndroidRuntime.dataDir
-            val source = File(data, "shared_prefs")
-            val files = source.listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return@runCatching
-            if (files.isEmpty()) return@runCatching
-            val root = File(data, "backups").apply { mkdirs() }
-            val folder = File(root, "prefs-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date(now)))
-            folder.mkdirs()
-            for (f in files) f.copyTo(File(folder, f.name), overwrite = true)
-            // oldest first (the names sort by time)
-            // (the newest copy that still has the extension list is never deleted: a sync that empties the store would otherwise push the
-            // last good copy out within a few starts: 2026-10-14, a profile tombstone from another device wiped the list)
-            val copies = root.listFiles { f -> f.isDirectory && f.name.startsWith("prefs-") }?.sortedBy { it.name }.orEmpty()
-            val lastGood = copies.lastOrNull { c -> runCatching { File(c, "rebuild_preference.xml").readText().let { "PLUGINS_KEY" in it || "REPOSITORIES_KEY" in it } }.getOrDefault(false) }
-            copies.dropLast(KEEP).filter { it != lastGood }.forEach { it.deleteRecursively() }
-            Log.i(TAG, "copied ${files.size} preference files to ${folder.name} ($reason)")
-            // and the copy outside the data folder that survives an update
-            DataKeep.mirror()
+            com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+                // what is still waiting for its delayed write belongs in the copy
+                SharedPreferencesImpl.flushAll()
+                val data = AndroidRuntime.dataDir
+                val source = File(data, "shared_prefs")
+                val files = source.listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return@Supplier
+                if (files.isEmpty()) return@Supplier
+                val root = File(data, "backups").apply { mkdirs() }
+                val folder = File(root, "prefs-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date(now)))
+                folder.mkdirs()
+                for (f in files) f.copyTo(File(folder, f.name), overwrite = true)
+                // oldest first (the names sort by time)
+                // (the newest copy that still has the extension list is never deleted: a sync that empties the store would otherwise push the
+                // last good copy out within a few starts: 2026-10-14, a profile tombstone from another device wiped the list)
+                val copies = root.listFiles { f -> f.isDirectory && f.name.startsWith("prefs-") }?.sortedBy { it.name }.orEmpty()
+                val lastGood = copies.lastOrNull { c -> runCatching { File(c, "rebuild_preference.xml").readText().let { "PLUGINS_KEY" in it || "REPOSITORIES_KEY" in it } }.getOrDefault(false) }
+                copies.dropLast(KEEP).filter { it != lastGood }.forEach { it.deleteRecursively() }
+                Log.i(TAG, "copied ${files.size} preference files to ${folder.name} ($reason)")
+                // and the copy outside the data folder that survives an update
+                DataKeep.mirror()
+            })
         }.onFailure { Log.w(TAG, "backup failed: ${it.message}") }
     }
 }
