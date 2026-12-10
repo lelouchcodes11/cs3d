@@ -103,46 +103,183 @@ object Tr {
     internal class Plural(val index: Int, val forms: Map<String, List<Part>>) : Part
 
     /** [labels]: the number of each placeholder of the English text, in the order they stand in it */
-    internal class Template(val regex: Regex, val labels: IntArray, val literalLength: Int, val value: List<Part>)
+    internal class Template(
+        val regex: Regex,
+        val labels: IntArray,
+        val literalLength: Int,
+        val value: List<Part>,
+        val prefix: String = "",
+        val suffix: String = "",
+        val middleLiterals: Array<String> = emptyArray(),
+        val anchor: String = "",
+        val minLength: Int = literalLength + labels.size,
+        val rank: Int = 0,
+    ) {
+        val maxLabel: Int = labels.maxOrNull() ?: -1
+
+        /** Fast literal and length pre-check before running [regex]. Never returns false when [regex] can match. */
+        fun mightMatch(text: String): Boolean {
+            if (text.length < minLength) return false
+            if (prefix.isNotEmpty() && !text.startsWith(prefix)) return false
+            if (suffix.isNotEmpty() && !text.endsWith(suffix)) return false
+            if (middleLiterals.isNotEmpty()) {
+                var pos = prefix.length + 1
+                val endLimit = text.length - suffix.length - 1
+                for (lit in middleLiterals) {
+                    val idx = text.indexOf(lit, pos)
+                    if (idx < 0 || idx + lit.length > endLimit) return false
+                    pos = idx + lit.length + 1
+                }
+            }
+            return true
+        }
+    }
 
     /** The English texts of one language and their translations */
     internal class Catalog(val language: String, val exact: Map<String, String>, val templates: List<Template>, val templateValues: Map<String, List<Part>>) {
-        private val cache = ConcurrentHashMap<String, String>()
+        private val cache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>): Boolean = size > MAX_CACHE_SIZE
+        }
+
+        private val prefixAscii = arrayOfNulls<Array<Template>>(128)
+        private val prefixOther: Map<Char, Array<Template>>
+        private val suffixAscii = arrayOfNulls<Array<Template>>(128)
+        private val suffixOther: Map<Char, Array<Template>>
+        private val unanchored: Array<Template>
+
+        init {
+            val byPrefix = HashMap<Char, MutableList<Template>>()
+            val bySuffix = HashMap<Char, MutableList<Template>>()
+            val other = ArrayList<Template>()
+            for (t in templates) {
+                when {
+                    t.prefix.isNotEmpty() -> byPrefix.getOrPut(t.prefix[0]) { ArrayList() }.add(t)
+                    t.suffix.isNotEmpty() -> bySuffix.getOrPut(t.suffix[t.suffix.length - 1]) { ArrayList() }.add(t)
+                    else -> other.add(t)
+                }
+            }
+            val pOther = HashMap<Char, Array<Template>>()
+            for ((ch, list) in byPrefix) {
+                val arr = list.toTypedArray()
+                if (ch.code < 128) prefixAscii[ch.code] = arr else pOther[ch] = arr
+            }
+            val sOther = HashMap<Char, Array<Template>>()
+            for ((ch, list) in bySuffix) {
+                val arr = list.toTypedArray()
+                if (ch.code < 128) suffixAscii[ch.code] = arr else sOther[ch] = arr
+            }
+            prefixOther = pOther
+            suffixOther = sOther
+            unanchored = other.toTypedArray()
+        }
+
+        private fun cacheGet(key: String): String? = synchronized(cache) { cache[key] }
+
+        private fun cachePut(key: String, value: String) {
+            synchronized(cache) { cache[key] = value }
+        }
+
+        internal fun cacheSize(): Int = synchronized(cache) { cache.size }
+
+        internal fun isCached(key: String): Boolean = synchronized(cache) { cache.containsKey(key) }
 
         fun translate(text: String): String {
-            cache[text]?.let { return it }
-            val out = lookup(text, 0)
-            if (cache.size > 6000) cache.clear()
-            cache[text] = out
+            cacheGet(text)?.let { return it }
+            val out = lookup(text, 0, 0)
+            cachePut(text, out)
             return out
         }
 
-        private fun lookup(text: String, depth: Int): String {
+        private fun prefixBucket(ch: Char): Array<Template>? =
+            if (ch.code < 128) prefixAscii[ch.code] else prefixOther[ch]
+
+        private fun suffixBucket(ch: Char): Array<Template>? =
+            if (ch.code < 128) suffixAscii[ch.code] else suffixOther[ch]
+
+        private fun lookup(text: String, depth: Int, sepMask: Int): String {
             exact[text]?.let { return it }
+            if (depth > 0) cacheGet(text)?.let { return it }
             val trimmed = text.trim()
             if (trimmed != text && trimmed.isNotEmpty()) {
-                val inner = lookup(trimmed, depth)
+                val inner = lookup(trimmed, depth, sepMask)
                 if (inner != trimmed) return text.substringBefore(trimmed) + inner + text.substringAfterLast(trimmed)
             }
             // "Loading…" and "Loading..." are the same line
             if (text.endsWith("...")) exact[text.dropLast(3) + "…"]?.let { return it }
-            for (t in templates) {
-                val m = t.regex.matchEntire(text) ?: continue
-                val args = Array(t.labels.maxOrNull()?.plus(1) ?: 0) { "" }
-                t.labels.forEachIndexed { i, label -> args[label] = m.groupValues[i + 1].let { piece -> if (depth < 2) lookup(piece, depth + 1) else piece } }
-                return render(t.value, args.toList(), language)
+            if (text.isNotEmpty()) {
+                var bestTemplate: Template? = null
+                var bestMatch: MatchResult? = null
+                var bestRank = Int.MAX_VALUE
+
+                val pBucket = prefixBucket(text[0])
+                if (pBucket != null) {
+                    for (t in pBucket) {
+                        if (t.rank >= bestRank) break
+                        if (!t.mightMatch(text)) continue
+                        val m = t.regex.matchEntire(text) ?: continue
+                        bestTemplate = t
+                        bestMatch = m
+                        bestRank = t.rank
+                        break
+                    }
+                }
+                val sBucket = suffixBucket(text[text.length - 1])
+                if (sBucket != null) {
+                    for (t in sBucket) {
+                        if (t.rank >= bestRank) break
+                        if (!t.mightMatch(text)) continue
+                        val m = t.regex.matchEntire(text) ?: continue
+                        bestTemplate = t
+                        bestMatch = m
+                        bestRank = t.rank
+                        break
+                    }
+                }
+                for (t in unanchored) {
+                    if (t.rank >= bestRank) break
+                    if (!t.mightMatch(text)) continue
+                    val m = t.regex.matchEntire(text) ?: continue
+                    bestTemplate = t
+                    bestMatch = m
+                    bestRank = t.rank
+                    break
+                }
+
+                if (bestTemplate != null && bestMatch != null) {
+                    val args = Array(bestTemplate.maxLabel + 1) { "" }
+                    bestTemplate.labels.forEachIndexed { i, label ->
+                        val piece = bestMatch.groupValues[i + 1]
+                        args[label] = if (depth < 2) lookup(piece, depth + 1, 0) else piece
+                    }
+                    return render(bestTemplate.value, args.toList(), language)
+                }
             }
             // several parts of one line
-            for (sep in SEPARATORS) {
-                if (!text.contains(sep)) continue
-                val parts = text.split(sep)
-                val done = parts.map { if (it.isBlank()) it else lookup(it, depth + 1) }
-                if (done != parts) return done.joinToString(sep)
+            if (depth < 2) {
+                var triedMask = sepMask
+                for (i in SEPARATORS.indices) {
+                    val bit = 1 shl i
+                    if ((triedMask and bit) != 0) continue
+                    val sep = SEPARATORS[i]
+                    if (!text.contains(sep)) continue
+                    triedMask = triedMask or bit
+                    val parts = text.split(sep)
+                    var changed = false
+                    val done = ArrayList<String>(parts.size)
+                    for (part in parts) {
+                        val translated = if (part.isBlank()) part else lookup(part, depth + 1, triedMask)
+                        if (translated != part) changed = true
+                        done.add(translated)
+                    }
+                    if (changed) return done.joinToString(sep)
+                }
             }
             return text
         }
 
         companion object {
+            internal const val MAX_CACHE_SIZE = 8192
+
             /** the places where a line that is made of several texts is cut (one per line, parts of a meta line, "label: description") */
             private val SEPARATORS = listOf("\n", " · ", " • ", " - ", ": ")
             private val PLACEHOLDER = Regex("""\{(\d+)}""")
@@ -161,7 +298,7 @@ object Tr {
              */
             fun parse(language: String, text: String): Catalog {
                 val exact = HashMap<String, String>()
-                val templates = ArrayList<Template>()
+                val rawTemplates = ArrayList<Template>()
                 val values = HashMap<String, List<Part>>()
                 var column = -1
                 for (raw in text.lineSequence()) {
@@ -171,7 +308,7 @@ object Tr {
                     if (column < 0) {
                         // the header
                         column = cells.indexOf(language)
-                        if (column < 0) return Catalog(language, exact, templates, values)
+                        if (column < 0) return Catalog(language, exact, rawTemplates, values)
                         continue
                     }
                     val key = unescape(cells[0])
@@ -186,22 +323,56 @@ object Tr {
                     val pattern = StringBuilder("^")
                     var from = 0
                     var literal = 0
-                    for (m in found) {
+                    var prefix = ""
+                    var anchor = ""
+                    val middles = ArrayList<String>()
+                    found.forEachIndexed { idx, m ->
                         val lit = key.substring(from, m.range.first)
+                        if (idx == 0) {
+                            prefix = lit
+                        } else if (lit.isNotEmpty()) {
+                            middles.add(lit)
+                        }
+                        if (lit.length > anchor.length) anchor = lit
                         if (lit.isNotEmpty()) pattern.append(Regex.escape(lit))
                         literal += lit.length
                         pattern.append(capture)
                         from = m.range.last + 1
                     }
                     val tail = key.substring(from)
+                    if (tail.length > anchor.length) anchor = tail
                     if (tail.isNotEmpty()) pattern.append(Regex.escape(tail))
                     literal += tail.length
                     pattern.append('$')
                     val parsed = parseParts(value, IntArray(1), -1)
-                    templates += Template(Regex(pattern.toString(), RegexOption.DOT_MATCHES_ALL), IntArray(found.size) { found[it].groupValues[1].toInt() }, literal, parsed)
+                    rawTemplates += Template(
+                        regex = Regex(pattern.toString(), RegexOption.DOT_MATCHES_ALL),
+                        labels = IntArray(found.size) { found[it].groupValues[1].toInt() },
+                        literalLength = literal,
+                        value = parsed,
+                        prefix = prefix,
+                        suffix = tail,
+                        middleLiterals = middles.toTypedArray(),
+                        anchor = anchor,
+                        minLength = literal + found.size,
+                    )
                     values[key] = parsed
                 }
-                templates.sortByDescending { it.literalLength }
+                rawTemplates.sortByDescending { it.literalLength }
+                val templates = rawTemplates.mapIndexed { idx, t ->
+                    Template(
+                        regex = t.regex,
+                        labels = t.labels,
+                        literalLength = t.literalLength,
+                        value = t.value,
+                        prefix = t.prefix,
+                        suffix = t.suffix,
+                        middleLiterals = t.middleLiterals,
+                        anchor = t.anchor,
+                        minLength = t.minLength,
+                        rank = idx,
+                    )
+                }
                 return Catalog(language, exact, templates, values)
             }
 
