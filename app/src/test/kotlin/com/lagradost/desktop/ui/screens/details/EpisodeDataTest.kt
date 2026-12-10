@@ -4,11 +4,21 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
 import com.lagradost.desktop.tmdb.Tmdb.TmdbEpisode
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 /** The episode list of a title page: season packs are told from episodes, and TMDB fills what an extension left out (only when it is the same season) */
 class EpisodeDataTest {
@@ -92,5 +102,183 @@ class EpisodeDataTest {
         assertEquals(setOf(1), openEpisodeIds(listOf(ep(3), ep(2), ep(1))))
         // one started further on opens the ones before it
         assertEquals(setOf(1, 2, 3), openEpisodeIds(listOf(ep(1), ep(2), ep(3).copy(position = 10, duration = 100), ep(4))))
+    }
+
+    @Test
+    fun missingTmdbSeasonsPrioritizesSelectedSeasonAndCapsAtTwelve() {
+        val fiveSeasons = listOf(
+            ep(1, season = 4),
+            ep(1, season = 2),
+            ep(1, season = 5),
+            ep(1, season = 1),
+            ep(1, season = 3),
+        )
+        // selected season comes first; remaining stay sorted ascending
+        assertEquals(listOf(3, 1, 2, 4, 5), missingTmdbSeasons(fiveSeasons, selectedSeason = 3))
+        assertEquals(listOf(1, 2, 3, 4, 5), missingTmdbSeasons(fiveSeasons, selectedSeason = null))
+        // selected season not missing is not added
+        assertEquals(listOf(1, 2, 3, 4, 5), missingTmdbSeasons(fiveSeasons, selectedSeason = 99))
+
+        // seasons with complete metadata and season packs are excluded
+        val complete = ep(1, name = "Pilot", poster = "https://site/1.jpg", description = "Desc", season = 2)
+        val pack = ep(2, name = "S06 – Show.S06.1080p.zip [1080p, 10 GB]", season = 6)
+        assertEquals(listOf(3, 1), missingTmdbSeasons(listOf(ep(1, season = 1), complete, ep(1, season = 3), pack), selectedSeason = 3))
+        assertEquals(listOf(1, 3), missingTmdbSeasons(listOf(ep(1, season = 1), complete, ep(1, season = 3), pack), selectedSeason = 2))
+
+        // selected season beyond the 12-season cap is still kept at the front
+        val fifteenSeasons = (1..15).map { s -> ep(1, season = s) }
+        assertEquals(listOf(14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), missingTmdbSeasons(fifteenSeasons, selectedSeason = 14))
+        assertEquals((1..12).toList(), missingTmdbSeasons(fifteenSeasons, selectedSeason = null))
+    }
+
+    @Test
+    fun loadTmdbSeasonsCapsConcurrencyAtFour() = runBlocking(Dispatchers.Default) {
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val seasons = (1..12).toList()
+
+        val result = loadTmdbSeasons(
+            seasons = seasons,
+            fetch = { s ->
+                val cur = active.incrementAndGet()
+                maxActive.accumulateAndGet(cur, ::maxOf)
+                try {
+                    delay(30)
+                    tm(t(s))
+                } finally {
+                    active.decrementAndGet()
+                }
+            },
+            onUpdate = {},
+        )
+
+        assertEquals(seasons.toSet(), result.keys)
+        assertTrue(maxActive.get() <= 4, "Expected max concurrency <= 4, got ${maxActive.get()}")
+        assertTrue(maxActive.get() >= 2, "Expected concurrent execution (> 1), got ${maxActive.get()}")
+    }
+
+    @Test
+    fun loadTmdbSeasonsEmitsProgressiveMonotonicSnapshots() = runBlocking(Dispatchers.Default) {
+        val delaysMs = mapOf(1 to 90L, 2 to 30L, 3 to 60L, 4 to 10L)
+        val snapshots = ArrayList<Map<Int, Map<Int, TmdbEpisode>>>()
+
+        val finalMap = loadTmdbSeasons(
+            seasons = listOf(1, 2, 3, 4),
+            fetch = { s ->
+                delay(delaysMs.getValue(s))
+                tm(t(s))
+            },
+            onUpdate = { snapshot ->
+                snapshots.add(snapshot)
+            },
+        )
+
+        assertEquals(listOf(1, 2, 3, 4), snapshots.map { it.size })
+        for (i in 1 until snapshots.size) {
+            assertTrue(snapshots[i].keys.containsAll(snapshots[i - 1].keys), "Snapshots must grow monotonically")
+        }
+        assertEquals(setOf(1, 2, 3, 4), finalMap.keys)
+        assertEquals(finalMap, snapshots.last())
+    }
+
+    @Test
+    fun loadTmdbSeasonsIsolatesPerSeasonErrors() = runBlocking(Dispatchers.Default) {
+        val snapshots = ArrayList<Map<Int, Map<Int, TmdbEpisode>>>()
+
+        val result = loadTmdbSeasons(
+            seasons = listOf(1, 2, 3, 4),
+            fetch = { s ->
+                delay(15)
+                when (s) {
+                    2 -> throw IllegalStateException("simulated network failure")
+                    3 -> null
+                    else -> tm(t(s))
+                }
+            },
+            onUpdate = { snapshots.add(it) },
+        )
+
+        assertEquals(setOf(1, 4), result.keys)
+        assertEquals(2, snapshots.size)
+        assertEquals(setOf(1, 4), snapshots.last().keys)
+    }
+
+    @Test
+    fun loadTmdbSeasonsPropagatesCancellationAndCancelsInFlight() = runBlocking(Dispatchers.Default) {
+        val started = AtomicInteger(0)
+        val cancelled = AtomicInteger(0)
+        val fourStarted = CompletableDeferred<Unit>()
+        var caughtCancellation = false
+        val updatesAfterCancel = AtomicInteger(0)
+        val isCancelled = AtomicBoolean(false)
+
+        val job = launch {
+            try {
+                loadTmdbSeasons(
+                    seasons = (1..6).toList(),
+                    fetch = {
+                        if (started.incrementAndGet() >= 4) fourStarted.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } catch (e: CancellationException) {
+                            cancelled.incrementAndGet()
+                            throw e
+                        }
+                    },
+                    onUpdate = {
+                        if (isCancelled.get()) updatesAfterCancel.incrementAndGet()
+                    },
+                )
+            } catch (e: CancellationException) {
+                caughtCancellation = true
+                throw e
+            }
+        }
+
+        fourStarted.await()
+        isCancelled.set(true)
+        job.cancelAndJoin()
+
+        assertTrue(caughtCancellation, "Expected loadTmdbSeasons to propagate CancellationException")
+        assertEquals(started.get(), cancelled.get(), "Expected all started season fetches to be cancelled")
+        assertEquals(0, updatesAfterCancel.get(), "Expected no snapshots emitted after cancellation")
+    }
+
+    @Test
+    fun loadTmdbSeasonsBenchmarkIsFasterAndEmitsFirstSeasonEarlierThanSequential() = runBlocking(Dispatchers.Default) {
+        val seasons = (1..12).toList()
+        val perSeasonDelayMs = 50L
+        val simulatedFetch: suspend (Int) -> Map<Int, TmdbEpisode> = { s ->
+            delay(perSeasonDelayMs)
+            tm(t(s))
+        }
+
+        // Before: sequential mapNotNull publishing once after all 12 seasons complete
+        val seqStartNs = System.nanoTime()
+        val seqResult = seasons.mapNotNull { s -> simulatedFetch(s).let { s to it } }.toMap()
+        val seqTotalMs = (System.nanoTime() - seqStartNs) / 1_000_000L
+        val seqFirstMs = seqTotalMs
+
+        // After: bounded concurrent loading (Semaphore(4)) with progressive snapshots
+        val parStartNs = System.nanoTime()
+        var parFirstMs = -1L
+        val parResult = loadTmdbSeasons(
+            seasons = seasons,
+            concurrency = 4,
+            fetch = simulatedFetch,
+            onUpdate = { snapshot ->
+                if (parFirstMs < 0 && snapshot.isNotEmpty()) {
+                    parFirstMs = (System.nanoTime() - parStartNs) / 1_000_000L
+                }
+            },
+        )
+        val parTotalMs = (System.nanoTime() - parStartNs) / 1_000_000L
+
+        println("TMDB 12-season benchmark: sequential total=${seqTotalMs}ms first=${seqFirstMs}ms | concurrent(4) total=${parTotalMs}ms first=${parFirstMs}ms")
+
+        assertEquals(seqResult.keys, parResult.keys)
+        assertTrue(parFirstMs >= 0, "Expected at least one progressive snapshot")
+        assertTrue(parTotalMs < seqTotalMs / 2, "Expected concurrent total (${parTotalMs}ms) < half of sequential (${seqTotalMs}ms)")
+        assertTrue(parFirstMs < seqFirstMs / 4, "Expected first season available (${parFirstMs}ms) < quarter of sequential (${seqFirstMs}ms)")
     }
 }

@@ -125,7 +125,13 @@ import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.fluent.reveal
 import com.lagradost.desktop.ui.Toasts
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import com.lagradost.desktop.ui.screens.home.openCard
 import com.lagradost.desktop.ui.screens.home.stripHtml
 import com.lagradost.desktop.ui.shell.TopBarOverlay
@@ -436,6 +442,63 @@ internal fun withTmdbEpisodes(eps: List<ResultEpisode>, bySeason: Map<Int, Map<I
     }
 }
 
+/**
+ * Distinct seasons in [episodes] that still need TMDB stills, titles or synopses, capped at [limit].
+ * When [selectedSeason] is among them it comes first so the season on screen fills in before the rest.
+ */
+internal fun missingTmdbSeasons(
+    episodes: List<ResultEpisode>,
+    selectedSeason: Int? = null,
+    limit: Int = 12,
+): List<Int> {
+    if (limit <= 0) return emptyList()
+    val missing = episodes
+        .filter { !isSeasonPack(it) && (it.poster.isNullOrBlank() || it.description.isNullOrBlank() || isGenericEpisodeName(it.name)) }
+        .mapNotNull { it.season }
+        .distinct()
+        .sorted()
+    val prioritized = if (selectedSeason != null && selectedSeason in missing) {
+        listOf(selectedSeason) + missing.filter { it != selectedSeason }
+    } else {
+        missing
+    }
+    return prioritized.take(limit)
+}
+
+/**
+ * Fetches [seasons] concurrently with at most [concurrency] requests in flight at once, publishing a
+ * monotonically growing snapshot to [onUpdate] as each season completes. Per-season errors are
+ * swallowed via [orNullUnlessCancelled] while coroutine cancellation propagates and cancels siblings.
+ */
+internal suspend fun <T> loadTmdbSeasons(
+    seasons: List<Int>,
+    concurrency: Int = 4,
+    fetch: suspend (Int) -> T?,
+    onUpdate: (Map<Int, T>) -> Unit,
+): Map<Int, T> {
+    if (seasons.isEmpty()) return emptyMap()
+    val semaphore = Semaphore(concurrency.coerceAtLeast(1))
+    val mutex = Mutex()
+    val collected = LinkedHashMap<Int, T>()
+    coroutineScope {
+        for (season in seasons) {
+            launch {
+                val data = semaphore.withPermit {
+                    orNullUnlessCancelled { fetch(season) }
+                }
+                if (data != null) {
+                    mutex.withLock {
+                        ensureActive()
+                        collected[season] = data
+                        onUpdate(collected.toMap())
+                    }
+                }
+            }
+        }
+    }
+    return collected.toMap()
+}
+
 /** The release part of a pack's file name and what its brackets say: "1080p NF WEB-DL Multi DDP5.1 HDR-DV H.265" to ["1080p", "36.56 GB"] */
 internal fun packParts(name: String): Pair<String, List<String>> {
     val bracket = Regex("""\[([^\]]*)]\s*$""").find(name)
@@ -493,12 +556,16 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
 
     // an extension often sends an episode without its still, title or synopsis: TMDB's own are filled in (see withTmdbEpisodes for when)
     val sentEpisodes = (episodes as? Resource.Success)?.value.orEmpty()
-    val missingSeasons = sentEpisodes.filter { !isSeasonPack(it) && (it.poster.isNullOrBlank() || it.description.isNullOrBlank() || isGenericEpisodeName(it.name)) }
-        .mapNotNull { it.season }.distinct().sorted().take(12)
+    val selectedSeason = seasons.orEmpty().getOrNull(seasonIdx ?: 0)?.second
+    val missingSeasons = remember(sentEpisodes, selectedSeason) { missingTmdbSeasons(sentEpisodes, selectedSeason) }
     val tmdbEpisodes by androidx.compose.runtime.produceState<Map<Int, Map<Int, com.lagradost.desktop.tmdb.Tmdb.TmdbEpisode>>>(emptyMap(), tmdb?.id, missingSeasons) {
+        value = emptyMap()
         val t = tmdb
-        value = if (t == null || t.isMovie || missingSeasons.isEmpty()) emptyMap()
-        else missingSeasons.mapNotNull { s -> orNullUnlessCancelled { com.lagradost.desktop.tmdb.Tmdb.season(t.id, s) }?.let { s to it } }.toMap()
+        if (t != null && !t.isMovie && missingSeasons.isNotEmpty()) {
+            loadTmdbSeasons(missingSeasons, fetch = { s -> com.lagradost.desktop.tmdb.Tmdb.season(t.id, s) }) { snapshot ->
+                value = snapshot
+            }
+        }
     }
     val shownEpisodes = remember(sentEpisodes, tmdbEpisodes) { withTmdbEpisodes(sentEpisodes, tmdbEpisodes, isAnime) }
 
