@@ -122,22 +122,36 @@ class PlayerSession(
             showHud(Icons.Warning, if (step == 1) "This PC finds the video heavy: smooth motion off" else "This PC finds the video heavy: a lighter picture")
         },
         onStillSlow = {
-            com.lagradost.desktop.ui.fluent.Overlays.show(
-                com.lagradost.desktop.ui.fluent.Overlays.Dialog(
-                    title = "This video is heavy for this PC",
-                    primary = "Use the GPU player", close = "Not now", width = androidx.compose.ui.unit.Dp(480f),
-                    onPrimary = {
-                        com.lagradost.desktop.ui.fluent.Appearance.nativePlayer = true
-                        com.lagradost.desktop.ui.fluent.Appearance.save()
-                        com.lagradost.desktop.ui.Toasts.show("The GPU player is on: open the video again to use it", false)
+            if (com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) {
+                com.lagradost.desktop.ui.fluent.Overlays.show(
+                    com.lagradost.desktop.ui.fluent.Overlays.Dialog(
+                        title = "This video is heavy for this PC",
+                        primary = "Use the GPU player", close = "Not now", width = androidx.compose.ui.unit.Dp(480f),
+                        onPrimary = {
+                            com.lagradost.desktop.ui.fluent.Appearance.nativePlayer = true
+                            com.lagradost.desktop.ui.fluent.Appearance.save()
+                            com.lagradost.desktop.ui.Toasts.show("The GPU player is on: open the video again to use it", false)
+                        },
+                    ) {
+                        com.lagradost.desktop.ui.fluent.FText(
+                            "The picture was made lighter and still does not keep up. The GPU player (Settings > Look > Native GPU player) lets the graphics card do the work and is much lighter on the processor. It takes effect from the next time a video is opened.",
+                            color = com.lagradost.desktop.ui.fluent.Fluent.colors.textSecondary,
+                        )
                     },
-                ) {
-                    com.lagradost.desktop.ui.fluent.FText(
-                        "The picture was made lighter and still does not keep up. The GPU player (Settings > Look > Native GPU player) lets the graphics card do the work and is much lighter on the processor. It takes effect from the next time a video is opened.",
-                        color = com.lagradost.desktop.ui.fluent.Fluent.colors.textSecondary,
-                    )
-                },
-            )
+                )
+            } else {
+                com.lagradost.desktop.ui.fluent.Overlays.show(
+                    com.lagradost.desktop.ui.fluent.Overlays.Dialog(
+                        title = "This video is heavy for this PC",
+                        close = "Close", width = androidx.compose.ui.unit.Dp(480f),
+                    ) {
+                        com.lagradost.desktop.ui.fluent.FText(
+                            "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance.",
+                            color = com.lagradost.desktop.ui.fluent.Fluent.colors.textSecondary,
+                        )
+                    },
+                )
+            }
         },
     )
 

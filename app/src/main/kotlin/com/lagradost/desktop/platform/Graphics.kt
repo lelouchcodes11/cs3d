@@ -84,6 +84,50 @@ object Graphics {
     var fellBack = false
         private set
 
+    /** Runtime playback capability gates derived from the active window renderer and fallback state */
+    data class CapabilityPolicy(
+        val gpuVideoAllowed: Boolean,
+        val hwdecAllowed: Boolean,
+        val reason: String? = null,
+    ) {
+        val restricted: Boolean get() = !gpuVideoAllowed || !hwdecAllowed
+
+        fun summary(): String = "gpuVideo=${if (gpuVideoAllowed) "allowed" else "blocked"}, hwdec=${if (hwdecAllowed) "allowed" else "blocked"}" +
+            (reason?.let { " ($it)" } ?: "")
+    }
+
+    internal fun evaluatePolicy(renderApi: String, didFallBack: Boolean): CapabilityPolicy = when {
+        renderApi.equals("SOFTWARE_FAST", ignoreCase = true) -> CapabilityPolicy(
+            gpuVideoAllowed = false,
+            hwdecAllowed = false,
+            reason = if (didFallBack) "automatic fallback to software renderer" else "safe graphics / software renderer",
+        )
+        didFallBack -> CapabilityPolicy(
+            gpuVideoAllowed = false,
+            hwdecAllowed = false,
+            reason = "automatic fallback from Direct3D",
+        )
+        else -> CapabilityPolicy(
+            gpuVideoAllowed = true,
+            hwdecAllowed = true,
+        )
+    }
+
+    /** Effective runtime graphics capability policy derived from [api] and [fellBack] */
+    val policy: CapabilityPolicy get() = evaluatePolicy(api, fellBack)
+
+    /** Whether native GPU video output (`vo=gpu` / `gpu-api=d3d11`) and GLSL upscaling shaders are allowed in this run */
+    val gpuVideoAllowed: Boolean get() = policy.gpuVideoAllowed
+
+    /** Whether hardware video decoding (`hwdec`) is allowed in this run */
+    val hwdecAllowed: Boolean get() = policy.hwdecAllowed
+
+    internal fun setRuntimeStateForTest(renderApi: String, didFallBack: Boolean, runtimeNote: String = note) {
+        api = renderApi
+        fellBack = didFallBack
+        note = runtimeNote
+    }
+
     private fun prefs() = PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
 
     fun choice(): RenderChoice = runCatching { RenderChoice.valueOf(prefs().getString(PREF_KEY, null) ?: "Auto") }.getOrDefault(RenderChoice.Auto)
@@ -142,10 +186,16 @@ object Graphics {
                     com.lagradost.desktop.ui.Toasts.show("Drawing with ${fromArgs.label} from now on. Change it in Settings > General > Performance.", true)
                 }
             }
-            if (explicitProperty) { api = System.getProperty("skiko.renderApi"); note = "$api (set on the command line)"; return }
+            if (explicitProperty) {
+                api = System.getProperty("skiko.renderApi")
+                fellBack = false
+                note = "$api (set on the command line)"
+                return
+            }
             val choice = choice()
             if (choice != RenderChoice.Auto && (windows || choice != RenderChoice.Direct3D)) {
                 api = choice.api!!
+                fellBack = false
                 System.setProperty("skiko.renderApi", api)
                 note = "$api (your choice)"
                 return

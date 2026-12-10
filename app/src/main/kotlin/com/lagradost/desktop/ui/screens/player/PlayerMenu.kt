@@ -226,7 +226,7 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     // the settings scroll when the window is low; the two lines under them stay where they are, so they are never lost below the fold
     Column(Modifier.weight(1f, fill = false).verticalScrollIfNeeded()) {
         NavRow(Icons.Theme, "Dimmer", dimLabel(Appearance.dimmer)) { onPage(MenuPage.Dimmer) }
-        NavRow(Icons.Video, "Hardware decoding", Appearance.videoDecoder.label.substringBefore(" (")) { onPage(MenuPage.VideoDecoder) }
+        NavRow(Icons.Video, "Hardware decoding", if (com.lagradost.desktop.platform.Graphics.hwdecAllowed) Appearance.videoDecoder.label.substringBefore(" (") else "Off (safe graphics)") { onPage(MenuPage.VideoDecoder) }
         NavRow(Icons.Volume, "Audio output", Appearance.audioDecoder.label.substringBefore(" (")) { onPage(MenuPage.Decoder) }
         NavRow(Icons.Clock, "Audio delay", if (s.audioDelayMs != 0L) "${if (s.audioDelayMs > 0) "+" else ""}${s.audioDelayMs} ms" else "Off") { onPage(MenuPage.AudioDelay) }
         ToggleRow(Icons.Volume, "Stable volume", Appearance.stableVolume) {
@@ -235,7 +235,7 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
             ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyDynamicRange() }
         }
         NavRow(Icons.Volume, "Sound", listOfNotNull(Appearance.equalizer.takeIf { it.name != "Off" }?.label, Appearance.dynamicRange.takeIf { it.name != "Off" }?.label).joinToString(" · ").ifEmpty { "Off" }) { onPage(MenuPage.Compressor) }
-        NavRow(Icons.Anime, "Upscaling", Appearance.upscaler.label.substringBefore(" (").substringBefore(", ")) { onPage(MenuPage.Upscaling) }
+        NavRow(Icons.Anime, "Upscaling", if (com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) Appearance.upscaler.label.substringBefore(" (").substringBefore(", ") else "Off (safe graphics)") { onPage(MenuPage.Upscaling) }
         NavRow(Icons.Skip, "Skip intro & credits", if (Appearance.autoSkipStamps) (if (Appearance.autoSkipDelay5s) "Auto (5s)" else "Auto") else "Manual") { onPage(MenuPage.Skip) }
         NavRow(Icons.Language, "Translate on-screen text", ScreenText.version.let { ScreenText.fromName().substringBefore(" (") + " → " + ScreenText.toName().substringBefore(" (") }) { onPage(MenuPage.ScreenText) }
     }
@@ -449,16 +449,20 @@ private fun CompressorPage() {
 @Composable
 private fun UpscalingPage() {
     var pick by remember { mutableStateOf(Appearance.upscaler) }
+    val gpuAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
     Column(Modifier.verticalScrollIfNeeded()) {
+        if (!gpuAllowed) {
+            Note("Safe graphics mode is active: GPU upscaling is disabled for this run. Your choice will apply after you switch back to a hardware renderer (Settings > General > Performance) and restart.")
+        }
         Upscaler.entries.forEach { mode ->
             CheckRow(mode.label, mode == pick, detail = mode.detail) {
                 if (mode != pick) {
                     pick = mode
                     Appearance.upscaler = mode
                     // the scaling filters and shaders are the GPU player's: any mode but Off needs it (the next video when this one is not)
-                    if (mode != Upscaler.Off) Appearance.nativePlayer = true
+                    if (gpuAllowed && mode != Upscaler.Off) Appearance.nativePlayer = true
                     Appearance.save()
-                    ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
+                    if (gpuAllowed) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
                 }
             }
         }
@@ -922,14 +926,18 @@ object SleepTimer {
 @Composable
 private fun VideoDecoderPage() {
     var pick by remember { mutableStateOf(Appearance.videoDecoder) }
+    val hwdecAllowed = com.lagradost.desktop.platform.Graphics.hwdecAllowed
     Column {
+        if (!hwdecAllowed) {
+            Note("Safe graphics mode is active: hardware video decoding is forced off for this run. Your choice will apply after you switch back to a hardware renderer (Settings > General > Performance) and restart.")
+        }
         com.lagradost.desktop.ui.fluent.VideoDecoder.entries.forEach { d ->
             CheckRow(d.label, d == pick, detail = d.detail) {
                 if (d != pick) {
                     pick = d
                     Appearance.videoDecoder = d
                     Appearance.save()
-                    ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyVideoDecoder() }
+                    if (hwdecAllowed) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyVideoDecoder() }
                 }
             }
         }

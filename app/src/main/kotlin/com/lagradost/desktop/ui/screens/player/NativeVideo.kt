@@ -73,7 +73,7 @@ object NativeVideo {
     /** The native renderer could not be used; the compatible player is used for the rest of this run */
     var broken by mutableStateOf(false)
 
-    fun available(): Boolean = DesktopPlatform.isWindows && Appearance.nativePlayer && !broken
+    fun available(): Boolean = DesktopPlatform.isWindows && Appearance.nativePlayer && !broken && com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
 
 
     private interface ClassApi : com.sun.jna.win32.StdCallLibrary {
@@ -89,7 +89,7 @@ object NativeVideo {
      * that the first video of a run does not open with the white the very first window of the class shows (measured: pure white for about 0.4 s).
      */
     fun warmUp() {
-        if (!DesktopPlatform.isWindows) return
+        if (!DesktopPlatform.isWindows || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) return
         java.awt.EventQueue.invokeLater {
             runCatching {
                 val w = javax.swing.JWindow()

@@ -213,13 +213,19 @@ fun GroupBuilder.windowItems() {
 @Composable
 fun GroupBuilder.videoItems() {
     fun changed() = Appearance.save()
-    card("Native GPU player (experimental)", "Smoothest playback and least CPU. Still in testing; applies to the next video", "mpv renderer hardware") {
+    val gpuNote = if (!com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) {
+        "\nOverridden by safe graphics mode for this run (switch Graphics renderer in Settings > General > Performance and restart to use it)."
+    } else ""
+    val hwdecNote = if (!com.lagradost.desktop.platform.Graphics.hwdecAllowed) {
+        "\nOverridden by safe graphics mode for this run: software decoding (hwdec=no) is used until you switch back to a hardware renderer and restart."
+    } else ""
+    card("Native GPU player (experimental)", "Smoothest playback and least CPU. Still in testing; applies to the next video$gpuNote", "mpv renderer hardware") {
         ToggleSwitch(Appearance.nativePlayer, { Appearance.nativePlayer = it; changed() })
     }
-    card("Upscaling", "How small videos are enlarged (GPU player only). Anime4K by bloc97; FSR and CAS by AMD, ported by agyild (MIT).", "anime4k fsr scaler sharpen") {
+    card("Upscaling", "How small videos are enlarged (GPU player only). Anime4K by bloc97; FSR and CAS by AMD, ported by agyild (MIT).$gpuNote", "anime4k fsr scaler sharpen") {
         ComboBox(Upscaler.entries.toList(), Appearance.upscaler, { it.label }, { Appearance.upscaler = it; changed() }, minWidth = 230.dp)
     }
-    card("Hardware decoding", "${Appearance.videoDecoder.detail}", "green flicker glitch decoder hwdec gpu intel dxva") {
+    card("Hardware decoding", "${Appearance.videoDecoder.detail}$hwdecNote", "green flicker glitch decoder hwdec gpu intel dxva") {
         ComboBox(com.lagradost.desktop.ui.fluent.VideoDecoder.entries.toList(), Appearance.videoDecoder, { it.label }, {
             Appearance.videoDecoder = it; changed()
             com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyVideoDecoder() }

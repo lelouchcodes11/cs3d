@@ -509,7 +509,7 @@ private fun ScreenWarmup() {
         }
         // the pages are composed off screen to warm them: with little free memory that work is what makes the window stall, so it is left out
         // the GPU player's controls window (see OverlayPool), made while Home is calm instead of when the first video opens
-        if (com.lagradost.desktop.ui.fluent.Appearance.nativePlayer && com.lagradost.desktop.DesktopPlatform.isWindows && !lowOnMemory()) {
+        if (com.lagradost.desktop.ui.screens.player.NativeVideo.available() && !lowOnMemory()) {
             val giveUpAt = System.currentTimeMillis() + 120_000
             while (System.currentTimeMillis() < giveUpAt) {
                 awaitCalmFrames()

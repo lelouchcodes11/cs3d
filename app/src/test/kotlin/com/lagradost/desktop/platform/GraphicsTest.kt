@@ -61,4 +61,137 @@ class GraphicsTest {
         assertTrue(LowEnd.active(PerformanceMode.Light))
         assertFalse(LowEnd.active(PerformanceMode.Full))
     }
+
+    @Test
+    fun capabilityPolicyBlocksGpuVideoAndHwdecInSafeGraphicsAndFallback() {
+        val normalD3d = Graphics.evaluatePolicy("DIRECT3D", didFallBack = false)
+        assertTrue(normalD3d.gpuVideoAllowed)
+        assertTrue(normalD3d.hwdecAllowed)
+        assertFalse(normalD3d.restricted)
+        assertEquals("gpuVideo=allowed, hwdec=allowed", normalD3d.summary())
+
+        val manualOpenGl = Graphics.evaluatePolicy("OPENGL", didFallBack = false)
+        assertTrue(manualOpenGl.gpuVideoAllowed)
+        assertTrue(manualOpenGl.hwdecAllowed)
+
+        val safeGraphics = Graphics.evaluatePolicy("SOFTWARE_FAST", didFallBack = false)
+        assertFalse(safeGraphics.gpuVideoAllowed)
+        assertFalse(safeGraphics.hwdecAllowed)
+        assertTrue(safeGraphics.restricted)
+        assertTrue(safeGraphics.summary().contains("gpuVideo=blocked"))
+        assertTrue(safeGraphics.summary().contains("hwdec=blocked"))
+
+        val safeGraphicsLower = Graphics.evaluatePolicy("software_fast", didFallBack = false)
+        assertFalse(safeGraphicsLower.gpuVideoAllowed)
+        assertFalse(safeGraphicsLower.hwdecAllowed)
+
+        val fallbackOpenGl = Graphics.evaluatePolicy("OPENGL", didFallBack = true)
+        assertFalse(fallbackOpenGl.gpuVideoAllowed)
+        assertFalse(fallbackOpenGl.hwdecAllowed)
+        assertTrue(fallbackOpenGl.restricted)
+        assertTrue(fallbackOpenGl.summary().contains("automatic fallback"))
+
+        val fallbackSoftware = Graphics.evaluatePolicy("SOFTWARE_FAST", didFallBack = true)
+        assertFalse(fallbackSoftware.gpuVideoAllowed)
+        assertFalse(fallbackSoftware.hwdecAllowed)
+        assertTrue(fallbackSoftware.summary().contains("automatic fallback"))
+    }
+
+    @Test
+    fun explicitSoftwareFastPropertyActivatesSafePlaybackPolicyWithoutTouchingSavedAppearance() {
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        val prevProp = System.getProperty("skiko.renderApi")
+        val prevNative = com.lagradost.desktop.ui.fluent.Appearance.nativePlayer
+        val prevDecoder = com.lagradost.desktop.ui.fluent.Appearance.videoDecoder
+        val prevUpscaler = com.lagradost.desktop.ui.fluent.Appearance.upscaler
+        val prevBroken = com.lagradost.desktop.ui.screens.player.NativeVideo.broken
+        try {
+            com.lagradost.desktop.ui.fluent.Appearance.nativePlayer = true
+            com.lagradost.desktop.ui.fluent.Appearance.videoDecoder = com.lagradost.desktop.ui.fluent.VideoDecoder.Auto
+            com.lagradost.desktop.ui.fluent.Appearance.upscaler = com.lagradost.desktop.ui.fluent.Upscaler.Fsr
+            com.lagradost.desktop.ui.screens.player.NativeVideo.broken = false
+
+            System.setProperty("skiko.renderApi", "SOFTWARE_FAST")
+            Graphics.applyAtStart(explicitProperty = true, fromArgs = null)
+            assertEquals("SOFTWARE_FAST", Graphics.api)
+            assertFalse(Graphics.fellBack)
+            assertFalse(Graphics.gpuVideoAllowed)
+            assertFalse(Graphics.hwdecAllowed)
+            assertFalse(com.lagradost.desktop.ui.screens.player.NativeVideo.available())
+
+            // Saved preferences must remain intact
+            assertTrue(com.lagradost.desktop.ui.fluent.Appearance.nativePlayer)
+            assertEquals(com.lagradost.desktop.ui.fluent.VideoDecoder.Auto, com.lagradost.desktop.ui.fluent.Appearance.videoDecoder)
+            assertEquals(com.lagradost.desktop.ui.fluent.Upscaler.Fsr, com.lagradost.desktop.ui.fluent.Appearance.upscaler)
+
+            // Fallback also blocks native video and hwdec
+            Graphics.setRuntimeStateForTest("OPENGL", didFallBack = true)
+            assertFalse(Graphics.gpuVideoAllowed)
+            assertFalse(Graphics.hwdecAllowed)
+            assertFalse(com.lagradost.desktop.ui.screens.player.NativeVideo.available())
+
+            // Restoring a healthy hardware renderer re-enables the capability policy
+            System.setProperty("skiko.renderApi", "DIRECT3D")
+            Graphics.applyAtStart(explicitProperty = true, fromArgs = null)
+            assertTrue(Graphics.gpuVideoAllowed)
+            assertTrue(Graphics.hwdecAllowed)
+            assertEquals(com.lagradost.desktop.DesktopPlatform.isWindows, com.lagradost.desktop.ui.screens.player.NativeVideo.available())
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+            if (prevProp == null) System.clearProperty("skiko.renderApi") else System.setProperty("skiko.renderApi", prevProp)
+            com.lagradost.desktop.ui.fluent.Appearance.nativePlayer = prevNative
+            com.lagradost.desktop.ui.fluent.Appearance.videoDecoder = prevDecoder
+            com.lagradost.desktop.ui.fluent.Appearance.upscaler = prevUpscaler
+            com.lagradost.desktop.ui.screens.player.NativeVideo.broken = prevBroken
+        }
+    }
+
+    @Test
+    fun mpvHwdecResolutionRespectsCapabilityPolicy() {
+        for (decoder in com.lagradost.desktop.ui.fluent.VideoDecoder.entries) {
+            assertEquals("no", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(decoder, useNative = true, hwdecAllowed = false))
+            assertEquals("no", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(decoder, useNative = false, hwdecAllowed = false))
+            assertEquals(decoder.native, com.lagradost.desktop.player.MpvPlayer.resolveHwdec(decoder, useNative = true, hwdecAllowed = true))
+            assertEquals(decoder.copy, com.lagradost.desktop.player.MpvPlayer.resolveHwdec(decoder, useNative = false, hwdecAllowed = true))
+        }
+    }
+
+    @Test
+    fun lowEndPcModeStaysIndependentOfSafeGraphicsPolicy() {
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        val prevPerf = com.lagradost.desktop.ui.fluent.Appearance.performance
+        try {
+            Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+            com.lagradost.desktop.ui.fluent.Appearance.performance = PerformanceMode.Light
+            assertTrue(com.lagradost.desktop.ui.fluent.Appearance.light)
+            assertTrue(com.lagradost.desktop.player.PlaybackGovernor.level >= 1)
+
+            com.lagradost.desktop.ui.fluent.Appearance.performance = PerformanceMode.Full
+            assertFalse(com.lagradost.desktop.ui.fluent.Appearance.light)
+            assertFalse(Graphics.gpuVideoAllowed)
+            assertFalse(Graphics.hwdecAllowed)
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+            com.lagradost.desktop.ui.fluent.Appearance.performance = prevPerf
+        }
+    }
+
+    @Test
+    fun diagnosticsIncludesEffectiveGraphicsCapabilityPolicy() {
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        try {
+            Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false, runtimeNote = "SOFTWARE_FAST (your choice)")
+            val report = com.lagradost.desktop.Diagnostics.build()
+            assertTrue(report.contains("Window renderer: SOFTWARE_FAST (your choice)"), report)
+            assertTrue(report.contains("Graphics policy: gpuVideo=blocked, hwdec=blocked (safe graphics / software renderer)"), report)
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
 }

@@ -85,6 +85,13 @@ open class MpvPlayer : IPlayer {
         @Volatile
         var active: MpvPlayer? = null
 
+        /** Resolves the effective mpv `hwdec` option through the centralized runtime graphics capability policy */
+        internal fun resolveHwdec(
+            decoder: com.lagradost.desktop.ui.fluent.VideoDecoder,
+            useNative: Boolean,
+            hwdecAllowed: Boolean = com.lagradost.desktop.platform.Graphics.hwdecAllowed,
+        ): String = if (!hwdecAllowed) "no" else if (useNative) decoder.native else decoder.copy
+
         // (in the companion so that the tests can call them: an MpvPlayer loads the native player)
         /** The (KID, key) pairs of a JSON key set, in hex: every object with a "kid" and a "k" (base64url or hex); empty for anything else */
         internal fun jwkPairs(value: String): List<Pair<String, String>> {
@@ -417,19 +424,21 @@ open class MpvPlayer : IPlayer {
         // leaving a GPU-player page no longer waited for the core to close
         destroyed = java.util.concurrent.CompletableFuture()
 
-        val wid = if (headless) 0L else runCatching { nativeWindow?.invoke() ?: 0L }.getOrDefault(0L)
+        val gpuVideoAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
+        val wid = if (headless || !gpuVideoAllowed) 0L else runCatching { nativeWindow?.invoke() ?: 0L }.getOrDefault(0L)
         native = wid != 0L
-        if (!headless && !native && nativeWindow != null) {
+        if (!headless && !native && nativeWindow != null && gpuVideoAllowed) {
             // the page asked for the native player but its window is not there: the standard player takes over (the page switches to it)
             Log.w(TAG, "native video window not ready: using the standard player")
             com.lagradost.desktop.ui.screens.player.NativeVideo.broken = true
         }
+        val hwdec = resolveHwdec(com.lagradost.desktop.ui.fluent.Appearance.videoDecoder, native)
         if (native) {
             // mpv's own renderer in a window of the app: Direct3D 11, decoding stays on the GPU, frames timed to the audio clock (mpv's default).
             // display-resample + interpolation timed frames to the screen's refresh instead, but the refresh a child window sees is jittery
             // (mpv measured ~54 Hz, jitter 0.46 on a 60 Hz screen): 66 dropped and 155 mistimed frames in 40 s of 24p; audio timing: none
             Log.i(TAG, "native video window 0x${java.lang.Long.toHexString(wid)}")
-            for ((k, v) in listOf("wid" to wid.toString(), "vo" to (if (System.getProperty("cloudstream.novo") != null) "null" else "gpu"), "gpu-api" to "d3d11", "hwdec" to com.lagradost.desktop.ui.fluent.Appearance.videoDecoder.native,
+            for ((k, v) in listOf("wid" to wid.toString(), "vo" to (if (System.getProperty("cloudstream.novo") != null) "null" else "gpu"), "gpu-api" to "d3d11", "hwdec" to hwdec,
                 "osc" to "no", "osd-level" to "0", "input-default-bindings" to "no", "input-vo-keyboard" to "no", "input-media-keys" to "no", "media-controls" to "no", "input-cursor" to "no", "cursor-autohide" to "no", "keepaspect" to "yes", "background-color" to "#000000"))
                 mpv.mpv_set_option_string(ctx, k, v)
             // the upscaling mode of the settings (Off leaves mpv's own defaults alone)
@@ -439,8 +448,8 @@ open class MpvPlayer : IPlayer {
             System.getProperty("cloudstream.mpvopts")?.split(',')?.forEach { kv -> kv.split('=', limit = 2).takeIf { it.size == 2 }?.let { mpv.mpv_set_option_string(ctx, it[0], it[1]) } }
         } else {
             mpv.mpv_set_option_string(ctx, "vo", if (headless) "null" else "libmpv")
-            // decoded frames are read back for the software renderer
-            mpv.mpv_set_option_string(ctx, "hwdec", com.lagradost.desktop.ui.fluent.Appearance.videoDecoder.copy)
+            // decoded frames are read back for the software renderer (forced to "no" when Graphics.hwdecAllowed is false)
+            mpv.mpv_set_option_string(ctx, "hwdec", hwdec)
             // few picture-conversion threads (see zimgThreadsFor)
             zimgThreads = zimgThreadsFor(0L)
             mpv.mpv_set_option_string(ctx, "zimg-threads", zimgThreads)
@@ -846,13 +855,14 @@ open class MpvPlayer : IPlayer {
     fun applyAudioDecoder() = setMpvProperty("audio-spdif", com.lagradost.desktop.ui.fluent.Appearance.audioDecoder.spdif)
 
     /** A new video decoder choice while a video plays: mpv switches the decoder in place, the position stays */
-    fun applyVideoDecoder() = com.lagradost.desktop.ui.fluent.Appearance.videoDecoder.let { setMpvProperty("hwdec", if (native) it.native else it.copy) }
+    fun applyVideoDecoder() = setMpvProperty("hwdec", resolveHwdec(com.lagradost.desktop.ui.fluent.Appearance.videoDecoder, native))
 
     /** A new compressor preset or Stable volume switch while a video plays: the audio filter chain is replaced (an empty value takes it away), the position stays */
     fun applyDynamicRange() = setMpvProperty("af", com.lagradost.desktop.ui.fluent.Appearance.audioFilter)
 
     /** A new upscaling mode (scaling filters and shader chain) while a video plays: the picture is redrawn with it at once, the position stays */
     fun applyUpscaler() {
+        if (!native || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) return
         for ((k, v) in Upscaling.settings(com.lagradost.desktop.ui.fluent.Appearance.upscaler)) setMpvProperty(k, v)
     }
 

@@ -57,13 +57,16 @@ object Diagnostics {
         line("Smooth motion", com.lagradost.desktop.ui.fluent.Appearance.smoothMotion.toString())
         line("Player controls", com.lagradost.desktop.ui.screens.player.ControlsGuard.summary())
         line("Window renderer", com.lagradost.desktop.platform.Graphics.note)
+        line("Graphics policy", com.lagradost.desktop.platform.Graphics.policy.summary())
         line("Look", (if (com.lagradost.desktop.ui.fluent.Appearance.light) "light" else "full") + " (low-end PC mode: ${com.lagradost.desktop.ui.fluent.Appearance.performance.label}; ${com.lagradost.desktop.platform.LowEnd.describe()})")
         line("High performance", com.lagradost.desktop.platform.HighPerformance.note)
         line("Extension sandbox", com.lagradost.desktop.sandbox.PluginSandbox.summary())
         line("Wheel", com.lagradost.desktop.ui.fluent.WheelLog.text())
         val player = MpvPlayer.active
         if (player != null) {
-            line("Player", "output ${player.getMpvPropertyString("current-vo")}, decoder ${player.getMpvPropertyString("hwdec-current")}, video ${player.getMpvPropertyString("video-params/w")}x${player.getMpvPropertyString("video-params/h")} at ${player.getMpvPropertyString("container-fps")} fps, display ${player.getMpvPropertyString("display-fps")} Hz, dropped ${player.getMpvPropertyString("frame-drop-count")}/${player.getMpvPropertyString("decoder-frame-drop-count")}")
+            val vo = player.getMpvPropertyString("current-vo") ?: player.getMpvPropertyString("vo")
+            val hwdec = player.getMpvPropertyString("hwdec-current") ?: player.getMpvPropertyString("hwdec")
+            line("Player", "output $vo, decoder $hwdec, video ${player.getMpvPropertyString("video-params/w")}x${player.getMpvPropertyString("video-params/h")} at ${player.getMpvPropertyString("container-fps")} fps, display ${player.getMpvPropertyString("display-fps")} Hz, dropped ${player.getMpvPropertyString("frame-drop-count")}/${player.getMpvPropertyString("decoder-frame-drop-count")}")
         }
         sb.append("\nLatest warnings and errors:\n")
         // lines are "MM-dd HH:mm:ss.SSS pid tid L tag: text": the level letter is in the first 40 characters
