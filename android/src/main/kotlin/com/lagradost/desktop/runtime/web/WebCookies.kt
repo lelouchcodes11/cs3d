@@ -90,22 +90,24 @@ object WebCookies {
         synchronized(lock) {
             if (loaded.get()) return
             try {
-                runCatching {
-                    val f = file
-                    if (!f.isFile) return
-                    val json = String(com.sun.jna.platform.win32.Crypt32Util.cryptUnprotectData(f.readBytes()), Charsets.UTF_8)
-                    val array = JSONArray(json)
-                    val map = LinkedHashMap<String, WebCookie>()
-                    for (i in 0 until array.length()) {
-                        val o = array.getJSONObject(i)
-                        val c = WebCookie(
-                            o.getString("n"), o.optString("v"), o.getString("d"), o.optString("p", "/"),
-                            if (o.has("e")) o.getLong("e") else null, o.optBoolean("s"), o.optBoolean("h"),
-                        )
-                        if (!c.expired()) map[c.key] = c
-                    }
-                    cookies = map
-                }.onFailure { Log.w(TAG, "cookie store not read") }
+                com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+                    runCatching {
+                        val f = file
+                        if (!f.isFile) return@runCatching
+                        val json = String(com.sun.jna.platform.win32.Crypt32Util.cryptUnprotectData(f.readBytes()), Charsets.UTF_8)
+                        val array = JSONArray(json)
+                        val map = LinkedHashMap<String, WebCookie>()
+                        for (i in 0 until array.length()) {
+                            val o = array.getJSONObject(i)
+                            val c = WebCookie(
+                                o.getString("n"), o.optString("v"), o.getString("d"), o.optString("p", "/"),
+                                if (o.has("e")) o.getLong("e") else null, o.optBoolean("s"), o.optBoolean("h"),
+                            )
+                            if (!c.expired()) map[c.key] = c
+                        }
+                        cookies = map
+                    }.onFailure { Log.w(TAG, "cookie store not read") }
+                })
             } finally {
                 loaded.set(true)
             }
@@ -120,23 +122,25 @@ object WebCookies {
         }, 1, TimeUnit.SECONDS)
     }
 
-    private fun saveNow(): Boolean = runCatching {
-        val array = JSONArray()
-        for (c in all()) {
-            val o = JSONObject().put("n", c.name).put("v", c.value).put("d", c.domain).put("p", c.path)
-            if (c.expires != null) o.put("e", c.expires)
-            if (c.secure) o.put("s", true)
-            if (c.httpOnly) o.put("h", true)
-            array.put(o)
-        }
-        val bytes = com.sun.jna.platform.win32.Crypt32Util.cryptProtectData(array.toString().toByteArray(Charsets.UTF_8))
-        val f = file
-        f.parentFile.mkdirs()
-        val tmp = File(f.parentFile, f.name + ".tmp")
-        tmp.writeBytes(bytes)
-        java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        true
-    }.getOrElse { Log.w(TAG, "cookie store not saved"); false }
+    private fun saveNow(): Boolean = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+        runCatching {
+            val array = JSONArray()
+            for (c in all()) {
+                val o = JSONObject().put("n", c.name).put("v", c.value).put("d", c.domain).put("p", c.path)
+                if (c.expires != null) o.put("e", c.expires)
+                if (c.secure) o.put("s", true)
+                if (c.httpOnly) o.put("h", true)
+                array.put(o)
+            }
+            val bytes = com.sun.jna.platform.win32.Crypt32Util.cryptProtectData(array.toString().toByteArray(Charsets.UTF_8))
+            val f = file
+            f.parentFile.mkdirs()
+            val tmp = File(f.parentFile, f.name + ".tmp")
+            tmp.writeBytes(bytes)
+            java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            true
+        }.getOrElse { Log.w(TAG, "cookie store not saved"); false }
+    })
 
     /** Persists on the same writer as delayed saves, so a delayed old write cannot undo a flush. */
     fun flush() {
@@ -172,17 +176,19 @@ object WebCookies {
     private var networkCheckedAt = 0L
 
     /** The interface and subnet the default route uses (a UDP "connect" sends nothing), or null when there is none */
-    private fun currentNetwork(): String? = runCatching {
-        java.net.DatagramSocket().use { s ->
-            s.connect(java.net.InetAddress.getByName("1.1.1.1"), 53)
-            val local = s.localAddress
-            val ni = java.net.NetworkInterface.getByInetAddress(local) ?: return@use null
-            val prefix = ni.interfaceAddresses.firstOrNull { it.address == local }?.networkPrefixLength?.toInt() ?: return@use null
-            val bytes = local.address
-            val masked = bytes.indices.joinToString(".") { i -> ((bytes[i].toInt() and 0xFF) and (if (i * 8 + 8 <= prefix) 0xFF else if (i * 8 >= prefix) 0 else (0xFF shl (8 - (prefix - i * 8))) and 0xFF)).toString() }
-            "${ni.displayName}|$masked/$prefix"
-        }
-    }.getOrNull()
+    private fun currentNetwork(): String? = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+        runCatching {
+            java.net.DatagramSocket().use { s ->
+                s.connect(java.net.InetAddress.getByName("1.1.1.1"), 53)
+                val local = s.localAddress
+                val ni = java.net.NetworkInterface.getByInetAddress(local) ?: return@use null
+                val prefix = ni.interfaceAddresses.firstOrNull { it.address == local }?.networkPrefixLength?.toInt() ?: return@use null
+                val bytes = local.address
+                val masked = bytes.indices.joinToString(".") { i -> ((bytes[i].toInt() and 0xFF) and (if (i * 8 + 8 <= prefix) 0xFF else if (i * 8 >= prefix) 0 else (0xFF shl (8 - (prefix - i * 8))) and 0xFF)).toString() }
+                "${ni.displayName}|$masked/$prefix"
+            }
+        }.getOrNull()
+    })
 
     private fun checkNetwork() {
         val now = System.currentTimeMillis()

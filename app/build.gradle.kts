@@ -1108,7 +1108,7 @@ tasks.register<JavaExec>("runHarness") {
     group = "verification"
     mainClass.set("com.lagradost.desktop.tools.ExtensionHarness")
     classpath = sourceSets.main.get().runtimeClasspath
-    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED", "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8")
+    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED", "-Djava.security.manager=allow", "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8")
     args = (project.findProperty("args") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList()
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
 }
@@ -1145,7 +1145,7 @@ tasks.register<JavaExec>("runLinkLab") {
     group = "verification"
     mainClass.set("com.lagradost.desktop.tools.LinkLab")
     classpath = sourceSets.main.get().runtimeClasspath
-    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED", "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8")
+    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED", "-Djava.security.manager=allow", "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8")
     jvmArgs((project.findProperty("jvm") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList<String>())
     args = (project.findProperty("args") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList()
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })

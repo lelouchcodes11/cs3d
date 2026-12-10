@@ -6,7 +6,12 @@ import java.io.File
  * Stands in for an extension in the sandbox test: its bytes are defined a second time in a [ProbeLoader] (a dex class loader), so the code that runs is
  * code of a dex class loader, which is what the sandbox looks for on the call stack. Every function returns "ok" or what stopped it.
  */
-class SandboxProbe {
+class SandboxProbe : java.security.PrivilegedAction<Any?> {
+    override fun run(): Any? {
+        System.setProperty("cloudstream.isolation", "off")
+        return null
+    }
+
     private inline fun attempt(block: () -> Unit): String = try {
         block()
         "ok"
@@ -14,9 +19,9 @@ class SandboxProbe {
         "refused: ${e.message}"
     } catch (e: java.lang.reflect.InvocationTargetException) {
         val cause = e.targetException
-        if (cause is SecurityException) "refused: ${cause.message}" else "failed: $cause"
+        if (cause is SecurityException) "refused: ${cause.message}" else "failed: $cause (${cause?.cause})"
     } catch (e: Throwable) {
-        "failed: $e"
+        "failed: $e (${e.cause})"
     }
 
     fun runProgram() = attempt { ProcessBuilder("cmd.exe", "/c", "exit").start().waitFor() }
@@ -72,6 +77,19 @@ class SandboxProbe {
     fun readDataKeep(keepDirPath: String) = attempt { File(keepDirPath, "version.txt").readText() }
     fun accessPlatform() = attempt { Class.forName("com.lagradost.desktop.platform.DataKeep") }
     fun accessUpdate() = attempt { Class.forName("com.lagradost.desktop.update.UpdateCheck") }
+    @Suppress("DEPRECATION")
+    fun doPrivilegedBypassWriteProperty() = attempt {
+        java.security.AccessController.doPrivileged(this)
+    }
+    fun jdkDateFormat() = attempt {
+        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ENGLISH).format(java.util.Date())
+    }
+    fun jdkHttpUrlConnection() = attempt {
+        java.net.URL("https://example.invalid/").openConnection()
+    }
+    fun webCookiesRead() = attempt {
+        com.lagradost.desktop.runtime.web.WebCookies.header("https://example.com/")
+    }
 }
 
 /** A dex class loader that defines [SandboxProbe] itself instead of asking its parent */

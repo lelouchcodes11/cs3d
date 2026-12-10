@@ -58,6 +58,7 @@ object ExtensionHarness {
 
         val activity = DesktopBootstrap.init(dataDir)
         DesktopBootstrap.onCreate(activity, loadPlugins = false, activityLifecycle = false)
+        println("== Runtime: PluginSandbox=${com.lagradost.desktop.sandbox.PluginSandbox.state}, Isolation=${com.lagradost.desktop.isolate.Isolation.enabledSetting()}, AppContainer=${com.lagradost.desktop.isolate.AppContainerLauncher.available}")
 
         val pluginResults = installPlugins(activity, repoKeys, filters)
         println()
@@ -66,21 +67,81 @@ object ExtensionHarness {
         val failed = pluginResults.count { !it.value.startsWith("OK") }
         println("   loaded ${pluginResults.size - failed}/${pluginResults.size}, providers: ${APIHolder.apis.size}, extractors: ${com.lagradost.cloudstream3.utils.extractorApis.size}")
 
-        if (mode == "full") {
+        if (mode == "audit" || mode == "settings") {
+            testSettingsPages(activity, dataDir)
+        }
+        if (mode == "full" || mode == "audit") {
             testProviders(APIHolder.apis.toList())
         }
         if (mode == "live") liveScan(APIHolder.apis.toList())
         if (mode == "episodes") episodeDump(APIHolder.apis.toList())
+
+        val sandboxEvents = com.lagradost.desktop.sandbox.PluginSandbox.events()
+        println()
+        println("== PluginSandbox events (${sandboxEvents.size})")
+        for (ev in sandboxEvents) {
+            println("   [${if (ev.blocked) "BLOCKED" else "AUDIT"}] ${ev.plugin}: ${ev.what}")
+        }
 
         File(dataDir, "harness-log.txt").writeText(LogBuffer.snapshot().joinToString("\n"))
         println("Log written to ${File(dataDir, "harness-log.txt").absolutePath}")
         kotlin.system.exitProcess(0)
     }
 
+    private suspend fun testSettingsPages(activity: com.lagradost.cloudstream3.MainActivity, dataDir: File) {
+        val extDir = File(dataDir, "files/Extensions")
+        val cs3Files = extDir.walkTopDown().filter { it.isFile && it.extension.equals("cs3", ignoreCase = true) }.sortedBy { it.name }.toList()
+        println()
+        println("== Settings-only instance checks under PluginSandbox (${cs3Files.size} plugins)")
+        var okCount = 0
+        var hasSettingsCount = 0
+        var failCount = 0
+        for (f in cs3Files) {
+            val name = f.nameWithoutExtension.replace(Regex("[.]-?[0-9]+$"), "")
+            val where = com.lagradost.desktop.isolate.Isolation.whereIs(f.absolutePath)
+            val reason = com.lagradost.desktop.isolate.Isolation.reasonInApp(f.absolutePath)
+            val beforeEvents = com.lagradost.desktop.sandbox.PluginSandbox.events().size
+            val inst = withTimeoutOrNull(30_000) { PluginManager.settingsOnlyInstance(activity, f) }
+            val afterEvents = com.lagradost.desktop.sandbox.PluginSandbox.events()
+            val newEvents = if (afterEvents.size > beforeEvents) afterEvents.subList(beforeEvents, afterEvents.size) else emptyList()
+            val evNote = if (newEvents.isEmpty()) "" else " SANDBOX=[${newEvents.joinToString("; ") { "${it.plugin}: ${it.what}" }}]"
+            if (inst != null) {
+                okCount++
+                val has = inst.openSettings != null
+                if (has) hasSettingsCount++
+                println("   $name [where=${where ?: "InApp($reason)"}]: OK (openSettings=$has)$evNote")
+            } else {
+                failCount++
+                println("   $name [where=${where ?: "InApp($reason)"}]: FAILED$evNote")
+            }
+        }
+        println("   settingsOnlyInstance: $okCount/${cs3Files.size} OK ($hasSettingsCount with openSettings), $failCount FAILED")
+    }
+
     /** Downloads and loads the plugins of [repoKeys] whose name contains one of [filters] (all when empty); name -> status */
     suspend fun installPlugins(activity: com.lagradost.cloudstream3.MainActivity, repoKeys: List<String>, filters: List<String>): ConcurrentHashMap<String, String> = kotlinx.coroutines.coroutineScope {
         val pluginResults = ConcurrentHashMap<String, String>()
         for (key in repoKeys) {
+            if (key == "local") {
+                val extDir = File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files/Extensions")
+                val files = extDir.walkTopDown().filter { it.isFile && it.extension.equals("cs3", ignoreCase = true) }.toList()
+                println("== Local Extensions: ${files.size} files in ${extDir.absolutePath}")
+                for (f in files) {
+                    val name = f.nameWithoutExtension.replace(Regex("[.]-?[0-9]+$"), "")
+                    if (filters.isNotEmpty() && filters.none { name.lowercase().contains(it) }) continue
+                    val start = System.currentTimeMillis()
+                    val data = com.lagradost.cloudstream3.plugins.PluginData(name, "local://$name", true, f.absolutePath, 1)
+                    val ok = try {
+                        PluginManager.loadPluginFile(activity, f, data)
+                    } catch (t: Throwable) {
+                        println("   ! $name: $t")
+                        false
+                    }
+                    val where = com.lagradost.desktop.isolate.Isolation.whereIs(f.absolutePath) ?: "InApp(${com.lagradost.desktop.isolate.Isolation.reasonInApp(f.absolutePath)})"
+                    pluginResults["local/$name"] = "${if (ok) "OK" else "FAILED"} ($where, ${System.currentTimeMillis() - start} ms)"
+                }
+                continue
+            }
             val url = REPOS[key] ?: error("Unknown repo $key")
             val repo = RepositoryManager.parseRepository(url)
             println("== Repository $key: ${repo?.name} (${repo?.pluginLists?.size} lists)")

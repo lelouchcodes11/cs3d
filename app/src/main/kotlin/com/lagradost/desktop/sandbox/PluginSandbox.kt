@@ -422,38 +422,139 @@ object PluginSandbox {
 
     // ------------------------------------------------------------------------------------------------------------------------------------------------
 
-    /** What the call stack says: the extension on it (null: none) and whether the extension's own code made the call (not a library for it) */
-    internal class Inspection(val loader: BaseDexClassLoader?, val direct: Boolean)
+    /** What the call stack says: the extension on it (null: none), whether the extension's own code made the call, and the immediate non-JDK caller class */
+    internal class Inspection(val loader: BaseDexClassLoader?, val direct: Boolean, val caller: Class<*>? = null)
 
     private val walker: StackWalker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
 
+    /**
+     * Only the thin JDK security/reflection/classloader/file-IO plumbing frames (plus the sandbox itself) are
+     * transparent when checking whether an extension invoked a privileged operation directly.
+     * Higher-level JDK subsystems (`sun.net.www.*`, `java.util.ServiceLoader`, `sun.util.locale.*`, `javax.net.ssl.*`,
+     * `java.util.concurrent.atomic.*`, etc.) are NOT skipped, so their own internal reflection/init is not falsely
+     * blamed on the extension as a direct call.
+     */
     private fun isInternal(className: String): Boolean =
-        className.startsWith("java.") ||
+        className.startsWith("com.lagradost.desktop.sandbox.") ||
+            className == "java.lang.SecurityManager" ||
+            className == "java.security.AccessController" ||
+            className == "java.lang.System" ||
+            className == "java.lang.Runtime" ||
+            className == "java.lang.Class" ||
+            className.startsWith("java.lang.Class$") ||
+            className == "java.lang.ClassLoader" ||
+            className.startsWith("java.lang.ClassLoader$") ||
+            className == "java.security.SecureClassLoader" ||
+            className == "java.net.URLClassLoader" ||
+            className.startsWith("java.net.URLClassLoader$") ||
+            className.startsWith("java.lang.reflect.") ||
+            className.startsWith("jdk.internal.reflect.") ||
+            className.startsWith("java.lang.invoke.") ||
+            className.startsWith("jdk.internal.loader.") ||
+            className.startsWith("java.io.File") ||
+            className == "java.io.RandomAccessFile" ||
+            className.startsWith("java.nio.file.") ||
+            className.startsWith("sun.nio.fs.") ||
+            className.startsWith("java.lang.Process")
+
+    /** Extra runtime frames hidden only when formatting stack summaries for logs ([whereAmI]). */
+    private fun isLogNoise(className: String): Boolean =
+        isInternal(className) ||
+            className.startsWith("java.") ||
             className.startsWith("javax.") ||
             className.startsWith("jdk.") ||
             className.startsWith("sun.") ||
             className.startsWith("com.sun.") ||
             className.startsWith("kotlin.") ||
-            className.startsWith("kotlinx.coroutines.") ||
-            className.startsWith("com.lagradost.desktop.sandbox.")
+            className.startsWith("kotlinx.coroutines.")
 
-    internal fun inspect(): Inspection = walker.walk { frames ->
+    /**
+     * JDK boot-classloader classes that must NEVER act as a trusted `AccessController.doPrivileged` boundary
+     * (e.g., reflection/classloader/process/IO entry points that an extension invokes directly).
+     */
+    private fun isBlockedPrivilegedCaller(className: String): Boolean =
+        className.startsWith("java.lang.Class") ||
+            className.startsWith("java.lang.reflect.") ||
+            className.startsWith("java.net.URLClassLoader") ||
+            className.startsWith("java.io.File") ||
+            className.startsWith("java.nio.file.") ||
+            className.startsWith("java.lang.Process") ||
+            className == "java.lang.Runtime" ||
+            className.startsWith("java.net.Socket") ||
+            className.startsWith("java.net.ServerSocket") ||
+            className.startsWith("java.net.DatagramSocket")
+
+    /**
+     * Whether a permission check may honor a JDK boot-classloader (`classLoader == null`) `AccessController.doPrivileged`
+     * boundary (e.g. `HttpURLConnection.<clinit>` calling `GetPropertyAction.privilegedGetProperties()`, `ServiceLoader`
+     * loading `CLDRLocaleDataMetaInfo` for `SimpleDateFormat`/`Calendar`, or `AtomicIntegerFieldUpdater` in JDK/coroutines).
+     * Never enabled for file, socket, process, exitVM, SecurityManager, or package-access checks.
+     */
+    private fun mayHonorJdkDoPrivileged(perm: Permission): Boolean = when (perm) {
+        is java.util.PropertyPermission -> true
+        is java.lang.reflect.ReflectPermission -> perm.name == "suppressAccessChecks"
+        is RuntimePermission -> {
+            val n = perm.name
+            n == "accessDeclaredMembers" || n.startsWith("loadLibrary.")
+        }
+        else -> false
+    }
+
+    internal fun inspect(respectJdkDoPrivileged: Boolean = false): Inspection = walker.walk { frames ->
         var direct: Boolean? = null
+        var caller: Class<*>? = null
         var found: BaseDexClassLoader? = null
         val it = frames.iterator()
         while (it.hasNext()) {
-            val c = it.next().declaringClass
+            val frame = it.next()
+            val c = frame.declaringClass
             val loader = c.classLoader
             if (loader is BaseDexClassLoader) {
-                if (direct == null) direct = true
+                if (direct == null) {
+                    direct = true
+                    caller = c
+                }
                 found = loader
                 break
             }
+            if (respectJdkDoPrivileged &&
+                c.name == "java.security.AccessController" &&
+                frame.methodName.startsWith("doPrivileged") &&
+                it.hasNext()
+            ) {
+                val privCaller = it.next().declaringClass
+                if (privCaller.classLoader == null && !isBlockedPrivilegedCaller(privCaller.name)) {
+                    // Trusted JDK boot-library privileged block (no extension frame appeared inside it)
+                    break
+                }
+                if (privCaller.classLoader is BaseDexClassLoader) {
+                    if (direct == null) {
+                        direct = true
+                        caller = privCaller
+                    }
+                    found = privCaller.classLoader as BaseDexClassLoader
+                    break
+                }
+                if (direct == null && !isInternal(privCaller.name)) {
+                    direct = false
+                    caller = privCaller
+                }
+                continue
+            }
             if (direct == null && !isInternal(c.name)) {
                 direct = false
+                caller = c
             }
         }
-        Inspection(found, direct == true)
+        Inspection(found, direct == true, caller)
+    }
+
+    /** True when the immediate non-JDK caller is host code already inside [pkg] (e.g. a host class loading its own lambda before entering [SandboxGate]). */
+    private fun isSameHostPackageCaller(seen: Inspection, pkg: String): Boolean {
+        val c = seen.caller ?: return false
+        if (c.classLoader is BaseDexClassLoader) return false
+        val callerPkg = c.packageName
+        return callerPkg == pkg || callerPkg.startsWith("$pkg.")
     }
 
     /** The name of the extension whose code is running (on this thread's stack), or null: for the app's own gates (a link that an extension opens) */
@@ -481,7 +582,7 @@ object PluginSandbox {
 
     /** The first frames of the stack that are not the JDK's or the sandbox's: where an extension was when it was stopped (for the log) */
     private fun whereAmI(): String = runCatching {
-        walker.walk { frames -> frames.filter { !isInternal(it.className) }.limit(4).map { it.className.substringAfterLast('.') + "." + it.methodName }.toList() }.joinToString(" < ")
+        walker.walk { frames -> frames.filter { !isLogNoise(it.className) }.limit(4).map { it.className.substringAfterLast('.') + "." + it.methodName }.toList() }.joinToString(" < ")
     }.getOrDefault("")
 
     private fun record(plugin: String, what: String, blocked: Boolean, loader: BaseDexClassLoader? = null) {
@@ -534,7 +635,7 @@ object PluginSandbox {
                     verdict = SandboxRules.violation(perm, roots)
                     if (verdict === SandboxRules.Verdict.Fine) return
                     if (SandboxGate.isTrusted()) return
-                    seen = inspect()
+                    seen = inspect(respectJdkDoPrivileged = mayHonorJdkDoPrivileged(perm))
                     loader = seen.loader ?: return
                     if (isLoaderTrusted(loader)) return
                 }
@@ -564,11 +665,12 @@ object PluginSandbox {
             try {
                 if (!SandboxRules.isBlockedPackage(pkg)) return
                 if (SandboxGate.isTrusted()) return
-                // host control packages are always refused when an extension is on the stack; JNA/Unsafe are only refused for direct extension calls
+                // host control packages are always refused when an extension is on the stack (unless host code already inside that package is loading its own lambda/inner class);
+                // JNA/Unsafe are only refused for direct extension calls
                 val seen = inspect()
                 val loader = seen.loader ?: return
                 if (isLoaderTrusted(loader)) return
-                if (!seen.direct && !SandboxRules.isHostPackage(pkg)) return
+                if (!seen.direct && (!SandboxRules.isHostPackage(pkg) || isSameHostPackageCaller(seen, pkg))) return
                 record(nameOf(loader), "use the internals of the system ($pkg)", blocked = !audit, loader = loader)
                 if (!audit) throw SecurityException("CloudStream's extension sandbox refused: ${nameOf(loader)} tried to use $pkg")
             } finally {

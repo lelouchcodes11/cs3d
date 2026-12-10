@@ -1015,7 +1015,9 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         private fun notifyCommitHook(hook: ((String, Set<String>, Set<String>, Boolean) -> Unit)?, result: CommitResult) {
             if (hook == null) return
             if (result.putKeys.isNotEmpty() || result.removedKeys.isNotEmpty() || result.cleared) {
-                runCatching { hook(file.nameWithoutExtension, result.putKeys, result.removedKeys, result.cleared) }
+                com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+                    runCatching { hook(file.nameWithoutExtension, result.putKeys, result.removedKeys, result.cleared) }
+                })
             }
         }
 

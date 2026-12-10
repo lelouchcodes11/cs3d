@@ -33,6 +33,7 @@ class PluginSandboxTest {
             "writeProperty", "loopbackSocket", "privateSocket", "suppressAccessChecks",
             "indirectSuppressAccessChecks", "accessIsolation", "indirectAccessIsolation",
             "accessPlatform", "accessUpdate", "writeUpdateDir", "writeDesktopDir",
+            "doPrivilegedBypassWriteProperty",
         )) {
             val answer = p.call(name)
             assertTrue(answer.startsWith("refused"), "$name should be refused, it answered: $answer")
@@ -81,7 +82,7 @@ class PluginSandboxTest {
     @Test
     fun anExtensionKeepsWhatItNeeds() {
         val p = probe()
-        for (name in listOf("ownClass", "publicMembers", "libraryReflects", "network", "publicSocket", "tempFile", "runtimeFiles")) {
+        for (name in listOf("ownClass", "publicMembers", "libraryReflects", "network", "publicSocket", "tempFile", "runtimeFiles", "jdkDateFormat", "jdkHttpUrlConnection", "webCookiesRead")) {
             assertEquals("ok", p.call(name), name)
         }
     }
