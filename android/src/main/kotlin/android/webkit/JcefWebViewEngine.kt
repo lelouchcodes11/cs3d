@@ -644,6 +644,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 if (!isOurs(b)) return false
                 val url = request.url ?: return false
                 if (url == "about:blank") return false
+                if (isBlockedByNetworkGuard(url, "navigation")) return true
                 if (!isRedirect && programmatic.remove(url)) return false
                 if (!overridesOverrideUrl || !frame.isMain) return false
                 val req = toRequest(request, frame.isMain, isRedirect, userGesture)
@@ -674,7 +675,24 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         })
     }
 
+    /** Returns true when [url] is refused by [WebView.networkGuard] (failing closed if the guard throws). */
+    private fun isBlockedByNetworkGuard(url: String, kind: String): Boolean {
+        val guard = view.networkGuard ?: return false
+        val allowed = try {
+            guard(url)
+        } catch (t: Throwable) {
+            Log.w(TAG, "$kind refused (networkGuard threw ${t.javaClass.simpleName}): ${url.take(120)}")
+            return true
+        }
+        if (!allowed) {
+            Log.w(TAG, "$kind refused (an address of this PC or its network): ${url.take(120)}")
+            return true
+        }
+        return false
+    }
+
     private fun handlePopup(targetUrl: String) {
+        if (isBlockedByNetworkGuard(targetUrl, "popup")) return
         val settings = view.jcefSettings()
         val chrome = view.chromeClient
         if (settings.multipleWindows && chrome != null) {
@@ -709,8 +727,10 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     private inner class ResourceHandlerForRequest(private val mainNavigation: Boolean) : CefResourceRequestHandlerAdapter() {
         override fun onBeforeResourceLoad(b: CefBrowser?, frame: CefFrame?, request: CefRequest): Boolean {
             val url = request.url ?: return false
+            val isBridge = url == JcefRuntime.BRIDGE_ORIGIN || url.startsWith("${JcefRuntime.BRIDGE_ORIGIN}/")
+            if (!isBridge && isBlockedByNetworkGuard(url, "request")) return true
             val settings = view.jcefSettings()
-            if (settings.blockNetwork && !url.startsWith(JcefRuntime.BRIDGE_ORIGIN)) return true
+            if (settings.blockNetwork && !isBridge) return true
             if ((settings.blockImages || !settings.loadImages) && request.resourceType == CefRequest.ResourceType.RT_IMAGE) return true
             if (mainNavigation) {
                 pendingHeaders.remove(url)?.let { headers ->
