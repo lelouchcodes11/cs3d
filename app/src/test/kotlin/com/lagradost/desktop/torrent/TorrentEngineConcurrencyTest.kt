@@ -23,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.AfterTest
@@ -67,6 +68,15 @@ class TorrentEngineConcurrencyTest {
     private suspend fun magnetLink(hash: String, name: String = "Torrent $hash"): ExtractorLink =
         newExtractorLink("Test", name, "magnet:?xt=urn:btih:$hash", ExtractorLinkType.MAGNET)
 
+    private suspend fun episodeMagnetLink(
+        hash: String,
+        episode: Int,
+        season: Int = 1,
+        name: String = "Show S0${season}E0${episode} $hash",
+    ): ExtractorLink = newExtractorLink("Test", name, "magnet:?xt=urn:btih:$hash", ExtractorLinkType.MAGNET) {
+        extractorData = JSONObject().put("season", season).put("episode", episode).toString()
+    }
+
     private suspend fun torrentUrlLink(url: String, name: String = "Torrent URL"): ExtractorLink =
         newExtractorLink("Test", name, url, ExtractorLinkType.TORRENT)
 
@@ -79,6 +89,29 @@ class TorrentEngineConcurrencyTest {
             .put("loaded_size", 10_000_000L)
             .put("torrent_size", 10_000_000L)
             .put("file_stats", JSONArray().put(JSONObject().put("id", 1).put("path", "video.mkv").put("length", 10_000_000L)))
+            .toString()
+            .toByteArray()
+
+    private fun seasonPackStatsResponse(
+        hash: String,
+        ep1Id: Int = 1,
+        ep2Id: Int = 2,
+        ep1Length: Long = 20_000_000L,
+        ep2Length: Long = 20_000_000L,
+    ): ByteArray =
+        JSONObject()
+            .put("hash", hash)
+            .put("total_peers", 8)
+            .put("active_peers", 4)
+            .put("connected_seeders", 3)
+            .put("loaded_size", ep1Length)
+            .put("torrent_size", ep1Length + ep2Length)
+            .put(
+                "file_stats",
+                JSONArray()
+                    .put(JSONObject().put("id", ep1Id).put("path", "Show.S01E01.mkv").put("length", ep1Length))
+                    .put(JSONObject().put("id", ep2Id).put("path", "Show.S01E02.mkv").put("length", ep2Length))
+            )
             .toString()
             .toByteArray()
 
@@ -439,5 +472,307 @@ class TorrentEngineConcurrencyTest {
         caller2.await()
         assertTrue(startupCompleted.isCompleted, "cancelling one waiting caller must not abort shared startup")
         assertEquals(1, startInvocations.get(), "startup must still have run exactly once")
+    }
+
+    private fun startPrefetchCancelServer(
+        hashA: String,
+        hashB: String,
+        streamStarted: CountDownLatch,
+        streamAborted: CountDownLatch,
+        stopStreams: AtomicBoolean,
+        recordedStreams: CopyOnWriteArrayList<String>,
+    ): HttpServer {
+        val srv = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32)
+        srv.executor = Executors.newCachedThreadPool()
+        srv.createContext("/echo") { ex ->
+            val bytes = "MatriX.150".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        srv.createContext("/shutdown") { ex ->
+            val bytes = "{}".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        srv.createContext("/torrents") { ex ->
+            val body = JSONObject(ex.requestBody.bufferedReader().readText())
+            when (body.optString("action")) {
+                "add" -> {
+                    val link = body.optString("link")
+                    val h = if (link.contains(hashB)) hashB else hashA
+                    val resp = JSONObject().put("hash", h).toString().toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                "get" -> {
+                    val resp = seasonPackStatsResponse(body.optString("hash"))
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                else -> {
+                    val resp = "{}".toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+            }
+        }
+        srv.createContext("/stream/") { ex ->
+            recordedStreams.add("${ex.requestURI.rawQuery}|${ex.requestHeaders.getFirst("Range")}")
+            streamStarted.countDown()
+            ex.sendResponseHeaders(206, 0)
+            val chunk = ByteArray(4 * 1024)
+            try {
+                ex.responseBody.use { out ->
+                    var written = 0
+                    while (!stopStreams.get() && written < 600) {
+                        out.write(chunk)
+                        out.flush()
+                        written++
+                        Thread.sleep(25)
+                    }
+                }
+            } catch (_: Exception) {
+                streamAborted.countDown()
+            }
+        }
+        srv.start()
+        server = srv
+        return srv
+    }
+
+    @Test
+    fun prefetchCancelledOnRelease() = runBlocking {
+        val hashA = "aaaa111111111111111111111111111111111111"
+        val hashB = "bbbb111111111111111111111111111111111111"
+        val streamStarted = CountDownLatch(2)
+        val streamAborted = CountDownLatch(2)
+        val stopStreams = AtomicBoolean(false)
+        val recordedStreams = CopyOnWriteArrayList<String>()
+
+        try {
+            val srv = startPrefetchCancelServer(hashA, hashB, streamStarted, streamAborted, stopStreams, recordedStreams)
+            TorrentEngine.attachRunningForTest(srv.address.port, startDummyProcess(), applied = true)
+
+            TorrentEngine.open(episodeMagnetLink(hashA, episode = 1), resumeMs = 120_000L) {}
+            assertTrue(TorrentEngine.hasOpenMetadataForTest(), "openMetadata should be set after open()")
+
+            TorrentEngine.prefetchNextEpisode()
+            assertTrue(streamStarted.await(5, TimeUnit.SECONDS), "expected both head and tail prefetch streams to start")
+            assertEquals(2, recordedStreams.size)
+            assertTrue(recordedStreams.all { it.contains("link=$hashA&index=2&play") })
+
+            TorrentEngine.release()
+
+            assertFalse(TorrentEngine.hasOpenMetadataForTest(), "release() must clear openMetadata")
+            assertEquals(0, TorrentEngine.activePrefetchCountForTest(), "release() must detach tracked prefetch calls and jobs")
+            assertTrue(streamAborted.await(5, TimeUnit.SECONDS), "release() must cancel active prefetch HTTP streams")
+        } finally {
+            stopStreams.set(true)
+        }
+    }
+
+    @Test
+    fun prefetchCancelledOnOpen() = runBlocking {
+        val hashA = "aaaa222222222222222222222222222222222222"
+        val hashB = "bbbb222222222222222222222222222222222222"
+        val streamStarted = CountDownLatch(2)
+        val streamAborted = CountDownLatch(2)
+        val stopStreams = AtomicBoolean(false)
+        val recordedStreams = CopyOnWriteArrayList<String>()
+
+        try {
+            val srv = startPrefetchCancelServer(hashA, hashB, streamStarted, streamAborted, stopStreams, recordedStreams)
+            TorrentEngine.attachRunningForTest(srv.address.port, startDummyProcess(), applied = true)
+
+            TorrentEngine.open(episodeMagnetLink(hashA, episode = 1), resumeMs = 120_000L) {}
+            TorrentEngine.prefetchNextEpisode()
+            assertTrue(streamStarted.await(5, TimeUnit.SECONDS), "expected both prefetch streams for hashA to start")
+
+            TorrentEngine.open(episodeMagnetLink(hashB, episode = 1), resumeMs = 120_000L) {}
+
+            assertEquals(hashB, TorrentEngine.currentHashForTest())
+            assertTrue(TorrentEngine.hasOpenMetadataForTest(), "openMetadata should be populated for hashB")
+            assertEquals(0, TorrentEngine.activePrefetchCountForTest(), "open() must detach prior prefetch calls and jobs")
+            assertTrue(streamAborted.await(5, TimeUnit.SECONDS), "open() must cancel active prefetch HTTP streams from previous torrent")
+        } finally {
+            stopStreams.set(true)
+        }
+    }
+
+    @Test
+    fun prefetchCancelledOnStop() = runBlocking {
+        val hashA = "aaaa333333333333333333333333333333333333"
+        val hashB = "bbbb333333333333333333333333333333333333"
+        val streamStarted = CountDownLatch(2)
+        val streamAborted = CountDownLatch(2)
+        val stopStreams = AtomicBoolean(false)
+        val recordedStreams = CopyOnWriteArrayList<String>()
+
+        try {
+            val srv = startPrefetchCancelServer(hashA, hashB, streamStarted, streamAborted, stopStreams, recordedStreams)
+            TorrentEngine.attachRunningForTest(srv.address.port, startDummyProcess(), applied = true)
+
+            TorrentEngine.open(episodeMagnetLink(hashA, episode = 1), resumeMs = 120_000L) {}
+            TorrentEngine.prefetchNextEpisode()
+            assertTrue(streamStarted.await(5, TimeUnit.SECONDS), "expected both prefetch streams to start")
+
+            TorrentEngine.stop()
+
+            assertTrue(streamAborted.await(5, TimeUnit.SECONDS), "stop() must cancel active prefetch HTTP streams")
+            assertFalse(TorrentEngine.hasOpenMetadataForTest(), "stop() must clear openMetadata")
+            assertEquals(0, TorrentEngine.activePrefetchCountForTest(), "stop() must detach tracked prefetch calls and jobs")
+        } finally {
+            stopStreams.set(true)
+        }
+    }
+
+    @Test
+    fun prefetchDoesNotMixNewHashWithStaleMetadataDuringOpenPolling() = runBlocking {
+        val hashA = "aaaa444444444444444444444444444444444444"
+        val hashB = "bbbb444444444444444444444444444444444444"
+        val hashBPollingStarted = CountDownLatch(1)
+        val allowHashBMetadata = CountDownLatch(1)
+        val hashBStreamsDone = CountDownLatch(2)
+        val recordedStreams = CopyOnWriteArrayList<String>()
+
+        val srv = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32)
+        srv.executor = Executors.newCachedThreadPool()
+        srv.createContext("/echo") { ex ->
+            val bytes = "MatriX.150".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        srv.createContext("/torrents") { ex ->
+            val body = JSONObject(ex.requestBody.bufferedReader().readText())
+            when (body.optString("action")) {
+                "add" -> {
+                    val link = body.optString("link")
+                    val h = if (link.contains(hashB)) hashB else hashA
+                    val resp = JSONObject().put("hash", h).toString().toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                "get" -> {
+                    val h = body.optString("hash")
+                    val resp = if (h == hashB && allowHashBMetadata.count > 0) {
+                        hashBPollingStarted.countDown()
+                        JSONObject()
+                            .put("hash", hashB)
+                            .put("total_peers", 5)
+                            .put("active_peers", 2)
+                            .put("connected_seeders", 1)
+                            .put("loaded_size", 0L)
+                            .put("torrent_size", 0L)
+                            .toString()
+                            .toByteArray()
+                    } else if (h == hashB) {
+                        seasonPackStatsResponse(hashB, ep1Id = 10, ep2Id = 11)
+                    } else {
+                        seasonPackStatsResponse(hashA, ep1Id = 1, ep2Id = 2)
+                    }
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                else -> {
+                    val resp = "{}".toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+            }
+        }
+        srv.createContext("/stream/") { ex ->
+            recordedStreams.add("${ex.requestURI.rawQuery}|${ex.requestHeaders.getFirst("Range")}")
+            val bytes = ByteArray(16)
+            ex.sendResponseHeaders(206, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            hashBStreamsDone.countDown()
+        }
+        srv.start()
+        server = srv
+        TorrentEngine.attachRunningForTest(srv.address.port, startDummyProcess(), applied = true)
+
+        // 1. Open hashA (episode 1; file ids 1 and 2)
+        TorrentEngine.open(episodeMagnetLink(hashA, episode = 1), resumeMs = 120_000L) {}
+        assertTrue(TorrentEngine.hasOpenMetadataForTest())
+
+        // 2. Start opening hashB (episode 1; file ids 10 and 11), pausing in the metadata polling loop
+        val openB = async(Dispatchers.IO) {
+            TorrentEngine.open(episodeMagnetLink(hashB, episode = 1), resumeMs = 120_000L) {}
+        }
+        assertTrue(hashBPollingStarted.await(5, TimeUnit.SECONDS), "expected open(hashB) to enter metadata polling")
+        assertEquals(hashB, TorrentEngine.currentHashForTest(), "currentHash should already be hashB during metadata polling")
+        assertFalse(TorrentEngine.hasOpenMetadataForTest(), "openMetadata must be cleared until hashB metadata commits")
+
+        // 3. Call prefetchNextEpisode() during the polling window: must NOT mix hashB with stale hashA file IDs
+        TorrentEngine.prefetchNextEpisode()
+        delay(200)
+        assertTrue(recordedStreams.isEmpty(), "prefetchNextEpisode() must not issue requests during open() metadata polling: $recordedStreams")
+
+        // 4. Allow hashB metadata to commit and finish open(hashB)
+        allowHashBMetadata.countDown()
+        openB.await()
+        assertTrue(TorrentEngine.hasOpenMetadataForTest())
+
+        // 5. Now prefetchNextEpisode() should fetch hashB with its own next episode index=11 once
+        TorrentEngine.prefetchNextEpisode()
+        assertTrue(hashBStreamsDone.await(5, TimeUnit.SECONDS), "expected head and tail prefetch for hashB index=11")
+        assertEquals(2, recordedStreams.size)
+        assertTrue(recordedStreams.all { it.contains("link=$hashB&index=11&play") }, "expected hashB index=11, got $recordedStreams")
+
+        // Calling prefetchNextEpisode() again for the same episode must be a no-op
+        TorrentEngine.prefetchNextEpisode()
+        delay(150)
+        assertEquals(2, recordedStreams.size, "duplicate prefetchNextEpisode() call should not issue more requests")
+    }
+
+    @Test
+    fun prefetchSkipsRangesWhenCountIsNonPositive() = runBlocking {
+        val hashA = "aaaa555555555555555555555555555555555555"
+        val recordedStreams = CopyOnWriteArrayList<String>()
+
+        val srv = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32)
+        srv.executor = Executors.newCachedThreadPool()
+        srv.createContext("/echo") { ex ->
+            val bytes = "MatriX.150".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        srv.createContext("/torrents") { ex ->
+            val body = JSONObject(ex.requestBody.bufferedReader().readText())
+            when (body.optString("action")) {
+                "add" -> {
+                    val resp = JSONObject().put("hash", hashA).toString().toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                "get" -> {
+                    // Next episode length = 0 -> head = 0 and tail = 0 (count <= 0)
+                    val resp = seasonPackStatsResponse(hashA, ep1Length = 20_000_000L, ep2Length = 0L)
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                else -> {
+                    val resp = "{}".toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+            }
+        }
+        srv.createContext("/stream/") { ex ->
+            recordedStreams.add("${ex.requestURI.rawQuery}|${ex.requestHeaders.getFirst("Range")}")
+            val bytes = ByteArray(1)
+            ex.sendResponseHeaders(206, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        srv.start()
+        server = srv
+        TorrentEngine.attachRunningForTest(srv.address.port, startDummyProcess(), applied = true)
+
+        TorrentEngine.open(episodeMagnetLink(hashA, episode = 1), resumeMs = 120_000L) {}
+        TorrentEngine.prefetchNextEpisode()
+        delay(200)
+
+        assertTrue(recordedStreams.isEmpty(), "prefetchNextEpisode() must skip ranges when count <= 0: $recordedStreams")
+        assertEquals(0, TorrentEngine.activePrefetchCountForTest())
     }
 }

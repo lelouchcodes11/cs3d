@@ -13,6 +13,7 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.desktop.runtime.AndroidRuntime
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -639,11 +640,12 @@ object TorrentEngine {
         startJobToCancel?.cancel()
         startDeferredToCancel?.cancel()
 
-        val jobsToCancel = synchronized(stateLock) {
+        val (jobsToCancel, prefetchCleanup) = synchronized(stateLock) {
             val jobs = listOfNotNull(pollJob, lingerJob, dropReaperJob)
             pollJob = null
             lingerJob = null
             dropReaperJob = null
+            val cleanup = clearPrefetchLocked()
             prepared.clear()
             pendingDrops.clear()
             inFlightAdds.clear()
@@ -654,8 +656,9 @@ object TorrentEngine {
             currentTicket = 0L
             lingering = null
             progress = null
-            jobs
+            jobs to cleanup
         }
+        prefetchCleanup.cancel()
         jobsToCancel.forEach { it.cancel() }
 
         if (p == null) {
@@ -671,11 +674,40 @@ object TorrentEngine {
 
     // ------------------------------------------------------------------ the next episode of a season pack, fetched ahead
 
-    /** The torrent in use: its files, what the source said of it, and the file playing (for [prefetchNextEpisode]) */
-    @Volatile private var openFiles: List<TFile> = emptyList()
-    @Volatile private var openData: JSONObject? = null
-    @Volatile private var openFileId = -1
-    @Volatile private var prefetchedFor: String? = null
+    /** The torrent in use: its files, what the source said of it, and the file playing (for [prefetchNextEpisode]), guarded by [stateLock] */
+    private data class OpenMetadata(
+        val hash: String,
+        val ticket: Long,
+        val files: List<TFile>,
+        val data: JSONObject?,
+        val fileId: Int,
+    )
+
+    private class PrefetchCleanup(
+        val calls: List<okhttp3.Call>,
+        val jobs: List<Job>,
+    ) {
+        fun cancel() {
+            calls.forEach { runCatching { it.cancel() } }
+            jobs.forEach { it.cancel() }
+        }
+    }
+
+    private var openMetadata: OpenMetadata? = null
+    private var prefetchedFor: String? = null
+    private val prefetchCalls = LinkedHashSet<okhttp3.Call>()
+    private val prefetchJobs = LinkedHashSet<Job>()
+
+    /** Must be called while holding [stateLock]. Clears open metadata/prefetch state and detaches active calls/jobs to cancel outside the lock. */
+    private fun clearPrefetchLocked(): PrefetchCleanup {
+        openMetadata = null
+        prefetchedFor = null
+        val calls = ArrayList(prefetchCalls)
+        val jobs = ArrayList(prefetchJobs)
+        prefetchCalls.clear()
+        prefetchJobs.clear()
+        return PrefetchCleanup(calls, jobs)
+    }
 
     /**
      * Near the end of an episode of a season pack: the start and the end of the next episode's file (what the player reads before its first picture)
@@ -683,33 +715,69 @@ object TorrentEngine {
      * of a test show, most of it those two parts). Once per episode; nothing when the pack has no file of the next episode.
      */
     fun prefetchNextEpisode() {
-        val hash = currentHash ?: return
-        val data = openData ?: return
-        val episode = data.takeIf { it.has("episode") }?.optInt("episode", -1)?.takeIf { it >= 0 } ?: return
-        val key = "$hash:$episode"
-        if (prefetchedFor == key) return
-        prefetchedFor = key
+        val (meta, episode) = synchronized(stateLock) {
+            val m = openMetadata ?: return
+            if (currentHash != m.hash || currentTicket != m.ticket || m.ticket == 0L) return
+            val data = m.data ?: return
+            val ep = data.takeIf { it.has("episode") }?.optInt("episode", -1)?.takeIf { it >= 0 } ?: return
+            val key = "${m.hash}:$ep"
+            if (prefetchedFor == key) return
+            prefetchedFor = key
+            m to ep
+        }
+        val data = meta.data ?: return
         val nextData = JSONObject().put("episode", episode + 1).also { o -> data.optInt("season", -1).takeIf { it >= 0 }?.let { o.put("season", it) } }
         val season = nextData.optInt("season", -1).takeIf { it >= 0 }
         // (also an anime batch's "Show - 07.mkv" when a season is known: only "S01E07" names were taken, and such packs got nothing ahead)
-        val next = pickFile(openFiles, nextData)?.takeIf { f -> f.id != openFileId && isEpisode(f.path, season, episode + 1) == true } ?: return
-        val address = "$base/stream/next.mkv?link=$hash&index=${next.id}&play"
+        val next = pickFile(meta.files, nextData)?.takeIf { f -> f.id != meta.fileId && isEpisode(f.path, season, episode + 1) == true } ?: return
+        val address = "$base/stream/next.mkv?link=${meta.hash}&index=${next.id}&play"
         val head = minOf(8L * 1024 * 1024, next.length / 10)
         val tail = (next.length / 400).coerceIn(1L * 1024 * 1024, 6L * 1024 * 1024).coerceAtMost(next.length / 10)
+        val ranges = listOf(0L to head, next.length - tail to tail).filter { (_, count) -> count > 0 }
+        if (ranges.isEmpty()) return
         val from = System.currentTimeMillis()
         Log.i(TAG, "fetching the start and the end of the next episode ahead: ${next.path.substringAfterLast('/')}")
-        for ((start, count) in listOf(0L to head, next.length - tail to tail)) scope.launch {
-            val read = runCatching {
-                http.newBuilder().callTimeout(180, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
-                    .newCall(Request.Builder().url(address).header("Range", "bytes=$start-${start + count - 1}").build()).execute().use { r ->
-                        if (r.code != 206) 0L else r.body.byteStream().use { input ->
-                            val buffer = ByteArray(64 * 1024); var n = 0L
-                            while (n < count) { val k = input.read(buffer); if (k < 0) break; n += k }
-                            n
+        val client = http.newBuilder().callTimeout(180, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
+        for ((start, count) in ranges) {
+            val call = client.newCall(
+                Request.Builder().url(address).header("Range", "bytes=$start-${start + count - 1}").build()
+            )
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val read = runCatching {
+                        call.execute().use { r ->
+                            if (r.code != 206) 0L else r.body.byteStream().use { input ->
+                                val buffer = ByteArray(64 * 1024); var n = 0L
+                                while (n < count) { val k = input.read(buffer); if (k < 0) break; n += k }
+                                n
+                            }
                         }
+                    }.getOrDefault(0L)
+                    Log.i(TAG, "next episode: ${if (start == 0L) "start" else "end"} ${read / 1024} of ${count / 1024} KB in ${(System.currentTimeMillis() - from) / 1000} s")
+                } finally {
+                    val self = currentCoroutineContext()[Job]
+                    synchronized(stateLock) {
+                        prefetchCalls.remove(call)
+                        if (self != null) prefetchJobs.remove(self)
                     }
-            }.getOrDefault(0L)
-            Log.i(TAG, "next episode: ${if (start == 0L) "start" else "end"} ${read / 1024} of ${count / 1024} KB in ${(System.currentTimeMillis() - from) / 1000} s")
+                }
+            }
+            val registered = synchronized(stateLock) {
+                if (currentTicket == meta.ticket && currentHash == meta.hash) {
+                    prefetchCalls.add(call)
+                    prefetchJobs.add(job)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (registered) {
+                job.start()
+            } else {
+                runCatching { call.cancel() }
+                job.cancel()
+                break
+            }
         }
     }
 
@@ -1043,7 +1111,7 @@ object TorrentEngine {
         // the torrent of the video before is let go of here, but only dropped once the new one is known: the next episode of a season pack is
         // the same torrent, and dropping it first made the engine find its peers and its file list all over again (or, as the drop was sent
         // in the background, removed the torrent the new episode had just been given)
-        val previous = synchronized(stateLock) {
+        val (previous, prefetchCleanup) = synchronized(stateLock) {
             if (mine > latestOpenTicket) latestOpenTicket = mine
             val prev = currentHash
             currentHash = null
@@ -1051,9 +1119,11 @@ object TorrentEngine {
             currentTicket = 0L
             pollJob?.cancel()
             pollJob = null
+            val cleanup = clearPrefetchLocked()
             progress = null
-            prev
+            prev to cleanup
         }
+        prefetchCleanup.cancel()
         val data = link.extractorData?.let { runCatching { JSONObject(it) }.getOrNull() }
         val pinned = ArrayList<String>(2)
         var committed = false
@@ -1141,9 +1211,15 @@ object TorrentEngine {
             throw TorrentException("No peers answered in time (${stats?.optInt("total_peers") ?: 0} found). The torrent may be dead, or your network blocks torrents.")
         }
         val file = pickFile(files, data) ?: throw TorrentException("This torrent has no video file")
-        openFiles = files
-        openData = data
-        openFileId = file.id
+        val committedMeta = synchronized(stateLock) {
+            if (currentTicket == mine && currentHash == hash) {
+                openMetadata = OpenMetadata(hash = hash, ticket = mine, files = files, data = data, fileId = file.id)
+                true
+            } else {
+                false
+            }
+        }
+        if (!committedMeta) throw kotlinx.coroutines.CancellationException()
         Log.i(TAG, "file ${file.id}: ${file.path} (${file.length / 1024 / 1024} MB)")
 
         fun address(f: TFile) = "$base/stream/" + f.path.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "video.mkv" } + "?link=$hash&index=${f.id}&play"
@@ -1439,24 +1515,27 @@ object TorrentEngine {
      * start from nothing; another torrent opened in that minute drops it at once.
      */
     fun release(owner: Any? = null) {
-        val toDrop = synchronized(stateLock) {
+        val (toDrop, prefetchCleanup) = synchronized(stateLock) {
             if (owner != null && owner !== currentOwner) return
             releaseLocked()
         }
+        prefetchCleanup.cancel()
         if (toDrop != null) drop(toDrop)
     }
 
     /** Lets go of the torrent of one open, when it is still the one in use */
     private fun releaseTicket(ticket: Long) {
-        val toDrop = synchronized(stateLock) {
+        val (toDrop, prefetchCleanup) = synchronized(stateLock) {
             if (ticket != currentTicket) return
             releaseLocked()
         }
+        prefetchCleanup.cancel()
         if (toDrop != null) drop(toDrop)
     }
 
-    private fun releaseLocked(): String? {
-        val hash = currentHash ?: return null
+    private fun releaseLocked(): Pair<String?, PrefetchCleanup> {
+        val prefetchCleanup = clearPrefetchLocked()
+        val hash = currentHash ?: return null to prefetchCleanup
         currentHash = null
         currentOwner = null
         currentTicket = 0L
@@ -1476,7 +1555,7 @@ object TorrentEngine {
             }
             if (dropHash != null) drop(dropHash)
         }
-        return prevLinger?.takeIf { !isActiveLocked(it) }
+        return prevLinger?.takeIf { !isActiveLocked(it) } to prefetchCleanup
     }
 
     // ------------------------------------------------------------------ test hooks (internal only)
@@ -1506,4 +1585,6 @@ object TorrentEngine {
     internal fun activeReaperJobForTest(): Job? = synchronized(stateLock) { dropReaperJob?.takeIf { it.isActive } }
     internal fun pendingDropsSnapshotForTest(): Map<String, Int> = synchronized(stateLock) { HashMap(pendingDrops) }
     internal fun currentHashForTest(): String? = synchronized(stateLock) { currentHash }
+    internal fun activePrefetchCountForTest(): Int = synchronized(stateLock) { prefetchCalls.size + prefetchJobs.size }
+    internal fun hasOpenMetadataForTest(): Boolean = synchronized(stateLock) { openMetadata != null }
 }

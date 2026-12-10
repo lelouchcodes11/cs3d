@@ -1220,7 +1220,7 @@ class PlayerSession(
         if (duration <= 0L) return
         meta?.let { notePlayed(position, it.id) }
         // the next episode of a season pack: its first parts are fetched ahead in the last three minutes
-        if (playingTorrent && duration - position in 1..180_000) TorrentEngine.prefetchNextEpisode()
+        if (playingTorrent && !torrentBusy && duration - position in 1..180_000) TorrentEngine.prefetchNextEpisode()
         if (!requestedStamps) {
             requestedStamps = true
             if (prefs.getBoolean(ctx.getString(R.string.enable_skip_op_from_database), true)) vm.loadStamps(duration)
