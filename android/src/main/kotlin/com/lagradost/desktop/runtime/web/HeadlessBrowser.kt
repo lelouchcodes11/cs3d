@@ -58,10 +58,21 @@ internal class Wv2Headless(
 ) : Wv2Browser(), HeadlessBrowser.Impl {
     companion object {
         private const val TAG = "HeadlessBrowser"
+        private const val CERT_ERROR_ACTION_CANCEL = 1
         private val contexts = arrayOf(
             "All", "Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch", "TextTrack", "EventSource", "WebSocket",
             "Manifest", "SignedExchange", "Ping", "CSPViolationReport", "Other",
         )
+
+        internal fun evaluateRequest(
+            request: HeadlessBrowser.Request,
+            onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
+        ): HeadlessBrowser.Decision = try {
+            onRequest(request)
+        } catch (t: Throwable) {
+            Log.w(TAG, "onRequest failed for ${request.url.take(120)}: ${t.message ?: t.javaClass.simpleName}", t)
+            HeadlessBrowser.Decision.BLOCK
+        }
     }
 
     @Volatile override var destroyed = false
@@ -91,11 +102,7 @@ internal class Wv2Headless(
                     u, Com.getString(request, 5) ?: "GET", requestHeaders(request), context == CONTEXT_DOCUMENT, context == CONTEXT_DOCUMENT,
                     contexts.getOrNull(context),
                 )
-                val decision = try {
-                    onRequest(r)
-                } catch (t: Throwable) {
-                    HeadlessBrowser.Decision.CONTINUE
-                }
+                val decision = evaluateRequest(r, onRequest)
                 if (decision == HeadlessBrowser.Decision.BLOCK) respond(a, 403, "Blocked", emptyMap(), null)
             } finally {
                 Com.release(request)
@@ -114,9 +121,14 @@ internal class Wv2Headless(
             on(c4, 75, IID_DOWNLOAD_STARTING) { _, a -> if (a != null) Com.putBool(a, 5, true) }
             Com.release(c4)
         }
-        // Same behaviour as the Android WebViewResolver: ignore ssl issues
         Com.query(core, IID_CORE14)?.let { c14 ->
-            on(c14, 106, IID_CERTIFICATE_ERROR) { _, a -> if (a != null) Com.call(a, 7, 0) }
+            on(c14, 106, IID_CERTIFICATE_ERROR) { _, a ->
+                if (a != null) {
+                    val certUrl = Com.getString(a, 4)
+                    Log.w(TAG, "Rejected invalid TLS certificate for ${certUrl?.take(120)}")
+                    Com.call(a, 7, CERT_ERROR_ACTION_CANCEL)
+                }
+            }
             Com.release(c14)
         }
         devTools(core, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")

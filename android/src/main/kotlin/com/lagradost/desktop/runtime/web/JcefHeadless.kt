@@ -31,6 +31,50 @@ internal class JcefHeadless(
     companion object {
         private const val TAG = "HeadlessBrowser"
         private val executor = Executors.newCachedThreadPool { r -> Thread(r, "headless-browser").also { it.isDaemon = true } }
+
+        internal fun createRequestHandler(
+            expectedBrowser: () -> CefBrowser?,
+            pendingHeaders: ConcurrentHashMap<String, Map<String, String>>,
+            onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
+        ): CefRequestHandlerAdapter = object : CefRequestHandlerAdapter() {
+            override fun getResourceRequestHandler(
+                b: CefBrowser?, frame: CefFrame?, request: CefRequest, isNavigation: Boolean, isDownload: Boolean,
+                requestInitiator: String?, disableDefaultHandling: BoolRef?
+            ): CefResourceRequestHandler? {
+                if (b !== expectedBrowser()) return null
+                val main = frame?.isMain == true
+                return object : CefResourceRequestHandlerAdapter() {
+                    override fun onBeforeResourceLoad(b: CefBrowser?, frame: CefFrame?, req: CefRequest): Boolean {
+                        val url = req.url ?: return false
+                        if (url == "about:blank") return false
+                        if (isNavigation && main) {
+                            pendingHeaders.remove(url)?.let { hs ->
+                                for ((k, v) in hs) {
+                                    if (k.equals("Referer", true)) req.setReferrer(v, CefRequest.ReferrerPolicy.REFERRER_POLICY_DEFAULT)
+                                    else req.setHeaderByName(k, v, true)
+                                }
+                            }
+                        }
+                        val headers = HashMap<String, String>()
+                        req.getHeaderMap(headers)
+                        req.referrerURL?.takeIf { it.isNotEmpty() && headers.keys.none { k -> k.equals("Referer", true) } }?.let { headers["Referer"] = it }
+                        val decision = try {
+                            onRequest(HeadlessBrowser.Request(url, req.method ?: "GET", headers, main, isNavigation, req.resourceType?.name))
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "onRequest failed for ${url.take(120)}: ${t.message ?: t.javaClass.simpleName}", t)
+                            HeadlessBrowser.Decision.BLOCK
+                        }
+                        return decision == HeadlessBrowser.Decision.BLOCK
+                    }
+                }
+            }
+
+            override fun onCertificateError(b: CefBrowser?, certError: CefLoadHandler.ErrorCode?, requestUrl: String?, callback: CefCallback): Boolean {
+                Log.w(TAG, "Rejected invalid TLS certificate ($certError) for ${requestUrl?.take(120)}")
+                callback.cancel()
+                return false
+            }
+        }
     }
 
     @Volatile private var client: CefClient? = null
@@ -71,44 +115,7 @@ internal class JcefHeadless(
                         }
                     }
                 })
-                c.addRequestHandler(object : CefRequestHandlerAdapter() {
-                    override fun getResourceRequestHandler(
-                        b: CefBrowser?, frame: CefFrame?, request: CefRequest, isNavigation: Boolean, isDownload: Boolean,
-                        requestInitiator: String?, disableDefaultHandling: BoolRef?
-                    ): CefResourceRequestHandler? {
-                        if (b !== browser) return null
-                        val main = frame?.isMain == true
-                        return object : CefResourceRequestHandlerAdapter() {
-                            override fun onBeforeResourceLoad(b: CefBrowser?, frame: CefFrame?, req: CefRequest): Boolean {
-                                val url = req.url ?: return false
-                                if (url == "about:blank") return false
-                                if (isNavigation && main) {
-                                    pendingHeaders.remove(url)?.let { hs ->
-                                        for ((k, v) in hs) {
-                                            if (k.equals("Referer", true)) req.setReferrer(v, CefRequest.ReferrerPolicy.REFERRER_POLICY_DEFAULT)
-                                            else req.setHeaderByName(k, v, true)
-                                        }
-                                    }
-                                }
-                                val headers = HashMap<String, String>()
-                                req.getHeaderMap(headers)
-                                req.referrerURL?.takeIf { it.isNotEmpty() && headers.keys.none { k -> k.equals("Referer", true) } }?.let { headers["Referer"] = it }
-                                val decision = try {
-                                    onRequest(HeadlessBrowser.Request(url, req.method ?: "GET", headers, main, isNavigation, req.resourceType?.name))
-                                } catch (t: Throwable) {
-                                    HeadlessBrowser.Decision.CONTINUE
-                                }
-                                return decision == HeadlessBrowser.Decision.BLOCK
-                            }
-                        }
-                    }
-
-                    override fun onCertificateError(b: CefBrowser?, certError: CefLoadHandler.ErrorCode?, requestUrl: String?, callback: CefCallback): Boolean {
-                        // Same behaviour as the Android WebViewResolver: ignore ssl issues
-                        callback.Continue()
-                        return true
-                    }
-                })
+                c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, onRequest))
                 val b = c.createBrowser("about:blank", true, false)
                 browser = b
                 b.createImmediately()
