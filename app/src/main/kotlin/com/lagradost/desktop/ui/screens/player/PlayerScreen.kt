@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -46,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import com.lagradost.desktop.ui.fluent.Appearance
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -562,9 +564,7 @@ private fun PlayerContent(s: PlayerSession) {
 
     // the translated writing belongs to one picture: playing, a seek or leaving the page puts it away
     DisposableEffect(Unit) { onDispose { com.lagradost.desktop.player.ScreenText.clear() } }
-    val shownText = com.lagradost.desktop.player.ScreenText.state as? com.lagradost.desktop.player.ScreenText.State.Showing
-    LaunchedEffect(shownText, s.showsPause) { if (shownText != null && s.showsPause) com.lagradost.desktop.player.ScreenText.clear() }
-    LaunchedEffect(shownText, s.positionMs) { if (shownText != null && Math.abs(s.positionMs - shownText.atMs) > 1500) com.lagradost.desktop.player.ScreenText.clear() }
+    ScreenTextDismissEffect(s)
 
     // the window hands the keys to the newest version of this function
     val latestKey = rememberUpdatedState<(KeyEvent) -> Boolean> { onKey(it) }
@@ -910,12 +910,94 @@ private fun androidx.compose.foundation.layout.BoxScope.SkipLayer(s: PlayerSessi
             SkipPill(label, if (Appearance.autoSkipStamps && Appearance.autoSkipDelay5s) (5 - countdown) / 5f else null, { s.skipStamp() })
         }
     }
-    val remaining = s.durationMs - s.positionMs
-    AnimatedVisibility(
-        !pip && s.hasNext && s.durationMs > 0 && remaining in 1..25_000 && stamp == null,
-        Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = above), enter = enter, exit = exit,
-    ) {
-        SkipPill("Next episode in ${(remaining / 1000 + 1).coerceAtLeast(1)} s", (1f - remaining / 25_000f).coerceIn(0f, 1f), { s.nextEpisode() })
+    NextEpisodePrompt(
+        s = s,
+        pip = pip,
+        stamp = stamp,
+        enter = enter,
+        exit = exit,
+        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = above),
+    )
+}
+
+/**
+ * Leaf composable that watches playback state only while translated on-screen text is showing,
+ * so 4 Hz [PlayerSession.positionMs] ticks never recompose [PlayerContent].
+ */
+@Composable
+private fun ScreenTextDismissEffect(s: PlayerSession) {
+    ScreenTextDismissEffect(
+        showsPause = { s.showsPause },
+        positionMs = { s.positionMs },
+    )
+}
+
+@Composable
+internal fun ScreenTextDismissEffect(
+    showsPause: () -> Boolean,
+    positionMs: () -> Long,
+    screenTextState: () -> com.lagradost.desktop.player.ScreenText.State = { com.lagradost.desktop.player.ScreenText.state },
+    onClear: () -> Unit = { com.lagradost.desktop.player.ScreenText.clear() },
+) {
+    val shownText = screenTextState() as? com.lagradost.desktop.player.ScreenText.State.Showing ?: return
+    LaunchedEffect(shownText) {
+        snapshotFlow { showsPause() to positionMs() }.collect { (playing, pos) ->
+            if (playing || Math.abs(pos - shownText.atMs) > 1500) {
+                onClear()
+            }
+        }
+    }
+}
+
+/**
+ * Leaf composable for the next-episode countdown pill. Short-circuits before reading [PlayerSession.positionMs]
+ * when ineligible, and gates visibility with [derivedStateOf] so 4 Hz ticks outside the final 25 s never recompose [SkipLayer].
+ */
+@Composable
+private fun NextEpisodePrompt(
+    s: PlayerSession,
+    pip: Boolean,
+    stamp: com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp?,
+    enter: androidx.compose.animation.EnterTransition,
+    exit: androidx.compose.animation.ExitTransition,
+    modifier: Modifier = Modifier,
+) {
+    NextEpisodePrompt(
+        stateKey = s,
+        pip = pip,
+        hasNext = s.hasNext,
+        durationMs = s.durationMs,
+        hasStamp = stamp != null,
+        positionMs = { s.positionMs },
+        onNextEpisode = { s.nextEpisode() },
+        enter = enter,
+        exit = exit,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun NextEpisodePrompt(
+    stateKey: Any,
+    pip: Boolean,
+    hasNext: Boolean,
+    durationMs: Long,
+    hasStamp: Boolean,
+    positionMs: () -> Long,
+    onNextEpisode: () -> Unit,
+    enter: androidx.compose.animation.EnterTransition = fadeIn(glide(300)) + androidx.compose.animation.slideInVertically(glide(460)) { it / 2 },
+    exit: androidx.compose.animation.ExitTransition = fadeOut(tween(140)) + androidx.compose.animation.slideOutVertically(tween(160)) { it / 3 },
+    modifier: Modifier = Modifier,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    if (pip || !hasNext || durationMs <= 0L || hasStamp) return
+    val showNext by remember(stateKey, durationMs) {
+        derivedStateOf { (durationMs - positionMs()) in 1..25_000 }
+    }
+    AnimatedVisibility(showNext, modifier, enter = enter, exit = exit) {
+        val remaining = durationMs - positionMs()
+        SkipPill("Next episode in ${(remaining / 1000 + 1).coerceAtLeast(1)} s", (1f - remaining / 25_000f).coerceIn(0f, 1f), onNextEpisode)
     }
 }
 
