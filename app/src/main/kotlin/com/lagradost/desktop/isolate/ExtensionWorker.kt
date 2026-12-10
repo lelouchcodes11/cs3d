@@ -18,6 +18,7 @@ import com.lagradost.cloudstream3.network.initClient
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.syncproviders.SyncIdName
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.runtime.AndroidRuntime
@@ -137,7 +138,7 @@ object ExtensionWorker {
         }
     }
 
-    private suspend fun handle(req: RpcPeer.Incoming): JsonNode? {
+    internal suspend fun handle(req: RpcPeer.Incoming): JsonNode? {
         val b = req.body
         if (b.has("cloneOf")) ensureClone(b)
         return when (req.op) {
@@ -148,7 +149,12 @@ object ExtensionWorker {
             "probe" -> if (System.getProperty("cloudstream.workerprobe") != null) SandboxProbe.run(b) else error("unknown operation probe")
             "settings" -> { applySettings(b); null }
             "loadPlugin" -> loadPlugin(b)
-            "unloadPlugin" -> { PluginManager.unloadPlugin(b.get("path").asText()); null }
+            "unloadPlugin" -> {
+                val path = b.get("path").asText()
+                WorkerVerifiers.stopForPlugin(path)
+                PluginManager.unloadPlugin(path)
+                null
+            }
             // an update that is about to replace a loaded extension: its code is converted now, so the swap (unload, load) finds it ready
             "prepare" -> { com.lagradost.desktop.dex.DexCache.jarFor(File(b.get("path").asText())); null }
             "mainPage" -> {
@@ -176,6 +182,23 @@ object ExtensionWorker {
             "load" -> {
                 val api = provider(b.get("path").asText(), b.get("api").asText())
                 api.load(b.get("url").asText())?.let { IsolationSerde.write(it, com.lagradost.cloudstream3.LoadResponse::class.java) }
+            }
+            "getLoadUrl" -> {
+                val api = provider(b.get("path").asText(), b.get("api").asText())
+                val syncNameText = b.get("syncName").asText()
+                val syncName = SyncIdName.values().firstOrNull { it.name == syncNameText } ?: return null
+                api.getLoadUrl(syncName, b.get("id").asText())?.let { mapper.valueToTree<JsonNode>(it) }
+            }
+            "verifierStart" -> {
+                val path = b.get("path").asText()
+                val api = provider(path, b.get("api").asText())
+                val data = b.get("data")?.takeIf { !it.isNull }?.asText()
+                val requestedId = b.get("id")?.takeIf { !it.isNull }?.asText()
+                WorkerVerifiers.start(path, api, data, requestedId)
+            }
+            "verifierStop" -> {
+                WorkerVerifiers.stop(b.get("id").asText())
+                null
             }
             "loadLinks" -> {
                 val api = provider(b.get("path").asText(), b.get("api").asText())
@@ -274,19 +297,7 @@ object ExtensionWorker {
         val hasSettings = (plugin as? Plugin)?.openSettings != null
         val array = mapper.createArrayNode()
         for (p in providers) {
-            array.add(
-                mapper.createObjectNode().put("name", p.name).put("mainUrl", p.mainUrl).put("lang", p.lang).put("hasMainPage", p.hasMainPage).put("className", p::class.simpleName)
-                    .put("hasQuickSearch", p.hasQuickSearch).put("usesWebView", p.usesWebView).put("instantLinkLoading", p.instantLinkLoading)
-                    .put("hasChromecastSupport", p.hasChromecastSupport).put("hasDownloadSupport", p.hasDownloadSupport)
-                    .put("vpn", p.vpnStatus.name).put("providerType", p.providerType.name).put("hasInterceptor", overridesInterceptor(p))
-                    .also { n ->
-                        n.set<JsonNode>("types", mapper.valueToTree(p.supportedTypes.map { it.name }))
-                        n.set<JsonNode>("syncNames", mapper.valueToTree(p.supportedSyncNames.map { it.name }))
-                        n.set<JsonNode>("mainPage", mapper.createArrayNode().also { a ->
-                            p.mainPage.forEach { a.add(mapper.createObjectNode().put("name", it.name).put("data", it.data).put("horizontal", it.horizontalImages)) }
-                        })
-                    },
-            )
+            array.add(ProviderDescriptor.from(p, overridesInterceptor(p), overridesVerifier(p)).toJson())
         }
         result.set<JsonNode>("providers", array)
         result.set<JsonNode>(
@@ -300,8 +311,13 @@ object ExtensionWorker {
         return result
     }
 
-    private fun overridesInterceptor(api: MainAPI): Boolean =
+    internal fun overridesInterceptor(api: MainAPI): Boolean =
         runCatching { api.javaClass.getMethod("getVideoInterceptor", ExtractorLink::class.java).declaringClass != MainAPI::class.java }.getOrDefault(false)
+
+    internal fun overridesVerifier(api: MainAPI): Boolean =
+        runCatching {
+            api.javaClass.getMethod("extractorVerifierJob", String::class.java, kotlin.coroutines.Continuation::class.java).declaringClass != MainAPI::class.java
+        }.getOrDefault(false)
 
     /** The hidden browser of an extension (a Cloudflare check, a page that shows the video address only to a browser) is the app's: the app opens it and sends what it sees */
     private class RemoteBrowser(private val rpc: () -> RpcPeer) : WebViewResolver.Remote {

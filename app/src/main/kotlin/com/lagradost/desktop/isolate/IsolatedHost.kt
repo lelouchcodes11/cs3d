@@ -511,6 +511,12 @@ object IsolatedHost {
         runCatching { rpc.call("unloadPlugin", mapper.createObjectNode().put("path", path), 30_000) }
     }
 
+    /** Sends [op] only when the sandbox process is currently running (used for cleanup like `verifierStop` so a dead sandbox is not restarted). */
+    internal suspend fun callIfRunning(op: String, body: Any, timeoutMs: Long): JsonNode? {
+        val rpc = peer?.takeIf { !it.isClosed } ?: return null
+        return rpc.call(op, body, timeoutMs)
+    }
+
     /** A call for an extension in the sandbox; [onEvent] gets what it sends while the call is open (a link, a subtitle) */
     suspend fun call(op: String, body: Any, timeoutMs: Long, onEvent: ((String, JsonNode) -> Unit)? = null): JsonNode {
         var attempt = 0

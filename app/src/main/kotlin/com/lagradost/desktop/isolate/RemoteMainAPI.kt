@@ -19,37 +19,107 @@ import com.lagradost.cloudstream3.mapper
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+internal typealias RemoteCall = suspend (op: String, body: Any, timeoutMs: Long, onEvent: ((String, JsonNode) -> Unit)?) -> JsonNode
+internal typealias RemoteCleanupCall = suspend (op: String, body: Any, timeoutMs: Long) -> JsonNode?
 
 /**
  * A provider of an extension that runs in the sandbox, as the app sees it: the same [MainAPI] as any other, so the Home page, search, the title page and
  * the player use it without knowing. Every call goes over the pipe to the sandbox ([IsolatedHost]); no code of the extension is in this process.
  */
-class RemoteMainAPI(private val meta: Meta) : MainAPI() {
+class RemoteMainAPI internal constructor(
+    private val meta: Meta,
+    private val rpcCall: RemoteCall = IsolatedHost::call,
+    private val rpcCallIfRunning: RemoteCleanupCall = IsolatedHost::callIfRunning,
+) : MainAPI() {
+    constructor(meta: Meta) : this(meta, IsolatedHost::call, IsolatedHost::callIfRunning)
+
     /** What the sandbox tells about a provider when its extension is loaded */
-    class Meta(
-        val path: String, val name: String, val mainUrl: String, val lang: String, val types: Set<TvType>, val hasMainPage: Boolean, val hasQuickSearch: Boolean,
-        val usesWebView: Boolean, val instantLinkLoading: Boolean, val chromecast: Boolean, val download: Boolean, val vpn: VPNStatus, val providerType: ProviderType,
-        val syncNames: Set<SyncIdName>, val mainPage: List<MainPageData>, val hasInterceptor: Boolean = false,
+    data class Meta(
+        val path: String,
+        val name: String,
+        val mainUrl: String,
+        val lang: String,
+        val types: Set<TvType>,
+        val hasMainPage: Boolean,
+        val hasQuickSearch: Boolean,
+        val usesWebView: Boolean,
+        val instantLinkLoading: Boolean,
+        val chromecast: Boolean,
+        val download: Boolean,
+        val vpn: VPNStatus,
+        val providerType: ProviderType,
+        val syncNames: Set<SyncIdName>,
+        val mainPage: List<MainPageData>,
+        val hasInterceptor: Boolean = false,
         /** The simple name of the provider's class in the extension (what a cloned site names as its parent) */
         val className: String? = null,
         /** A cloned site: the name of the provider it is a copy of (the copy is made in the sandbox, see ExtensionWorker.ensureClone) */
         val cloneOf: String? = null,
+        val sequentialMainPage: Boolean = false,
+        val sequentialMainPageDelay: Long = 0L,
+        val sequentialMainPageScrollDelay: Long = 0L,
+        val loadLinksTimeoutMs: Long? = null,
+        val getMainPageTimeoutMs: Long? = null,
+        val searchTimeoutMs: Long? = null,
+        val quickSearchTimeoutMs: Long? = null,
+        val loadTimeoutMs: Long? = null,
+        val hasVerifier: Boolean = false,
     ) {
         companion object {
-            private inline fun <reified E : Enum<E>> enumOf(node: JsonNode?, default: E): E = enumValues<E>().firstOrNull { it.name == node?.asText() } ?: default
+            private inline fun <reified E : Enum<E>> enumOf(name: String?, default: E): E =
+                enumValues<E>().firstOrNull { it.name == name } ?: default
 
-            fun from(path: String, n: JsonNode) = Meta(
-                path, n.get("name").asText(), n.get("mainUrl").asText(), n.get("lang").asText("en"),
-                n.get("types").mapNotNull { t -> TvType.values().firstOrNull { it.name == t.asText() } }.toSet().ifEmpty { setOf(TvType.Movie, TvType.TvSeries) },
-                n.get("hasMainPage").asBoolean(), n.get("hasQuickSearch").asBoolean(), n.get("usesWebView").asBoolean(), n.get("instantLinkLoading").asBoolean(),
-                n.get("hasChromecastSupport").asBoolean(true), n.get("hasDownloadSupport").asBoolean(true),
-                enumOf(n.get("vpn"), VPNStatus.None), enumOf(n.get("providerType"), ProviderType.DirectProvider),
-                n.get("syncNames").mapNotNull { s -> SyncIdName.values().firstOrNull { it.name == s.asText() } }.toSet(),
-                n.get("mainPage").map { MainPageData(it.get("name").asText(), it.get("data").asText(), it.get("horizontal").asBoolean()) },
-                n.get("hasInterceptor")?.asBoolean() == true,
-                n.get("className")?.takeIf { !it.isNull }?.asText(),
+            fun from(path: String, descriptor: ProviderDescriptor): Meta = Meta(
+                path = path,
+                name = descriptor.name,
+                mainUrl = descriptor.mainUrl,
+                lang = descriptor.lang,
+                types = descriptor.types.mapNotNull { t -> TvType.values().firstOrNull { it.name == t } }.toSet()
+                    .ifEmpty { setOf(TvType.Movie, TvType.TvSeries) },
+                hasMainPage = descriptor.hasMainPage,
+                hasQuickSearch = descriptor.hasQuickSearch,
+                usesWebView = descriptor.usesWebView,
+                instantLinkLoading = descriptor.instantLinkLoading,
+                chromecast = descriptor.hasChromecastSupport,
+                download = descriptor.hasDownloadSupport,
+                vpn = enumOf(descriptor.vpn, VPNStatus.None),
+                providerType = enumOf(descriptor.providerType, ProviderType.DirectProvider),
+                syncNames = descriptor.syncNames.mapNotNull { s -> SyncIdName.values().firstOrNull { it.name == s } }.toSet(),
+                mainPage = descriptor.mainPage.map { MainPageData(it.name, it.data, it.horizontal) },
+                hasInterceptor = descriptor.hasInterceptor,
+                className = descriptor.className,
+                sequentialMainPage = descriptor.sequentialMainPage,
+                sequentialMainPageDelay = descriptor.sequentialMainPageDelay,
+                sequentialMainPageScrollDelay = descriptor.sequentialMainPageScrollDelay,
+                loadLinksTimeoutMs = descriptor.loadLinksTimeoutMs,
+                getMainPageTimeoutMs = descriptor.getMainPageTimeoutMs,
+                searchTimeoutMs = descriptor.searchTimeoutMs,
+                quickSearchTimeoutMs = descriptor.quickSearchTimeoutMs,
+                loadTimeoutMs = descriptor.loadTimeoutMs,
+                hasVerifier = descriptor.hasVerifier,
             )
+
+            fun from(path: String, n: JsonNode): Meta = from(path, ProviderDescriptor.fromJson(n))
         }
+    }
+
+    companion object {
+        internal const val MIN_RPC_TIMEOUT_MS = 5_000L
+        internal const val MAX_RPC_TIMEOUT_MS = 480_000L
+        private const val GET_LOAD_URL_TIMEOUT_MS = 60_000L
+        private const val VERIFIER_START_TIMEOUT_MS = 20_000L
+        private const val VERIFIER_STOP_TIMEOUT_MS = 10_000L
+        internal const val IPC_TIMEOUT_HEADROOM_MS = 10_000L
+
+        internal fun rpcTimeoutMs(hint: Long?, defaultMs: Long): Long =
+            if (hint != null) hint.coerceIn(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS) + IPC_TIMEOUT_HEADROOM_MS
+            else defaultMs.coerceIn(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS)
     }
 
     init {
@@ -65,10 +135,9 @@ class RemoteMainAPI(private val meta: Meta) : MainAPI() {
 
     /** This provider under another name and address (Settings > General > Clone site) */
     fun cloned(name: String, url: String, lang: String): RemoteMainAPI = RemoteMainAPI(
-        Meta(
-            meta.path, name, url.trimEnd('/'), lang, meta.types, meta.hasMainPage, meta.hasQuickSearch, meta.usesWebView, meta.instantLinkLoading, meta.chromecast,
-            meta.download, meta.vpn, meta.providerType, meta.syncNames, meta.mainPage, meta.hasInterceptor, meta.className, cloneOf = meta.name,
-        ),
+        meta.copy(name = name, mainUrl = url.trimEnd('/'), lang = lang, cloneOf = meta.name),
+        rpcCall,
+        rpcCallIfRunning,
     )
 
     override val supportedTypes: Set<TvType> = meta.types
@@ -82,12 +151,20 @@ class RemoteMainAPI(private val meta: Meta) : MainAPI() {
     override val providerType: ProviderType = meta.providerType
     override val supportedSyncNames: Set<SyncIdName> = meta.syncNames
     override val mainPage: List<MainPageData> = meta.mainPage.ifEmpty { listOf(MainPageData("", "", false)) }
+    override var sequentialMainPage: Boolean = meta.sequentialMainPage
+    override var sequentialMainPageDelay: Long = meta.sequentialMainPageDelay
+    override var sequentialMainPageScrollDelay: Long = meta.sequentialMainPageScrollDelay
+    override val loadLinksTimeoutMs: Long? = meta.loadLinksTimeoutMs
+    override val getMainPageTimeoutMs: Long? = meta.getMainPageTimeoutMs
+    override val searchTimeoutMs: Long? = meta.searchTimeoutMs
+    override val quickSearchTimeoutMs: Long? = meta.quickSearchTimeoutMs
+    override val loadTimeoutMs: Long? = meta.loadTimeoutMs
 
     /** Set when the extension was moved into the app while this provider was in use: the calls that follow (and the one that was running) go to it */
     @Volatile var moved: MainAPI? = null
 
     /** A call for this provider's extension in the sandbox (used by [RemoteInterceptor]) */
-    internal suspend fun callHost(op: String, timeoutMs: Long, vararg pairs: Pair<String, Any?>): JsonNode = IsolatedHost.call(op, body(*pairs), timeoutMs)
+    internal suspend fun callHost(op: String, timeoutMs: Long, vararg pairs: Pair<String, Any?>): JsonNode = rpcCall(op, body(*pairs), timeoutMs, null)
 
     /**
      * The extension's video interceptor runs in the sandbox, around a request the sandbox makes (see [RemoteInterceptor]); asked once per link, as the player does.
@@ -116,7 +193,12 @@ class RemoteMainAPI(private val meta: Meta) : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
         moved?.let { return it.getMainPage(page, request) }
-        val reply = IsolatedHost.call("mainPage", body("page" to page, "name" to request.name, "data" to request.data, "horizontal" to request.horizontalImages), 90_000)
+        val reply = rpcCall(
+            "mainPage",
+            body("page" to page, "name" to request.name, "data" to request.data, "horizontal" to request.horizontalImages),
+            rpcTimeoutMs(getMainPageTimeoutMs, 90_000L),
+            null,
+        )
         if (reply.isNull) return null
         val lists = reply.get("lists").map { l -> HomePageList(l.get("name").asText(), items(l.get("list")), l.get("horizontal").asBoolean()) }
         return moved?.getMainPage(page, request) ?: newHomePageResponse(lists, hasNext = reply.get("hasNext").asBoolean())
@@ -124,7 +206,7 @@ class RemoteMainAPI(private val meta: Meta) : MainAPI() {
 
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         moved?.let { return it.search(query, page) }
-        val reply = IsolatedHost.call("search", body("q" to query, "page" to page), 90_000)
+        val reply = rpcCall("search", body("q" to query, "page" to page), rpcTimeoutMs(searchTimeoutMs, 90_000L), null)
         if (reply.isNull) return null
         return moved?.search(query, page) ?: newSearchResponseList(items(reply.get("items")), hasNext = reply.get("hasNext").asBoolean())
     }
@@ -133,19 +215,56 @@ class RemoteMainAPI(private val meta: Meta) : MainAPI() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse>? {
         moved?.let { return it.quickSearch(query) }
-        val reply = IsolatedHost.call("quickSearch", body("q" to query), 60_000)
+        val reply = rpcCall("quickSearch", body("q" to query), rpcTimeoutMs(quickSearchTimeoutMs, 60_000L), null)
         return if (reply.isNull) null else items(reply.get("items"))
     }
 
     override suspend fun load(url: String): LoadResponse? {
         moved?.let { return it.load(url) }
-        val reply = IsolatedHost.call("load", body("url" to url), 120_000)
+        val reply = rpcCall("load", body("url" to url), rpcTimeoutMs(loadTimeoutMs, 120_000L), null)
         return moved?.load(url) ?: if (reply.isNull) null else IsolationSerde.read(reply, LoadResponse::class.java)
+    }
+
+    override suspend fun getLoadUrl(name: SyncIdName, id: String): String? {
+        moved?.let { return it.getLoadUrl(name, id) }
+        val reply = rpcCall("getLoadUrl", body("syncName" to name.name, "id" to id), GET_LOAD_URL_TIMEOUT_MS, null)
+        moved?.let { return it.getLoadUrl(name, id) }
+        return reply.takeIf { !it.isNull }?.asText()
+    }
+
+    override suspend fun extractorVerifierJob(extractorData: String?) {
+        moved?.let { return it.extractorVerifierJob(extractorData) }
+        if (!meta.hasVerifier) throw NotImplementedError("An operation is not implemented.")
+        val handleId = UUID.randomUUID().toString()
+        var shouldStop = false
+        try {
+            try {
+                rpcCall("verifierStart", body("id" to handleId, "data" to extractorData), VERIFIER_START_TIMEOUT_MS, null)
+                shouldStop = true
+            } catch (c: CancellationException) {
+                shouldStop = true
+                throw c
+            }
+            moved?.let { target ->
+                withContext(NonCancellable) {
+                    runCatching { rpcCallIfRunning("verifierStop", body("id" to handleId), VERIFIER_STOP_TIMEOUT_MS) }
+                }
+                shouldStop = false
+                return target.extractorVerifierJob(extractorData)
+            }
+            awaitCancellation()
+        } finally {
+            if (shouldStop) {
+                withContext(NonCancellable) {
+                    runCatching { rpcCallIfRunning("verifierStop", body("id" to handleId), VERIFIER_STOP_TIMEOUT_MS) }
+                }
+            }
+        }
     }
 
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         moved?.let { return it.loadLinks(data, isCasting, subtitleCallback, callback) }
-        val reply = IsolatedHost.call("loadLinks", body("data" to data, "casting" to isCasting), 300_000) { op, node ->
+        val reply = rpcCall("loadLinks", body("data" to data, "casting" to isCasting), rpcTimeoutMs(loadLinksTimeoutMs, 300_000L)) { op, node ->
             when (op) {
                 "link" -> IsolationSerde.read(node, ExtractorLink::class.java)?.let(callback) ?: Log.w("RemoteMainAPI", "a link of $name could not be read")
                 "sub" -> IsolationSerde.plain(node, SubtitleFile::class.java)?.let(subtitleCallback)
