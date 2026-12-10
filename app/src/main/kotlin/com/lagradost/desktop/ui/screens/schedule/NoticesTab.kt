@@ -1,6 +1,7 @@
 package com.lagradost.desktop.ui.screens.schedule
 
 import com.lagradost.desktop.ui.fluent.hoverEdge
+import com.lagradost.desktop.ui.fluent.collectIsHoveredWhenStillAsState
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
@@ -37,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -160,12 +162,12 @@ private fun UpcomingCard() {
             val left = a.airingAt * 1000L - now
             val progress = AniListProgress.known[a.mediaId]
             val source = rememberInteraction()
-            val hovered by source.collectIsHoveredAsState()
-            val zoom by animateFloatAsState(if (hovered) 1.06f else 1f, FluentMotion.tweenStd(400), label = "upZoom")
-            Box(Modifier.fillMaxWidth().height(170.dp).clip(shape).background(c.card, shape).hoverable(source)
+            val hovered by source.collectIsHoveredWhenStillAsState()
+            val zoomState = animateFloatAsState(if (hovered) 1.06f else 1f, FluentMotion.tweenStd(400), label = "upZoom")
+            Box(Modifier.fillMaxWidth().height(170.dp).clip(shape).background(c.card, shape)
                 .fluentClickable(source, true, shape, Role.Button) { Navigator.go(Route.Search(a.title)) }) {
                 val scrim = if (c.dark) Color.Black else Color.White
-                SoftImage(a.cover, null, Modifier.fillMaxSize().graphicsLayer { scaleX = zoom; scaleY = zoom }, alpha = if (hovered) 1f else 0.85f)
+                SoftImage(a.cover, null, Modifier.fillMaxSize().graphicsLayer { val s = zoomState.value; scaleX = s; scaleY = s }, alpha = if (hovered) 1f else 0.85f)
                 Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(scrim.copy(alpha = 0.92f), scrim.copy(alpha = 0.7f), scrim.copy(alpha = if (hovered) 0.15f else 0.35f)))))
                 Row(Modifier.fillMaxSize().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.height(138.dp).width(96.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control)) {
@@ -177,8 +179,9 @@ private fun UpcomingCard() {
                             a.format?.let { Pill(it.replace('_', ' '), c.control, c.textSecondary) }
                         }
                         FText(a.title, style = Fluent.type.subtitle, maxLines = 1)
-                        val whenText = java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d · hh:mm a")
-                            .format(java.time.Instant.ofEpochSecond(a.airingAt).atZone(java.time.ZoneId.systemDefault()))
+                        val whenText = remember(a.airingAt) {
+                            UpcomingWhenFormatter.format(java.time.Instant.ofEpochSecond(a.airingAt).atZone(java.time.ZoneId.systemDefault()))
+                        }
                         FText(if (progress != null) "Watched ${progress.seen}${progress.total?.let { " of $it" } ?: ""}  ·  airs $whenText" else "Airs $whenText",
                             style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
                         Box(Modifier.height(2.dp))
@@ -201,6 +204,8 @@ private fun UpcomingCard() {
     }
 }
 
+private val UpcomingWhenFormatter: java.time.format.DateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d · hh:mm a")
+
 /**
  * A new episode: the poster as the card's background (it comes forward and slowly zooms under the pointer), the title, the episode that came
  * out, how many you have watched of how many and how far behind you are, with a bar of it.
@@ -209,18 +214,17 @@ private fun UpcomingCard() {
 private fun NoticeCard(n: UpdateNotices.Notice) {
     val c = Fluent.colors
     val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
+    val hovered by source.collectIsHoveredWhenStillAsState()
     var removeFocused by remember { mutableStateOf(false) }
-    val lift by animateFloatAsState(if (hovered) 1.01f else 1f, FluentMotion.tweenStd(160), label = "noticeLift")
-    val zoom by animateFloatAsState(if (hovered) 1.08f else 1f, FluentMotion.tweenStd(500), label = "noticeZoom")
-    val reveal by animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenStd(260), label = "noticeReveal")
+    val liftState = animateFloatAsState(if (hovered) 1.01f else 1f, FluentMotion.tweenStd(160), label = "noticeLift")
+    val zoomState = animateFloatAsState(if (hovered) 1.08f else 1f, FluentMotion.tweenStd(500), label = "noticeZoom")
+    val revealState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenStd(260), label = "noticeReveal")
     val shape = RoundedCornerShape(FluentShapes.card)
     val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(160), label = "noticeEdge")
     val p = remember(n.key, AniListProgress.known.size) { UpdateNotices.progress(n) }
     Box(
-        Modifier.fillMaxWidth().height(128.dp).graphicsLayer { scaleX = lift; scaleY = lift }
+        Modifier.fillMaxWidth().height(128.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
             .clip(shape).background(c.card, shape)
-            .hoverable(source)
             .fluentClickable(source, true, shape, Role.Button) {
                 UpdateNotices.markRead(n.key)
                 Navigator.go(Route.Details(n.url, n.apiName, n.title, n.poster))
@@ -229,10 +233,13 @@ private fun NoticeCard(n: UpdateNotices.Notice) {
         // the poster as a backdrop; a scrim of the page's own colour keeps the text readable and thins out under the pointer
         val scrim = if (c.dark) Color.Black else Color.White
         val base = if (n.read) 0.45f else 0.8f
-        SoftImage(n.poster, n.posterHeaders, Modifier.fillMaxSize().graphicsLayer { scaleX = zoom; scaleY = zoom }, alpha = base + (1f - base) * reveal)
-        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(
-            scrim.copy(alpha = (if (n.read) 0.92f else 0.85f) - 0.08f * reveal), scrim.copy(alpha = 0.62f - 0.2f * reveal), scrim.copy(alpha = 0.3f - 0.25f * reveal),
-        ))))
+        SoftImage(n.poster, n.posterHeaders, Modifier.fillMaxSize().graphicsLayer { val z = zoomState.value; scaleX = z; scaleY = z; alpha = base + (1f - base) * revealState.value })
+        Box(Modifier.fillMaxSize().drawBehind {
+            val r = revealState.value
+            drawRect(Brush.horizontalGradient(listOf(
+                scrim.copy(alpha = (if (n.read) 0.92f else 0.85f) - 0.08f * r), scrim.copy(alpha = 0.62f - 0.2f * r), scrim.copy(alpha = 0.3f - 0.25f * r),
+            )))
+        })
         Row(Modifier.fillMaxSize().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.height(104.dp).width(70.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control)) {
                 RemoteImage(n.poster, n.posterHeaders, null, Modifier.fillMaxSize(), ContentScale.Crop)

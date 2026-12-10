@@ -64,9 +64,9 @@ private fun BoxScope.FadingScrollbar(adapter: ScrollbarAdapter, state: Scrollabl
         snapshotFlow(position).drop(1).collectLatest { recent = true; delay(1100); recent = false }
     }
     val shown = moving || recent || hovered || dragged
-    val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(if (shown) 120 else 420), label = "scrollbarAlpha")
+    val alphaState = animateFloatAsState(if (shown) 1f else 0f, tween(if (shown) 120 else 420), label = "scrollbarAlpha")
     VerticalScrollbar(
-        adapter, Modifier.zIndex(10f).align(Alignment.CenterEnd).fillMaxHeight().padding(top = top, end = 2.dp).graphicsLayer { this.alpha = alpha },
+        adapter, Modifier.zIndex(10f).align(Alignment.CenterEnd).fillMaxHeight().padding(top = top, end = 2.dp).graphicsLayer { this.alpha = alphaState.value },
         style = fluentScrollbarStyle(), interactionSource = source,
     )
 }

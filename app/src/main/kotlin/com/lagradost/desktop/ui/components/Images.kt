@@ -16,6 +16,18 @@ import coil3.request.crossfade
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.utils.UiImage
 
+private val defaultImageHeaders: NetworkHeaders = NetworkHeaders.Builder().apply {
+    this["User-Agent"] = USER_AGENT
+}.build()
+
+private fun imageHeadersFor(headers: Map<String, String>?): NetworkHeaders {
+    if (headers.isNullOrEmpty()) return defaultImageHeaders
+    return NetworkHeaders.Builder().also { builder ->
+        builder["User-Agent"] = USER_AGENT
+        headers.forEach { (key, value) -> builder[key] = value }
+    }.build()
+}
+
 /** Image request with CloudStream's default user agent plus extension provided headers */
 @Composable
 fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: Boolean = false): ImageRequest? {
@@ -26,10 +38,7 @@ fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: B
             .data(url)
             .also { if (inexact) it.precision(coil3.size.Precision.INEXACT) }
             .crossfade(160)
-            .httpHeaders(NetworkHeaders.Builder().also { builder ->
-                builder["User-Agent"] = USER_AGENT
-                headers?.forEach { (key, value) -> builder[key] = value }
-            }.build())
+            .httpHeaders(imageHeadersFor(headers))
             .build()
     }
 }
@@ -84,10 +93,7 @@ fun SoftImage(url: String?, headers: Map<String, String>? = null, modifier: Modi
             .size(if (tiny) coil3.size.Size(10, 14) else coil3.size.Size(40, 60))
             .precision(coil3.size.Precision.INEXACT)
             .crossfade(160)
-            .httpHeaders(NetworkHeaders.Builder().also { builder ->
-                builder["User-Agent"] = USER_AGENT
-                headers?.forEach { (key, value) -> builder[key] = value }
-            }.build())
+            .httpHeaders(imageHeadersFor(headers))
             .build()
     } ?: return
     AsyncImage(model = request, contentDescription = null, modifier = modifier, contentScale = ContentScale.Crop, alpha = alpha, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)

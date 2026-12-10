@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
  * person subscribed to, saved in the library or is continuing.
  */
 object AiringSchedule {
+    @androidx.compose.runtime.Immutable
     class Airing(
         val mediaId: Int,
         val title: String,

@@ -163,9 +163,9 @@ internal fun ModernChrome(
     episodesOpen: Boolean = false,
     loading: Boolean = false,
 ) {
-    val reveal by animateFloatAsState(if (visible) 1f else 0f, glide(if (visible) 380 else 420))
+    val revealState = animateFloatAsState(if (visible) 1f else 0f, glide(if (visible) 380 else 420))
     // hidden controls are not there at all: a click on an invisible button must not do anything
-    val shown by remember { derivedStateOf { reveal > 0.02f } }
+    val shown by remember { derivedStateOf { revealState.value > 0.02f } }
     if (!shown) return
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // what the middle and the right zone can hold: the names of two tools need about 1120 dp, the speed and episode buttons about 900 dp
@@ -175,7 +175,7 @@ internal fun ModernChrome(
         // ---- top: back and what plays
         Box(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
-                .graphicsLayer { alpha = reveal; translationY = -(1f - reveal) * 16.dp.toPx() }
+                .graphicsLayer { val r = revealState.value; alpha = r; translationY = -(1f - r) * 16.dp.toPx() }
                 .background(TopChromeScrim)
                 .padding(start = 28.dp, end = 28.dp + com.lagradost.desktop.ui.shell.captionInset, top = 16.dp, bottom = 40.dp),
         ) {
@@ -190,8 +190,19 @@ internal fun ModernChrome(
                     // (a track that has no size yet is named by its bitrate line: far too long for a badge)
                     val badge = qualityLabel(s)?.takeIf { it.length <= 8 }
                     val source = s.sourceName?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }
-                    if ((badge != null || source != null) && !loading) Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val showNonSeekable = !s.live && !s.seekable
+                    if ((badge != null || source != null || showNonSeekable) && !loading) Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         badge?.let { QualityBadge(it) }
+                        if (showNonSeekable) {
+                            Tooltip(com.lagradost.desktop.net.SourceSeekability.TOOLTIP) {
+                                Box(
+                                    Modifier.background(Fluent.colors.caution.copy(alpha = 0.16f), RoundedCornerShape(50))
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    FText(com.lagradost.desktop.net.SourceSeekability.LABEL, style = Fluent.type.caption, color = Fluent.colors.caution, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
                         source?.let { FText(it, style = Fluent.type.caption.copy(shadow = TextShade), color = Color(0xD9FFFFFF), maxLines = 1) }
                     }
                 }
@@ -205,7 +216,7 @@ internal fun ModernChrome(
         // ---- bottom: the seek bar and the row of buttons (not while the loading screen is up: there is nothing to control yet)
         if (!loading) Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .graphicsLayer { alpha = reveal; translationY = (1f - reveal) * 20.dp.toPx() }
+                .graphicsLayer { val r = revealState.value; alpha = r; translationY = (1f - r) * 20.dp.toPx() }
                 .background(BottomChromeScrim)
                 .padding(start = 28.dp, end = 28.dp, top = 84.dp, bottom = 12.dp)
                 .onGloballyPositioned { onBottom(it.boundsInRoot()) },
@@ -352,6 +363,8 @@ private fun QualityBadge(text: String) {
     }
 }
 
+private val PillShape = RoundedCornerShape(50)
+
 /** A tool of the right capsule: an icon, with its name beside it when the window is wide; [on] puts a little mark on it (subtitles are showing) */
 @Composable
 private fun ToolButton(glyph: PlayerGlyph, label: String, showLabel: Boolean, tooltip: String, onClick: (Rect?) -> Unit) {
@@ -359,13 +372,15 @@ private fun ToolButton(glyph: PlayerGlyph, label: String, showLabel: Boolean, to
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.94f else 1f, glide(180))
-    val bg by animateColorAsState(if (hovered) HoverFill else Color.Transparent, glide(160))
-    val shape = RoundedCornerShape(50)
+    val scaleState = animateFloatAsState(if (pressed) 0.94f else 1f, glide(180))
+    val bgState = animateColorAsState(if (hovered) HoverFill else Color.Transparent, glide(160))
     Tooltip(tooltip) {
         Row(
-            Modifier.onGloballyPositioned { bounds[0] = it.boundsInRoot() }.height(40.dp).graphicsLayer { scaleX = scale; scaleY = scale }.clip(shape).background(bg, shape)
-                .fluentClickable(source, true, shape, Role.Button) { onClick(bounds[0]) }.padding(horizontal = if (showLabel) 14.dp else 11.dp),
+            Modifier.onGloballyPositioned { bounds[0] = it.boundsInRoot() }.height(40.dp)
+                .graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
+                .clip(PillShape)
+                .drawBehind { drawRect(bgState.value) }
+                .fluentClickable(source, true, PillShape, Role.Button) { onClick(bounds[0]) }.padding(horizontal = if (showLabel) 14.dp else 11.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
@@ -393,11 +408,14 @@ internal fun GlassButton(
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.9f else if (hovered) 1.08f else 1f, glide(200))
-    val bg by animateColorAsState(if (hovered) HoverFill else if (glass) GlassFill else Color.Transparent, glide(160))
+    val scaleState = animateFloatAsState(if (pressed) 0.9f else if (hovered) 1.08f else 1f, glide(200))
+    val bgState = animateColorAsState(if (hovered) HoverFill else if (glass) GlassFill else Color.Transparent, glide(160))
     Tooltip(tooltip) {
         Box(
-            modifier.size(size).graphicsLayer { scaleX = scale; scaleY = scale }.clip(CircleShape).background(bg, CircleShape)
+            modifier.size(size)
+                .graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
+                .clip(CircleShape)
+                .drawBehind { drawRect(bgState.value) }
                 .fluentClickable(source, true, CircleShape, Role.Button, onClick),
             contentAlignment = Alignment.Center,
         ) { content() }
@@ -422,6 +440,7 @@ private fun SeekButton(back: Boolean, tooltip: String, seconds: Int = 10, onClic
 
 @Composable
 internal fun SeekGlyph(back: Boolean, seconds: Int, glyphSize: Dp = 26.dp) {
+    val head = remember { Path() }
     Box(Modifier.size(glyphSize), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val stroke = this.size.minDimension * 0.085f
@@ -440,12 +459,11 @@ internal fun SeekGlyph(back: Boolean, seconds: Int, glyphSize: Dp = 26.dp) {
                 val h = stroke * 2.7f
                 val px = -dy
                 val py = dx
-                val head = Path().apply {
-                    moveTo(hx + dx * h * 0.9f, hy + dy * h * 0.9f)
-                    lineTo(hx - dx * h * 0.3f + px * h * 0.8f, hy - dy * h * 0.3f + py * h * 0.8f)
-                    lineTo(hx - dx * h * 0.3f - px * h * 0.8f, hy - dy * h * 0.3f - py * h * 0.8f)
-                    close()
-                }
+                head.reset()
+                head.moveTo(hx + dx * h * 0.9f, hy + dy * h * 0.9f)
+                head.lineTo(hx - dx * h * 0.3f + px * h * 0.8f, hy - dy * h * 0.3f + py * h * 0.8f)
+                head.lineTo(hx - dx * h * 0.3f - px * h * 0.8f, hy - dy * h * 0.3f - py * h * 0.8f)
+                head.close()
                 drawPath(head, Color.White)
             }
         }
@@ -460,10 +478,10 @@ private fun PlayButton(s: PlayerSession) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.92f else if (hovered) 1.07f else 1f, glide(200))
+    val scaleState = animateFloatAsState(if (pressed) 0.92f else if (hovered) 1.07f else 1f, glide(200))
     Tooltip("Play / Pause (Space)") {
         Box(
-            Modifier.size(52.dp).graphicsLayer { scaleX = scale; scaleY = scale }.clip(CircleShape).background(if (hovered) Color.White else Color(0xFFEDEDF0), CircleShape)
+            Modifier.size(52.dp).graphicsLayer { val s0 = scaleState.value; scaleX = s0; scaleY = s0 }.clip(CircleShape).background(if (hovered) Color.White else Color(0xFFEDEDF0), CircleShape)
                 .fluentClickable(source, true, CircleShape, Role.Button) { s.togglePlay() },
             contentAlignment = Alignment.Center,
         ) {
@@ -504,8 +522,8 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
     var hoverX by remember { mutableStateOf<Float?>(null) }
     val devHover = PlayerDev.seekHover
     val active = hovered || dragFraction != null || devHover != null
-    val trackH by animateDpAsState(if (active) 7.dp else 4.dp, glide(220))
-    val knob by animateFloatAsState(if (active) 1f else 0f, spring(0.55f, 520f))
+    val trackHState = animateDpAsState(if (active) 7.dp else 4.dp, glide(220))
+    val knobState = animateFloatAsState(if (active) 1f else 0f, spring(0.55f, 520f))
     val accent = c.accent
     // the played part glides between the four position reports a second instead of stepping (drawn only: nothing recomposes)
     val glide = remember { androidx.compose.animation.core.Animatable(0f) }
@@ -530,7 +548,8 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
                 val duration = s.durationMs.coerceAtLeast(1)
                 val shown = dragFraction ?: if (s.live) s.barFraction else glide.value
                 val buffered = s.barBuffered
-                val h = trackH.toPx()
+                val h = trackHState.value.toPx()
+                val knob = knobState.value
                 val y = (size.height - h) / 2
                 val r = CornerRadius(h / 2, h / 2)
                 // a faint shadow under the line: on a white scene the see-through track is all but gone without it

@@ -137,10 +137,13 @@ fun LibraryScreen() {
     val titles = (res as? Resource.Success)?.value
     val index = (pageIndex ?: 0).coerceIn(0, ((titles?.size ?: 1) - 1).coerceAtLeast(0))
     val everything = titles?.getOrNull(index)?.items.orEmpty()
-    val items = everything.ofKind(kind)
+    val items = remember(everything, kind) { everything.ofKind(kind) }
     val apis = vm.availableApiNames
     // how many titles of each kind the whole list has (the switch shows them; one without any anime hides the switch's Anime count as 0)
-    val allTitles = titles?.flatMap { it.items }.orEmpty()
+    val allTitles = remember(titles) { titles?.flatMap { it.items }.orEmpty() }
+    val kindTotal = remember(allTitles, kind) { if (kind == Kind.All) allTitles.size else allTitles.count { it.isOfKind(kind) } }
+    val tabTitles = remember(titles, ctx) { titles?.map { it.title.asStringNull(ctx) ?: "" }.orEmpty() }
+    val tabCounts = remember(titles, kind) { titles?.map { it.items.ofKind(kind).size }.orEmpty() }
     // the page opened on Watching, empty ("Nothing here yet"), with every title under Plan to Watch: once per visit, when the list comes in, an empty
     // tab gives way to the first one with titles (a tab picked by hand later stays picked, even when empty)
     var autoPicked by remember { mutableStateOf(false) }
@@ -199,7 +202,7 @@ fun LibraryScreen() {
                                 )
                                 Box(Modifier.height(16.dp))
                             }
-                            com.lagradost.desktop.ui.fluent.PageHeader("Library", icon = Icons.Library, tint = androidx.compose.ui.graphics.Color(0xFF4C8DFF), subtitle = if (allTitles.isEmpty()) null else "${if (kind == Kind.All) (if (allTitles.size == 1) "1 title" else "${allTitles.size} titles") else "${items.size} of ${allTitles.count { it.isOfKind(kind) }} · ${kind.label}"}${apiName?.takeIf { apis.size > 1 }?.let { " · $it" } ?: ""}", trailing = {
+                            com.lagradost.desktop.ui.fluent.PageHeader("Library", icon = Icons.Library, tint = androidx.compose.ui.graphics.Color(0xFF4C8DFF), subtitle = if (allTitles.isEmpty()) null else "${if (kind == Kind.All) (if (allTitles.size == 1) "1 title" else "${allTitles.size} titles") else "${items.size} of $kindTotal · ${kind.label}"}${apiName?.takeIf { apis.size > 1 }?.let { " · $it" } ?: ""}", trailing = {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                     // an empty library has no toolbar row below: list switcher and Refresh sit neatly beside Stats
                                     if (allTitles.isEmpty()) {
@@ -233,7 +236,7 @@ fun LibraryScreen() {
                             // the statuses (Watching, Completed ...)
                             if (titles != null && titles.isNotEmpty() && allTitles.isNotEmpty()) {
                                 Box(Modifier.fillMaxWidth()) {
-                                    com.lagradost.desktop.ui.fluent.UnderlineTabs(titles.map { it.title.asStringNull(ctx) ?: "" }, index, { vm.switchPage(it) }, counts = titles.map { it.items.ofKind(kind).size })
+                                    com.lagradost.desktop.ui.fluent.UnderlineTabs(tabTitles, index, { vm.switchPage(it) }, counts = tabCounts)
                                 }
                                 Box(Modifier.height(8.dp))
                             }

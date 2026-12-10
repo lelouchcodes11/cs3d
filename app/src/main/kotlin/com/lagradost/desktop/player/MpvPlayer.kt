@@ -487,6 +487,18 @@ open class MpvPlayer internal constructor(
     var isSeekable: Boolean = true
         private set
 
+    /** Fired on the main thread when [isSeekable] changes for the current stream */
+    @Volatile
+    var onSeekableChanged: ((Boolean) -> Unit)? = null
+
+    private fun updateSeekable(value: Boolean) {
+        val prev = isSeekable
+        isSeekable = value
+        if (prev != value) {
+            mainHandler.post { onSeekableChanged?.invoke(value) }
+        }
+    }
+
     /** The playlist server address of the playing HLS stream (whole-file subtitle renditions are asked for there), "" otherwise */
     @Volatile private var hlsAddress = ""
     /** mpv tracks of those subtitle files: listed with the subtitles of the stream itself */
@@ -809,7 +821,7 @@ open class MpvPlayer internal constructor(
                         loadsAtStart = loadsRequested.get()
                         fileLoaded = false
                         isSeeking = false
-                        isSeekable = true
+                        updateSeekable(true)
                         firstFrameLogged = false
                         isEnded = false
                         fileGeneration++
@@ -835,7 +847,7 @@ open class MpvPlayer internal constructor(
                         // the second subtitle belongs to the file it was chosen for (track ids are per file)
                         secondarySubtitle = null
                         liveStream = detectLive()
-                        isSeekable = getMpvPropertyString("seekable") != "no"
+                        updateSeekable(getMpvPropertyString("seekable") != "no")
                         // the pause mpv puts on itself at the end of the failed source (keep-open) can land after our "play" for this one;
                         // delayed checks run on controlExecutor so synchronous mpv calls never block the UI thread
                         ensurePlaying()
@@ -1064,7 +1076,7 @@ open class MpvPlayer internal constructor(
                 if (data != null && format == Mpv.MPV_FORMAT_DOUBLE) bufferedPositionMs = (data.getDouble(0) * 1000).toLong()
             }
             "seekable" -> {
-                if (data != null && format == Mpv.MPV_FORMAT_FLAG) isSeekable = data.getInt(0) != 0
+                if (data != null && format == Mpv.MPV_FORMAT_FLAG) updateSeekable(data.getInt(0) != 0)
             }
         }
     }

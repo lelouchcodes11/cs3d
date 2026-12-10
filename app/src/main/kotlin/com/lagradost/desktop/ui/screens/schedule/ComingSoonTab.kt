@@ -162,8 +162,10 @@ private fun ComingSoonBody(width: Dp) {
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(30.dp)) {
                     // two of the most wanted of each kind of release, soonest first
-                    val featured = shown.groupBy { it.kind to it.channel }.values.flatMap { g -> g.sortedBy { it.rank }.filter { it.poster != null }.take(2) }
-                        .sortedBy { it.date }.take(8)
+                    val featured = remember(shown) {
+                        shown.groupBy { it.kind to it.channel }.values.flatMap { g -> g.sortedBy { it.rank }.filter { it.poster != null }.take(2) }
+                            .sortedBy { it.date }.take(8)
+                    }
                     if (featured.isNotEmpty()) SoonHero(featured, today)
                     val cardWidth = if (width >= 900.dp) 176.dp else 152.dp
                     Shelves(shown, today, cardWidth)
@@ -175,12 +177,14 @@ private fun ComingSoonBody(width: Dp) {
 
 @Composable
 private fun Shelves(shown: List<ComingSoon.Item>, today: LocalDate, cardWidth: Dp) {
-    val groups = listOf(
-        Triple("Films in cinemas", "Opening in your country", shown.filter { it.kind == ComingSoon.Kind.Movie && it.channel == ComingSoon.Channel.Cinema }),
-        Triple("Films coming to streaming", "Digital release", shown.filter { it.kind == ComingSoon.Kind.Movie && it.channel == ComingSoon.Channel.Streaming }),
-        Triple("New series", "First episodes in the coming weeks", shown.filter { it.kind == ComingSoon.Kind.Series }),
-        Triple("Anime", "Seasons and films that start soon", shown.filter { it.kind == ComingSoon.Kind.Anime }),
-    )
+    val groups = remember(shown) {
+        listOf(
+            Triple("Films in cinemas", "Opening in your country", shown.filter { it.kind == ComingSoon.Kind.Movie && it.channel == ComingSoon.Channel.Cinema }),
+            Triple("Films coming to streaming", "Digital release", shown.filter { it.kind == ComingSoon.Kind.Movie && it.channel == ComingSoon.Channel.Streaming }),
+            Triple("New series", "First episodes in the coming weeks", shown.filter { it.kind == ComingSoon.Kind.Series }),
+            Triple("Anime", "Seasons and films that start soon", shown.filter { it.kind == ComingSoon.Kind.Anime }),
+        )
+    }
     groups.forEach { (title, _, list) ->
         if (list.isEmpty()) return@forEach
         Column {

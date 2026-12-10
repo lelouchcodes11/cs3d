@@ -46,9 +46,12 @@ object AnimeRelations {
 
     private val formats = mapOf("TV" to "TV", "TV_SHORT" to "TV short", "MOVIE" to "Movie", "SPECIAL" to "Special", "OVA" to "OVA", "ONA" to "ONA", "MUSIC" to "Music")
 
+    private val bracketNoiseRegex = Regex("""\s*[\(\[][^)\]]*[\)\]]""")
+    private val langSuffixRegex = Regex("""\s+(dub|sub|dubbed|subbed|hindi|english)\b.*$""", RegexOption.IGNORE_CASE)
+
     /** "Name (Dub)", "Name [1080p]", "Name (2019)" -> "Name": the words an extension adds do not exist on AniList */
     private fun clean(title: String): String =
-        title.replace(Regex("""\s*[\(\[][^)\]]*[\)\]]"""), " ").replace(Regex("""\s+(dub|sub|dubbed|subbed|hindi|english)\b.*$""", RegexOption.IGNORE_CASE), "").trim().ifEmpty { title }
+        title.replace(bracketNoiseRegex, " ").replace(langSuffixRegex, "").trim().ifEmpty { title }
 
     suspend fun loadAll(title: String, syncData: Map<String, String>): Details {
         val aniId = syncData["anilist"]?.toIntOrNull()

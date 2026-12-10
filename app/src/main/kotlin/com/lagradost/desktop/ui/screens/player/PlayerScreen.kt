@@ -802,9 +802,9 @@ private fun PlayerContent(s: PlayerSession) {
         }
 
         val episodesOn = showEpisodes && !pip
-        val panelReveal by androidx.compose.animation.core.animateFloatAsState(if (episodesOn) 1f else 0f, if (episodesOn) glide(420) else tween(180))
-        val panelThere by remember { androidx.compose.runtime.derivedStateOf { panelReveal > 0.01f } }
-        if (panelThere) Box(Modifier.align(Alignment.CenterEnd).graphicsLayer { alpha = panelReveal; translationX = (1f - panelReveal) * 72.dp.toPx() }) {
+        val panelRevealState = androidx.compose.animation.core.animateFloatAsState(if (episodesOn) 1f else 0f, if (episodesOn) glide(420) else tween(180))
+        val panelThere by remember { androidx.compose.runtime.derivedStateOf { panelRevealState.value > 0.01f } }
+        if (panelThere) Box(Modifier.align(Alignment.CenterEnd).graphicsLayer { val r = panelRevealState.value; alpha = r; translationX = (1f - r) * 72.dp.toPx() }) {
             EpisodesPanel(s, onClose = { showEpisodes = false })
         }
     }
@@ -1465,7 +1465,16 @@ internal fun SourcesPanel(s: PlayerSession, onClose: () -> Unit, modifier: Modif
                 ) {
                     Column(Modifier.weight(1f)) {
                         FText(src.name.lineSequence().first(), style = Fluent.type.bodyStrong, color = Color.White, maxLines = 1)
-                        if (src.quality.isNotBlank()) FText(src.quality, style = Fluent.type.caption, color = Color(0xB3FFFFFF), maxLines = 1)
+                        if (src.quality.isNotBlank() || src.nonSeekable) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (src.quality.isNotBlank()) FText(src.quality, style = Fluent.type.caption, color = Color(0xB3FFFFFF), maxLines = 1)
+                                if (src.nonSeekable) InfoChip(
+                                    com.lagradost.desktop.net.SourceSeekability.LABEL,
+                                    caution = true,
+                                    tooltip = com.lagradost.desktop.net.SourceSeekability.TOOLTIP,
+                                )
+                            }
+                        }
                     }
                     if (src.current) FText(if (s.startingSource) "Starting…" else "Playing", style = Fluent.type.caption, color = Fluent.colors.accentText, maxLines = 1)
                     else Icon(Icons.Play, size = 12.dp, tint = Color(0x80FFFFFF))
@@ -1512,6 +1521,11 @@ private fun PlayerChrome(
                         Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             InfoChip(name.lineSequence().first())
                             s.resolution?.let { InfoChip(it) }
+                            if (!s.live && !s.seekable) InfoChip(
+                                com.lagradost.desktop.net.SourceSeekability.LABEL,
+                                caution = true,
+                                tooltip = com.lagradost.desktop.net.SourceSeekability.TOOLTIP,
+                            )
                             if (s.loadingMore) FText("more sources loading…", style = Fluent.type.caption, color = Color(0x99FFFFFF), maxLines = 1, softWrap = false)
                         }
                     }
@@ -1680,10 +1694,15 @@ private fun GlassIconButton(glyph: String, tooltip: String, modifier: Modifier =
 }
 
 @Composable
-private fun InfoChip(text: String) {
-    Box(Modifier.background(Color(0x26FFFFFF), RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 1.dp)) {
-        FText(text, style = Fluent.type.caption, color = Color(0xE6FFFFFF), maxLines = 1, softWrap = false)
+private fun InfoChip(text: String, caution: Boolean = false, tooltip: String? = null) {
+    val bg = if (caution) Fluent.colors.caution.copy(alpha = 0.16f) else Color(0x26FFFFFF)
+    val fg = if (caution) Fluent.colors.caution else Color(0xE6FFFFFF)
+    val chip = @Composable {
+        Box(Modifier.background(bg, RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 1.dp)) {
+            FText(text, style = Fluent.type.caption, color = fg, maxLines = 1, softWrap = false)
+        }
     }
+    if (tooltip != null) Tooltip(tooltip) { chip() } else chip()
 }
 
 /**

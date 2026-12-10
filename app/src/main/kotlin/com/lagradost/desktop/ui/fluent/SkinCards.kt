@@ -32,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -48,6 +49,9 @@ import kotlinx.coroutines.withContext
 
 /** The green of "98% Match" */
 val MatchGreen = Color(0xFF46D369)
+
+private val SkinCardScrim = Brush.verticalGradient(0.2f to Color.Transparent, 0.62f to Color(0xB3000000), 1f to Color(0xF2000000))
+private val SkinQualityShape = RoundedCornerShape(3.dp)
 
 /** A score out of ten as Netflix shows a taste: "71% Match" (the extension's or TMDB's score times ten) */
 fun matchText(score: com.lagradost.cloudstream3.Score?): String? {
@@ -123,7 +127,7 @@ fun SkinPosterCard(
                 PosterImage(item, Modifier.fillMaxSize())
                 if (showInfo) {
                     Box(Modifier.fillMaxSize().graphicsLayer { alpha = infoState.value }) {
-                        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.2f to Color.Transparent, 0.62f to Color(0xB3000000), 1f to Color(0xF2000000))))
+                        Box(Modifier.fillMaxSize().background(SkinCardScrim))
                         InfoPanel(item, width, owned, saved, onPlay ?: onClick, onClick) {
                             flipped = !saved
                             toggleList(item, saved)
@@ -131,7 +135,7 @@ fun SkinPosterCard(
                     }
                 }
                 qualityLabel(item.quality)?.let { q ->
-                    Box(Modifier.align(Alignment.TopStart).padding(6.dp).graphicsLayer { alpha = 1f - infoState.value }.background(Color(0xB3000000), RoundedCornerShape(3.dp)).padding(horizontal = 5.dp, vertical = 1.dp)) {
+                    Box(Modifier.align(Alignment.TopStart).padding(6.dp).graphicsLayer { alpha = 1f - infoState.value }.background(Color(0xB3000000), SkinQualityShape).padding(horizontal = 5.dp, vertical = 1.dp)) {
                         FText(q, style = Fluent.type.caption.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = Color.White, maxLines = 1, softWrap = false)
                     }
                 }
@@ -204,13 +208,13 @@ fun SkinRowHeader(spec: SkinSpec, title: String, modifier: Modifier = Modifier, 
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val slide by animateDpAsState(if (hovered) 0.dp else (-8).dp, FluentMotion.tweenIn(220), label = "skinSeeAll")
-    val reveal by animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(220), label = "skinSeeAllA")
+    val slideState = animateDpAsState(if (hovered) 0.dp else (-8).dp, FluentMotion.tweenIn(220), label = "skinSeeAll")
+    val revealState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(220), label = "skinSeeAllA")
     Row(modifier.fillMaxWidth().hoverable(source), verticalAlignment = Alignment.CenterVertically) {
         FText(title, style = Fluent.type.subtitle.copy(fontSize = spec.rowTitleSp.sp, lineHeight = (spec.rowTitleSp + 8).sp, fontWeight = FontWeight.Bold), color = c.text, maxLines = 1)
         if (onSeeAll != null) {
             Row(
-                Modifier.padding(start = 12.dp).graphicsLayer { alpha = reveal; translationX = slide.toPx() }.fluentClickable(rememberInteraction(), true, RoundedCornerShape(4.dp), Role.Button, onSeeAll),
+                Modifier.padding(start = 12.dp).graphicsLayer { alpha = revealState.value; translationX = slideState.value.toPx() }.fluentClickable(rememberInteraction(), true, RoundedCornerShape(4.dp), Role.Button, onSeeAll),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FText(spec.seeAll, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold, fontSize = 13.sp), color = c.accentText, maxLines = 1, softWrap = false)
@@ -234,11 +238,11 @@ fun SkinButton(label: String, glyph: String?, kind: SkinButtonKind, onClick: () 
     val pressed by source.collectIsPressedAsState()
     val shape = FluentShapes.pill
     val primary = kind == SkinButtonKind.Primary
-    val scale by animateFloatAsState(if (pressed) 0.97f else 1f, FluentMotion.tweenIn(120), label = "skinBtn")
+    val scaleState = animateFloatAsState(if (pressed) 0.97f else 1f, FluentMotion.tweenIn(120), label = "skinBtn")
     val fill = if (primary) (if (hovered) Color(0xBFFFFFFF) else Color.White) else (if (hovered) Color(0x996D6D6E) else Color(0xB36D6D6E))
     val fg = if (primary) Color(0xFF111111) else Color.White
     Row(
-        modifier.height(height).graphicsLayer { scaleX = scale; scaleY = scale }
+        modifier.height(height).graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
             .clip(shape).background(fill, shape)
             .fluentClickable(source, true, shape, Role.Button, onClick)
             .padding(horizontal = if (label.isEmpty()) 0.dp else 24.dp)
@@ -261,10 +265,13 @@ fun SkinShelfArrow(glyph: String, modifier: Modifier = Modifier, onClick: () -> 
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val start = glyph == Icons.ChevronLeft
-    val strip by animateFloatAsState(if (hovered) 0.85f else 0.55f, FluentMotion.tweenIn(160), label = "shelfArrow")
+    val stripState = animateFloatAsState(if (hovered) 0.85f else 0.55f, FluentMotion.tweenIn(160), label = "shelfArrow")
     Box(
         modifier.fillMaxHeight().width(46.dp)
-            .background(Brush.horizontalGradient(if (start) listOf(c.bg.copy(alpha = strip), Color.Transparent) else listOf(Color.Transparent, c.bg.copy(alpha = strip))))
+            .drawBehind {
+                val strip = stripState.value
+                drawRect(Brush.horizontalGradient(if (start) listOf(c.bg.copy(alpha = strip), Color.Transparent) else listOf(Color.Transparent, c.bg.copy(alpha = strip))))
+            }
             .fluentClickable(source, true, RoundedCornerShape(0.dp), Role.Button, onClick),
         contentAlignment = if (start) Alignment.CenterStart else Alignment.CenterEnd,
     ) { Icon(glyph, size = if (hovered) 24.dp else 20.dp, tint = Color.White, modifier = Modifier.padding(horizontal = 10.dp)) }

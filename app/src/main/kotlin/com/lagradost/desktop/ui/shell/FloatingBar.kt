@@ -77,13 +77,14 @@ import kotlin.math.roundToInt
 @Composable
 internal fun FloatingTopBar() {
     val c = Fluent.colors
-    val fade by animateFloatAsState(if (ShellState.topBarSolid) 1f else 0f, FluentMotion.tweenStd(260), label = "barFade")
+    val fadeState = animateFloatAsState(if (ShellState.topBarSolid) 1f else 0f, FluentMotion.tweenStd(260), label = "barFade")
     val onHome = Navigator.current.route is com.lagradost.desktop.core.Route.Home
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .height(TopBarHeight)
             .drawBehind {
+                val fade = fadeState.value
                 if (fade > 0.01f) {
                     // the page colour behind the bar while the page has scrolled under it: one flat band, no fade
                     drawRect(c.bg.copy(alpha = 0.94f * fade), size = Size(size.width, size.height))

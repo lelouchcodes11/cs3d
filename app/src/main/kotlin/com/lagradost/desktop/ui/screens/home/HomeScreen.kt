@@ -5,6 +5,7 @@ import com.lagradost.desktop.ui.fluent.fadeIntoPage
 import com.lagradost.desktop.ui.fluent.reveal
 import com.lagradost.desktop.ui.fluent.composeAhead
 import com.lagradost.desktop.ui.fluent.followKeyboardFocus
+import com.lagradost.desktop.ui.fluent.collectIsHoveredWhenStillAsState
 import com.lagradost.desktop.ui.fluent.smoothWheel
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
@@ -770,14 +771,16 @@ private val resumeBackdrops = java.util.concurrent.ConcurrentHashMap<String, Str
  * One entry of Continue watching as a 16:9 card: the still of the episode (the poster of the title when the extension sent none),
  * the title and what is next at the bottom, the source it was watched with at the top right, how far you got as a bar.
  */
+private val ResumeCardScrim = Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xCC000000))
+
 @Composable
 private fun ResumeCard(card: SearchResponse, width: Dp, subtitle: String?, menu: () -> List<MenuItem>, remove: (() -> Unit)? = null) {
     val c = Fluent.colors
     val r = card as? DataStoreHelper.ResumeWatchingResult
     val source = com.lagradost.desktop.ui.fluent.rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
+    val hovered by source.collectIsHoveredWhenStillAsState()
     val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
-    val lift by androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(160), label = "resumeLift")
+    val liftState = androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(160), label = "resumeLift")
     val stored = com.lagradost.desktop.stats.ResumeExtras.thumbOf(r?.id)
     // nothing stored (a title watched before stills were kept): TMDB's wide picture of the title instead of the tall poster cropped to a strip
     val backdrop by androidx.compose.runtime.produceState<String?>(resumeBackdrops[card.name]?.ifEmpty { null }, card.name, stored) {
@@ -799,12 +802,12 @@ private fun ResumeCard(card: SearchResponse, width: Dp, subtitle: String?, menu:
     val sourceName = com.lagradost.desktop.stats.ResumeExtras.sourceOf(r?.parentId)
     val fraction = card.watchedFraction()
     com.lagradost.desktop.ui.fluent.ContextMenuArea(menu) {
-        Column(Modifier.width(width).hoverable(source).fluentClickable(source, true, shape, androidx.compose.ui.semantics.Role.Button) { openCard(card) }) {
-            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).graphicsLayer { scaleX = lift; scaleY = lift }.clip(shape).background(c.card)) {
+        Column(Modifier.width(width).fluentClickable(source, true, shape, androidx.compose.ui.semantics.Role.Button) { openCard(card) }) {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }.clip(shape).background(c.card)) {
                 // colour at once: the poster, decoded tiny; the wide picture crossfades over it when it has come
                 if (thumb != card.posterUrl) com.lagradost.desktop.ui.components.SoftImage(card.posterUrl, card.posterHeaders, Modifier.fillMaxSize(), alpha = 0.8f)
                 RemoteImage(thumb, if (thumb == card.posterUrl) card.posterHeaders else null, null, Modifier.fillMaxSize(), ContentScale.Crop, alignment = if (thumb == card.posterUrl) Alignment.TopCenter else Alignment.Center)
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xCC000000))))
+                Box(Modifier.fillMaxSize().background(ResumeCardScrim))
                 // a quiet play disc on hover
                 if (hovered) Box(Modifier.align(Alignment.Center).size(46.dp).background(Color(0x66000000), CircleShape), contentAlignment = Alignment.Center) {
                     com.lagradost.desktop.ui.fluent.Icon(Icons.Play, size = 18.dp, tint = Color.White)

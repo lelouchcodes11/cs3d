@@ -407,9 +407,11 @@ private val packNameRegex = Regex("""(?i)\.(zip|rar|7z)\b|\b(season|complete)[ .
 /** An entry that is a whole season in one archive ("S01 – Show.S01.1080p.WEB-DL.H.265-Group.Com.zip [1080p, 36 GB]"), not an episode */
 internal fun isSeasonPack(ep: ResultEpisode): Boolean = ep.name?.let { packNameRegex.containsMatchIn(it) } == true
 
+private val genericEpisodeNameRegex = Regex("""(?i)^\s*(episode|ep|e)[ .]*\d+\s*$""")
+
 /** "Episode 7", "Ep 7", "E7" and nothing: a name that says no more than the number */
 internal fun isGenericEpisodeName(name: String?): Boolean =
-    name.isNullOrBlank() || Regex("""(?i)^\s*(episode|ep|e)[ .]*\d+\s*$""").matches(name)
+    name.isNullOrBlank() || genericEpisodeNameRegex.matches(name)
 
 private fun normalName(s: String?): String = s.orEmpty().lowercase().filter { it.isLetterOrDigit() }
 
@@ -960,6 +962,7 @@ private fun Header(
 }
 
 private val UpNextWidth = 330.dp
+private val UpNextShape = RoundedCornerShape(20.dp)
 
 /** The episode the Play button opens, as a glass card at the right of the header: its still, "Continue" or "Up next", the number and name, and a line for how far you are */
 @Composable
@@ -968,15 +971,14 @@ private fun UpNextCard(vm: ResultViewModel2, ep: ResultEpisode, image: String?, 
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val started = ep.getRealPosition() > 0
-    val scale by androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, androidx.compose.animation.core.spring(dampingRatio = 0.7f, stiffness = 420f), label = "upNext")
-    val shape = RoundedCornerShape(20.dp)
+    val scaleState = androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, androidx.compose.animation.core.spring(dampingRatio = 0.7f, stiffness = 420f), label = "upNext")
     Row(
         modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
             .width(UpNextWidth)
-            .clip(shape)
-            .background(if (hovered) Color(0xE62C2C2E) else Color(0xCC1C1C1E), shape)
-            .fluentClickable(source, true, shape, Role.Button) { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, ep)) }
+            .clip(UpNextShape)
+            .background(if (hovered) Color(0xE62C2C2E) else Color(0xCC1C1C1E), UpNextShape)
+            .fluentClickable(source, true, UpNextShape, Role.Button) { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, ep)) }
             .padding(8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,

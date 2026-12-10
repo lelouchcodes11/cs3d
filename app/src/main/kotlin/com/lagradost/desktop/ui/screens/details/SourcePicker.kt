@@ -30,6 +30,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.desktop.net.LastSource
+import com.lagradost.desktop.net.SourceSeekability
 import com.lagradost.desktop.net.SourceWeight
 import com.lagradost.desktop.torrent.TorrentEngine
 import com.lagradost.desktop.ui.fluent.Appearance
@@ -140,6 +141,7 @@ internal object SourceTags {
 }
 
 /** One source of the list: what the extension called it and everything that can be read from the link, ready to show */
+@androidx.compose.runtime.Immutable
 private class LinkRow(val index: Int, val link: ExtractorLink) {
     private val tagText: String = link.name + " " + link.source
     val quality: String = SourceTags.qualityLabel(link.quality, tagText)
@@ -153,11 +155,12 @@ private class LinkRow(val index: Int, val link: ExtractorLink) {
     val sizeGb: Double? = SourceWeight.sizeGb(link)
     val seeders: Int? = TorrentEngine.seeders(link)
     val heavy: Boolean = SourceWeight.heavy(link)
+    val nonSeekable: Boolean = SourceSeekability.isNonSeekable(link)
     val host: String? = runCatching { java.net.URI(link.url).host?.removePrefix("www.") }.getOrNull()?.takeIf { it.isNotBlank() && link.type != ExtractorLinkType.MAGNET }
     val sizeText: String? = sizeGb?.let { if (it >= 1.0) "%.1f GB".format(it) else "%d MB".format((it * 1024).toInt()) }
 
     /** The text the search looks in */
-    val haystack: String = (tagText + " " + quality + " " + tags.joinToString(" ") + " " + type + " " + (host ?: "")).lowercase()
+    val haystack: String = (tagText + " " + quality + " " + tags.joinToString(" ") + " " + type + " " + (host ?: "") + (if (nonSeekable) " not seekable non-seekable" else "")).lowercase()
 
     /** Under the name: the site it comes from (when the name does not say it), the kind of file, the size, the seeders, the host */
     val detail: String = listOfNotNull(
@@ -186,27 +189,32 @@ internal fun showLinkPicker(p: SelectPopup.SelectLinks, title: String) {
     )
 }
 
+private val SOURCE_PICKER_SPACE_REGEX = Regex("""\s+""")
+
 @Composable
 private fun SourcePickerBody(links: List<ExtractorLink>, onPick: (Int) -> Unit) {
     val c = Fluent.colors
     val rows = remember(links) { links.mapIndexed { i, l -> LinkRow(i, l) } }
     var sort by remember { mutableStateOf(LastSource.sort) }
     var query by remember { mutableStateOf("") }
-    val hasSizes = rows.any { it.sizeGb != null }
-    val hasSeeders = rows.any { it.seeders != null }
-    val ordered = when (sort) {
-        // the order the player tries them in: direct sources before torrents, torrents by how well shared they are (in steps), then the picture
-        // size, the huge files (remux, 4K) after the others when "prefer smooth sources" is on, then the most seeders
-        LastSource.Sort.Best -> rows.sortedWith(compareBy<LinkRow>(
-            { if (TorrentEngine.isTorrent(it.link)) 1 else 0 }, { -TorrentEngine.seedTier(it.link) },
-            { if (Appearance.smoothSources && it.heavy) 1 else 0 }, { -it.link.quality }, { -(it.seeders ?: 0) },
-        ))
-        LastSource.Sort.Quality -> rows.sortedByDescending { it.link.quality }
-        LastSource.Sort.Size -> rows.sortedByDescending { it.sizeGb ?: -1.0 }
-        LastSource.Sort.Seeders -> rows.sortedByDescending { it.seeders ?: -1 }
+    val hasSizes = remember(rows) { rows.any { it.sizeGb != null } }
+    val hasSeeders = remember(rows) { rows.any { it.seeders != null } }
+    val smoothSources = Appearance.smoothSources
+    val ordered = remember(rows, sort, smoothSources) {
+        when (sort) {
+            // the order the player tries them in: direct sources before torrents, torrents by how well shared they are (in steps), then the picture
+            // size, the huge files (remux, 4K) after the others when "prefer smooth sources" is on, then the most seeders
+            LastSource.Sort.Best -> rows.sortedWith(compareBy<LinkRow>(
+                { if (TorrentEngine.isTorrent(it.link)) 1 else 0 }, { -TorrentEngine.seedTier(it.link) },
+                { if (smoothSources && it.heavy) 1 else 0 }, { -it.link.quality }, { -(it.seeders ?: 0) },
+            ))
+            LastSource.Sort.Quality -> rows.sortedByDescending { it.link.quality }
+            LastSource.Sort.Size -> rows.sortedByDescending { it.sizeGb ?: -1.0 }
+            LastSource.Sort.Seeders -> rows.sortedByDescending { it.seeders ?: -1 }
+        }
     }
-    val words = query.trim().lowercase().split(Regex("""\s+""")).filter { it.isNotEmpty() }
-    val shown = if (words.isEmpty()) ordered else ordered.filter { r -> words.all { it in r.haystack } }
+    val words = remember(query) { query.trim().lowercase().split(SOURCE_PICKER_SPACE_REGEX).filter { it.isNotEmpty() } }
+    val shown = remember(ordered, words) { if (words.isEmpty()) ordered else ordered.filter { r -> words.all { it in r.haystack } } }
     val state = rememberLazyListState()
     Column {
         if (rows.size > 5) TextBox(
@@ -234,14 +242,20 @@ private fun SourcePickerBody(links: List<ExtractorLink>, onPick: (Int) -> Unit) 
 private const val DV_TOOLTIP = "Dolby Vision: colours may look off on non-DV displays"
 
 @Composable
-private fun TagPill(text: String, emphasized: Boolean = false, tooltip: String? = null) {
+private fun TagPill(text: String, emphasized: Boolean = false, caution: Boolean = false, tooltip: String? = null) {
     val c = Fluent.colors
+    val bg = if (caution) c.caution.copy(alpha = 0.14f) else c.control
+    val fg = when {
+        caution -> c.caution
+        emphasized -> c.text
+        else -> c.textSecondary
+    }
     val pill = @Composable {
         Box(
-            Modifier.background(c.control, RoundedCornerShape(50))
+            Modifier.background(bg, RoundedCornerShape(50))
                 .padding(horizontal = if (emphasized) 10.dp else 8.dp, vertical = if (emphasized) 3.dp else 2.dp),
         ) {
-            FText(text, style = Fluent.type.caption, color = if (emphasized) c.text else c.textSecondary, maxLines = 1, softWrap = false)
+            FText(text, style = Fluent.type.caption, color = fg, maxLines = 1, softWrap = false)
         }
     }
     if (tooltip != null) Tooltip(tooltip) { pill() } else pill()
@@ -264,12 +278,15 @@ private fun SourceRow(row: LinkRow, onClick: () -> Unit) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             FText(row.link.name.ifBlank { row.link.source }, style = Fluent.type.bodyStrong, maxLines = 2)
             if (row.detail.isNotBlank()) FText(row.detail, style = Fluent.type.caption, color = c.textSecondary, maxLines = 2)
-            if (row.tags.isNotEmpty()) {
+            if (row.tags.isNotEmpty() || row.nonSeekable) {
                 FlowRow(
                     Modifier.padding(top = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (row.nonSeekable) {
+                        TagPill(SourceSeekability.LABEL, caution = true, tooltip = SourceSeekability.TOOLTIP)
+                    }
                     row.tags.forEach { tag ->
                         // Dolby Vision often plays with wrong colours on PC monitors that do not support it
                         TagPill(tag, tooltip = if (tag == SourceTags.DOLBY_VISION) DV_TOOLTIP else null)

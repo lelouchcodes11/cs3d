@@ -51,7 +51,12 @@ internal object ImageQuality {
                 current = next
                 owned = true
             }
-            return draw(current, w, h, SamplingMode.CATMULL_ROM)
+            val sampling = when {
+                current.width == w && current.height == h -> SamplingMode.DEFAULT
+                w <= 64 && h <= 64 -> SamplingMode.LINEAR
+                else -> SamplingMode.CATMULL_ROM
+            }
+            return draw(current, w, h, sampling)
         } finally {
             if (owned) current.close()
         }
@@ -134,13 +139,20 @@ private class CrispDecoder(private val source: ImageSource, private val options:
         val bytes = source.source().use { it.readByteArray() }
         // a JPEG (or WebP) is decoded at a half, a quarter or an eighth of its size when the card needs no more: the decoder skips the work that the
         // halving loop below used to do on the whole picture (a 2000 x 3000 poster was decoded in full and then scaled down three times on the processor)
-        val codec = runCatching { Codec.makeFromData(Data.makeFromBytes(bytes)) }.getOrNull()
+        val data = Data.makeFromBytes(bytes)
+        val codec = runCatching { Codec.makeFromData(data) }.getOrNull()
         val srcW = codec?.width ?: 0
         val srcH = codec?.height ?: 0
-        val image: Image = codec?.let { c ->
-            val (tw, th) = target(srcW, srcH)
-            ImageQuality.reducedDecode(c, srcW, srcH, tw, th)
-        } ?: Image.makeFromEncoded(bytes)
+        val image: Image = try {
+            codec?.let { c ->
+                val (tw, th) = target(srcW, srcH)
+                ImageQuality.reducedDecode(c, srcW, srcH, tw, th)
+            } ?: Image.makeFromEncoded(bytes)
+        } catch (t: Throwable) {
+            codec?.close()
+            data.close()
+            throw t
+        }
         try {
             val fullW = if (srcW > 0) srcW else image.width
             val fullH = if (srcH > 0) srcH else image.height
@@ -151,6 +163,7 @@ private class CrispDecoder(private val source: ImageSource, private val options:
         } finally {
             image.close()
             codec?.close()
+            data.close()
         }
     }
 
@@ -168,7 +181,8 @@ private class CrispDecoder(private val source: ImageSource, private val options:
 }
 
 private object ImageUpgrade : Interceptor {
-    /** addresses whose larger version did not exist: not asked again in this run */
+    /** addresses whose larger version did not exist: not asked again in this run (bounded for long sessions) */
+    private const val MAX_MISSING = 2048
     private val missing = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
@@ -181,6 +195,7 @@ private object ImageUpgrade : Interceptor {
         if (better == null || better == url) return chain.proceed()
         val result = chain.withRequest(chain.request.newBuilder().data(better).build()).proceed()
         if (result is ErrorResult) {
+            if (missing.size >= MAX_MISSING) missing.clear()
             missing += url
             return chain.proceed()
         }

@@ -71,13 +71,14 @@ internal fun SkinTopBar(spec: SkinSpec) {
     val c = Fluent.colors
     val onHome = Navigator.current.route is Route.Home
     val solid = ShellState.topBarSolid
-    val fade by animateFloatAsState(if (solid) 1f else 0f, FluentMotion.tweenStd(400), label = "skinBar")
+    val fadeState = animateFloatAsState(if (solid) 1f else 0f, FluentMotion.tweenStd(400), label = "skinBar")
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .height(TopBarHeight)
             .drawBehind {
                 // see-through over the artwork: a dark fade from the top, as the picture needs for the white text; solid once the page has scrolled
+                val fade = fadeState.value
                 val reach = size.height + 40.dp.toPx()
                 if (fade < 0.99f) drawRect(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f * (1f - fade)), Color.Transparent), endY = reach), size = Size(size.width, reach))
                 if (fade > 0.01f) drawRect(c.bg.copy(alpha = fade))

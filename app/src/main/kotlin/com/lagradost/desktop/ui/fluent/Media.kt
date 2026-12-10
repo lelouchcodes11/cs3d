@@ -122,14 +122,20 @@ fun SearchResponse.watchedFraction(): Float? {
     return (pos.position.toFloat() / pos.duration.toFloat()).coerceIn(0f, 1f)
 }
 
+private val CardInfoScrim = Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color(0xB3000000))
+private val OverlayBadgeShape = RoundedCornerShape(8.dp)
+
 @Composable
 fun PosterImage(item: SearchResponse, modifier: Modifier = Modifier, scale: ContentScale = ContentScale.Crop) {
     val c = Fluent.colors
     // until the picture is there (a slow network, a title with none) the card says what it is, instead of a dark box with a camera in it
     // a picture much wider than its place (a TV channel's square logo in a tall poster card) is shown whole: cropped to fill, "GEMINI COMEDY" read "GEMI COM"
-    var picRatio by androidx.compose.runtime.remember(item.posterUrl) { androidx.compose.runtime.mutableStateOf(0f) }
-    var placeRatio by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(0f) }
-    val whole = scale == ContentScale.Crop && picRatio > 0f && placeRatio > 0f && picRatio > placeRatio * 1.4f
+    // picRatio and placeRatio are read inside derivedStateOf so onSizeChanged on initial layout never recomposes PosterImage unless `whole` actually flips
+    var picRatio by androidx.compose.runtime.remember(item.posterUrl) { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    var placeRatio by androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val whole by androidx.compose.runtime.remember(item.posterUrl, scale) {
+        androidx.compose.runtime.derivedStateOf { scale == ContentScale.Crop && picRatio > 0f && placeRatio > 0f && picRatio > placeRatio * 1.4f }
+    }
     var loaded by androidx.compose.runtime.remember(item.posterUrl) { androidx.compose.runtime.mutableStateOf(false) }
     Box(modifier.background(c.card).onSizeChanged { if (it.height > 0) placeRatio = it.width.toFloat() / it.height }, contentAlignment = Alignment.Center) {
         if (!loaded) Column(Modifier.padding(horizontal = 14.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -189,7 +195,9 @@ fun PosterCard(
     val edge = Color.White.copy(alpha = if (hovered) 0.28f else 0.1f)
     // the list a title is on is read only while the pointer is on it (a database read per card otherwise)
     // only a title of an extension can be put on the library here (an AniList entry is already on a list, a TMDB title belongs to no extension)
-    val owned = item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard && com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(item.apiName) != null
+    val owned = androidx.compose.runtime.remember(item.apiName, item.url, item is com.lagradost.desktop.tmdb.TmdbCard) {
+        item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard && com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(item.apiName) != null
+    }
     var savedInLibrary by androidx.compose.runtime.remember(item.url) { androidx.compose.runtime.mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(item.url, hovered) {
         if (hovered && owned) {
@@ -253,7 +261,7 @@ fun PosterCard(
                 }
                 if (showInfo) {
                     Box(Modifier.fillMaxSize().graphicsLayer { alpha = infoState.value }) {
-                        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color(0xB3000000))))
+                        Box(Modifier.fillMaxSize().background(CardInfoScrim))
                         CardInfoPanel(item, width, subtitle, owned, saved, onPlay ?: onClick, onClick) {
                             flipped = !saved
                             runCatching { CardLibrary.setStatus(item, if (saved) com.lagradost.cloudstream3.ui.WatchType.NONE else com.lagradost.cloudstream3.ui.WatchType.PLANTOWATCH) }
@@ -281,7 +289,7 @@ fun PosterCard(
 
 @Composable
 private fun Overlay(text: String) {
-    Box(Modifier.background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 7.dp, vertical = 2.dp)) {
+    Box(Modifier.background(Color(0x99000000), OverlayBadgeShape).padding(horizontal = 7.dp, vertical = 2.dp)) {
         FText(text, style = Fluent.type.caption, color = Color.White, maxLines = 1, softWrap = false)
     }
 }
@@ -355,9 +363,7 @@ fun <T> Shelf(
     state: LazyListState = rememberLazyListState(),
     content: @Composable (T) -> Unit,
 ) {
-    val c = Fluent.colors
     val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
     val scope = rememberCoroutineScope()
     // a repeated key (two cards with the same address from one source) throws while measuring and blanks the window
     val shown = androidx.compose.runtime.remember(items, key) {
@@ -375,7 +381,8 @@ fun <T> Shelf(
         lastFirst[0] = firstKey
         if (state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 0) state.animateScrollToItem(0)
     }
-    var width by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(0) }
+    // plain ref (not Compose state): only read inside chevron click handlers, so initial measurement never forces a second composition of the shelf
+    val widthPx = androidx.compose.runtime.remember { IntArray(1) }
     // the row can be held and dragged with the mouse (a touch screen does that by itself, a mouse only had the wheel and the arrows); a short
     // movement is still a click on the card, and the row carries on a little after the button is let go
     val dragState = androidx.compose.foundation.gestures.rememberDraggableState { delta -> state.dispatchRawDelta(-delta) }
@@ -392,7 +399,7 @@ fun <T> Shelf(
             }
         },
     )
-    Box(modifier.fillMaxWidth().hoverable(source).onSizeChanged { width = it.width }) {
+    Box(modifier.fillMaxWidth().hoverable(source).onSizeChanged { widthPx[0] = it.width }) {
         LazyRow(
             // a row with no gutter (chips) is cut at its own edge: the cut end fades into the page instead of showing half a chip
             modifier = (if (gutter == 0.dp) Modifier.scrollEdgeFade(state) else Modifier).touchScroll(state, androidx.compose.foundation.gestures.Orientation.Horizontal).then(drag),
@@ -404,18 +411,29 @@ fun <T> Shelf(
             if (key != null) itemsIndexed(shown, key = { _, item -> key(item) }) { i, item -> ShelfCard(gutter != 0.dp, key(item), i) { content(item) } }
             else itemsIndexed(keyedFallback, key = { _, (k, _) -> k }) { i, (k, item) -> ShelfCard(gutter != 0.dp, k, i) { content(item) } }
         }
-        val canBack = state.canScrollBackward
-        val canForward = state.canScrollForward
-        // a special theme's arrows are tall strips over the row's edge (a row of chips, which has no gutter, keeps the round ones)
-        val strips = Skins.spec != null && gutter != 0.dp
-        if (hovered && canBack) {
-            if (strips) SkinShelfArrow(Icons.ChevronLeft, Modifier.align(Alignment.CenterStart)) { scope.launch { state.animateScrollBy(-width * 0.8f) } }
-            else ChevronButton(Icons.ChevronLeft, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { scope.launch { state.animateScrollBy(-width * 0.8f) } }
-        }
-        if (hovered && canForward) {
-            if (strips) SkinShelfArrow(Icons.ChevronRight, Modifier.align(Alignment.CenterEnd)) { scope.launch { state.animateScrollBy(width * 0.8f) } }
-            else ChevronButton(Icons.ChevronRight, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { scope.launch { state.animateScrollBy(width * 0.8f) } }
-        }
+        ShelfArrows(source, state, gutter != 0.dp, { widthPx[0] }, scope)
+    }
+}
+
+/** Hover arrows isolated in their own scope so vertical/horizontal scroll never recomposes the parent [Shelf] or its [LazyRow] */
+@Composable
+private fun BoxScope.ShelfArrows(
+    source: androidx.compose.foundation.interaction.InteractionSource,
+    state: LazyListState,
+    hasGutter: Boolean,
+    widthPx: () -> Int,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    val hovered by source.collectIsHoveredWhenStillAsState()
+    if (!hovered) return
+    val strips = Skins.spec != null && hasGutter
+    if (state.canScrollBackward) {
+        if (strips) SkinShelfArrow(Icons.ChevronLeft, Modifier.align(Alignment.CenterStart)) { scope.launch { state.animateScrollBy(-widthPx() * 0.8f) } }
+        else ChevronButton(Icons.ChevronLeft, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { scope.launch { state.animateScrollBy(-widthPx() * 0.8f) } }
+    }
+    if (state.canScrollForward) {
+        if (strips) SkinShelfArrow(Icons.ChevronRight, Modifier.align(Alignment.CenterEnd)) { scope.launch { state.animateScrollBy(widthPx() * 0.8f) } }
+        else ChevronButton(Icons.ChevronRight, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { scope.launch { state.animateScrollBy(widthPx() * 0.8f) } }
     }
 }
 

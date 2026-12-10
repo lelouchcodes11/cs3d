@@ -164,6 +164,8 @@ class PlayerSession(
     var episodeLabel by mutableStateOf<String?>(null); private set
     var sourceName by mutableStateOf<String?>(null); private set
     var resolution by mutableStateOf<String?>(null); private set
+    /** False when mpv reports the current non-live source cannot seek (e.g. a server ignoring HTTP byte ranges) */
+    var seekable by mutableStateOf(true); private set
 
     /** Shown over the video until playback starts; null once a source plays */
     var loadingText by mutableStateOf<String?>("Looking for sources…"); private set
@@ -360,6 +362,7 @@ class PlayerSession(
         }
         player.setVideoSurface(surface)
         player.initCallbacks(::onEvent)
+        player.onSeekableChanged = { ok -> if (!released) syncSeekable(ok) }
         updateTitle()
         applyVolume()
         vm.attachGenerator(generator, index)
@@ -678,6 +681,7 @@ class PlayerSession(
         sourceIndex = at
         sourceName = link.first?.name ?: link.second?.name
         resolution = null
+        seekable = true
         if (!sameEpisode) {
             requestedStamps = false
             activeStamp = null
@@ -1025,6 +1029,7 @@ class PlayerSession(
                     picture = true
                     if (loadingText != null || playingSince == 0L) playingSince = System.currentTimeMillis()
                     com.lagradost.desktop.net.HostHealth.worked(selectedLink?.first)
+                    syncSeekable(player.isSeekable)
                     // how long this kind of source took to its first picture (a start, not a resume after buffering)
                     if (loadingText != null) com.lagradost.desktop.net.HostHealth.started(selectedLink?.first, player.firstFrameMs)
                     com.lagradost.desktop.net.LastSource.remember(selectedLink?.first)
@@ -2006,10 +2011,23 @@ class PlayerSession(
 
     // ------------------------------------------------------------------ sources
 
+    @androidx.compose.runtime.Immutable
     class SourceItem(
         val link: VideoLink, val name: String, val quality: String, val usable: Boolean, val current: Boolean,
         val sizeGb: Double? = null, val seeders: Int? = null, val qualityValue: Int = 0, val lastUsed: Boolean = false,
+        val nonSeekable: Boolean = false,
     )
+
+    private fun syncSeekable(ok: Boolean) {
+        val currentLink = selectedLink?.first
+        val effective = ok || player.liveStream
+        seekable = effective
+        if (!player.liveStream && currentLink != null) {
+            val wasNonSeekable = com.lagradost.desktop.net.SourceSeekability.isNonSeekable(currentLink)
+            com.lagradost.desktop.net.SourceSeekability.record(currentLink, ok)
+            if (wasNonSeekable != !ok) sourcesVersion++
+        }
+    }
 
     /** Reads [sourcesVersion], so a composable that lists sources updates when more arrive */
     private fun sortedLinksNow(): List<DisplayLink> {
@@ -2021,10 +2039,13 @@ class PlayerSession(
         val l = it.link
         val q0 = l.first?.quality?.let { q -> Qualities.getStringByInt(q) }.orEmpty()
         val q = if (TorrentEngine.isTorrent(l.first)) (if (q0.isEmpty()) "Torrent" else "$q0 · Torrent") else q0
+        val isCurrent = l == selectedLink
+        val isNonSeekable = com.lagradost.desktop.net.SourceSeekability.isNonSeekable(l.first) || (isCurrent && !live && !seekable)
         SourceItem(
-            l, l.first?.name ?: l.second?.name ?: "Source", q, it.shouldUseLink, l == selectedLink,
+            l, l.first?.name ?: l.second?.name ?: "Source", q, it.shouldUseLink, isCurrent,
             sizeGb = com.lagradost.desktop.net.SourceWeight.sizeGb(l.first), seeders = TorrentEngine.seeders(l.first),
             qualityValue = l.first?.quality ?: 0, lastUsed = com.lagradost.desktop.net.LastSource.isPreferred(l.first),
+            nonSeekable = isNonSeekable,
         )
     }
 
@@ -2591,6 +2612,7 @@ class PlayerSession(
         torrentJob?.cancel()
         if (!torrentHandedOut) TorrentEngine.release(this)
         scope.cancel()
+        runCatching { player.onSeekableChanged = null }
         runCatching { player.release() }
         runCatching { player.releaseCallbacks() }
         runCatching { player.setVideoSurface(null) }

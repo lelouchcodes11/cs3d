@@ -4,6 +4,7 @@ package com.lagradost.desktop.ui.fluent
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -329,10 +330,10 @@ fun ButtonBase(
             else -> Color.Transparent
         }
     }
-    val flatNow by animateColorAsState(flat ?: Color.Transparent, FluentMotion.tweenStd(110), label = "buttonFill")
+    val flatNowState = animateColorAsState(flat ?: Color.Transparent, FluentMotion.tweenStd(110), label = "buttonFill")
     // the main action is the same flat white pill as Play and Watch now everywhere (primaryFill follows the Settings > Look > Play button choice)
-    val fill: Brush = if (flat != null) SolidColor(flatNow) else if (!enabled) SolidColor(c.controlDisabled) else c.primaryFill(hovered, pressed)
-    val give by androidx.compose.animation.core.animateFloatAsState(
+    val accentFill: Brush? = if (flat != null) null else if (!enabled) SolidColor(c.controlDisabled) else c.primaryFill(hovered, pressed)
+    val giveState = androidx.compose.animation.core.animateFloatAsState(
         if (pressed && enabled) 0.965f else 1f,
         FluentMotion.springPress(), label = "buttonGive",
     )
@@ -349,10 +350,11 @@ fun ButtonBase(
     }
     Row(
         modifier
-            .graphicsLayer { scaleX = give; scaleY = give }
+            .graphicsLayer { val s = giveState.value; scaleX = s; scaleY = s }
             .heightIn(min = height)
             .height(height)
-            .background(fill, shape)
+            .clip(shape)
+            .let { m -> if (accentFill != null) m.background(accentFill, shape) else m.drawBehind { drawRect(flatNowState.value) } }
             .hairBorder(stroke, shape)
             .fluentClickable(source, enabled, shape, Role.Button, onClick)
             .padding(contentPadding),

@@ -298,7 +298,7 @@ private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchO
     val words = remember(query) { query.trim().lowercase().split(SOURCES_WHITESPACE_REGEX).filter { it.isNotEmpty() } }
     val sources = remember(byUse, words) {
         if (words.isEmpty()) byUse else byUse.filter { src ->
-            val hay = (src.name + " " + src.quality + " " + (src.link.first?.source ?: "") + " " + (src.link.first?.url ?: "")).lowercase()
+            val hay = (src.name + " " + src.quality + " " + (src.link.first?.source ?: "") + " " + (src.link.first?.url ?: "") + (if (src.nonSeekable) " not seekable non-seekable" else "")).lowercase()
             words.all { it in hay }
         }
     }
@@ -339,7 +339,13 @@ private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchO
                     src.seeders?.let { "$it seeders" },
                     if (src.lastUsed) "last used" else null,
                 ).joinToString("  ·  ").ifBlank { null }
-                CheckRow(src.name.lineSequence().first(), src.current, detail = detail) {
+                CheckRow(
+                    src.name.lineSequence().first(),
+                    src.current,
+                    detail = detail,
+                    badge = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.LABEL else null,
+                    badgeTooltip = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.TOOLTIP else null,
+                ) {
                     if (!src.current) { onPage(null); s.selectSource(src.link) }
                 }
             }
@@ -679,13 +685,34 @@ private fun ToggleRow(glyph: String, label: String, on: Boolean, onChange: (Bool
 
 /** A row of a choice list: a check mark on the chosen one */
 @Composable
-private fun CheckRow(text: String, selected: Boolean, detail: String? = null, indent: Dp = 0.dp, trailing: String? = null, onClick: () -> Unit) {
+private fun CheckRow(
+    text: String,
+    selected: Boolean,
+    detail: String? = null,
+    indent: Dp = 0.dp,
+    trailing: String? = null,
+    badge: String? = null,
+    badgeTooltip: String? = null,
+    onClick: () -> Unit,
+) {
     Row(rowModifier(onClick, Role.RadioButton, selected).heightIn(min = ROW_HEIGHT).padding(start = 10.dp + indent, end = 10.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.width(30.dp)) { if (selected) Icon(Icons.Check, size = 14.dp, tint = Fluent.colors.accent) }
         Column(Modifier.weight(1f)) {
             FText(text, style = if (selected) Fluent.type.bodyStrong else Fluent.type.body, color = if (selected) MenuColors.text else MenuColors.secondary, maxLines = 2)
             // three lines: the translated descriptions of the upscaling modes are longer than the English ones and ended in the middle of a sentence
             if (detail != null) FText(detail, style = Fluent.type.caption, color = MenuColors.tertiary, maxLines = 3)
+        }
+        if (badge != null) {
+            val pill = @Composable {
+                Box(
+                    Modifier.padding(start = 8.dp)
+                        .background(Fluent.colors.caution.copy(alpha = 0.14f), RoundedCornerShape(50))
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    FText(badge, style = Fluent.type.caption, color = Fluent.colors.caution, maxLines = 1, softWrap = false)
+                }
+            }
+            if (badgeTooltip != null) com.lagradost.desktop.ui.fluent.Tooltip(badgeTooltip) { pill() } else pill()
         }
         if (trailing != null) Icon(trailing, Modifier.padding(start = 8.dp), size = 10.dp, tint = MenuColors.tertiary)
     }

@@ -123,17 +123,19 @@ object TorrentPicker {
             TorrentSearch.searchEach(submitted, providers) { a, done -> answer = a; if (done) loading = false }
         }
         val all = answer?.results.orEmpty()
-        val shown = all.filter { r ->
-            (!smart || episode == null || r.episode == episode || (batches && r.batch)) &&
-                // a release that says it is of another season ("S2", "2nd Season"): the season 2 batches came first for a season 1 episode
-                (!smart || season == null || r.seasons.let { it == null || season in it }) &&
-                (resolution == 0 || r.resolution == resolution) && (!trustedOnly || r.trusted)
-        }.let { list ->
-            when (sort) {
-                Sort.Seeders -> list.sortedByDescending { it.seeders }
-                Sort.Size -> list.sortedByDescending { it.bytes }
-                Sort.Date -> list.sortedByDescending { it.time }
-                Sort.Resolution -> list.sortedWith(compareByDescending<TorrentSearch.Result> { it.resolution ?: 0 }.thenByDescending { it.seeders })
+        val shown = remember(all, smart, episode, batches, season, resolution, trustedOnly, sort) {
+            all.filter { r ->
+                (!smart || episode == null || r.episode == episode || (batches && r.batch)) &&
+                    // a release that says it is of another season ("S2", "2nd Season"): the season 2 batches came first for a season 1 episode
+                    (!smart || season == null || r.seasons.let { it == null || season in it }) &&
+                    (resolution == 0 || r.resolution == resolution) && (!trustedOnly || r.trusted)
+            }.let { list ->
+                when (sort) {
+                    Sort.Seeders -> list.sortedByDescending { it.seeders }
+                    Sort.Size -> list.sortedByDescending { it.bytes }
+                    Sort.Date -> list.sortedByDescending { it.time }
+                    Sort.Resolution -> list.sortedWith(compareByDescending<TorrentSearch.Result> { it.resolution ?: 0 }.thenByDescending { it.seeders })
+                }
             }
         }
         Row(Modifier.fillMaxWidth().fillMaxHeight(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {

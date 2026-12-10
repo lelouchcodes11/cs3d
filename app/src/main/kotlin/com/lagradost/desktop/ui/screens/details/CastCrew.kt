@@ -1,6 +1,7 @@
 package com.lagradost.desktop.ui.screens.details
 
 import com.lagradost.desktop.ui.fluent.hoverEdge
+import com.lagradost.desktop.ui.fluent.collectIsHoveredWhenStillAsState
 
 import com.lagradost.desktop.ui.fluent.hairBorder
 
@@ -187,24 +188,27 @@ private fun ViewAllCard(count: Int, onClick: () -> Unit) {
     }
 }
 
+private val CastBadgeShape = RoundedCornerShape(6.dp)
+
 /** A person: a portrait photo in a rounded rectangle (a badge over it for the crew), the name under it and what they played or did */
 @Composable
 internal fun CastCard(name: String, image: String?, role: String?, badge: String? = null, onClick: (() -> Unit)? = null) {
     val c = Fluent.colors
     val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
-    val scale by androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(200))
+    val hovered by source.collectIsHoveredWhenStillAsState()
+    val scaleState = androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(200))
     val shape = RoundedCornerShape(FluentShapes.card)
-    Column(Modifier.width(CastTileWidth).hoverable(source).let { if (onClick != null) it.fluentClickable(source, true, shape, Role.Button, onClick) else it }) {
+    val initials = remember(name) { name.split(' ').mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString("") }
+    Column(Modifier.width(CastTileWidth).let { if (onClick != null) it.fluentClickable(source, true, shape, Role.Button, onClick) else it.hoverable(source) }) {
         Box(
-            Modifier.fillMaxWidth().aspectRatio(2f / 3f).graphicsLayer { scaleX = scale; scaleY = scale }.clip(shape).background(c.layer)
+            Modifier.fillMaxWidth().aspectRatio(2f / 3f).graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }.clip(shape).background(c.layer)
                 .hairBorder(if (hovered) c.strokeStrong else c.stroke, shape),
             contentAlignment = Alignment.Center,
         ) {
-            FText(name.split(' ').mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString(""), style = Fluent.type.subtitle, color = c.textTertiary)
+            FText(initials, style = Fluent.type.subtitle, color = c.textTertiary)
             RemoteImage(image, null, name, Modifier.fillMaxSize(), ContentScale.Crop)
             if (badge != null) Box(
-                Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xAD000000), RoundedCornerShape(6.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
+                Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xAD000000), CastBadgeShape).padding(horizontal = 7.dp, vertical = 3.dp),
             ) { FText(badge, style = Fluent.type.caption, color = if (badge == "DIRECTOR" || badge == "CREATOR") Color(0xFFFFB74D) else c.accentText, maxLines = 1, softWrap = false) }
         }
         Box(Modifier.height(8.dp))

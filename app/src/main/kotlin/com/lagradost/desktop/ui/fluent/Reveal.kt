@@ -12,7 +12,20 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
-private val shown = HashSet<Any>()
+private const val MAX_SHOWN_KEYS = 2048
+private val shown = LinkedHashSet<Any>()
+
+private fun markShown(key: Any): Boolean {
+    if (!shown.add(key)) return false
+    if (shown.size > MAX_SHOWN_KEYS) {
+        val it = shown.iterator()
+        if (it.hasNext()) {
+            it.next()
+            it.remove()
+        }
+    }
+    return true
+}
 
 /** -Dcloudstream.revealscroll=keep: fade in what scrolls into view too (to measure what it costs) */
 private val SKIP_WHILE_SCROLLING = System.getProperty("cloudstream.revealscroll") != "keep"
@@ -27,7 +40,7 @@ fun Modifier.reveal(key: Any, delayMs: Int = 0, rise: Dp = 14.dp): Modifier {
     if (Appearance.motion == Motion.Off) return this
     // a card or a row that comes into view while the page is being scrolled is shown at once: its fade is a render target per card (measured: a shelf
     // of 12 cards cost 300 ms of graphics work in its first draw with the fade and 25 ms without), and nobody waits for what they are scrolling to
-    val first = remember(key) { val fresh = shown.add(key); fresh && !(ScrollActivity.active && SKIP_WHILE_SCROLLING) }
+    val first = remember(key) { val fresh = markShown(key); fresh && !(ScrollActivity.active && SKIP_WHILE_SCROLLING) }
     if (!first) return this
     val progress = remember(key) { Animatable(0f) }
     LaunchedEffect(key) {

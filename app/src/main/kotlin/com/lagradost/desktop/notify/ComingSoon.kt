@@ -16,6 +16,7 @@ object ComingSoon {
 
     enum class Channel(val label: String) { Cinema("In cinemas"), Streaming("Streaming & TV") }
 
+    @androidx.compose.runtime.Immutable
     class Item(
         val key: String,
         val kind: Kind,

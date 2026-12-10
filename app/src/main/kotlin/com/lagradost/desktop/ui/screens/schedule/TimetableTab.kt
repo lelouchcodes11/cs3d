@@ -1,6 +1,7 @@
 package com.lagradost.desktop.ui.screens.schedule
 
 import com.lagradost.desktop.ui.fluent.hoverEdge
+import com.lagradost.desktop.ui.fluent.collectIsHoveredWhenStillAsState
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -111,6 +112,14 @@ internal class TimetableState(val first: LocalDate, val zone: ZoneId) {
 
     /** The filter in use: the viewer's choice, else the library's titles when any of them airs this week, else everything */
     internal fun activeShow(): Show = show ?: if (loaded?.getOrNull().orEmpty().any { it.inList }) Show.Mine else Show.All
+
+    internal val byDay: Map<LocalDate, List<AiringSchedule.Airing>> by derivedStateOf {
+        val currentShow = activeShow()
+        loaded?.getOrNull().orEmpty()
+            .filter { currentShow.keeps(it) }
+            .sortedWith(compareBy<AiringSchedule.Airing>({ it.airingAt }, { -it.popularity }))
+            .groupBy { Instant.ofEpochSecond(it.airingAt).atZone(zone).toLocalDate() }
+    }
 }
 
 @Composable
@@ -149,9 +158,7 @@ internal fun rememberTimetable(active: Boolean = true): TimetableState {
 internal fun LazyListScope.timetable(t: TimetableState, width: Dp, list: LazyListState) {
     val result = t.loaded
     val show = t.activeShow()
-    val shown = result?.getOrNull().orEmpty().filter { show.keeps(it) }
-        .sortedWith(compareBy<AiringSchedule.Airing>({ it.airingAt }, { -it.popularity }))
-    val byDay = shown.groupBy { Instant.ofEpochSecond(it.airingAt).atZone(t.zone).toLocalDate() }
+    val byDay = t.byDay
 
     stickyHeader(key = "days") { StickyDays(t, list) { d -> if (result == null) null else byDay[d]?.size ?: 0 } }
 
@@ -215,9 +222,12 @@ private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate
     val stuck by remember { derivedStateOf { list.firstVisibleItemIndex > 2 || (list.firstVisibleItemIndex == 2 && list.firstVisibleItemScrollOffset > 0) } }
     val top by animateDpAsState(if (stuck) TopBarHeight + 6.dp else 0.dp, FluentMotion.tweenStd(160), label = "daysTop")
     // the page colour behind the days only while they hold the top of the window over the list that scrolls under them (in their own place the page, and its glow, shows through)
-    val cover by androidx.compose.animation.core.animateFloatAsState(if (stuck) 1f else 0f, FluentMotion.tweenStd(160), label = "daysCover")
+    val coverState = androidx.compose.animation.core.animateFloatAsState(if (stuck) 1f else 0f, FluentMotion.tweenStd(160), label = "daysCover")
     Box(
-        Modifier.fillMaxWidth().background(Brush.verticalGradient(0f to bg.copy(alpha = cover), 0.86f to bg.copy(alpha = cover), 1f to bg.copy(alpha = 0f))).padding(top = top, bottom = 18.dp),
+        Modifier.fillMaxWidth().drawBehind {
+            val cover = coverState.value
+            if (cover > 0.01f) drawRect(Brush.verticalGradient(0f to bg.copy(alpha = cover), 0.86f to bg.copy(alpha = cover), 1f to bg.copy(alpha = 0f)))
+        }.padding(top = top, bottom = 18.dp),
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for (i in 0 until 7) {
@@ -234,14 +244,13 @@ private fun DayButton(day: LocalDate, today: Boolean, on: Boolean, count: Int?, 
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(16.dp)
-    val lift by animateFloatAsState(if (hovered && !on) 1.03f else 1f, FluentMotion.tweenStd(140), label = "dayLift")
+    val liftState = animateFloatAsState(if (hovered && !on) 1.03f else 1f, FluentMotion.tweenStd(140), label = "dayLift")
     val fg = if (on) c.primaryContent() else c.text
     val soft = if (on) c.primaryContent().copy(alpha = 0.7f) else c.textSecondary
     Column(
-        Modifier.fillMaxWidth().height(82.dp).graphicsLayer { scaleX = lift; scaleY = lift }
+        Modifier.fillMaxWidth().height(82.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
             .background(if (on) c.primaryFill(hovered, false) else SolidColor(if (hovered) c.cardHover else c.card), shape)
             .hairBorder(if (on) c.primaryBorder(hovered) else Color.Transparent, shape)
-            .hoverable(source)
             .fluentClickable(source, true, shape, Role.Tab, onClick),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
     ) {
@@ -386,15 +395,14 @@ private fun formatName(format: String?): String? = when (format) {
 private fun EpisodeCard(a: AiringSchedule.Airing, aired: Boolean) {
     val c = Fluent.colors
     val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
+    val hovered by source.collectIsHoveredWhenStillAsState()
     val shape = RoundedCornerShape(FluentShapes.card)
     val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(140), label = "epEdge")
-    val lift by animateFloatAsState(if (hovered) 1.012f else 1f, FluentMotion.tweenStd(140), label = "epLift")
+    val liftState = animateFloatAsState(if (hovered) 1.012f else 1f, FluentMotion.tweenStd(140), label = "epLift")
     Row(
-        Modifier.fillMaxWidth().height(92.dp).graphicsLayer { scaleX = lift; scaleY = lift }
+        Modifier.fillMaxWidth().height(92.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
             .lightShadow(shape).clip(shape).background(if (hovered) c.cardHover else c.card, shape)
             .hairBorder(edge, shape)
-            .hoverable(source)
             .fluentClickable(source, true, shape, Role.Button) { Navigator.search(a.title) }
             .padding(10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,

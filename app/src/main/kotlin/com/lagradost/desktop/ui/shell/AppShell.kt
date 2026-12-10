@@ -220,9 +220,6 @@ private val DockInset = 78.dp
 @Composable
 fun AppShell() {
     val c = Fluent.colors
-    // 1 = the bottom dock is shown, 0 = it has slid away; a new page always shows it
-    // (only when "Hide the dock while scrolling" is on in Settings)
-    val dockShown by animateFloatAsState(if (Appearance.dockAutoHide && ShellState.dockHidden && !com.lagradost.desktop.ui.fluent.InputMode.touchUi) 0f else 1f, FluentMotion.tweenIn(220), label = "dockShown")
     LaunchedEffect(Navigator.current.id) {
         ShellState.dockHidden = false
         ShellState.homeSearchOpen = false
@@ -285,7 +282,7 @@ fun AppShell() {
                             }
                         },
                     )
-                    BottomDock(Modifier.align(Alignment.BottomCenter), dockShown)
+                    BottomDock(Modifier.align(Alignment.BottomCenter))
                 }
             }
         }
@@ -543,7 +540,7 @@ private fun ScreenWarmup() {
                 delay(1000)
             }
         }
-        if (warmed || lowOnMemory()) return@LaunchedEffect
+        if (warmed || lowOnMemory() || Appearance.light) return@LaunchedEffect
         var i = 0
         while (i < 5) {
             if (Navigator.current.route is Route.Player || lowOnMemory()) break
@@ -797,15 +794,17 @@ private fun FloatingDockItem(item: NavItem) {
 
 /** The floating dock at the bottom: a glass pill with every page, the selected one on a quiet neutral pill */
 @Composable
-private fun BottomDock(modifier: Modifier, shown: Float = 1f) {
+private fun BottomDock(modifier: Modifier) {
     val c = Fluent.colors
+    // 1 = the bottom dock is shown, 0 = it has slid away (only when "Hide the dock while scrolling" is on in Settings)
+    val shownState = animateFloatAsState(if (Appearance.dockAutoHide && ShellState.dockHidden && !com.lagradost.desktop.ui.fluent.InputMode.touchUi) 0f else 1f, FluentMotion.tweenIn(220), label = "dockShown")
     val corner = (FluentShapes.overlay * 1.4f).coerceAtLeast(16.dp)
     val shape = RoundedCornerShape(corner)
     Row(
         modifier
             .padding(bottom = 14.dp)
             // slides down and fades while it is hidden (read inside the layer: no recomposition per frame)
-            .graphicsLayer { translationY = (1f - shown) * (size.height + 40.dp.toPx()); alpha = shown }
+            .graphicsLayer { val s = shownState.value; translationY = (1f - s) * (size.height + 40.dp.toPx()); alpha = s }
             // a soft shadow drawn by hand: Modifier.shadow with a large elevation drew a hard dark shape around the dock on some windows
             .drawBehind {
                 val r = corner.toPx()
@@ -835,7 +834,7 @@ private fun DockItem(item: NavItem) {
     val selected = Navigator.selectedTab.id() == item.id
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val lift by animateFloatAsState(if (hovered && Appearance.hoverZoomOn) 1.12f else 1f, FluentMotion.tweenIn(180), label = "dock")
+    val liftState = animateFloatAsState(if (hovered && Appearance.hoverZoomOn) 1.12f else 1f, FluentMotion.tweenIn(180), label = "dock")
     val pill by animateDpAsState(if (selected) 26.dp else 0.dp, FluentMotion.tweenIn(260), label = "pill")
     val shape = RoundedCornerShape(FluentShapes.card.coerceAtLeast(10.dp))
     val colored = Appearance.navAccentPill
@@ -848,7 +847,7 @@ private fun DockItem(item: NavItem) {
                 .padding(vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(Modifier.height(30.dp).graphicsLayer { scaleX = lift; scaleY = lift }, contentAlignment = Alignment.Center) {
+            Box(Modifier.height(30.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }, contentAlignment = Alignment.Center) {
                 Box(
                     Modifier.width(pill + 18.dp).height(30.dp).background(
                         if (selected) {

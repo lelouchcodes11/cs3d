@@ -23,6 +23,11 @@ object ProblemText {
         """Exception|Error:|\.java\b|\.kt\b|JsonParser|Unrecognized token|MismatchedInput|was expecting|at \[Source|NullPointer|kotlin\.|java\.|Expected BEGIN_|Unexpected (character|token|end)""",
     )
 
+    private val forbiddenRegex = Regex("""\b403\b|cloudflare|just a moment""")
+    private val notFoundRegex = Regex("""\b404\b|not found""")
+    private val serverErrorRegex = Regex("""\b5\d\d\b""")
+    private val asksForSettingsRegex = Regex("settings page|select sections|configure|set up the", RegexOption.IGNORE_CASE)
+
     fun of(raw: String?): Problem {
         val message = raw?.trim().orEmpty()
         if (message.isEmpty()) return Problem("Something went wrong. Try again in a moment.", null)
@@ -33,9 +38,9 @@ object ProblemText {
             "timeout" in lower || "timed out" in lower -> "The site took too long to answer. Try again in a moment."
             "ssl" in lower || "handshake" in lower || "certificate" in lower -> "A secure connection to the site could not be made."
             "connection refused" in lower || "failed to connect" in lower || "connection reset" in lower -> "The site did not accept the connection. It may be down."
-            Regex("""\b403\b|cloudflare|just a moment""").containsMatchIn(lower) -> "The site refused the request (it may be checking for bots)."
-            Regex("""\b404\b|not found""").containsMatchIn(lower) -> "The site no longer has this page."
-            Regex("""\b5\d\d\b""").containsMatchIn(lower) && "http" in lower -> "The site has a problem of its own right now. Try again later."
+            forbiddenRegex.containsMatchIn(lower) -> "The site refused the request (it may be checking for bots)."
+            notFoundRegex.containsMatchIn(lower) -> "The site no longer has this page."
+            serverErrorRegex.containsMatchIn(lower) && "http" in lower -> "The site has a problem of its own right now. Try again later."
             technical.containsMatchIn(message) ->
                 "The extension got an answer it could not read. The site may have changed; an update of the extension usually fixes it."
             else -> return Problem(message, null)
@@ -44,7 +49,7 @@ object ProblemText {
     }
 
     /** A source's message that asks the user to set it up (Ultima: "Select sections from the extension's settings page to show here.") */
-    fun asksForSettings(raw: String?): Boolean = raw != null && Regex("settings page|select sections|configure|set up the", RegexOption.IGNORE_CASE).containsMatchIn(raw)
+    fun asksForSettings(raw: String?): Boolean = raw != null && asksForSettingsRegex.containsMatchIn(raw)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
