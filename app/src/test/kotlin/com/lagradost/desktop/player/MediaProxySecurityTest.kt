@@ -48,8 +48,14 @@ class MediaProxySecurityTest {
         return server to hits
     }
 
-    /** Sends a raw HTTP/1.1 GET with custom Host and optional Origin headers (bypasses HttpURLConnection/OkHttp header restrictions). */
-    private fun rawHttpGetStatus(port: Int, pathAndQuery: String, hostHeader: String, originHeader: String? = null): Int {
+    /** Sends a raw HTTP/1.1 GET with custom Host and optional Origin/Sec-Fetch-Site headers (bypasses HttpURLConnection/OkHttp header restrictions). */
+    private fun rawHttpGetStatus(
+        port: Int,
+        pathAndQuery: String,
+        hostHeader: String,
+        originHeader: String? = null,
+        secFetchSite: String? = null,
+    ): Int {
         Socket("127.0.0.1", port).use { sock ->
             sock.soTimeout = 5_000
             val out = sock.getOutputStream()
@@ -57,6 +63,7 @@ class MediaProxySecurityTest {
                 append("GET ").append(pathAndQuery).append(" HTTP/1.1\r\n")
                 append("Host: ").append(hostHeader).append("\r\n")
                 if (originHeader != null) append("Origin: ").append(originHeader).append("\r\n")
+                if (secFetchSite != null) append("Sec-Fetch-Site: ").append(secFetchSite).append("\r\n")
                 append("Connection: close\r\n\r\n")
             }
             out.write(req.toByteArray(StandardCharsets.US_ASCII))
@@ -373,6 +380,41 @@ class MediaProxySecurityTest {
             player.release()
             MpvPlayer.headless = prevHeadless
             canary.stop(0)
+        }
+    }
+
+    @Test
+    fun hlsProxyAllowsSessionRegisteredSecFetchSiteCrossSiteWhileBlockingUnregisteredAndForeignOrigin() {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8).apply {
+            executor = Executors.newCachedThreadPool()
+            createContext("/ok.m3u8") { ex ->
+                val body = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            start()
+        }
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val withCrossSite = HlsProxy.wrap(
+                "$base/ok.m3u8",
+                mapOf("Origin" to "https://atlantic.bz", "Sec-Fetch-Site" to "cross-site"),
+            )
+            val uriWith = URI.create(withCrossSite)
+            val pathWith = uriWith.rawPath + "?" + uriWith.rawQuery
+            // mpv forwarding the session's own Origin + Sec-Fetch-Site: cross-site must succeed
+            assertEquals(200, rawHttpGetStatus(uriWith.port, pathWith, "127.0.0.1:${uriWith.port}", "https://atlantic.bz", "cross-site"))
+            // foreign Origin must still be rejected even with Sec-Fetch-Site: cross-site
+            assertEquals(403, rawHttpGetStatus(uriWith.port, pathWith, "127.0.0.1:${uriWith.port}", "https://evil.example", "cross-site"))
+
+            // session that did NOT register Sec-Fetch-Site: cross-site must still reject cross-site fetches
+            val withoutCrossSite = HlsProxy.wrap("$base/ok.m3u8", mapOf("Origin" to "https://atlantic.bz"))
+            val uriWithout = URI.create(withoutCrossSite)
+            val pathWithout = uriWithout.rawPath + "?" + uriWithout.rawQuery
+            assertEquals(403, rawHttpGetStatus(uriWithout.port, pathWithout, "127.0.0.1:${uriWithout.port}", "https://atlantic.bz", "cross-site"))
+        } finally {
+            server.stop(0)
         }
     }
 }

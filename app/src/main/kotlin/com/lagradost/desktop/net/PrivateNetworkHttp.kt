@@ -196,22 +196,25 @@ object PrivateNetworkHttp {
     fun sessionOrigin(headers: Map<String, String>?): String? =
         headers?.entries?.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value?.trim()?.takeIf { it.isNotEmpty() }
 
+    /** True when the active proxy session explicitly registered `Sec-Fetch-Site: cross-site` (which mpv/ffmpeg forwards to loopback proxies). */
+    fun sessionAllowsCrossSiteSecFetch(headers: Map<String, String>?): Boolean =
+        headers?.entries?.any { it.key.equals("Sec-Fetch-Site", ignoreCase = true) && it.value.trim().equals("cross-site", ignoreCase = true) } == true
+
     /**
      * Validates `Host` (HTTP 421 on non-loopback) and `Origin` (HTTP 403 on foreign origin) on incoming loopback proxy requests.
-     * Allows a non-loopback `Origin` only when it matches the active session's registered [expectedOrigin] (as forwarded by mpv/ffmpeg)
-     * and the request is not a browser cross-site fetch (`Sec-Fetch-Site: cross-site`).
+     * Allows a non-loopback `Origin` only when it matches the active session's registered [expectedOrigin] (as forwarded by mpv/ffmpeg).
+     * Rejects `Sec-Fetch-Site: cross-site` unless [allowCrossSiteSecFetch] is true for an active session whose registered headers include it
+     * and whose `Origin` matches [expectedOrigin] (or is absent/loopback).
      * Returns `true` when the request may proceed; sends the rejection status and returns `false` otherwise.
      */
-    fun validateLoopbackRequest(ex: HttpExchange, expectedOrigin: String? = null): Boolean {
+    fun validateLoopbackRequest(
+        ex: HttpExchange,
+        expectedOrigin: String? = null,
+        allowCrossSiteSecFetch: Boolean = false,
+    ): Boolean {
         val hosts = ex.requestHeaders["Host"]
         if (hosts == null || hosts.size != 1 || !isAllowedLoopbackHostHeader(hosts[0])) {
             runCatching { ex.sendResponseHeaders(421, -1) }
-            runCatching { ex.close() }
-            return false
-        }
-        val secFetchSites = ex.requestHeaders["Sec-Fetch-Site"]
-        if (secFetchSites != null && secFetchSites.any { it.trim().equals("cross-site", ignoreCase = true) }) {
-            runCatching { ex.sendResponseHeaders(403, -1) }
             runCatching { ex.close() }
             return false
         }
@@ -226,6 +229,13 @@ object PrivateNetworkHttp {
             expectedOrigin != null &&
             origin.trim().equals(expectedOrigin.trim(), ignoreCase = true)
         if (!matchesSession && !isAllowedLoopbackOrigin(origin)) {
+            runCatching { ex.sendResponseHeaders(403, -1) }
+            runCatching { ex.close() }
+            return false
+        }
+        val secFetchSites = ex.requestHeaders["Sec-Fetch-Site"]
+        val hasCrossSite = secFetchSites != null && secFetchSites.any { it.trim().equals("cross-site", ignoreCase = true) }
+        if (hasCrossSite && !allowCrossSiteSecFetch) {
             runCatching { ex.sendResponseHeaders(403, -1) }
             runCatching { ex.close() }
             return false

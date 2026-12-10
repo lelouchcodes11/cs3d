@@ -61,7 +61,7 @@ import java.util.zip.ZipOutputStream;
 public final class DexConverter {
 
     /** Bump when the conversion output changes, to invalidate cached jars */
-    public static final int VERSION = 6;
+    public static final int VERSION = 7;
 
     /** Test switch: aggressive register allocation for every method, not only oversized ones */
     public static final boolean FORCE_AGGRESSIVE = Boolean.getBoolean("cloudstream.dex.aggressive");
@@ -144,6 +144,31 @@ public final class DexConverter {
         public void visitInnerClass(String name, String outerName, String innerName, int access) {
             // a local class has no outer class entry, only its name (JVMS 4.7.6), in its own InnerClasses attribute and in the one of the class around it
             super.visitInnerClass(name, locals.containsKey(name) ? null : outerName, innerName, access);
+        }
+
+        @Override
+        public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+            MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+            if (mv == null) return null;
+            return new MethodVisitor(Opcodes.ASM9, mv) {
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean isInterface) {
+                    if (opcode == Opcodes.INVOKESTATIC
+                            && "java/lang/System".equals(owner)
+                            && "getProperties".equals(mName)
+                            && "()Ljava/util/Properties;".equals(mDesc)) {
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "com/lagradost/desktop/runtime/ExtensionSystemProperties",
+                                "getProperties",
+                                "()Ljava/util/Properties;",
+                                false
+                        );
+                        return;
+                    }
+                    super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface);
+                }
+            };
         }
     }
 

@@ -57,7 +57,7 @@ internal object SandboxRules {
 
     fun violation(p: Permission, paths: Roots): Verdict {
         return when (p) {
-            is FilePermission -> file(p, paths)?.let { Verdict.Denied(it) } ?: Verdict.Fine
+            is FilePermission -> file(p, paths)
             is RuntimePermission -> runtime(p)
             is PropertyPermission -> if ("write" in p.actions) Verdict.Denied("change the system property ${p.name}") else Verdict.Fine
             is SocketPermission -> socket(p)
@@ -133,22 +133,32 @@ internal object SandboxRules {
         return (if (firstColon >= 0) s.substring(0, firstColon) else s).lowercase()
     }
 
-    private fun file(p: FilePermission, paths: Roots): String? {
+    private fun file(p: FilePermission, paths: Roots): Verdict {
         val actions = p.actions
         val name = p.name
-        if ("execute" in actions) return "run the program ${short(name)}"
+        if ("execute" in actions) return Verdict.Denied("run the program ${short(name)}")
         val write = "write" in actions || "delete" in actions
         val read = "read" in actions
-        if (!write && !read) return null
+        if (!write && !read) return Verdict.Fine
         val path = normalize(name)
         if (write) {
-            if (path == null || !within(path, paths.write) || isDeniedPath(path, paths.deny)) {
-                return (if ("write" !in actions) "delete the file " else "change the file ") + short(name)
+            if (path == null || !within(path, paths.write) || isDeniedPath(path, paths.deny) || isMergedTrustStore(path)) {
+                return Verdict.Denied((if ("write" !in actions) "delete the file " else "change the file ") + short(name))
             }
         } else if (path == null || !within(path, paths.read) || isDeniedPath(path, paths.deny)) {
-            return "read the file ${short(name)}"
+            return Verdict.Denied("read the file ${short(name)}")
+        } else if (isMergedTrustStore(path)) {
+            // Public CA root bundle (javax.net.ssl.trustStore): allow indirect reads by Conscrypt/TrustManagerFactory/OkHttpClient
+            // while still blocking direct file reads by extension code and unconditionally blocking writes/deletes above.
+            return Verdict.DeniedIfDirect("read the file ${short(name)}")
         }
-        return null
+        return Verdict.Fine
+    }
+
+    internal fun isMergedTrustStore(path: String): Boolean {
+        val lastSep = path.lastIndexOf('\\')
+        val fileName = if (lastSep >= 0) path.substring(lastSep + 1) else path
+        return fileName.startsWith("cacerts-merged") && (fileName.endsWith(".p12") || fileName.endsWith(".p12.tmp"))
     }
 
     internal fun isDeniedPath(path: String, deny: List<String>): Boolean {
@@ -156,7 +166,6 @@ internal object SandboxRules {
         val lastSep = path.lastIndexOf('\\')
         val fileName = if (lastSep >= 0) path.substring(lastSep + 1) else path
         if ((fileName.startsWith("ipc-") || fileName.startsWith("devserver-")) && fileName.endsWith(".token")) return true
-        if (fileName.startsWith("cacerts-merged") && (fileName.endsWith(".p12") || fileName.endsWith(".p12.tmp"))) return true
         if (path.endsWith("\\backups") || path.contains("\\backups\\")) return true
         val prefIdx = path.lastIndexOf("\\shared_prefs\\")
         if (prefIdx >= 0) {

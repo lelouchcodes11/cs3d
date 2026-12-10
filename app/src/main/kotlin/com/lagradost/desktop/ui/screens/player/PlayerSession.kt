@@ -660,6 +660,7 @@ class PlayerSession(
     // [byHand] is set before anything starts: a torrent job runs at once on this thread and read the flag while it was still false (a picked torrent got the short limits)
     private fun loadLink(link: VideoLink, sameEpisode: Boolean, reason: String? = null, resumeAt: Long? = null, byHand: Boolean = false) {
         stallRetries = 0
+        stopThumbs()
         pickedByHand = byHand
         if (link != selectedLink) prematureRetries = 0
         // another source of the same episode carries on where the video was (not at 0:00)
@@ -1105,14 +1106,22 @@ class PlayerSession(
     private var thumbsFor: String? = null
 
     private fun maybeStartThumbs(position: Long, duration: Long, meta: ResultEpisode?) {
-        if (!com.lagradost.desktop.ui.fluent.Appearance.seekPreviewsOn || released) return
+        if (!com.lagradost.desktop.ui.fluent.Appearance.seekPreviewsOn || com.lagradost.desktop.ui.fluent.Appearance.light || released) return
         val source = player.thumbSource ?: return
         if (source.url == thumbsFor) return
-        // the source plays for a few seconds first (what is being watched has the bandwidth), and not a clip or a live channel
-        if (position < 8_000L || duration < 90_000L || meta?.tvType?.isLiveStream() == true || source.url.startsWith("magnet:", true)) return
+        // wait until playback itself has run smoothly for 10 s and built a 20 s buffer ahead (on resume, position is already > 8 s
+        // so checking position alone started a second concurrent mpv 0.2 s after the first frame and starved slow servers)
+        if (playingSince == 0L || System.currentTimeMillis() - playingSince < 10_000L) return
+        if (bufferedMs - position < 20_000L) return
+        if (player.liveStream || !seekable || !player.isSeekable || com.lagradost.desktop.net.SourceSeekability.isNonSeekable(selectedLink?.first)) return
+        if (duration < 90_000L || meta?.tvType?.isLiveStream() == true || source.url.startsWith("magnet:", true)) return
         thumbsFor = source.url
         seekThumbs?.close()
-        seekThumbs = com.lagradost.desktop.player.SeekThumbs(source, duration).also { it.start() }
+        seekThumbs = com.lagradost.desktop.player.SeekThumbs(
+            source,
+            duration,
+            shouldPause = { status != CSPlayerLoading.IsPlaying || (bufferedMs - positionMs) < 15_000L },
+        ).also { it.start() }
     }
 
     private fun stopThumbs() {

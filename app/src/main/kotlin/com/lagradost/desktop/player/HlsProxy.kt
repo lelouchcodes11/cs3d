@@ -397,7 +397,7 @@ object HlsProxy {
     private fun firstSegment(ex: HttpExchange) {
         val id = query(ex, "h").orEmpty()
         val headers = if (id.isNotEmpty()) headersById[id] else null
-        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers))) return
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(headers))) return
         val url = query(ex, "u")
         if (headers == null || url.isNullOrEmpty() || allowedSegmentsById[id]?.contains(url) != true || !isAllowedUrl(url)) {
             ex.sendResponseHeaders(403, -1)
@@ -818,7 +818,7 @@ object HlsProxy {
 
     private fun generated(ex: HttpExchange) {
         val id = ex.requestURI.path.substringAfterLast('/').removeSuffix(".m3u8")
-        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headersById[id]))) return
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headersById[id]), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(headersById[id]))) return
         val body = generatedById[id]?.toByteArray()
         if (body == null) { ex.sendResponseHeaders(404, -1); ex.close(); return }
         ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
@@ -1001,7 +1001,7 @@ object HlsProxy {
     private fun playlist(ex: HttpExchange) {
         val id = query(ex, "h").orEmpty()
         val headers = if (id.isNotEmpty()) headersById[id] else null
-        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers))) return
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(headers))) return
         val url = query(ex, "u")
         if (headers == null || url.isNullOrEmpty() || allowedPlaylistsById[id]?.contains(url) != true || !isAllowedUrl(url)) {
             ex.sendResponseHeaders(403, -1)

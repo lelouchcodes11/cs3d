@@ -195,7 +195,7 @@ object RangeProxy {
     private fun handle(ex: HttpExchange) {
         val id = ex.requestURI.path.removePrefix("/m/").substringBefore('/')
         val entry = entries[id]
-        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers))) return
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(entry?.headers))) return
         if (entry == null) { ex.sendResponseHeaders(404, -1); return }
         // the host refused this file a moment ago: say so again at once, mpv would only start another round of retries
         if (System.currentTimeMillis() < entry.refusedUntil) {

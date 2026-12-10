@@ -143,9 +143,6 @@ class SandboxRulesTest {
         val sensitive = listOf(
             "$data\\ipc-52525.token",
             "$data\\devserver-8765.token",
-            "$data\\cacerts-merged.p12",
-            "$data\\cacerts-merged.next.p12",
-            "$data\\cacerts-merged.p12.tmp",
             "$data\\shared_prefs\\com.lagradost.cloudstream3_preferences.xml",
             "$data\\shared_prefs\\rebuild_preference.xml",
             "$data\\isolation\\worker.jar",
@@ -156,6 +153,13 @@ class SandboxRulesTest {
         )
         for (path in sensitive) {
             assertTrue(SandboxRules.violation(FilePermission(path, "read"), roots) is SandboxRules.Verdict.Denied, "read must be denied: $path")
+            assertTrue(SandboxRules.violation(FilePermission(path, "write"), roots) is SandboxRules.Verdict.Denied, "write must be denied: $path")
+            assertTrue(SandboxRules.violation(FilePermission(path, "delete"), roots) is SandboxRules.Verdict.Denied, "delete must be denied: $path")
+        }
+        // Merged public CA trust store: direct reads by extension code are blocked, indirect TLS library reads (Conscrypt/OkHttp) are allowed,
+        // and writes/deletes are always unconditionally denied so extensions cannot tamper with trusted roots.
+        for (path in listOf("$data\\cacerts-merged.p12", "$data\\cacerts-merged.next.p12", "$data\\cacerts-merged.p12.tmp")) {
+            assertTrue(SandboxRules.violation(FilePermission(path, "read"), roots) is SandboxRules.Verdict.DeniedIfDirect, "read must be DeniedIfDirect: $path")
             assertTrue(SandboxRules.violation(FilePermission(path, "write"), roots) is SandboxRules.Verdict.Denied, "write must be denied: $path")
             assertTrue(SandboxRules.violation(FilePermission(path, "delete"), roots) is SandboxRules.Verdict.Denied, "delete must be denied: $path")
         }

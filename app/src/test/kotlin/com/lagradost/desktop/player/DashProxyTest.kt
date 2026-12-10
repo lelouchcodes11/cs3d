@@ -329,5 +329,125 @@ class DashProxyTest {
             cdnServer.stop(0)
         }
     }
+
+    @Test
+    fun testLiveAbsoluteSegmentTemplateRoutedThroughProxyWithReadAheadAndTokenRotation() {
+        val cdnHits = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+        val cdnServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val manifestServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val cdnDir = "http://127.0.0.1:${cdnServer.address.port}/bpk-tv/Channel/dash/"
+
+        manifestServer.createContext("/channel.mpd") { ex ->
+            val body = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" availabilityStartTime="1970-01-01T00:00:00Z" minimumUpdatePeriod="PT2S" timeShiftBufferDepth="PT60S">
+ <Period id="1" start="PT0S">
+  <AdaptationSet mimeType="video/mp4" contentType="video">
+   <SegmentTemplate timescale="600"
+     initialization="${cdnDir}Chan-${'$'}RepresentationID${'$'}.dash?__hdnea__=st=100~hmac=aaa"
+     media="${cdnDir}Chan-${'$'}RepresentationID${'$'}-${'$'}Time${'$'}.dash?__hdnea__=st=100~hmac=aaa">
+    <SegmentTimeline><S t="1000000" d="1200" r="8"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="video=2702400" bandwidth="2702400" width="1024" height="576"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/dash+xml")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        cdnServer.createContext("/bpk-tv/Channel/dash/") { ex ->
+            val segName = ex.requestURI.path.substringAfterLast('/')
+            cdnHits.computeIfAbsent(segName) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
+            val body = "media:$segName".toByteArray()
+            ex.responseHeaders.add("Content-Type", "video/mp4")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        cdnServer.start()
+        manifestServer.start()
+        var wrapped: String? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            wrapped = DashProxy.wrap("http://127.0.0.1:${manifestServer.address.port}/channel.mpd", emptyMap())
+            val client = okhttp3.OkHttpClient()
+            val base = wrapped.substringBeforeLast('/') + "/"
+
+            // 1. Live manifest must rewrite absolute SegmentTemplate initialization & media URLs to b0/...
+            val manifestXml = client.newCall(okhttp3.Request.Builder().url(wrapped).build()).execute().use { r ->
+                assertEquals(200, r.code)
+                r.body.string()
+            }
+            assertTrue(manifestXml.contains("""initialization="b0/Chan-"""), "initialization should be proxied: $manifestXml")
+            assertTrue(manifestXml.contains("""media="b0/Chan-"""), "media should be proxied: $manifestXml")
+            assertFalse(manifestXml.contains(cdnDir), "Raw CDN URL must not leak into live manifest")
+
+            // 2. First two segments trigger parallel readAhead for segments 2, 3, 4
+            val seg0 = "Chan-video=2702400-1000000.dash"
+            val seg1 = "Chan-video=2702400-1001200.dash"
+            val seg2 = "Chan-video=2702400-1002400.dash"
+            client.newCall(okhttp3.Request.Builder().url("${base}b0/$seg0?__hdnea__=st=100~hmac=aaa").build()).execute().use {
+                assertEquals(200, it.code)
+                assertEquals("media:$seg0", it.body.string())
+            }
+            client.newCall(okhttp3.Request.Builder().url("${base}b0/$seg1?__hdnea__=st=100~hmac=aaa").build()).execute().use {
+                assertEquals(200, it.code)
+                assertEquals("media:$seg1", it.body.string())
+            }
+            val deadline = System.currentTimeMillis() + 3000
+            while (System.currentTimeMillis() < deadline && (cdnHits[seg2]?.get() ?: 0) == 0) {
+                Thread.sleep(50)
+            }
+            assertEquals(1, cdnHits[seg2]?.get() ?: 0, "readAhead should prefetch $seg2 via DashProxy")
+
+            // 3. Even when the query token rotates on manifest refresh, seg2 is served from readAhead memory (no extra CDN fetch)
+            client.newCall(okhttp3.Request.Builder().url("${base}b0/$seg2?__hdnea__=st=200~hmac=bbb").build()).execute().use {
+                assertEquals(200, it.code)
+                assertEquals("media:$seg2", it.body.string())
+            }
+            assertEquals(1, cdnHits[seg2]?.get() ?: 0, "seg2 with rotated token must be served from readAhead cache")
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            DashProxy.cancel(wrapped)
+            manifestServer.stop(0)
+            cdnServer.stop(0)
+        }
+    }
+
+    @Test
+    fun testManifestWithPrivateAbsoluteSegmentTemplateUrlIsBlocked() {
+        val manifestServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        manifestServer.createContext("/evil.mpd") { ex ->
+            val body = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic">
+ <Period id="1">
+  <AdaptationSet mimeType="video/mp4">
+   <SegmentTemplate timescale="1000" media="http://169.254.169.254/latest/seg_${'$'}Time${'$'}.m4s">
+    <SegmentTimeline><S t="0" d="2000" r="2"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="v1" bandwidth="500000"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        manifestServer.start()
+        var wrapped: String? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            wrapped = DashProxy.wrap("http://127.0.0.1:${manifestServer.address.port}/evil.mpd", emptyMap())
+            val code = okhttp3.OkHttpClient().newCall(okhttp3.Request.Builder().url(wrapped).build()).execute().use { it.code }
+            assertEquals(403, code, "Private-network absolute SegmentTemplate URL must be rejected with 403")
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            DashProxy.cancel(wrapped)
+            manifestServer.stop(0)
+        }
+    }
 }
 

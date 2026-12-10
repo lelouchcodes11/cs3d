@@ -18,7 +18,12 @@ import java.util.concurrent.ConcurrentHashMap
  * priority thread, a frame about every 0.3 s, coarse first (every 8th point, then every 4th ...) so the bar has previews at once and fills in.
  * The decoded frames are kept in memory (about 20 KB each); nothing is left on disk.
  */
-class SeekThumbs(private val source: Source, private val durationMs: Long) {
+class SeekThumbs(
+    private val source: Source,
+    private val durationMs: Long,
+    /** True while the main player is buffering or low on cache: pause background seeks so playback keeps full bandwidth */
+    private val shouldPause: () -> Boolean = { false },
+) {
     /** What the player opened: the final address (the local proxy for HLS/DASH) and the headers that go with it */
     class Source(val url: String, val userAgent: String?, val referer: String?, val headers: Map<String, String>)
 
@@ -158,6 +163,8 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
             var failures = 0
             for (i in order) {
                 if (closed) return
+                while (!closed && shouldPause()) Thread.sleep(500)
+                if (closed) return
                 if (frames.containsKey(i)) continue
                 val t = durationMs / 1000.0 * i / (count - 1).coerceAtLeast(1)
                 // not at the very end: the last second has no keyframe of its own
@@ -203,7 +210,7 @@ class SeekThumbs(private val source: Source, private val durationMs: Long) {
                     failures = 0
                 }
                 // easy on the network and the CPU: the film is being watched at the same time
-                Thread.sleep(250)
+                Thread.sleep(450)
             }
             Log.i(TAG, "previews done: ${frames.size} of $count")
         } finally {

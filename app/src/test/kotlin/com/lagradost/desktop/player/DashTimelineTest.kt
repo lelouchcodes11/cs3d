@@ -79,4 +79,38 @@ class DashTimelineTest {
         assertEquals("good", tl.tracks.first().id)
         assertEquals(14L, tl.tracks.first().newest(0L))
     }
+
+    @Test
+    fun matchesProxiedTemplateWithRotatingAuthQueryToken() {
+        val mpd = """
+            <MPD><Period><AdaptationSet>
+              <SegmentTemplate timescale="600"
+                media="b0/Star_Sports_1_BTS-${'$'}RepresentationID${'$'}-${'$'}Time${'$'}.dash?__hdnea__=st=100~hmac=aaa">
+                <SegmentTimeline><S t="1078131375845" d="1200" r="4"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="video=2702400" bandwidth="2702400"/>
+            </AdaptationSet></Period></MPD>
+        """.trimIndent()
+        val tl = DashTimeline.parse(mpd)
+        assertNotNull(tl)
+        val matched = tl.match("Star_Sports_1_BTS-video=2702400-1078131375845.dash?__hdnea__=st=200~hmac=bbb")
+        assertNotNull(matched)
+        assertEquals("video=2702400", matched.first.id)
+        assertEquals(1078131375845L, matched.second)
+        assertEquals(
+            "Star_Sports_1_BTS-video=2702400-1078131377045.dash?__hdnea__=st=200~hmac=bbb",
+            matched.first.withValue("Star_Sports_1_BTS-video=2702400-1078131375845.dash?__hdnea__=st=200~hmac=bbb", 1078131377045L),
+        )
+    }
+
+    @Test
+    fun matchesTimeTokenInsideQueryString() {
+        val mpd = liveMpd("""<S t="1000" d="2000" r="3"/>""", media = "seg.m4s?t=\$Time\$&amp;k=1")
+        val tl = DashTimeline.parse(mpd)
+        assertNotNull(tl)
+        val matched = tl.match("seg.m4s?t=3000&k=1")
+        assertNotNull(matched)
+        assertEquals(3000L, matched.second)
+        assertEquals("seg.m4s?t=5000&k=1", matched.first.withValue("seg.m4s?t=3000&k=1", 5000L))
+    }
 }

@@ -56,8 +56,37 @@ object DashProxy {
      * numbers it asks for back into hex when the segment is fetched from the server.
      */
     private val PERIOD = Regex("""<(\w+:)?Period\b""")
+    private val DYNAMIC_MPD = Regex("""<MPD\b[^>]*\btype\s*=\s*["']dynamic["']""")
+    private val TEMPLATE_URL_ATTR = Regex("""(\b(?:initialization|media)\s*=\s*)(["'])([^"']+)\2""")
 
     private fun hasPeriod(manifest: ByteArray): Boolean = PERIOD.containsMatchIn(String(manifest, Charsets.ISO_8859_1))
+
+    private fun registerBase(entry: Entry, address: String): Int {
+        val existing = entry.bases.indexOf(address)
+        if (existing >= 0) return existing
+        synchronized(entry.bases) {
+            val again = entry.bases.indexOf(address)
+            if (again >= 0) return again
+            entry.bases.add(address)
+            return entry.bases.size - 1
+        }
+    }
+
+    /** Splits an absolute `initialization` or `media` attribute into `(baseDir, relativeSuffix)` before any `$Template$` or `?query`. */
+    private fun splitAbsoluteTemplateUrl(rawUrl: String, baseDir: String): Pair<String, String>? {
+        val decoded = rawUrl.trim().replace("&amp;", "&")
+        val resolved = when {
+            decoded.startsWith("http://", ignoreCase = true) || decoded.startsWith("https://", ignoreCase = true) -> decoded
+            decoded.startsWith("//") -> baseDir.toHttpUrlOrNull()?.resolve(decoded)?.toString() ?: return null
+            else -> return null
+        }
+        val schemeEnd = resolved.indexOf("://").takeIf { it >= 0 }?.plus(3) ?: return null
+        val queryStart = resolved.indexOf('?', schemeEnd).let { if (it < 0) resolved.length else it }
+        val dollarStart = resolved.indexOf('$', schemeEnd).let { if (it < 0 || it > queryStart) queryStart else it }
+        val lastSlash = resolved.lastIndexOf('/', dollarStart - 1)
+        if (lastSlash < schemeEnd) return null
+        return resolved.substring(0, lastSlash + 1) to resolved.substring(lastSlash + 1)
+    }
 
     private fun normalize(entry: Entry, bytes: ByteArray): ByteArray {
         val raw = String(bytes, Charsets.UTF_8)
@@ -67,7 +96,7 @@ object DashProxy {
             entry.periodsMerged = true
             Log.i(TAG, "live manifest: ${Regex("<Period\\b").findAll(raw).count()} periods (ad markers) given to the player as one")
         }
-        // Validate every <BaseURL> in the manifest before handing it to the player or routing through this proxy
+        // Validate every <BaseURL> and absolute <SegmentTemplate> URL in the manifest before handing it to the player or routing through this proxy
         for (b in BASE_URL.findAll(text)) {
             val rawBase = b.groupValues[2].trim().replace("&amp;", "&")
             if (rawBase.isEmpty()) continue
@@ -75,6 +104,11 @@ object DashProxy {
                 entry.baseDir.toHttpUrlOrNull()?.resolve(rawBase)?.toString() ?: rawBase
             } else rawBase
             PrivateNetworkHttp.requireAllowedHttpUrl(resolved)
+        }
+        for (t in TEMPLATE_URL_ATTR.findAll(text)) {
+            splitAbsoluteTemplateUrl(t.groupValues[3], entry.baseDir)?.let { (base, _) ->
+                PrivateNetworkHttp.requireAllowedHttpUrl(base)
+            }
         }
         val m = HEX_NUMBER.find(text)
         val transformed = if (m != null) {
@@ -84,12 +118,16 @@ object DashProxy {
         } else {
             text
         }
-        if (m == null && entry.interceptor == null) {
+        val isLive = entry.live || DYNAMIC_MPD.containsMatchIn(transformed.substring(0, minOf(transformed.length, 4096)))
+        if (m == null && entry.interceptor == null && !isLive) {
             return if (text === raw) bytes else text.toByteArray(Charsets.UTF_8)
         }
-        // The segments of a hex-numbered or intercepted manifest are on the CDNs its absolute BaseURLs name, and ffmpeg would fetch them from there itself.
-        // They are routed through here instead (as "b<n>/" or "b<n>" next to the manifest), so that hex numbers can be turned back or the interceptor can run on every segment.
-        return BASE_URL.replace(transformed) { b ->
+        // Route absolute <BaseURL> and absolute <SegmentTemplate initialization/media> URLs through this proxy so live manifests
+        // (e.g. Jio TV+ CDNs with full https:// template URLs) get parallel readAhead, waitForListing, repeat-segment refusal, and
+        // pooled OkHttp retries — and hex-numbered / intercepted manifests stay proxied.
+        var hasBaseUrl = false
+        val withBases = BASE_URL.replace(transformed) { b ->
+            hasBaseUrl = true
             val rawAddress = b.groupValues[2].trim().replace("&amp;", "&")
             val address = when {
                 rawAddress.startsWith("http://", ignoreCase = true) || rawAddress.startsWith("https://", ignoreCase = true) -> rawAddress
@@ -97,10 +135,19 @@ object DashProxy {
                 else -> return@replace b.value
             }
             PrivateNetworkHttp.requireAllowedHttpUrl(address)
-            val i = entry.bases.indexOf(address).takeIf { it >= 0 } ?: run { entry.bases.add(address); entry.bases.size - 1 }
+            val i = registerBase(entry, address)
             val suffix = if (address.endsWith("/") && '?' !in address) "/" else ""
             "${b.groupValues[1]}b$i$suffix</BaseURL>"
-        }.toByteArray(Charsets.UTF_8)
+        }
+        val withTemplates = TEMPLATE_URL_ATTR.replace(withBases) { t ->
+            val (base, suffix) = splitAbsoluteTemplateUrl(t.groupValues[3], entry.baseDir) ?: return@replace t.value
+            PrivateNetworkHttp.requireAllowedHttpUrl(base)
+            val i = registerBase(entry, base)
+            val prefix = if (hasBaseUrl) "/d/${entry.id}/b$i/" else "b$i/"
+            val escapedSuffix = suffix.replace("&", "&amp;")
+            "${t.groupValues[1]}${t.groupValues[2]}$prefix$escapedSuffix${t.groupValues[2]}"
+        }
+        return withTemplates.toByteArray(Charsets.UTF_8)
     }
 
     private val BASE_URL = Regex("""(<BaseURL[^>]*>)([^<]*)</BaseURL>""")
@@ -118,9 +165,25 @@ object DashProxy {
      * the video and of the sound by itself, in parallel). While a live segment is being answered the next [AHEAD] ones of that stream are fetched here, at
      * the same time, and answered from memory when they are asked for.
      */
-    private const val AHEAD = 2
+    private const val AHEAD = 3
+    private const val AHEAD_LIMIT = 18
     private const val AHEAD_MAX_BYTES = 16L * 1024 * 1024
-    private val aheadPool by lazy { Executors.newFixedThreadPool(6) { r -> Thread(r, "DashAhead").apply { isDaemon = true } } }
+    private const val MANIFEST_BG_REFRESH_MS = 1_800L
+    private const val MANIFEST_CACHE_MAX_AGE_MS = 10_000L
+    private val aheadPool by lazy { Executors.newFixedThreadPool(8) { r -> Thread(r, "DashAhead").apply { isDaemon = true } } }
+
+    private fun resolveSegmentUrl(entry: Entry, routedBase: String?, serverRest: String, rawQuery: String?): String {
+        val targetBase = when {
+            routedBase == null -> entry.baseDir + serverRest
+            serverRest.isEmpty() -> routedBase
+            else -> routedBase.toHttpUrlOrNull()?.resolve(serverRest)?.toString() ?: (routedBase + serverRest)
+        }
+        val extraQuery = rawQuery ?: if (routedBase == null) entry.tokenQuery else null
+        return targetBase + (extraQuery?.let { if (targetBase.contains('?')) "&$it" else "?$it" } ?: "")
+    }
+
+    private fun aheadKey(track: DashTimeline.Track, url: String): String =
+        if (track.queryInPattern) url else url.substringBefore('?')
 
     private fun readAhead(entry: Entry, m: Pair<DashTimeline.Track, Long>, rest: String, rawQuery: String?, routedBase: String?) {
         if (System.getProperty("cloudstream.noreadahead") != null) return
@@ -130,12 +193,13 @@ object DashProxy {
             val next = track.withValue(withQuery, v) ?: continue
             val nextRest = next.substringBefore('?')
             val nextQuery = if (next.contains('?')) next.substringAfter('?') else null
-            val url = (routedBase ?: entry.baseDir) + entry.serverPath(nextRest) + ((nextQuery ?: entry.tokenQuery)?.let { "?$it" } ?: "")
-            if (entry.ahead.containsKey(url)) continue
+            val url = resolveSegmentUrl(entry, routedBase, entry.serverPath(nextRest), nextQuery)
+            val cacheKey = aheadKey(track, url)
+            if (entry.ahead.containsKey(cacheKey)) continue
             if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead scheduled ${nextRest.takeLast(30)}")
-            entry.ahead[url] = java.util.concurrent.CompletableFuture.supplyAsync({ runCatching { fetchWhole(entry, url) }.onFailure { Log.w(TAG, "ahead failed: ${it.message}") }.getOrNull() }, aheadPool)
-            entry.aheadOrder.add(url)
-            while (entry.aheadOrder.size > 12) entry.aheadOrder.poll()?.let { entry.ahead.remove(it) }
+            entry.ahead[cacheKey] = java.util.concurrent.CompletableFuture.supplyAsync({ runCatching { fetchWhole(entry, url) }.onFailure { Log.w(TAG, "ahead failed: ${it.message}") }.getOrNull() }, aheadPool)
+            entry.aheadOrder.add(cacheKey)
+            while (entry.aheadOrder.size > AHEAD_LIMIT) entry.aheadOrder.poll()?.let { entry.ahead.remove(it) }
         }
     }
 
@@ -194,6 +258,7 @@ object DashProxy {
     }
 
     private class Entry(
+        val id: String,
         val url: String,
         val headers: Map<String, String>,
         val name: String,
@@ -346,6 +411,15 @@ object DashProxy {
 
         @Volatile
         var manifestAt = 0L
+        @Volatile
+        var cachedManifestBytes: ByteArray? = null
+        @Volatile
+        var cachedManifestType: String? = null
+        @Volatile
+        var cachedManifestSeq = 0L
+        @Volatile
+        var servedManifestSeq = 0L
+        val manifestRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
         val manifestLock = Any()
 
         @Volatile
@@ -453,12 +527,56 @@ object DashProxy {
                         call.cancel()
                         return
                     }
-                    call.execute().use { r -> if (r.isSuccessful) { followManifest(entry, r); learn(entry, normalize(entry, r.body.bytes()), r.header("Date")) } else entry.manifestAt = System.currentTimeMillis() }
+                    call.execute().use { r ->
+                        if (r.isSuccessful) {
+                            followManifest(entry, r)
+                            val normalized = normalize(entry, r.body.bytes())
+                            learn(entry, normalized, r.header("Date"))
+                            entry.cachedManifestBytes = normalized
+                            entry.cachedManifestType = r.header("Content-Type")
+                            entry.cachedManifestSeq++
+                        } else entry.manifestAt = System.currentTimeMillis()
+                    }
                 } finally {
                     entry.activeCalls.remove(call)
                 }
             }.onFailure { entry.manifestAt = System.currentTimeMillis() }
         }
+    }
+
+    /** Proactively refreshes a live manifest in the background so ffmpeg's periodic MPD reloads answer from memory instead of blocking playback on slow origins. */
+    private fun maybeRefreshManifestAsync(entry: Entry) {
+        if (!entry.live || entry.cancelled) return
+        if (System.currentTimeMillis() - entry.manifestAt < MANIFEST_BG_REFRESH_MS) return
+        if (!entry.manifestRefreshInFlight.compareAndSet(false, true)) return
+        aheadPool.execute {
+            try {
+                refreshManifest(entry)
+            } finally {
+                entry.manifestRefreshInFlight.set(false)
+            }
+        }
+    }
+
+    private fun sendManifest(ex: HttpExchange, entry: Entry, bytes: ByteArray, contentType: String?) {
+        val trace = System.getProperty("cloudstream.dashtrace") != null
+        var toPlayer = if (entry.live) startInsideWindow(entry, capQuality(entry, bytes)) else bytes
+        // a live list without its content (owner's log: the player refused 40 of them in a minute, "missing Period node", while the
+        // channel stood still): said once a minute with where the content was lost, and the list as the site sent it goes out
+        // when it was the app's own trimming that lost it
+        if (entry.live && !hasPeriod(toPlayer)) {
+            val fromSite = hasPeriod(bytes)
+            val now = System.currentTimeMillis()
+            if (now - entry.emptyListLogAt > 60_000) {
+                entry.emptyListLogAt = now
+                Log.w(TAG, "live manifest without a Period (${bytes.size} bytes from the site, ${toPlayer.size} to the player): ${if (fromSite) "lost in the app's trimming, sent as the site gave it" else "the site sent it so"}")
+            }
+            if (fromSite) toPlayer = bytes
+        }
+        if (trace) Log.i(TAG, "TRACE manifest answered ${bytes.size} bytes, sent ${toPlayer.size}")
+        ex.responseHeaders.add("Content-Type", contentType ?: "application/dash+xml")
+        ex.sendResponseHeaders(200, toPlayer.size.toLong())
+        if (!ex.requestMethod.equals("HEAD", true)) ex.responseBody.write(toPlayer)
     }
 
     /**
@@ -490,7 +608,7 @@ object DashProxy {
     private val client by lazy {
         val base = com.lagradost.cloudstream3.app.baseClient
         PrivateNetworkHttp.guard(
-            base.newBuilder().callTimeout(0, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).readTimeout(6, TimeUnit.SECONDS),
+            base.newBuilder().callTimeout(0, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS),
             base.dns,
         ).build()
     }
@@ -561,7 +679,7 @@ object DashProxy {
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "manifest.mpd" }
-        entries[id] = Entry(url, headers, name, interceptor).also {
+        entries[id] = Entry(id, url, headers, name, interceptor).also {
             it.maxBandwidth = maxBandwidth
             it.exactBandwidth = exactBandwidth
             // a live channel opened at a given distance behind its live edge (the player's seek past its memory, or another source): 0 is the default, 30 s
@@ -608,7 +726,7 @@ object DashProxy {
     private fun handle(ex: HttpExchange) {
         val path = ex.requestURI.rawPath.removePrefix("/d/")
         val entry = entries[path.substringBefore('/')]
-        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers))) return
+        if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(entry?.headers))) return
         if (entry == null) { ex.sendResponseHeaders(404, -1); return }
         if (entry.cancelled) {
             ex.sendResponseHeaders(503, -1)
@@ -623,16 +741,20 @@ object DashProxy {
         val rest = routed?.second ?: asked
         // a manifest that was reached through a redirect with a token in its address: the segments get the token too (as a cookie it is sent by itself)
         val serverRest = entry.serverPath(rest)
-        val targetBase = when {
-            routed == null -> entry.baseDir + serverRest
-            serverRest.isEmpty() -> routed.first
-            else -> routed.first.toHttpUrlOrNull()?.resolve(serverRest)?.toString() ?: (routed.first + serverRest)
-        }
-        val extraQuery = ex.requestURI.rawQuery ?: if (routed == null) entry.tokenQuery else null
-        val url = if (isManifest) entry.url else targetBase + (extraQuery?.let { if (targetBase.contains('?')) "&$it" else "?$it" } ?: "")
+        val url = if (isManifest) entry.url else resolveSegmentUrl(entry, routed?.first, serverRest, ex.requestURI.rawQuery)
         if (!PrivateNetworkHttp.isAllowedHttpUrl(url)) {
             ex.sendResponseHeaders(403, -1)
             return
+        }
+        // Serve an already background-refreshed live manifest immediately when it is newer than what the player last received
+        if (isManifest && entry.live) {
+            val cached = entry.cachedManifestBytes
+            val seq = entry.cachedManifestSeq
+            if (cached != null && seq > entry.servedManifestSeq && System.currentTimeMillis() - entry.manifestAt < MANIFEST_CACHE_MAX_AGE_MS) {
+                entry.servedManifestSeq = seq
+                sendManifest(ex, entry, cached, entry.cachedManifestType)
+                return
+            }
         }
         // the segment's place in the live manifest: which stream, which number (or time)
         val matched = if (!isManifest && entry.live) entry.timeline?.match(rest + (ex.requestURI.rawQuery?.let { "?$it" } ?: "")) else null
@@ -668,9 +790,12 @@ object DashProxy {
         // the next segments of this stream are fetched while this one is answered; one that was fetched ahead is answered from memory
         // only for a stream the player has read from before: it opens the first segment of every quality (and of every language) and plays one of them,
         // and fetching ahead for the others would take the bandwidth the one that plays needs
-        if (matched != null && key != null && entry.last[key] != null) readAhead(entry, matched, rest, ex.requestURI.rawQuery, routed?.first)
+        if (matched != null && key != null && entry.last[key] != null) {
+            readAhead(entry, matched, rest, ex.requestURI.rawQuery, routed?.first)
+            maybeRefreshManifestAsync(entry)
+        }
         if (matched != null && !ex.requestMethod.equals("HEAD", true)) {
-            val pending = entry.ahead.remove(url)
+            val pending = entry.ahead.remove(aheadKey(matched.first, url))
             if (pending != null) {
                 val hit = runCatching { pending.get(if (entry.interceptor != null) 60 else 15, TimeUnit.SECONDS) }.getOrNull()
                 if (hit != null && !entry.cancelled && serveCached(ex, hit)) {
@@ -713,28 +838,18 @@ object DashProxy {
                     if (isManifest) {
                         followManifest(entry, r)
                         val bytes = normalize(entry, body.bytes())
-                        if (!entry.live && Regex("""<MPD\b[^>]*\btype\s*=\s*["']dynamic["']""").containsMatchIn(String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8))) {
+                        if (!entry.live && DYNAMIC_MPD.containsMatchIn(String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8))) {
                             entry.live = true
                             Log.i(TAG, "live manifest: repeated segments are refused")
                         }
-                        if (entry.live) learn(entry, bytes, r.header("Date"))
-                        var toPlayer = if (entry.live) startInsideWindow(entry, capQuality(entry, bytes)) else bytes
-                        // a live list without its content (owner's log: the player refused 40 of them in a minute, "missing Period node", while the
-                        // channel stood still): said once a minute with where the content was lost, and the list as the site sent it goes out
-                        // when it was the app's own trimming that lost it
-                        if (entry.live && !hasPeriod(toPlayer)) {
-                            val fromSite = hasPeriod(bytes)
-                            val now = System.currentTimeMillis()
-                            if (now - entry.emptyListLogAt > 60_000) {
-                                entry.emptyListLogAt = now
-                                Log.w(TAG, "live manifest without a Period (${bytes.size} bytes from the site, ${toPlayer.size} to the player): ${if (fromSite) "lost in the app's trimming, sent as the site gave it" else "the site sent it so"}")
-                            }
-                            if (fromSite) toPlayer = bytes
+                        if (entry.live) {
+                            learn(entry, bytes, r.header("Date"))
+                            entry.cachedManifestBytes = bytes
+                            entry.cachedManifestType = r.header("Content-Type")
+                            val seq = ++entry.cachedManifestSeq
+                            entry.servedManifestSeq = seq
                         }
-                        if (trace) Log.i(TAG, "TRACE manifest answered ${bytes.size} bytes, sent ${toPlayer.size}")
-                        ex.responseHeaders.add("Content-Type", r.header("Content-Type") ?: "application/dash+xml")
-                        ex.sendResponseHeaders(200, toPlayer.size.toLong())
-                        if (!ex.requestMethod.equals("HEAD", true)) ex.responseBody.write(toPlayer)
+                        sendManifest(ex, entry, bytes, r.header("Content-Type"))
                         return
                     }
                     r.header("Content-Type")?.let { ex.responseHeaders.add("Content-Type", it) }
