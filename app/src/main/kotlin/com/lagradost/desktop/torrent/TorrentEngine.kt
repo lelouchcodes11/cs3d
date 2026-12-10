@@ -142,6 +142,11 @@ object TorrentEngine {
         }
     }
 
+    internal fun reloadForTest() {
+        synchronized(this) { loaded = false }
+        load()
+    }
+
     private fun savePrefs() {
         runCatching {
             prefs().edit().putBoolean(PREF + "enabled", enabled).putInt(PREF + "port", port).putInt(PREF + "cache_mb", cacheMb)
@@ -373,7 +378,7 @@ object TorrentEngine {
     private val base: String get() = "http://127.0.0.1:$port"
     /** An address of a file of a torrent this engine serves (the video, a subtitle file) */
     fun isOwnAddress(url: String): Boolean = url.startsWith("http://127.0.0.1:" + port + "/stream/")
-    @Volatile private var process: Process? = null
+    @Volatile private var process: ProcessConfine.ConfinedProcess? = null
     @Volatile private var settingsApplied = false
     @Volatile private var lastUse = 0L
     private var idleJob: Job? = null
@@ -446,7 +451,8 @@ object TorrentEngine {
         if (!installed) throw TorrentException("The torrent engine is not installed. Turn on torrent streaming in Settings > Stremio & torrents.")
         lastUse = System.currentTimeMillis()
         synchronized(startLock) {
-            if (process?.isAlive == true && echo()) return@synchronized
+            if (process?.isAlive() == true && echo()) return@synchronized
+            process?.let { it.destroy(); process = null }
             // an engine of an earlier run that was left behind on the port: closed first
             if (echo()) runCatching { http.newCall(Request.Builder().url("$base/shutdown").build()).execute().close() }.also { Thread.sleep(500) }
             if (!runCatching { ServerSocket(port, 1, java.net.InetAddress.getByName("127.0.0.1")).use { true } }.getOrDefault(false)) {
@@ -454,8 +460,6 @@ object TorrentEngine {
                 savePrefs()
             }
             verifyBinary()
-            // the folders the engine writes in are marked low integrity; with that done the engine itself runs at the low level (see ProcessConfine)
-            val lowOk = ProcessConfine.prepareFolder(dataDir) && ProcessConfine.prepareFolder(cacheDir)
             val command = listOf(binary.absolutePath, "-p", port.toString(), "-i", "127.0.0.1", "-d", dataDir.absolutePath, "-l", logFile.absolutePath, "--dontkill")
             // twice at most: the engine writes its settings file at its first start, so a port can only be put in it from then on
             for (attempt in 0..1) {
@@ -463,22 +467,38 @@ object TorrentEngine {
                 Log.i(TAG, "starting ${command.drop(1).joinToString(" ")} (peers on port $peerPort)")
                 settingsApplied = false
                 val logBefore = logFile.length()
-                process = ProcessBuilder(command).directory(dir).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-                process?.let { ProcessConfine.confine(it, lowIntegrity = lowOk) }
+                val launched = try {
+                    // fail-closed: folders are verified low-integrity and the child starts suspended into a job + low token before resuming
+                    ProcessConfine.launchConfined(
+                        command = command,
+                        workingDir = dir,
+                        writableFolders = listOf(dataDir, cacheDir),
+                    )
+                } catch (e: ProcessConfine.ConfinementException) {
+                    Log.e(TAG, "refusing to start TorrServer unconfined: ${e.message}")
+                    throw TorrentException("The torrent engine could not be started in its Windows sandbox: ${e.message}")
+                }
+                process = launched
                 val until = System.currentTimeMillis() + 25_000
                 var closed = false
                 while (System.currentTimeMillis() < until) {
                     if (echo()) break
-                    if (process?.isAlive != true) { closed = true; break }
+                    if (!launched.isAlive()) { closed = true; break }
                     Thread.sleep(250)
                 }
                 if (!closed) break
+                launched.destroy()
+                process = null
                 val why = runCatching { java.io.RandomAccessFile(logFile, "r").use { f -> f.seek(logBefore.coerceAtMost(f.length())); ByteArray((f.length() - f.filePointer).toInt().coerceAtMost(8192)).also { f.readFully(it) }.decodeToString() } }.getOrDefault("")
                 val portRefused = "BTS.Connect() error" in why
                 Log.w(TAG, "the engine closed at its start" + if (portRefused) ": the port for peers could not be used" else "")
                 if (!portRefused || attempt == 1) throw TorrentException("The torrent engine closed right after it started (see ${logFile.path})")
             }
-            if (!echo()) throw TorrentException("The torrent engine did not start in time")
+            if (!echo()) {
+                process?.destroy()
+                process = null
+                throw TorrentException("The torrent engine did not start in time")
+            }
         }
         applySettings()
         startIdleWatch()
@@ -537,7 +557,8 @@ object TorrentEngine {
         progress = null
         val p = process ?: return
         runCatching { http.newBuilder().callTimeout(2, TimeUnit.SECONDS).build().newCall(Request.Builder().url("$base/shutdown").build()).execute().close() }
-        runCatching { if (!p.waitFor(2, TimeUnit.SECONDS)) { p.destroyForcibly(); p.waitFor(3, TimeUnit.SECONDS) } }
+        runCatching { p.waitFor(2_000) }
+        runCatching { p.destroy() }
         process = null
         settingsApplied = false
         Log.i(TAG, "engine stopped")
@@ -825,7 +846,7 @@ object TorrentEngine {
     suspend fun open(link: ExtractorLink, hasAlternative: Boolean = false, runtimeSec: Int? = null, resumeMs: Long? = null, owner: Any? = null, next: ExtractorLink? = null, report: (TorrentProgress) -> Unit): Opened = withContext(Dispatchers.IO) {
         load()
         if (!enabled) throw TorrentException("Torrent streaming is off. Turn it on in Settings > Stremio & torrents.")
-        report(TorrentProgress(if (process?.isAlive == true) "Opening the torrent…" else "Starting the torrent engine…"))
+        report(TorrentProgress(if (process?.isAlive() == true) "Opening the torrent…" else "Starting the torrent engine…"))
         ensureRunning()
         val mine = tickets.incrementAndGet()
         // the torrent of the video before is let go of here, but only dropped once the new one is known: the next episode of a season pack is

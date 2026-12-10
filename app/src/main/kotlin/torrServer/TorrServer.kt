@@ -27,11 +27,42 @@ object TorrServer {
         "TorrServer-darwin-arm64" to "2b1d47a2b6c57f891413fe19e28439647b3b7f02b751b8a129d848770308e864",
     )
 
+    private sealed class ManagedProcess {
+        abstract fun isAlive(): Boolean
+        abstract fun exitCode(): Int?
+        abstract fun destroy()
+
+        class Confined(private val p: ProcessConfine.ConfinedProcess) : ManagedProcess() {
+            override fun isAlive(): Boolean = p.isAlive()
+            override fun exitCode(): Int? = p.exitCode()
+            override fun destroy() = p.destroy()
+        }
+
+        class Plain(private val p: Process) : ManagedProcess() {
+            override fun isAlive(): Boolean = p.isAlive
+            override fun exitCode(): Int? = if (p.isAlive) null else p.exitValue()
+            override fun destroy() {
+                p.destroy()
+                if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly()
+            }
+        }
+    }
+
     @Volatile
-    private var process: Process? = null
+    private var process: ManagedProcess? = null
 
     @Volatile
     private var configDir: File? = null
+
+    @Volatile
+    internal var isWindowsProvider: () -> Boolean = { DesktopPlatform.isWindows }
+
+    @Volatile
+    internal var binaryProvider: () -> File = { binary() }
+
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread({ runCatching { stopTorrentServer() } }, "torrserver-legacy-shutdown"))
+    }
 
     private fun assetName(): String {
         val arch = System.getProperty("os.arch").lowercase()
@@ -112,7 +143,7 @@ object TorrServer {
             val config = File(dir).also { it.mkdirs() }
             configDir = config
             val realPort = if (port <= 0) freePort() else port.toInt()
-            val exe = binary()
+            val exe = binaryProvider()
             val cmd = listOf(
                 exe.absolutePath,
                 "-p", realPort.toString(),
@@ -120,17 +151,28 @@ object TorrServer {
                 "-i", "127.0.0.1",
                 "-l", File(config, "torrserver.log").absolutePath,
             )
-            // the folder it writes in is marked low integrity first; the program then runs at the low level with the job limits (see ProcessConfine)
-            val lowOk = ProcessConfine.prepareFolder(config)
-            val p = ProcessBuilder(cmd).directory(config).redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-            ProcessConfine.confine(p, lowIntegrity = lowOk)
+            val p: ManagedProcess = if (isWindowsProvider()) {
+                // fail-closed on Windows: folder low-integrity verification + suspended job/low-integrity launch
+                ManagedProcess.Confined(
+                    ProcessConfine.launchConfined(
+                        command = cmd,
+                        workingDir = config,
+                        writableFolders = listOf(config),
+                    )
+                )
+            } else {
+                ManagedProcess.Plain(
+                    ProcessBuilder(cmd).directory(config).redirectErrorStream(true)
+                        .redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+                )
+            }
             process = p
-            Runtime.getRuntime().addShutdownHook(Thread { p.destroy() })
             val deadline = System.currentTimeMillis() + 15_000
             while (System.currentTimeMillis() < deadline) {
-                if (!p.isAlive) {
-                    Log.e(TAG, "TorrServer exited with ${p.exitValue()}")
+                if (!p.isAlive()) {
+                    Log.e(TAG, "TorrServer exited with ${p.exitCode()}")
+                    p.destroy()
+                    process = null
                     return -1
                 }
                 if (echo(realPort)) {
@@ -141,6 +183,7 @@ object TorrServer {
             }
             Log.e(TAG, "TorrServer did not start in time")
             p.destroy()
+            process = null
             return -1
         } catch (t: Throwable) {
             Log.e(TAG, "Could not start TorrServer: ${Log.getStackTraceString(t)}")
@@ -164,10 +207,7 @@ object TorrServer {
     @JvmStatic
     @Synchronized
     fun stopTorrentServer() {
-        process?.let {
-            it.destroy()
-            if (!it.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) it.destroyForcibly()
-        }
+        process?.destroy()
         process = null
     }
 }
