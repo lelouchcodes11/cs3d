@@ -95,6 +95,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -106,6 +107,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
+import java.io.EOFException
 import java.io.IOException
 import java.io.OutputStream
 
@@ -802,8 +804,13 @@ object VideoDownloadManager {
         @Volatile
         var lastError: String? = null
 
-        /** returns what byte it has downloaded,
-         * so start at 10 and download 4 bytes = return 14
+        private data class ResolveResult(
+            val nextByte: Long,
+            val error: Throwable? = null,
+        )
+
+        /** returns what byte it has downloaded and any stream read error encountered,
+         * so start at 10 and download 4 bytes = return ResolveResult(14)
          *
          * the range is [startByte, endByte) to be able to do [a, b) [b, c) ect
          *
@@ -817,10 +824,10 @@ object VideoDownloadManager {
             endByte: Long?,
             buffer: ByteArray,
             callback: (suspend CoroutineScope.(LazyStreamDownloadResponse) -> Unit)
-        ): Long = withContext(Dispatchers.IO) {
+        ): ResolveResult = withContext(Dispatchers.IO) {
             var currentByte: Long = startByte
             val stopAt = endByte ?: Long.MAX_VALUE
-            if (currentByte >= stopAt) return@withContext currentByte
+            if (currentByte >= stopAt) return@withContext ResolveResult(currentByte)
 
             val request = app.get(
                 url,
@@ -838,7 +845,7 @@ object VideoDownloadManager {
             val code = request.code
             if (code == 416) {
                 request.body.closeQuietly()
-                return@withContext currentByte
+                return@withContext ResolveResult(currentByte)
             }
             if (code !in 200..299) {
                 request.body.closeQuietly()
@@ -856,7 +863,13 @@ object VideoDownloadManager {
                         if (n < 0) break
                         skip -= n
                     }
-                    if (skip > 0) return@withContext currentByte
+                    ensureActive()
+                    if (skip > 0) {
+                        return@withContext ResolveResult(
+                            currentByte,
+                            EOFException("Stream ended after skipping ${startByte - skip} of $startByte bytes")
+                        )
+                    }
                 }
                 // desktop: isActive: a stopped download read on to the end of the file (the read does not notice the stop), so a stopped film went
                 // on downloading in the background and its place in the queue stayed taken until it had all come
@@ -874,15 +887,19 @@ object VideoDownloadManager {
                         callback(LazyStreamDownloadResponse(buffer, start, currentByte))
                     }
                 }
+                ensureActive()
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
                 throw e
             } catch (t: Throwable) {
                 logError(t)
+                return@withContext ResolveResult(currentByte, t)
             } finally {
                 requestStream.closeQuietly()
             }
 
-            return@withContext currentByte
+            return@withContext ResolveResult(currentByte)
         }
 
         /** retries the resolve n times and returns true if successful */
@@ -898,11 +915,18 @@ object VideoDownloadManager {
             for (i in 0 until retries) {
                 try {
                     // in case
-                    start = resolve(start, end, buffer, callback)
+                    val result = resolve(start, end, buffer, callback)
+                    start = result.nextByte
+                    val error = result.error
+                    if (error != null) {
+                        lastError = error.message ?: error.javaClass.simpleName
+                        continue
+                    }
                     // no end defined, so we don't care exactly where it ended
                     if (end == null) return true
                     // we have download more or exactly what we needed
                     if (start >= end) return true
+                    lastError = "Stream ended early at $start of $end bytes"
                 } catch (_: IllegalStateException) {
                     return false
                 } catch (_: CancellationException) {
