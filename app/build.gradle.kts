@@ -418,8 +418,29 @@ val localProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
-fun secret(env: String, prop: String): String =
-    (System.getenv(env) ?: localProps.getProperty(prop) ?: "null").replace("\\", "\\\\").replace("\"", "\\\"")
+val requireSecrets = providers.gradleProperty("requireSecrets")
+    .map { it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
+fun secret(env: String, prop: String): String {
+    val raw = System.getenv(env)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: localProps.getProperty(prop)?.trim()?.takeIf { it.isNotEmpty() }
+    val valid = raw?.takeUnless { it.equals("null", ignoreCase = true) }
+    if (valid == null) {
+        if (requireSecrets) {
+            throw GradleException(
+                "Missing required secret: set environment variable '$env' or local.properties key '$prop' (enforced by -PrequireSecrets=true)"
+            )
+        }
+        return ""
+    }
+    return valid.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+val simklClientIdSecret = secret("SIMKL_CLIENT_ID", "simkl.id")
+val simklClientSecret = secret("SIMKL_CLIENT_SECRET", "simkl.secret")
+val malKeySecret = secret("MAL_KEY", "mal.key")
+val anilistKeySecret = secret("ANILIST_KEY", "anilist.key")
 
 /**
  * Copies [app/src/shims/AndroidPropertyShims.kt.tmpl] into every package under
@@ -478,10 +499,10 @@ val generateBuildConfig = tasks.register<GenerateBuildConfig>("generateBuildConf
             "VERSION_NAME" to "String \$NAME = \"$appVersion\"",
             "DESKTOP_VERSION" to "String \$NAME = \"$desktopVersion\"",
             "BUILD_DATE" to "long \$NAME = ${System.currentTimeMillis() / 86_400_000L * 86_400_000L}L",
-            "SIMKL_CLIENT_ID" to "String \$NAME = \"${secret("SIMKL_CLIENT_ID", "simkl.id")}\"",
-            "SIMKL_CLIENT_SECRET" to "String \$NAME = \"${secret("SIMKL_CLIENT_SECRET", "simkl.secret")}\"",
-            "MAL_KEY" to "String \$NAME = \"${secret("MAL_KEY", "mal.key")}\"",
-            "ANILIST_KEY" to "String \$NAME = \"${secret("ANILIST_KEY", "anilist.key")}\"",
+            "SIMKL_CLIENT_ID" to "String \$NAME = \"$simklClientIdSecret\"",
+            "SIMKL_CLIENT_SECRET" to "String \$NAME = \"$simklClientSecret\"",
+            "MAL_KEY" to "String \$NAME = \"$malKeySecret\"",
+            "ANILIST_KEY" to "String \$NAME = \"$anilistKeySecret\"",
         )
     )
     out.set(layout.buildDirectory.dir("generated/buildConfig/java"))

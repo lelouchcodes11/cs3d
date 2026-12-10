@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Syncs upstream CloudStream library and shared sources into this repository while
+# preserving desktop-only directories (library/src/desktopMain, shared/src/jvmMain)
+# and the WebViewResolver.android.kt exclusion in library/build.gradle.kts.
+#
+# Usage:
+#   tools/sync-upstream --check [ref]
+#   tools/sync-upstream [--repo <url-or-path>] [--skip-tests] [--dry-run] [ref]
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UPSTREAM_COMMIT_FILE="$REPO_ROOT/UPSTREAM_COMMIT"
+DEFAULT_REPO="${UPSTREAM_REPO:-https://github.com/recloudstream/cloudstream.git}"
+
+CHECK_ONLY=0
+SKIP_TESTS=0
+DRY_RUN=0
+UPSTREAM_URL="$DEFAULT_REPO"
+TARGET_REF=""
+
+# Only upstream-owned source trees are synced.
+# Desktop-only directories (library/src/desktopMain, shared/src/jvmMain) and
+# module build scripts are intentionally excluded.
+SYNC_PATHS=(
+  "library/src/commonMain"
+  "library/src/commonTest"
+  "library/src/jvmCommonMain"
+  "library/src/androidMain"
+  "shared/src/commonMain"
+)
+
+usage() {
+  cat <<'EOF'
+Usage:
+  tools/sync-upstream --check [--repo <url-or-path>] [ref]
+  tools/sync-upstream [--repo <url-or-path>] [--skip-tests] [--dry-run] [ref]
+
+Options:
+  --check             Compare UPSTREAM_COMMIT against upstream without modifying files.
+  --repo <url|path>   Upstream git repository URL or local path
+                      (default: https://github.com/recloudstream/cloudstream.git or $UPSTREAM_REPO).
+  --skip-tests        Skip running the full Gradle test suite after syncing.
+  --dry-run           Show what would change without modifying tracked files.
+  -h, --help          Show this help message.
+
+Arguments:
+  ref                 Target upstream commit SHA, tag, or branch (default: HEAD).
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)
+      CHECK_ONLY=1
+      shift
+      ;;
+    --repo)
+      [[ $# -ge 2 ]] || die "--repo requires an argument"
+      UPSTREAM_URL="$2"
+      shift 2
+      ;;
+    --skip-tests)
+      SKIP_TESTS=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      die "Unknown option: $1 (use --help for usage)"
+      ;;
+    *)
+      if [[ -n "$TARGET_REF" ]]; then
+        die "Unexpected extra argument: $1"
+      fi
+      TARGET_REF="$1"
+      shift
+      ;;
+  esac
+done
+
+[[ -f "$UPSTREAM_COMMIT_FILE" ]] || die "UPSTREAM_COMMIT not found at $UPSTREAM_COMMIT_FILE"
+CURRENT_SHA="$(head -n 1 "$UPSTREAM_COMMIT_FILE" | tr -d '[:space:]')"
+[[ -n "$CURRENT_SHA" ]] || die "UPSTREAM_COMMIT is empty"
+
+REF_DISPLAY="${TARGET_REF:-HEAD}"
+
+resolve_remote_ref() {
+  local ref="$1"
+  if [[ -z "$ref" || "$ref" == "HEAD" ]]; then
+    git ls-remote "$UPSTREAM_URL" HEAD | awk 'NR==1 { print $1 }'
+    return
+  fi
+  # Try exact ref, tag, or branch via ls-remote first (fast, no clone needed).
+  # Prefer peeled annotated tag commits (refs/tags/<tag>^{}) over the tag object SHA.
+  local refs sha
+  refs="$(git ls-remote "$UPSTREAM_URL" "$ref" "refs/heads/$ref" "refs/tags/$ref^{}" "refs/tags/$ref" 2>/dev/null || true)"
+  sha="$(printf '%s\n' "$refs" | awk '/\^\{\}$/ { print $1; exit }')"
+  if [[ -z "$sha" ]]; then
+    sha="$(printf '%s\n' "$refs" | awk 'NR==1 { print $1 }')"
+  fi
+  if [[ -n "$sha" ]]; then
+    echo "$sha"
+    return
+  fi
+  # If a raw 40-char hex SHA was passed, return it directly for --check
+  if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "$ref" | tr '[:upper:]' '[:lower:]'
+    return
+  fi
+  return 1
+}
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  UPSTREAM_SHA="$(resolve_remote_ref "$REF_DISPLAY")" || die "Could not resolve '$REF_DISPLAY' in $UPSTREAM_URL"
+  [[ -n "$UPSTREAM_SHA" ]] || die "Could not resolve '$REF_DISPLAY' in $UPSTREAM_URL"
+  echo "Repository:              $UPSTREAM_URL"
+  echo "Current UPSTREAM_COMMIT: $CURRENT_SHA"
+  echo "Upstream ($REF_DISPLAY): $UPSTREAM_SHA"
+  if [[ "$CURRENT_SHA" == "$UPSTREAM_SHA" ]]; then
+    echo "Status: up to date"
+  else
+    echo "Status: out of date (run 'tools/sync-upstream $UPSTREAM_SHA' to sync)"
+  fi
+  exit 0
+fi
+
+if [[ "$DRY_RUN" -eq 0 && -d "$REPO_ROOT/.git" ]]; then
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- "${SYNC_PATHS[@]}" UPSTREAM_COMMIT)" ]]; then
+    die "Working tree has uncommitted changes in synced paths or UPSTREAM_COMMIT; commit or stash them first (or use --dry-run)."
+  fi
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cs3d-sync-upstream.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+UPSTREAM_DIR="$TMP_DIR/upstream"
+echo "Fetching upstream from $UPSTREAM_URL ($REF_DISPLAY)..."
+git init -q "$UPSTREAM_DIR"
+git -C "$UPSTREAM_DIR" remote add origin "$UPSTREAM_URL"
+
+if [[ -z "$TARGET_REF" || "$TARGET_REF" == "HEAD" ]]; then
+  git -C "$UPSTREAM_DIR" fetch -q --depth 1 origin HEAD
+  git -C "$UPSTREAM_DIR" checkout -q FETCH_HEAD
+else
+  if git -C "$UPSTREAM_DIR" fetch -q --depth 1 origin "$TARGET_REF" 2>/dev/null; then
+    git -C "$UPSTREAM_DIR" checkout -q FETCH_HEAD
+  else
+    # Fallback for short SHAs or servers disallowing direct SHA fetch
+    git -C "$UPSTREAM_DIR" fetch -q origin
+    git -C "$UPSTREAM_DIR" checkout -q "$TARGET_REF"
+  fi
+fi
+
+RESOLVED_SHA="$(git -C "$UPSTREAM_DIR" rev-parse HEAD)"
+echo "Resolved upstream commit: $RESOLVED_SHA (was: $CURRENT_SHA)"
+
+for rel in "${SYNC_PATHS[@]}"; do
+  [[ -d "$UPSTREAM_DIR/$rel" ]] || die "Expected upstream directory missing: $rel"
+done
+
+# Guardrail: verify desktop-only directories and WebViewResolver exclusion before syncing
+[[ -d "$REPO_ROOT/library/src/desktopMain" ]] || die "Expected desktop directory missing: library/src/desktopMain"
+[[ -d "$REPO_ROOT/shared/src/jvmMain" ]] || die "Expected desktop directory missing: shared/src/jvmMain"
+grep -q 'WebViewResolver\.android\.kt' "$REPO_ROOT/library/build.gradle.kts" \
+  || die "Guard check failed: library/build.gradle.kts must exclude WebViewResolver.android.kt"
+
+sync_dir() {
+  local src="$1"
+  local dst="$2"
+  if command -v rsync >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      rsync -a --delete --itemize-changes --dry-run "$src/" "$dst/"
+    else
+      mkdir -p "$dst"
+      rsync -a --delete "$src/" "$dst/"
+    fi
+  else
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] Would replace $dst with $src"
+    else
+      rm -rf "$dst"
+      mkdir -p "$(dirname "$dst")"
+      cp -a "$src" "$dst"
+    fi
+  fi
+}
+
+for rel in "${SYNC_PATHS[@]}"; do
+  echo "Syncing $rel..."
+  sync_dir "$UPSTREAM_DIR/$rel" "$REPO_ROOT/$rel"
+done
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] Would update UPSTREAM_COMMIT: $CURRENT_SHA -> $RESOLVED_SHA"
+  echo "[dry-run] Desktop overrides preserved: library/src/desktopMain, shared/src/jvmMain"
+  exit 0
+fi
+
+printf '%s\n' "$RESOLVED_SHA" > "$UPSTREAM_COMMIT_FILE"
+echo "Updated UPSTREAM_COMMIT to $RESOLVED_SHA"
+
+# Post-sync guardrail verification
+[[ -d "$REPO_ROOT/library/src/desktopMain" ]] || die "Desktop directory missing after sync: library/src/desktopMain"
+[[ -d "$REPO_ROOT/shared/src/jvmMain" ]] || die "Desktop directory missing after sync: shared/src/jvmMain"
+grep -q 'WebViewResolver\.android\.kt' "$REPO_ROOT/library/build.gradle.kts" \
+  || die "Guard check failed after sync: WebViewResolver.android.kt exclusion missing from library/build.gradle.kts"
+
+if [[ "$SKIP_TESTS" -eq 1 ]]; then
+  echo "Skipping Gradle tests (--skip-tests)."
+  exit 0
+fi
+
+echo "Running full multi-module test suite..."
+(cd "$REPO_ROOT" && ./gradlew :library:jvmTest :android:test :app:test :app:assemble --no-daemon)
+echo "Upstream sync to $RESOLVED_SHA completed and verified."

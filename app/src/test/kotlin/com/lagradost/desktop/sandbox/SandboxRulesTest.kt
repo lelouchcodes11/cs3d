@@ -7,7 +7,11 @@ import java.net.NetPermission
 import java.net.SocketPermission
 import java.nio.file.LinkPermission
 import java.security.SecurityPermission
+<<<<<<< HEAD
+import org.junit.Assume.assumeTrue
+=======
 import java.util.PropertyPermission
+>>>>>>> origin/main
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -45,6 +49,7 @@ class SandboxRulesTest {
 
     @Test
     fun theDataFolderTheTemporaryFolderAndTheAppCanBeRead() {
+        assumeTrue("Windows path normalization", System.getProperty("os.name").lowercase().contains("win"))
         fine(FilePermission("$data\\code_cache\\dex-jvm\\x.jar", "read"))
         fine(FilePermission("c:\\temp\\a.tmp", "read,write"))
         fine(FilePermission("C:\\Program Files\\CloudStream\\app\\app.jar", "read"))
@@ -62,6 +67,7 @@ class SandboxRulesTest {
 
     @Test
     fun filesAreChangedOnlyInTheDataFolderAndTheTemporaryFolder() {
+        assumeTrue("Windows path normalization", System.getProperty("os.name").lowercase().contains("win"))
         fine(FilePermission("$data\\files\\a.json", "write"))
         fine(FilePermission("$data\\files\\a.json", "delete"))
         assertTrue(what(FilePermission("c:\\users\\me\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup\\run.bat", "write"))!!.startsWith("change the file "))
@@ -221,6 +227,7 @@ class SandboxRulesTest {
 
     @Test
     fun normalizeHandlesWildcardsAndOddInput() {
+        assumeTrue("Windows path normalization", System.getProperty("os.name").lowercase().contains("win"))
         assertEquals("c:\\temp", SandboxRules.normalize("C:\\Temp\\-"))
         assertEquals("c:\\temp\\a", SandboxRules.normalize("c:/temp/./b/../a"))
         assertNull(SandboxRules.normalize("<<ALL FILES>>"))

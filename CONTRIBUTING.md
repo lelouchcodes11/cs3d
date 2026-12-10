@@ -26,8 +26,11 @@ Thank you for your interest in contributing to **CloudStream for Windows**!
 # Run the desktop app from source (supports -PdataDir=<dir> and -PdevPort=<port>)
 .\gradlew.bat :app:runDev
 
-# Run unit tests
-.\gradlew.bat :app:test
+# Run unit tests across all modules (same command as CI)
+.\gradlew.bat :library:jvmTest :android:test :app:test :app:assemble
+
+# On Linux / macOS:
+# ./gradlew :library:jvmTest :android:test :app:test :app:assemble --no-daemon
 
 # Build the portable folder in dist/CloudStream-Portable
 .\gradlew.bat :app:portableDist
@@ -50,8 +53,24 @@ Thank you for your interest in contributing to **CloudStream for Windows**!
 | [`app/`](app) | Compose Desktop UI (`com.lagradost.desktop.ui`), native `libmpv` player (`com.lagradost.desktop.player`), Stremio & TorrServer integration, TMDB enrichment, in-app updater, and packaging tasks. |
 | [`android/`](android) | Desktop JVM implementation of the Android framework APIs (`Context`, `SharedPreferences`, `WebView` via WebView2/JCEF, `View`/`Fragment` bridge) that CloudStream and its `.cs3` extensions run on. |
 | [`library/`](library), [`shared/`](shared) | Upstream CloudStream 4.8 plugin contracts, extractors, and shared logic. |
-| [`tools/`](tools) | Build and packaging scripts (`tools/installer/cloudstream.iss`, `tools/libmpv/build.sh`, `tools/i18n`). |
+| [`tools/`](tools) | Build, sync, and packaging scripts (`tools/sync-upstream`, `tools/installer/cloudstream.iss`, `tools/libmpv/build.sh`, `tools/i18n`). |
 | [`docs/`](docs) | Screenshots used by the README. |
+
+---
+
+## Syncing Upstream CloudStream
+
+The `:library` and `:shared` modules track upstream CloudStream at the commit recorded in [`UPSTREAM_COMMIT`](UPSTREAM_COMMIT). Use `tools/sync-upstream` to check for updates or sync a specific commit/tag:
+
+```bash
+# Compare UPSTREAM_COMMIT against upstream HEAD without modifying files
+tools/sync-upstream --check
+
+# Sync upstream library and shared sources from a commit or tag, update UPSTREAM_COMMIT, and run all tests
+tools/sync-upstream <commit-or-tag>
+```
+
+`tools/sync-upstream` updates only upstream-owned source sets (`library/src/commonMain`, `library/src/commonTest`, `library/src/jvmCommonMain`, `library/src/androidMain`, `shared/src/commonMain`) and preserves desktop-only overrides (`library/src/desktopMain`, `shared/src/jvmMain`, and the `WebViewResolver.android.kt` exclusion in `library/build.gradle.kts`).
 
 ---
 

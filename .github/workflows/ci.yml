@@ -1,8 +1,19 @@
 name: CI
 
 on:
-  # manual only (Actions tab > CI > Run workflow): a Windows build on every push used up the monthly Actions minutes
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      run_windows:
+        description: "Run Windows native verification job"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # it only builds and tests: no write access to the repository for the job's token
 permissions:
@@ -10,6 +21,41 @@ permissions:
 
 jobs:
   build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install libmpv for player tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv2
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Compile and run tests
+        run: ./gradlew :library:jvmTest :android:test :app:test :app:assemble --no-daemon
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-linux
+          path: |
+            library/build/reports/tests/
+            android/build/reports/tests/
+            app/build/reports/tests/
+          if-no-files-found: warn
+
+  windows-verify:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -26,12 +72,16 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Compile and run tests
-        run: ./gradlew :app:test :app:assemble --no-daemon
+      - name: Compile and run tests (Windows native checks)
+        run: ./gradlew :library:jvmTest :android:test :app:test :app:assemble --no-daemon
 
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-reports
-          path: app/build/reports/tests/
+          name: test-reports-windows
+          path: |
+            library/build/reports/tests/
+            android/build/reports/tests/
+            app/build/reports/tests/
+          if-no-files-found: warn

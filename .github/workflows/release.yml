@@ -6,6 +6,11 @@ on:
       version:
         description: "Release version (e.g. 1.0.3)"
         required: false
+      require_secrets:
+        description: "Fail build if API secrets (Trakt/MDL/SIMKL/MAL/AniList) are missing"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -13,6 +18,13 @@ permissions:
 jobs:
   package:
     runs-on: windows-latest
+    env:
+      TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+      MDL_API_KEY: ${{ secrets.MDL_API_KEY }}
+      SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+      SIMKL_CLIENT_SECRET: ${{ secrets.SIMKL_CLIENT_SECRET }}
+      MAL_KEY: ${{ secrets.MAL_KEY }}
+      ANILIST_KEY: ${{ secrets.ANILIST_KEY }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,7 +41,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build MSI installer and Portable ZIP
-        run: ./gradlew :app:installerMsi :app:portableZip --no-daemon
+        run: ./gradlew :app:installerMsi :app:portableZip ${{ inputs.require_secrets && '-PrequireSecrets=true' || '' }} --no-daemon
 
       - name: Verify bundled license and native notices
         shell: pwsh
@@ -102,3 +114,37 @@ jobs:
             dist/release/*.exe
             dist/release/*.msi
             dist/release/*.zip
+
+  package-linux:
+    runs-on: ubuntu-latest
+    env:
+      TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+      MDL_API_KEY: ${{ secrets.MDL_API_KEY }}
+      SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+      SIMKL_CLIENT_SECRET: ${{ secrets.SIMKL_CLIENT_SECRET }}
+      MAL_KEY: ${{ secrets.MAL_KEY }}
+      ANILIST_KEY: ${{ secrets.ANILIST_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Linux tar.gz bundle
+        run: ./gradlew :app:linuxTar ${{ inputs.require_secrets && '-PrequireSecrets=true' || '' }} --no-daemon
+
+      - name: Print SHA-256 checksums
+        run: sha256sum dist/release/*.tar.gz
+
+      - name: Upload Linux release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudStream-Linux-Release
+          path: dist/release/*.tar.gz

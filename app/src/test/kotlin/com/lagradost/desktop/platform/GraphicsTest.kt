@@ -6,6 +6,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class GraphicsTest {
+    private val windows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
     @Test
     fun aStateFileIsReadWhateverIsInIt() {
         val s = Graphics.parseState("level=1\npending=2\n")
@@ -15,7 +17,7 @@ class GraphicsTest {
         assertEquals(0, none.level)
         assertEquals(0, none.pending)
         val odd = Graphics.parseState("level=99\npending=-4\nnonsense")
-        assertEquals(2, odd.level, "the level can not go past the last renderer")
+        assertEquals(if (windows) 2 else 1, odd.level, "the level can not go past the last renderer")
         assertEquals(0, odd.pending)
     }
 
@@ -23,9 +25,10 @@ class GraphicsTest {
     fun theThirdUnhealthyStartInARowStepsOneRendererDown() {
         var s = Graphics.State(0, 0)
         val levels = ArrayList<Int>()
-        // six starts that never became healthy: Direct3D twice, OpenGL twice, Software for the rest
+        // Windows: Direct3D twice, OpenGL twice, Software for the rest; Linux: OpenGL twice, Software for the rest
         repeat(7) { s = Graphics.next(s); levels += s.level }
-        assertEquals(listOf(0, 0, 1, 1, 2, 2, 2), levels)
+        val expected = if (windows) listOf(0, 0, 1, 1, 2, 2, 2) else listOf(0, 0, 1, 1, 1, 1, 1)
+        assertEquals(expected, levels)
     }
 
     @Test

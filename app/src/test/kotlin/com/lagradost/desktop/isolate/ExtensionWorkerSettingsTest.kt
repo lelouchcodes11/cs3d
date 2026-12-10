@@ -30,26 +30,24 @@ class ExtensionWorkerSettingsTest {
 
     @Test
     fun dnsAndAdultSettingsTakeEffectInWorkerImmediately() {
-        val dir = File.createTempFile("worker-settings", "").also { it.delete(); it.mkdirs() }
-        try {
-            if (!AndroidRuntime.isInitialized) DesktopBootstrap.init(dir)
-            // First apply: sets DNS = 2 (Cloudflare) and enableAdult = true -> rebuilds HTTP client
-            val before = app.baseClient
-            ExtensionWorker.applySettings(payload(dns = 2, adult = true))
-            val afterDns2 = app.baseClient
-            assertNotSame(before, afterDns2, "changing DNS must rebuild app.baseClient in the sandbox worker")
-            assertTrue(MainAPI.settingsForProvider.enableAdult, "enableAdult must update immediately")
-
-            // Same DNS again: must not needlessly rebuild OkHttpClient
-            ExtensionWorker.applySettings(payload(dns = 2, adult = true))
-            assertSame(afterDns2, app.baseClient, "unchanged DNS must keep the existing client")
-
-            // Switching DNS back to 0 and adult off: rebuilds HTTP client and disables adult
-            ExtensionWorker.applySettings(payload(dns = 0, adult = false))
-            assertNotSame(afterDns2, app.baseClient, "switching DNS back must rebuild app.baseClient")
-            assertFalse(MainAPI.settingsForProvider.enableAdult, "disabling adult must apply immediately")
-        } finally {
-            dir.deleteRecursively()
+        val freshDir = if (AndroidRuntime.isInitialized) null else File.createTempFile("worker-settings", "").also { it.delete(); it.mkdirs(); it.deleteOnExit() }
+        if (!AndroidRuntime.isInitialized || com.lagradost.desktop.runtime.ContextImpl.appResourceTable == null) {
+            DesktopBootstrap.init(freshDir ?: AndroidRuntime.dataDir)
         }
+        // First apply: sets DNS = 2 (Cloudflare) and enableAdult = true -> rebuilds HTTP client
+        val before = app.baseClient
+        ExtensionWorker.applySettings(payload(dns = 2, adult = true))
+        val afterDns2 = app.baseClient
+        assertNotSame(before, afterDns2, "changing DNS must rebuild app.baseClient in the sandbox worker")
+        assertTrue(MainAPI.settingsForProvider.enableAdult, "enableAdult must update immediately")
+
+        // Same DNS again: must not needlessly rebuild OkHttpClient
+        ExtensionWorker.applySettings(payload(dns = 2, adult = true))
+        assertSame(afterDns2, app.baseClient, "unchanged DNS must keep the existing client")
+
+        // Switching DNS back to 0 and adult off: rebuilds HTTP client and disables adult
+        ExtensionWorker.applySettings(payload(dns = 0, adult = false))
+        assertNotSame(afterDns2, app.baseClient, "switching DNS back must rebuild app.baseClient")
+        assertFalse(MainAPI.settingsForProvider.enableAdult, "disabling adult must apply immediately")
     }
 }

@@ -1,13 +1,23 @@
 package com.lagradost.desktop.player
 
+import com.lagradost.desktop.DesktopPlatform
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertNotNull
 import kotlin.test.assertEquals
 
 class MpvTest {
+    private fun requireMpv(): Mpv {
+        val reason = Mpv.unavailableReason
+        if (reason != null && !DesktopPlatform.isWindows && System.getenv("CI") == null) {
+            assumeTrue("libmpv not available locally on non-Windows host: $reason", false)
+        }
+        return Mpv.INSTANCE
+    }
+
     @Test
     fun testMpvLifecycle() {
-        val mpv = Mpv.INSTANCE
+        val mpv = requireMpv()
         val handle = mpv.mpv_create()
         assertNotNull(handle, "mpv_create should return non-null handle")
 
@@ -30,7 +40,7 @@ class MpvTest {
 
     @Test
     fun testMpvWakeupAndStop() {
-        val mpv = Mpv.INSTANCE
+        val mpv = requireMpv()
         val handle = mpv.mpv_create()
         assertNotNull(handle, "mpv_create should return non-null handle")
 
@@ -54,7 +64,7 @@ class MpvTest {
 
     @Test
     fun testHttpReconnectOptionsAcceptedByLibmpv() {
-        val mpv = Mpv.INSTANCE
+        val mpv = requireMpv()
         val handle = mpv.mpv_create()
         assertNotNull(handle, "mpv_create should return non-null handle")
 
