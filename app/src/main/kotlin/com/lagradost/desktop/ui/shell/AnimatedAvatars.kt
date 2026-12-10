@@ -7,7 +7,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -18,6 +20,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.Motion
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Codec
@@ -131,7 +140,7 @@ fun defaultAnimatedAvatar(keyIndex: Int): AnimatedAvatar {
 }
 
 /** One loaded animation clip */
-private sealed interface Clip {
+internal sealed interface Clip {
     val seconds: Float
     fun draw(canvas: org.jetbrains.skia.Canvas, size: Float, at: Float, zoom: Float)
 }
@@ -176,48 +185,91 @@ private class SkottieClip(val animation: Animation) : Clip {
     }
 }
 
-private object Clips {
+internal object Clips {
     private val loaded = ConcurrentHashMap<String, Any>()
+    private val inFlight = ConcurrentHashMap<String, Deferred<Clip?>>()
     private const val NONE = "none"
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val decodeDispatcher = Dispatchers.Default.limitedParallelism(2)
+    private val loadScope = CoroutineScope(SupervisorJob() + decodeDispatcher)
+
+    @Volatile
+    internal var onDecodeForTest: ((String) -> Unit)? = null
+
+    fun cached(id: String): Clip? = loaded[id] as? Clip
+
+    internal fun isLoaded(id: String): Boolean = loaded.containsKey(id)
 
     /** The clip with this id, loaded the first time it is asked for */
     fun get(id: String): Clip? {
-        val found = loaded.getOrPut(id) {
-            runCatching {
-                val cl = Clips::class.java.classLoader
-                val webpStream = cl.getResourceAsStream("avatars/$id.webp")
-                    ?: cl.getResourceAsStream("avatars/$id.gif")
-                if (webpStream != null) {
-                    val bytes = webpStream.use { it.readBytes() }
-                    val codec = Codec.makeFromData(Data.makeFromBytes(bytes))
-                    val count = codec.frameCount.coerceAtLeast(1)
-                    val frames = ArrayList<Image>(count)
-                    val durations = ArrayList<Int>(count)
-                    var totalMs = 0
-                    for (i in 0 until count) {
-                        val bmp = Bitmap()
-                        bmp.allocPixels(codec.imageInfo)
-                        codec.readPixels(bmp, i)
-                        bmp.setImmutable()
-                        val img = Image.makeFromBitmap(bmp)
-                        frames.add(img)
-                        val dur = if (count > 1) codec.getFrameInfo(i).duration.coerceAtLeast(30) else 1000
-                        durations.add(dur)
-                        totalMs += dur
-                    }
-                    CodecClip(frames, durations, (totalMs / 1000f).coerceAtLeast(0.5f))
-                } else {
-                    val jsonStream = cl.getResourceAsStream("avatars/$id.json")
-                    if (jsonStream != null) {
-                        val text = jsonStream.use { String(it.readBytes(), Charsets.UTF_8) }
-                        SkottieClip(Animation.makeFromString(text))
-                    } else {
-                        NONE
+        loaded[id]?.let { return it as? Clip }
+        return decodeAndCache(id)
+    }
+
+    suspend fun loadAsync(id: String): Clip? {
+        loaded[id]?.let { return it as? Clip }
+        val deferred = inFlight.computeIfAbsent(id) {
+            loadScope.async(start = CoroutineStart.LAZY) {
+                decodeAndCache(id)
+            }.also { d ->
+                d.invokeOnCompletion { inFlight.remove(id, d) }
+            }
+        }
+        deferred.start()
+        return deferred.await()
+    }
+
+    private fun decodeAndCache(id: String): Clip? {
+        loaded[id]?.let { return it as? Clip }
+        onDecodeForTest?.invoke(id)
+        val result: Any = runCatching {
+            val cl = Clips::class.java.classLoader
+            val webpStream = cl.getResourceAsStream("avatars/$id.webp")
+                ?: cl.getResourceAsStream("avatars/$id.gif")
+            if (webpStream != null) {
+                val bytes = webpStream.use { it.readBytes() }
+                Data.makeFromBytes(bytes).use { data ->
+                    Codec.makeFromData(data).use { codec ->
+                        val count = codec.frameCount.coerceAtLeast(1)
+                        val frames = ArrayList<Image>(count)
+                        val durations = ArrayList<Int>(count)
+                        var totalMs = 0
+                        for (i in 0 until count) {
+                            val bmp = Bitmap()
+                            try {
+                                bmp.allocPixels(codec.imageInfo)
+                                codec.readPixels(bmp, i)
+                                bmp.setImmutable()
+                                val img = Image.makeFromBitmap(bmp)
+                                frames.add(img)
+                            } finally {
+                                bmp.close()
+                            }
+                            val dur = if (count > 1) codec.getFrameInfo(i).duration.coerceAtLeast(30) else 1000
+                            durations.add(dur)
+                            totalMs += dur
+                        }
+                        CodecClip(frames, durations, (totalMs / 1000f).coerceAtLeast(0.5f))
                     }
                 }
-            }.getOrDefault(NONE)
-        }
-        return found as? Clip
+            } else {
+                val jsonStream = cl.getResourceAsStream("avatars/$id.json")
+                if (jsonStream != null) {
+                    val text = jsonStream.use { String(it.readBytes(), Charsets.UTF_8) }
+                    SkottieClip(Animation.makeFromString(text))
+                } else {
+                    NONE
+                }
+            }
+        }.getOrDefault(NONE)
+        val existing = loaded.putIfAbsent(id, result)
+        return (existing ?: result) as? Clip
+    }
+
+    internal fun clearCacheForTest() {
+        loaded.clear()
+        inFlight.clear()
     }
 }
 
@@ -266,7 +318,12 @@ private fun rememberClipTime(seconds: Float?, animated: Boolean, playing: Boolea
 @Composable
 fun AnimatedAvatarView(id: String, size: Dp, background: Color, modifier: Modifier = Modifier, animated: Boolean = true, playing: Boolean = false, seed: Int = id.hashCode()) {
     val art = remember(id) { avatarArt[id] }
-    val clip = remember(id) { if (art != null) null else Clips.get(id) }
+    var clip by remember(id, art) { mutableStateOf(if (art != null) null else Clips.cached(id)) }
+    LaunchedEffect(id, art) {
+        if (art == null && clip == null && !Clips.isLoaded(id)) {
+            clip = Clips.loadAsync(id)
+        }
+    }
     val time = rememberClipTime(if (art != null) ART_LOOP else clip?.seconds, animated, playing, seed)
     Canvas(modifier.size(size)) {
         drawRect(background)

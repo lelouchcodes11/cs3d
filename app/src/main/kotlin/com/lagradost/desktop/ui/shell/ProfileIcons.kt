@@ -2,6 +2,13 @@ package com.lagradost.desktop.ui.shell
 
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import org.jetbrains.skia.Image
 import java.util.concurrent.ConcurrentHashMap
 
@@ -9,18 +16,62 @@ data class ProfileIcon(val id: String, val name: String, val category: String)
 
 object ProfileIconLoader {
     private val cache = ConcurrentHashMap<String, ImageBitmap>()
+    private val missing = ConcurrentHashMap.newKeySet<String>()
+    private val inFlight = ConcurrentHashMap<String, Deferred<ImageBitmap?>>()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val ioDispatcher = Dispatchers.IO.limitedParallelism(4)
+    private val loadScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    @Volatile
+    internal var onDecodeForTest: ((String) -> Unit)? = null
+
+    fun cached(id: String): ImageBitmap? = cache[id]
+
+    internal fun isMissing(id: String): Boolean = id in missing
 
     fun load(id: String): ImageBitmap? {
-        val cached = cache[id]
-        if (cached != null) return cached
-        return runCatching {
+        cache[id]?.let { return it }
+        if (id in missing) return null
+        return decodeAndCache(id)
+    }
+
+    suspend fun loadAsync(id: String): ImageBitmap? {
+        cache[id]?.let { return it }
+        if (id in missing) return null
+        val deferred = inFlight.computeIfAbsent(id) {
+            loadScope.async(start = CoroutineStart.LAZY) {
+                decodeAndCache(id)
+            }.also { d ->
+                d.invokeOnCompletion { inFlight.remove(id, d) }
+            }
+        }
+        deferred.start()
+        return deferred.await()
+    }
+
+    private fun decodeAndCache(id: String): ImageBitmap? {
+        cache[id]?.let { return it }
+        if (id in missing) return null
+        onDecodeForTest?.invoke(id)
+        val bmp = runCatching {
             val stream = ProfileIconLoader::class.java.classLoader.getResourceAsStream("profile_icons/$id.webp")
                 ?: return@runCatching null
             val bytes = stream.use { it.readBytes() }
-            val bmp = Image.makeFromEncoded(bytes).toComposeImageBitmap()
-            cache[id] = bmp
-            bmp
+            Image.makeFromEncoded(bytes).use { it.toComposeImageBitmap() }
         }.getOrNull()
+        if (bmp != null) {
+            cache[id] = bmp
+        } else {
+            missing.add(id)
+        }
+        return bmp
+    }
+
+    internal fun clearCacheForTest() {
+        cache.clear()
+        missing.clear()
+        inFlight.clear()
     }
 }
 

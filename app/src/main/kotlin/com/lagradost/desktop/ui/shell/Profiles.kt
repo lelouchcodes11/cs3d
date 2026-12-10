@@ -2,26 +2,22 @@ package com.lagradost.desktop.ui.shell
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
@@ -47,6 +44,7 @@ import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.fluent.TextBox
 import com.lagradost.desktop.ui.fluent.Tooltip
+import com.lagradost.desktop.ui.fluent.TouchLazyColumn
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.hairBorder
 import com.lagradost.desktop.ui.fluent.rememberInteraction
@@ -168,6 +166,12 @@ private fun deleteProfile(account: DataStoreHelper.Account, onDeleted: () -> Uni
     onDeleted()
 }
 
+private sealed interface IconLoadState {
+    data object Loading : IconLoadState
+    data class Loaded(val bitmap: ImageBitmap) : IconLoadState
+    data object Missing : IconLoadState
+}
+
 /** A profile's picture: its own or stock picture, an animated character, or a show icon */
 @Composable
 fun ProfileAvatar(
@@ -188,24 +192,38 @@ fun ProfileAvatar(
             }
             l.style == AvatarStyle.Icon || ProfileIconCatalog.find(l.character) != null -> {
                 val iconId = l.character.ifBlank { ProfileIconCatalog.defaultFor(account?.keyIndex ?: 0).id }
-                val bmp = ProfileIconLoader.load(iconId)
-                if (bmp != null) {
-                    androidx.compose.foundation.Image(
-                        bitmap = bmp,
-                        contentDescription = account?.name ?: iconId,
-                        modifier = Modifier.size(size),
-                        contentScale = ContentScale.Crop,
-                    )
-                } else {
-                    val av = animatedAvatar(iconId) ?: defaultAnimatedAvatar(account?.keyIndex ?: 0)
-                    AnimatedAvatarView(
-                        id = av.id,
-                        size = size,
-                        background = avatarBackgrounds[l.palette.coerceIn(0, avatarBackgrounds.lastIndex)],
-                        animated = animated,
-                        playing = playing,
-                        seed = account?.keyIndex ?: av.id.hashCode(),
-                    )
+                val initialIconState = ProfileIconLoader.cached(iconId)?.let { IconLoadState.Loaded(it) }
+                    ?: if (ProfileIconLoader.isMissing(iconId)) IconLoadState.Missing else IconLoadState.Loading
+                var iconState by remember(iconId) { mutableStateOf(initialIconState) }
+                LaunchedEffect(iconId) {
+                    if (iconState is IconLoadState.Loading) {
+                        val bmp = ProfileIconLoader.loadAsync(iconId)
+                        iconState = if (bmp != null) IconLoadState.Loaded(bmp) else IconLoadState.Missing
+                    }
+                }
+                when (val state = iconState) {
+                    is IconLoadState.Loaded -> {
+                        androidx.compose.foundation.Image(
+                            bitmap = state.bitmap,
+                            contentDescription = account?.name ?: iconId,
+                            modifier = Modifier.size(size),
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
+                    is IconLoadState.Loading -> {
+                        Box(Modifier.size(size).background(c.control))
+                    }
+                    is IconLoadState.Missing -> {
+                        val av = animatedAvatar(iconId) ?: defaultAnimatedAvatar(account?.keyIndex ?: 0)
+                        AnimatedAvatarView(
+                            id = av.id,
+                            size = size,
+                            background = avatarBackgrounds[l.palette.coerceIn(0, avatarBackgrounds.lastIndex)],
+                            animated = animated,
+                            playing = playing,
+                            seed = account?.keyIndex ?: av.id.hashCode(),
+                        )
+                    }
                 }
             }
             else -> {
@@ -227,7 +245,7 @@ fun ProfileAvatar(
 // ------------------------------------------------------------------------------------------ editing
 
 /** The values being edited in the profile window */
-private class ProfileDraft(val account: DataStoreHelper.Account) {
+internal class ProfileDraft(val account: DataStoreHelper.Account) {
     private val look = ProfileLooks.get(account)
     var name by mutableStateOf(account.name)
     var style by mutableStateOf(look.style)
@@ -372,20 +390,115 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
                 onSaved()
             },
         ) {
-            val c = Fluent.colors
-            var searchQuery by remember { mutableStateOf("") }
-            var selectedCategory by remember { mutableStateOf("🔥 Popular") }
+            ProfileEditorBody(account, draft)
+        },
+    )
+}
 
-            val categories = remember {
-                listOf("🔥 Popular", "All Shows (${ProfileIconCatalog.all.size})") +
-                    ProfileIconCatalog.categories +
-                    listOf("🎬 Animated Clips", "🖼️ Stock Pictures", "📁 My Pictures")
+internal fun avatarGridColumns(availableWidth: Dp, itemSize: Dp, spacing: Dp): Int {
+    if (availableWidth <= itemSize) return 1
+    return ((availableWidth + spacing) / (itemSize + spacing)).toInt().coerceAtLeast(1)
+}
+
+@Composable
+private fun ProfileIconTile(icon: ProfileIcon, tileSize: Dp, draft: ProfileDraft) {
+    val c = Fluent.colors
+    val on = draft.style == AvatarStyle.Icon && draft.custom == null && draft.character == icon.id
+    Tooltip("${icon.name} (${icon.category})") {
+        Box(
+            Modifier.size(tileSize).clip(CircleShape)
+                .border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
+                .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) {
+                    draft.style = AvatarStyle.Icon
+                    draft.character = icon.id
+                    draft.custom = null
+                },
+        ) {
+            ProfileAvatar(null, tileSize, look = ProfileLook(AvatarStyle.Icon, 0, icon.id))
+        }
+    }
+}
+
+@Composable
+private fun AnimatedAvatarTile(av: AnimatedAvatar, tooltip: String, draft: ProfileDraft) {
+    val c = Fluent.colors
+    val on = draft.style == AvatarStyle.Animated && draft.custom == null && draft.character == av.id
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    Tooltip(tooltip) {
+        Box(
+            Modifier.size(58.dp).clip(CircleShape)
+                .border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
+                .fluentClickable(source, true, CircleShape, Role.RadioButton) {
+                    draft.style = AvatarStyle.Animated
+                    draft.character = av.id
+                    draft.palette = av.bg
+                    draft.custom = null
+                },
+        ) {
+            ProfileAvatar(null, 58.dp, look = ProfileLook(AvatarStyle.Animated, if (on) draft.palette else av.bg, av.id), animated = false, playing = hovered)
+        }
+    }
+}
+
+@Composable
+internal fun ProfileEditorBody(
+    account: DataStoreHelper.Account,
+    draft: ProfileDraft,
+    initialCategory: String = "🔥 Popular",
+) {
+    val c = Fluent.colors
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedCategory by remember(initialCategory) { mutableStateOf(initialCategory) }
+    var picturesVersion by remember { mutableIntStateOf(0) }
+    var pickedMine by remember { mutableStateOf<String?>(null) }
+
+    val categories = remember {
+        listOf("🔥 Popular", "All Shows (${ProfileIconCatalog.all.size})") +
+            ProfileIconCatalog.categories +
+            listOf("🎬 Animated Clips", "🖼️ Stock Pictures", "📁 My Pictures")
+    }
+    val lockable = draft.pin != null || remember { PinLock.canLock(account) }
+
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cols58 = avatarGridColumns(maxWidth, 58.dp, 10.dp)
+        val cols62 = avatarGridColumns(maxWidth, 62.dp, 12.dp)
+
+        val q = searchQuery.trim().lowercase()
+        val matchingIcons = remember(q) {
+            if (q.isEmpty()) emptyList()
+            else ProfileIconCatalog.all.filter { it.name.lowercase().contains(q) || it.category.lowercase().contains(q) }
+        }
+        val matchingAnimated = remember(q) {
+            if (q.isEmpty()) emptyList()
+            else animatedAvatars.filter { it.label.lowercase().contains(q) || it.group.lowercase().contains(q) }
+        }
+        val searchIconRows = remember(matchingIcons, cols58) { matchingIcons.chunked(cols58) }
+        val searchAnimatedRows = remember(matchingAnimated, cols58) { matchingAnimated.chunked(cols58) }
+
+        val popularRows = remember(cols62) { ProfileIconCatalog.coolDefaults.chunked(cols62) }
+        val animatedGroupRows = remember(cols58) {
+            animatedAvatarGroups.map { group -> group to animatedAvatars.filter { it.group == group }.chunked(cols58) }
+        }
+        val mine = remember(picturesVersion, selectedCategory) {
+            if (selectedCategory == "📁 My Pictures") myPictures() else emptyList()
+        }
+        val mineRows = remember(mine, cols58) { mine.chunked(cols58) }
+        val categoryIcons = remember(selectedCategory) {
+            when {
+                selectedCategory.startsWith("All Shows") -> ProfileIconCatalog.all
+                selectedCategory in ProfileIconCatalog.categories -> ProfileIconCatalog.all.filter { it.category == selectedCategory }
+                else -> emptyList()
             }
+        }
+        val categoryRows = remember(categoryIcons, cols58) { categoryIcons.chunked(cols58) }
 
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                // Top Header Card with Preview Avatar & Name
+        TouchLazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Top Header Card with Preview Avatar & Name
+            item(key = "header") {
                 Row(
-                    Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.card))
+                    Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                        .background(c.card, RoundedCornerShape(FluentShapes.card))
                         .hairBorder(c.stroke, RoundedCornerShape(FluentShapes.card))
                         .padding(16.dp),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
@@ -423,24 +536,35 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
                         }
                     }
                 }
+            }
 
-                // which profile the app opens with
+            // which profile the app opens with
+            item(key = "start-profile") {
                 Row(
-                    Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.card)).hairBorder(c.stroke, RoundedCornerShape(FluentShapes.card)).padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically,
+                    Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                        .background(c.card, RoundedCornerShape(FluentShapes.card))
+                        .hairBorder(c.stroke, RoundedCornerShape(FluentShapes.card))
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         FText("Open the app with this profile")
-                        FText("Skips the profile picker at start",style = Fluent.type.caption, color = c.textSecondary)
+                        FText("Skips the profile picker at start", style = Fluent.type.caption, color = c.textSecondary)
                     }
                     com.lagradost.desktop.ui.fluent.ToggleSwitch(draft.startHere, { draft.startHere = it })
                 }
+            }
 
-                // the PIN lock: any profile, the only one too (a forgotten PIN: the lock screen's Profiles button adds a new profile)
-                val lockable = draft.pin != null || remember { PinLock.canLock(account) }
+            // the PIN lock: any profile, the only one too (a forgotten PIN: the lock screen's Profiles button adds a new profile)
+            item(key = "pin-lock") {
                 Row(
-                    Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.card)).hairBorder(c.stroke, RoundedCornerShape(FluentShapes.card)).padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically,
+                    Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                        .background(c.card, RoundedCornerShape(FluentShapes.card))
+                        .hairBorder(c.stroke, RoundedCornerShape(FluentShapes.card))
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         FText("Lock with a PIN")
@@ -452,150 +576,128 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
                         else if (old != null) PinLock.ask("Enter the PIN", old) { pin -> if (pin != null) draft.pin = null }
                     }, enabled = lockable)
                 }
+            }
 
-                KidsCard(draft)
+            item(key = "kids-card") {
+                Box(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                    KidsCard(draft)
+                }
+            }
 
-                // Search Bar
-                TextBox(
-                    searchQuery,
-                    { searchQuery = it },
-                    Modifier.fillMaxWidth(),
-                    placeholder = "Search icons or characters (e.g. Luffy, Jinx, Eleven)...",
-                    leadingIcon = Icons.Search,
-                )
+            // Search Bar
+            item(key = "search-bar") {
+                Box(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                    TextBox(
+                        searchQuery,
+                        { searchQuery = it },
+                        Modifier.fillMaxWidth(),
+                        placeholder = "Search icons or characters (e.g. Luffy, Jinx, Eleven)...",
+                        leadingIcon = Icons.Search,
+                    )
+                }
+            }
 
-                // Category Chips Row (hidden when searching)
-                if (searchQuery.isBlank()) {
-                    // a mouse cannot scroll a plain row sideways: buttons at both ends move it, and it can be held and dragged
-                    com.lagradost.desktop.ui.fluent.ArrowScrollRow {
-                        for (cat in categories) {
-                            val active = selectedCategory == cat
-                            val interaction = rememberInteraction()
-                            Box(
-                                Modifier.clip(FluentShapes.pill)
-                                    .background(if (active) c.controlHover else c.control, FluentShapes.pill)
-                                    .hairBorder(if (active) c.selectedEdge else c.stroke, FluentShapes.pill)
-                                    .fluentClickable(interaction, true, FluentShapes.pill, Role.Tab) { selectedCategory = cat }
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                            ) {
-                                FText(
-                                    cat,
-                                    style = Fluent.type.bodyStrong,
-                                    color = if (active) c.text else c.textSecondary,
-                                )
+            // Category Chips Row (hidden when searching)
+            if (searchQuery.isBlank()) {
+                item(key = "category-chips") {
+                    Box(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                        // a mouse cannot scroll a plain row sideways: buttons at both ends move it, and it can be held and dragged
+                        com.lagradost.desktop.ui.fluent.ArrowScrollRow {
+                            for (cat in categories) {
+                                val active = selectedCategory == cat
+                                val interaction = rememberInteraction()
+                                Box(
+                                    Modifier.clip(FluentShapes.pill)
+                                        .background(if (active) c.controlHover else c.control, FluentShapes.pill)
+                                        .hairBorder(if (active) c.selectedEdge else c.stroke, FluentShapes.pill)
+                                        .fluentClickable(interaction, true, FluentShapes.pill, Role.Tab) { selectedCategory = cat }
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                ) {
+                                    FText(
+                                        cat,
+                                        style = Fluent.type.bodyStrong,
+                                        color = if (active) c.text else c.textSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Content Section based on Search Query or Selected Category
+            if (searchQuery.isNotBlank()) {
+                item(key = "search-summary") {
+                    FText("Found ${matchingIcons.size + matchingAnimated.size} results for \"$searchQuery\"", style = Fluent.type.bodyStrong, color = c.textSecondary, modifier = Modifier.padding(bottom = 6.dp))
+                }
+
+                if (searchIconRows.isNotEmpty()) {
+                    items(searchIconRows, key = { row -> "search-icon-row-${row.first().id}" }) { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            for (icon in row) {
+                                key(icon.id) { ProfileIconTile(icon, 58.dp, draft) }
                             }
                         }
                     }
                 }
 
-                // Content Section based on Search Query or Selected Category
-                if (searchQuery.isNotBlank()) {
-                    val q = searchQuery.trim().lowercase()
-                    val matchingIcons = ProfileIconCatalog.all.filter { it.name.lowercase().contains(q) || it.category.lowercase().contains(q) }
-                    val matchingAnimated = animatedAvatars.filter { it.label.lowercase().contains(q) || it.group.lowercase().contains(q) }
-
-                    FText("Found ${matchingIcons.size + matchingAnimated.size} results for \"$searchQuery\"", style = Fluent.type.bodyStrong, color = c.textSecondary)
-
-                    if (matchingIcons.isNotEmpty()) {
-                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            for (icon in matchingIcons) {
-                                val on = draft.style == AvatarStyle.Icon && draft.custom == null && draft.character == icon.id
-                                Tooltip("${icon.name} (${icon.category})") {
-                                    Box(
-                                        Modifier.size(58.dp).clip(CircleShape)
-                                            .border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
-                                            .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) {
-                                                draft.style = AvatarStyle.Icon
-                                                draft.character = icon.id
-                                                draft.custom = null
-                                            },
-                                    ) {
-                                        ProfileAvatar(null, 58.dp, look = ProfileLook(AvatarStyle.Icon, 0, icon.id))
-                                    }
-                                }
+                if (searchAnimatedRows.isNotEmpty()) {
+                    item(key = "search-animated-header") {
+                        FText("Animated Matches", style = Fluent.type.bodyStrong, color = c.textSecondary, modifier = Modifier.padding(top = 6.dp, bottom = 6.dp))
+                    }
+                    items(searchAnimatedRows, key = { row -> "search-anim-row-${row.first().id}" }) { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            for (av in row) {
+                                key(av.id) { AnimatedAvatarTile(av, "${av.label} (${av.group})", draft) }
                             }
                         }
                     }
+                }
 
-                    if (matchingAnimated.isNotEmpty()) {
-                        FText("Animated Matches", style = Fluent.type.bodyStrong, color = c.textSecondary)
-                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            for (av in matchingAnimated) {
-                                val on = draft.style == AvatarStyle.Animated && draft.custom == null && draft.character == av.id
-                                val source = rememberInteraction()
-                                val hovered by source.collectIsHoveredAsState()
-                                Tooltip("${av.label} (${av.group})") {
-                                    Box(
-                                        Modifier.size(58.dp).clip(CircleShape)
-                                            .border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
-                                            .fluentClickable(source, true, CircleShape, Role.RadioButton) {
-                                                draft.style = AvatarStyle.Animated
-                                                draft.character = av.id
-                                                draft.palette = av.bg
-                                                draft.custom = null
-                                            },
-                                    ) {
-                                        ProfileAvatar(null, 58.dp, look = ProfileLook(AvatarStyle.Animated, if (on) draft.palette else av.bg, av.id), animated = false, playing = hovered)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (matchingIcons.isEmpty() && matchingAnimated.isEmpty()) {
+                if (matchingIcons.isEmpty() && matchingAnimated.isEmpty()) {
+                    item(key = "search-empty") {
                         FText("No icons match your search.", style = Fluent.type.body, color = c.textSecondary)
                     }
-                } else {
-                    when (selectedCategory) {
-                        "🔥 Popular" -> {
-                            FText("Handpicked Cool & Popular Characters", style = Fluent.type.bodyStrong, color = c.textSecondary)
-                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                for (icon in ProfileIconCatalog.coolDefaults) {
-                                    val on = draft.style == AvatarStyle.Icon && draft.custom == null && draft.character == icon.id
-                                    Tooltip("${icon.name} (${icon.category})") {
-                                        Box(
-                                            Modifier.size(62.dp).clip(CircleShape)
-                                                .border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
-                                                .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) {
-                                                    draft.style = AvatarStyle.Icon
-                                                    draft.character = icon.id
-                                                    draft.custom = null
-                                                },
-                                        ) {
-                                            ProfileAvatar(null, 62.dp, look = ProfileLook(AvatarStyle.Icon, 0, icon.id))
-                                        }
+                }
+            } else {
+                when (selectedCategory) {
+                    "🔥 Popular" -> {
+                        item(key = "popular-header") {
+                            FText("Handpicked Cool & Popular Characters", style = Fluent.type.bodyStrong, color = c.textSecondary, modifier = Modifier.padding(bottom = 6.dp))
+                        }
+                        items(popularRows, key = { row -> "popular-row-${row.first().id}" }) { row ->
+                            Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                for (icon in row) {
+                                    key(icon.id) { ProfileIconTile(icon, 62.dp, draft) }
+                                }
+                            }
+                        }
+                    }
+
+                    "🎬 Animated Clips" -> {
+                        for ((groupIdx, pair) in animatedGroupRows.withIndex()) {
+                            val (group, rows) = pair
+                            item(key = "anim-group-$group") {
+                                FText(
+                                    group,
+                                    style = Fluent.type.bodyStrong,
+                                    color = c.textSecondary,
+                                    modifier = Modifier.padding(top = if (groupIdx > 0) 6.dp else 0.dp, bottom = 6.dp),
+                                )
+                            }
+                            items(rows, key = { row -> "anim-row-$group-${row.first().id}" }) { row ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    for (av in row) {
+                                        key(av.id) { AnimatedAvatarTile(av, av.label, draft) }
                                     }
                                 }
                             }
                         }
-
-                        "🎬 Animated Clips" -> {
-                            for (group in animatedAvatarGroups) {
-                                FText(group, style = Fluent.type.bodyStrong, color = c.textSecondary)
-                                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    for (av in animatedAvatars.filter { it.group == group }) {
-                                        val on = draft.style == AvatarStyle.Animated && draft.custom == null && draft.character == av.id
-                                        val source = rememberInteraction()
-                                        val hovered by source.collectIsHoveredAsState()
-                                        Tooltip(av.label) {
-                                            Box(
-                                                Modifier.size(58.dp).clip(CircleShape)
-                                                    .border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
-                                                    .fluentClickable(source, true, CircleShape, Role.RadioButton) {
-                                                        draft.style = AvatarStyle.Animated
-                                                        draft.character = av.id
-                                                        draft.palette = av.bg
-                                                        draft.custom = null
-                                                    },
-                                            ) {
-                                                ProfileAvatar(null, 58.dp, look = ProfileLook(AvatarStyle.Animated, if (on) draft.palette else av.bg, av.id), animated = false, playing = hovered)
-                                            }
-                                        }
-                                    }
-                                }
+                        if (draft.style == AvatarStyle.Animated) {
+                            item(key = "anim-bg-header") {
+                                FText("Character Background Color", style = Fluent.type.bodyStrong, color = c.textSecondary, modifier = Modifier.padding(top = 6.dp, bottom = 6.dp))
                             }
-                            if (draft.style == AvatarStyle.Animated) {
-                                FText("Character Background Color", style = Fluent.type.bodyStrong, color = c.textSecondary)
+                            item(key = "anim-bg-row") {
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     avatarBackgrounds.forEachIndexed { i, col ->
                                         val on = draft.palette == i
@@ -608,9 +710,13 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
                                 }
                             }
                         }
+                    }
 
-                        "🖼️ Stock Pictures" -> {
-                            FText("CloudStream Classic Avatars", style = Fluent.type.bodyStrong, color = c.textSecondary)
+                    "🖼️ Stock Pictures" -> {
+                        item(key = "stock-header") {
+                            FText("CloudStream Classic Avatars", style = Fluent.type.bodyStrong, color = c.textSecondary, modifier = Modifier.padding(bottom = 6.dp))
+                        }
+                        item(key = "stock-row") {
                             com.lagradost.desktop.ui.fluent.ArrowScrollRow(spacing = 12.dp) {
                                 DataStoreHelper.profileImages.forEachIndexed { i, res ->
                                     val on = draft.style == AvatarStyle.Picture && draft.custom == null && draft.index == i
@@ -621,65 +727,58 @@ private fun openProfileEditor(account: DataStoreHelper.Account, onSaved: () -> U
                                 }
                             }
                         }
+                    }
 
-                        "📁 My Pictures" -> {
-                            var picturesVersion by remember { mutableIntStateOf(0) }
-                            val mine = remember(picturesVersion) { myPictures() }
-                            var pickedMine by remember { mutableStateOf<String?>(null) }
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    "📁 My Pictures" -> {
+                        item(key = "my-pictures-header") {
+                            Row(Modifier.padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 FText("Custom Images Folder", style = Fluent.type.bodyStrong, color = c.textSecondary)
                                 Button("Add pictures…", { if (addMyPictures() > 0) picturesVersion++ }, kind = ButtonKind.Subtle, icon = Icons.Add, height = 28.dp)
                                 Button("Open folder", { com.lagradost.desktop.DesktopPlatform.openFile(picturesFolder()) }, kind = ButtonKind.Subtle, icon = Icons.Folder, height = 28.dp)
                             }
-                            if (mine.isEmpty()) {
-                                FText("Add pictures (PNG, JPG, WebP, GIF), or put them in the avatars folder: they will appear here.", style = Fluent.type.caption, color = c.textSecondary)
-                            } else {
-                                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    for (f in mine) {
-                                        val on = draft.style == AvatarStyle.Picture && draft.custom != null && pickedMine == f.name
-                                        Tooltip(f.nameWithoutExtension) {
-                                            Box(
-                                                Modifier.size(58.dp).clip(CircleShape).border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
-                                                    .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) {
-                                                        draft.custom = copyProfilePicture(account.keyIndex, f, account.customImage)
-                                                        draft.style = AvatarStyle.Picture
-                                                        pickedMine = f.name
-                                                    },
-                                            ) { UiImageView(com.lagradost.cloudstream3.utils.UiImage.Image(f.absolutePath), f.nameWithoutExtension, Modifier.size(58.dp)) }
-                                        }
-                                    }
-                                }
-                            }
                         }
-
-                        else -> {
-                            // Specific Category or All Shows
-                            val list = if (selectedCategory.startsWith("All Shows")) ProfileIconCatalog.all
-                            else ProfileIconCatalog.all.filter { it.category == selectedCategory }
-
-                            FText("${selectedCategory.replace(Regex(""" \(\d+\)"""), "")} (${list.size} icons)", style = Fluent.type.bodyStrong, color = c.textSecondary)
-                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                for (icon in list) {
-                                    val on = draft.style == AvatarStyle.Icon && draft.custom == null && draft.character == icon.id
-                                    Tooltip("${icon.name} (${icon.category})") {
-                                        Box(
-                                            Modifier.size(58.dp).clip(CircleShape)
-                                                .border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
-                                                .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) {
-                                                    draft.style = AvatarStyle.Icon
-                                                    draft.character = icon.id
-                                                    draft.custom = null
-                                                },
-                                        ) {
-                                            ProfileAvatar(null, 58.dp, look = ProfileLook(AvatarStyle.Icon, 0, icon.id))
+                        if (mineRows.isEmpty()) {
+                            item(key = "my-pictures-empty") {
+                                FText("Add pictures (PNG, JPG, WebP, GIF), or put them in the avatars folder: they will appear here.", style = Fluent.type.caption, color = c.textSecondary)
+                            }
+                        } else {
+                            items(mineRows, key = { row -> "my-pic-row-${row.first().name}" }) { row ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    for (f in row) {
+                                        key(f.name) {
+                                            val on = draft.style == AvatarStyle.Picture && draft.custom != null && pickedMine == f.name
+                                            Tooltip(f.nameWithoutExtension) {
+                                                Box(
+                                                    Modifier.size(58.dp).clip(CircleShape).border(if (on) 3.dp else Dp.Hairline, if (on) c.selectedEdge else c.stroke, CircleShape)
+                                                        .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) {
+                                                            draft.custom = copyProfilePicture(account.keyIndex, f, account.customImage)
+                                                            draft.style = AvatarStyle.Picture
+                                                            pickedMine = f.name
+                                                        },
+                                                ) { UiImageView(com.lagradost.cloudstream3.utils.UiImage.Image(f.absolutePath), f.nameWithoutExtension, Modifier.size(58.dp)) }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+
+                    else -> {
+                        // Specific Category or All Shows
+                        item(key = "cat-header-$selectedCategory") {
+                            FText("${selectedCategory.replace(Regex(""" \(\d+\)"""), "")} (${categoryIcons.size} icons)", style = Fluent.type.bodyStrong, color = c.textSecondary, modifier = Modifier.padding(bottom = 6.dp))
+                        }
+                        items(categoryRows, key = { row -> "cat-row-$selectedCategory-${row.first().id}" }) { row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                for (icon in row) {
+                                    key(icon.id) { ProfileIconTile(icon, 58.dp, draft) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        },
-    )
+        }
+    }
 }
