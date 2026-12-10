@@ -37,6 +37,23 @@ import java.awt.AWTEvent
 import java.awt.Toolkit
 import kotlin.system.exitProcess
 
+internal enum class StartupInstanceAction {
+    START_PRIMARY,
+    START_SECOND_WINDOW,
+    FORWARDED,
+}
+
+internal fun resolveStartupInstance(
+    args: Array<String>,
+    isRunning: () -> Boolean = { SingleInstanceIpc.isRunning() },
+    becomeSecondWindow: (Array<String>) -> Boolean = { com.lagradost.desktop.platform.MultiInstance.becomeSecondWindow(it) },
+    sendArgs: (Array<String>) -> Boolean = { SingleInstanceIpc.sendArgsToExistingInstance(it) },
+): StartupInstanceAction {
+    if (!isRunning()) return StartupInstanceAction.START_PRIMARY
+    if (becomeSecondWindow(args)) return StartupInstanceAction.START_SECOND_WINDOW
+    return if (sendArgs(args)) StartupInstanceAction.FORWARDED else StartupInstanceAction.START_PRIMARY
+}
+
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 fun main(args: Array<String>) {
     // an empty -Dcloudstream.data= is no data folder: File("") is the folder the app was started from, and the app then wrote its whole profile
@@ -61,13 +78,17 @@ fun main(args: Array<String>) {
     // a restarted instance waits for the previous process to exit (lock, data directory, ports)
     com.lagradost.desktop.platform.AppRestart.awaitPreviousInstance()
 
-    // Single instance check: if an instance is already running, forward args and exit
+    // Single instance check: if an instance is already running, open a second window or forward args and exit
     // (a plain start while the app runs opens a second window of its own, see MultiInstance; a link always goes to the first one)
-    if (SingleInstanceIpc.isRunning() && com.lagradost.desktop.platform.MultiInstance.becomeSecondWindow(args)) {
-        println("CloudStream is running: starting window ${com.lagradost.desktop.platform.MultiInstance.number}.")
-    } else if (SingleInstanceIpc.sendArgsToExistingInstance(args)) {
-        println("Forwarded arguments to running CloudStream instance.")
-        exitProcess(0)
+    when (resolveStartupInstance(args)) {
+        StartupInstanceAction.START_SECOND_WINDOW -> {
+            println("CloudStream is running: starting window ${com.lagradost.desktop.platform.MultiInstance.number}.")
+        }
+        StartupInstanceAction.FORWARDED -> {
+            println("Forwarded arguments to running CloudStream instance.")
+            exitProcess(0)
+        }
+        StartupInstanceAction.START_PRIMARY -> Unit
     }
 
     // "Reset app" (Settings > Updates & backup): the reset the last run asked for happens before a setting, the log or an extension is opened

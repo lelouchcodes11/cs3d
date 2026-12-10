@@ -1,5 +1,7 @@
 package com.lagradost.desktop.platform
 
+import com.lagradost.desktop.StartupInstanceAction
+import com.lagradost.desktop.resolveStartupInstance
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -65,5 +67,97 @@ class SingleInstanceIpcTest {
         Thread.sleep(200)
         assertFalse(called, "nothing was acted on")
         assertEquals("OK", raw("CS_IPC_ARGS2 $token", "cloudstreamapp://fine", ""))
+    }
+
+    @Test
+    fun coldStartSkipsSecondWindowAndIpcForwarding() {
+        var becomeSecondWindowCalled = false
+        var sendArgsCalled = false
+
+        val action = resolveStartupInstance(
+            args = arrayOf("cloudstreamapp://example"),
+            isRunning = { false },
+            becomeSecondWindow = {
+                becomeSecondWindowCalled = true
+                true
+            },
+            sendArgs = {
+                sendArgsCalled = true
+                true
+            },
+        )
+
+        assertEquals(StartupInstanceAction.START_PRIMARY, action)
+        assertFalse(becomeSecondWindowCalled, "becomeSecondWindow should not run on cold start")
+        assertFalse(sendArgsCalled, "sendArgs should not run on cold start")
+    }
+
+    @Test
+    fun runningInstanceStartsSecondWindowWithoutForwardingArgs() {
+        var receivedSecondWindowArgs: List<String>? = null
+        var sendArgsCalled = false
+
+        val action = resolveStartupInstance(
+            args = emptyArray(),
+            isRunning = { true },
+            becomeSecondWindow = {
+                receivedSecondWindowArgs = it.toList()
+                true
+            },
+            sendArgs = {
+                sendArgsCalled = true
+                true
+            },
+        )
+
+        assertEquals(StartupInstanceAction.START_SECOND_WINDOW, action)
+        assertEquals(emptyList(), receivedSecondWindowArgs)
+        assertFalse(sendArgsCalled, "sendArgs should not run when opening a second window")
+    }
+
+    @Test
+    fun runningInstanceForwardsArgsWhenNotOpeningSecondWindow() {
+        var receivedSecondWindowArgs: List<String>? = null
+        var receivedForwardedArgs: List<String>? = null
+
+        val action = resolveStartupInstance(
+            args = arrayOf("cloudstreamapp://example"),
+            isRunning = { true },
+            becomeSecondWindow = {
+                receivedSecondWindowArgs = it.toList()
+                false
+            },
+            sendArgs = {
+                receivedForwardedArgs = it.toList()
+                true
+            },
+        )
+
+        assertEquals(StartupInstanceAction.FORWARDED, action)
+        assertEquals(listOf("cloudstreamapp://example"), receivedSecondWindowArgs)
+        assertEquals(listOf("cloudstreamapp://example"), receivedForwardedArgs)
+    }
+
+    @Test
+    fun runningInstanceFallsBackToPrimaryWhenForwardingReturnsFalse() {
+        var becomeSecondWindowCalled = false
+        var sendArgsCalled = false
+
+        val action = resolveStartupInstance(
+            args = arrayOf("cloudstreamapp://example"),
+            isRunning = { true },
+            becomeSecondWindow = {
+                becomeSecondWindowCalled = true
+                false
+            },
+            sendArgs = {
+                sendArgsCalled = true
+                false
+            },
+        )
+
+        assertEquals(StartupInstanceAction.START_PRIMARY, action)
+        assertTrue(becomeSecondWindowCalled, "becomeSecondWindow should be checked when an instance is running")
+        assertTrue(sendArgsCalled, "sendArgs should be attempted when becomeSecondWindow returns false")
     }
 }
