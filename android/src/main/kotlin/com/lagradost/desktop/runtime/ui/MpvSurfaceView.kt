@@ -5,6 +5,7 @@ import android.util.AttributeSet
 import android.view.View
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.jetbrains.skia.Data
 import org.jetbrains.skia.ColorAlphaType
@@ -102,8 +103,7 @@ open class MpvSurfaceView @JvmOverloads constructor(
     var qualityCapPixels = 0L
 
     /** False when the governor has switched smooth motion off for this PC (mixing frames makes the window draw on every refresh) */
-    @Volatile
-    var smoothAllowed = true
+    var smoothAllowed by mutableStateOf(true)
 
     @Volatile
     private var targetWidth = 0
