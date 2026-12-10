@@ -64,14 +64,7 @@ object ImageLoader {
                 // desktop: pictures of a site whose Cloudflare check the browser passed carry that pass (see net/CloudflarePass.kt)
                 // desktop: pictures have a request line of their own, wider per site than the usual 5 at a time: nearly every picture of a title page
                 // (cast, posters, gallery, episode stills) comes from image.tmdb.org, so 5 at a time left most of a page grey for seconds
-                add(OkHttpNetworkFetcherFactory(callFactory = {
-                    buildDefaultClient(context).newBuilder()
-                        .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = Integer.getInteger("cloudstream.imagehost", if (com.lagradost.desktop.platform.HighPerformance.atStart) 32 else 16) })
-                        // a picture without a User-Agent went out as OkHttp's "okhttp/x", which image hosts refuse: Wikimedia (where most TV playlist logos
-                        // live) answered 403/429 (measured 2026-11-18; 200 with a browser's). The extensions' own requests carry the browser's too.
-                        .addInterceptor { chain -> chain.request().let { r -> chain.proceed(if (r.header("User-Agent") == null) r.newBuilder().header("User-Agent", com.lagradost.cloudstream3.USER_AGENT).build() else r) } }
-                        .addInterceptor(com.lagradost.desktop.net.CloudflarePass.pictures).build()
-                }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { buildCoilOkHttpClient(context) }))
                 // desktop: no BitmapFactoryDecoder/bitmapConfig (Android-only); resource ids need a fetcher on the JVM
                 add(coil3.ResourceIntFetcher.Factory(context))
                 add(WrappedImageFallback)
@@ -86,6 +79,17 @@ object ImageLoader {
             }
             .build()
     }
+
+    internal fun buildCoilOkHttpClient(context: android.content.Context): okhttp3.OkHttpClient =
+        buildDefaultClient(context).newBuilder()
+            // Coil manages its own disk cache in cs3_image_cache; disable OkHttp's HTTP disk cache so images never write to http_cache.
+            .cache(null)
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = Integer.getInteger("cloudstream.imagehost", if (com.lagradost.desktop.platform.HighPerformance.atStart) 32 else 16) })
+            // a picture without a User-Agent went out as OkHttp's "okhttp/x", which image hosts refuse: Wikimedia (where most TV playlist logos
+            // live) answered 403/429 (measured 2026-11-18; 200 with a browser's). The extensions' own requests carry the browser's too.
+            .addInterceptor { chain -> chain.request().let { r -> chain.proceed(if (r.header("User-Agent") == null) r.newBuilder().header("User-Agent", com.lagradost.cloudstream3.USER_AGENT).build() else r) } }
+            .addInterceptor(com.lagradost.desktop.net.CloudflarePass.pictures)
+            .build()
 
     /** DebugLogger on debug builds which won't slow down release builds & use EventListener for
     Errors on release builds. **/

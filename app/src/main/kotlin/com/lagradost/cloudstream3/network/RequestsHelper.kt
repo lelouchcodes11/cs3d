@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.network
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.USER_AGENT
@@ -8,6 +9,8 @@ import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.nicehttp.Requests
 import com.lagradost.nicehttp.ignoreAllSSLErrors
 import okhttp3.Cache
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
@@ -15,14 +18,88 @@ import org.conscrypt.Conscrypt
 import java.io.File
 import java.security.Security
 
+private class SharedHttpResources(
+    val cache: Cache,
+    val connectionPool: ConnectionPool,
+    val dispatcher: Dispatcher,
+    val baseTemplate: OkHttpClient,
+)
+
+private val sharedResourcesLock = Any()
+private val sharedResourcesByDir = HashMap<String, SharedHttpResources>()
+
+internal fun httpCacheDir(
+    context: Context,
+    instanceNumber: Int = com.lagradost.desktop.platform.MultiInstance.number,
+): File {
+    val name = if (instanceNumber > 1) "http_cache_w$instanceNumber" else "http_cache"
+    return File(context.cacheDir, name)
+}
+
+private fun canonicalCacheDir(dir: File): File =
+    runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile }
+
+private fun getOrCreateSharedResources(
+    cacheDir: File,
+    settingsManager: SharedPreferences,
+): SharedHttpResources {
+    val canonicalDir = canonicalCacheDir(cacheDir)
+    val key = canonicalDir.path
+    synchronized(sharedResourcesLock) {
+        sharedResourcesByDir[key]?.let { return it }
+        // desktop: what earlier versions kept in the cache folder (web pages among it) is removed once, see net/NoPageCache.kt
+        // Run before opening the shared Cache so purgeOldPages never deletes an open DiskLruCache.
+        com.lagradost.desktop.net.NoPageCache.purgeOldPages(
+            canonicalDir,
+            done = { settingsManager.getBoolean("desktop_http_cache_pages_purged", false) },
+            markDone = { settingsManager.edit().putBoolean("desktop_http_cache_pages_purged", true).apply() },
+        )
+        // Note that you need to add a ResponseInterceptor to make this 100% active.
+        // The server response dictates if and when stuff should be cached.
+        // desktop: a file system that does not fail a finished request when Windows refuses to replace a cache file in use (see CacheFileSystem)
+        val cache = Cache(
+            com.lagradost.desktop.net.CacheFileSystem(),
+            okio.Path.Companion.run { canonicalDir.toOkioPath() },
+            50L * 1024L * 1024L // 50 MiB
+        )
+        val connectionPool = ConnectionPool()
+        val dispatcher = Dispatcher()
+        val baseTemplate = OkHttpClient.Builder()
+            .cache(cache)
+            .connectionPool(connectionPool)
+            .dispatcher(dispatcher)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        return SharedHttpResources(cache, connectionPool, dispatcher, baseTemplate).also {
+            sharedResourcesByDir[key] = it
+        }
+    }
+}
+
+internal fun closeSharedResourcesForTest(cacheDir: File) {
+    val key = canonicalCacheDir(cacheDir).path
+    val removed = synchronized(sharedResourcesLock) { sharedResourcesByDir.remove(key) } ?: return
+    runCatching { removed.connectionPool.evictAll() }
+    runCatching { removed.dispatcher.executorService.shutdownNow() }
+    runCatching { removed.cache.close() }
+}
+
 // Backwards compatible constructor, mark as deprecated later
 fun Requests.initClient(context: Context) {
-    this.baseClient = buildDefaultClient(context)
+    initClient(context, false)
 }
 
 /** Only use ignoreSSL if you know what you are doing*/
 fun Requests.initClient(context: Context, ignoreSSL: Boolean = false) {
-    this.baseClient = buildDefaultClient(context, ignoreSSL)
+    val previous = this.baseClient
+    val next = buildDefaultClient(context, ignoreSSL)
+    this.baseClient = next
+    // Evict idle connections when replacing an existing client (e.g. DNS change) without closing
+    // the shared Cache or shutting down the shared Dispatcher.
+    if (previous !== next) {
+        previous.connectionPool.evictAll()
+    }
 }
 
 
@@ -34,18 +111,11 @@ fun buildDefaultClient(context: Context): OkHttpClient {
 /** Only use ignoreSSL if you know what you are doing*/
 fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClient {
     safe { Security.insertProviderAt(Conscrypt.newProvider(), 1) }
-    
+
     val settingsManager = PreferenceManager.getDefaultSharedPreferences(context)
     val dns = settingsManager.getInt(context.getString(R.string.dns_key), 0)
-    // desktop: what earlier versions kept in the cache folder (web pages among it) is removed once, see net/NoPageCache.kt
-    com.lagradost.desktop.net.NoPageCache.purgeOldPages(
-        File(context.cacheDir, "http_cache"),
-        done = { settingsManager.getBoolean("desktop_http_cache_pages_purged", false) },
-        markDone = { settingsManager.edit().putBoolean("desktop_http_cache_pages_purged", true).apply() },
-    )
-    val baseClient = OkHttpClient.Builder()
-        .followRedirects(true)
-        .followSslRedirects(true)
+    val shared = getOrCreateSharedResources(httpCacheDir(context), settingsManager)
+    val baseClient = shared.baseTemplate.newBuilder()
         .apply {
             if (ignoreSSL) {
                 ignoreAllSSLErrors()
@@ -54,16 +124,7 @@ fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClie
                 com.lagradost.desktop.net.AiaTrust.install(this)
             }
         }
-        .cache(
-            // Note that you need to add a ResponseInterceptor to make this 100% active.
-            // The server response dictates if and when stuff should be cached.
-            // desktop: a file system that does not fail a finished request when Windows refuses to replace a cache file in use (see CacheFileSystem)
-            Cache(
-                com.lagradost.desktop.net.CacheFileSystem(),
-                okio.Path.Companion.run { File(context.cacheDir, "http_cache").toOkioPath() },
-                50L * 1024L * 1024L // 50 MiB
-            )
-        ).apply {
+        .apply {
             when (dns) {
                 1 -> addGoogleDns()
                 2 -> addCloudFlareDns()
