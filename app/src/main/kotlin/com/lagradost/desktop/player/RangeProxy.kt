@@ -212,13 +212,13 @@ object RangeProxy {
         ex.responseHeaders.add("Content-Type", type)
         ex.responseHeaders.add("Accept-Ranges", if (entry.ranges) "bytes" else "none")
         if (ex.requestMethod.equals("HEAD", true)) {
-            ex.responseHeaders.add("Content-Length", total.toString())
+            if (total >= 0) ex.responseHeaders.add("Content-Length", total.toString())
             ex.sendResponseHeaders(200, -1)
             return
         }
         // the range the player wants
         var start = 0L
-        var end = if (total >= 0) total - 1 else Long.MAX_VALUE
+        var end = if (total >= 0) total - 1 else -1L
         var partial = false
         ex.requestHeaders.getFirst("Range")?.let { header ->
             val m = Regex("bytes=(\\d*)-(\\d*)").find(header)
@@ -231,7 +231,7 @@ object RangeProxy {
                 }
             }
         }
-        if ((total >= 0 && start >= total) || end < start) {
+        if (total >= 0 && (start >= total || end < start)) {
             ex.responseHeaders.add("Content-Range", "bytes */${if (total >= 0) total else "*"}")
             ex.sendResponseHeaders(416, -1)
             return
@@ -284,7 +284,8 @@ object RangeProxy {
             var position = start
             var failures = 0
             var chunkStart = start
-            while (position <= end && !entry.cancelled) {
+            var done = false
+            while (!done && (total < 0 || position <= end) && !entry.cancelled) {
                 // after a failure in the middle of a chunk the whole chunk is asked for again, from its own start, and what the player
                 // has got already is skipped: some hosts accept only the ranges they saw before, not "bytes=<odd position>-"
                 val from = if (failures > 0) chunkStart else position
@@ -301,24 +302,36 @@ object RangeProxy {
                         // a host that ignored the range sends the file from its start
                         if (r.code == 200 && from > 0) input.skipNBytes(from)
                         if (position > from) input.skipNBytes(position - from)
-                        // a host that sends less than was asked (206 "bytes 0-1048575/..." for 0-4194303) is not a broken chunk: what it sent is used and the
-                        // next chunk starts after it (asking the same range again got the same short piece, until the retries ran out and the player lost the link)
-                        val served = if (r.code == 206) Regex("""bytes (\d+)-(\d+)/""").find(r.header("Content-Range").orEmpty())?.let { m ->
-                            if (m.groupValues[1].toLongOrNull() == from) m.groupValues[2].toLongOrNull() else null
-                        } else null
-                        val upTo = if (served != null && served >= position) minOf(last, served) else last
                         val buffer = ByteArray(64 * 1024)
-                        var left = upTo - position + 1
-                        while (left > 0 && !entry.cancelled) {
-                            val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
-                            if (n < 0) break
-                            try { out.write(buffer, 0, n) } catch (e: IOException) { return } // the player went away (seek, stop)
-                            position += n
-                            left -= n
-                            failures = 0
+                        if (total < 0) {
+                            while (!entry.cancelled) {
+                                val n = input.read(buffer)
+                                if (n < 0) {
+                                    done = true
+                                    break
+                                }
+                                try { out.write(buffer, 0, n) } catch (e: IOException) { return } // the player went away (seek, stop)
+                                position += n
+                                failures = 0
+                            }
+                        } else {
+                            // a host that sends less than was asked (206 "bytes 0-1048575/..." for 0-4194303) is not a broken chunk: what it sent is used and the
+                            // next chunk starts after it (asking the same range again got the same short piece, until the retries ran out and the player lost the link)
+                            val served = if (r.code == 206) Regex("""bytes (\d+)-(\d+)/""").find(r.header("Content-Range").orEmpty())?.let { m ->
+                                if (m.groupValues[1].toLongOrNull() == from) m.groupValues[2].toLongOrNull() else null
+                            } else null
+                            val upTo = if (served != null && served >= position) minOf(last, served) else last
+                            var left = upTo - position + 1
+                            while (left > 0 && !entry.cancelled) {
+                                val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                                if (n < 0) break
+                                try { out.write(buffer, 0, n) } catch (e: IOException) { return } // the player went away (seek, stop)
+                                position += n
+                                left -= n
+                                failures = 0
+                            }
+                            if (left > 0 && position <= upTo && !entry.cancelled) throw IOException("chunk ended early")
                         }
-                        if (left > 0 && total >= 0 && position <= upTo && !entry.cancelled) throw IOException("chunk ended early")
-                        if (total < 0 && left > 0) { position = end + 1 } // size unknown: the end of the file
                     }
                 } catch (e: PrivateNetworkBlockedException) {
                     Log.w(TAG, "chunk blocked at $position: ${e.message}")
