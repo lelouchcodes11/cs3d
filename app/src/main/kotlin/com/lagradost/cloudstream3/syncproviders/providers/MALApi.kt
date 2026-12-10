@@ -84,8 +84,10 @@ class MALApi : SyncAPI() {
         }
 
         val state = sanitizer["state"]
-        if (state != null && payloadData.requestId > 0 && state != "RequestID${payloadData.requestId}") {
-            android.util.Log.w("MALApi", "State mismatch: $state vs RequestID${payloadData.requestId}, proceeding with code")
+        val expectedState = if (payloadData.requestId > 0) "RequestID${payloadData.requestId}" else null
+        if (expectedState == null || state.isNullOrBlank() || state != expectedState) {
+            android.util.Log.e("MALApi", "Cannot login to MAL: invalid OAuth state ($state vs $expectedState)")
+            return null
         }
 
         val redirectUri = when {

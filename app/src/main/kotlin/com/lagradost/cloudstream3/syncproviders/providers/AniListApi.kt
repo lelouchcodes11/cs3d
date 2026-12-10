@@ -31,7 +31,9 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper.toYear
 import com.lagradost.cloudstream3.utils.txt
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.math.BigInteger
 import java.net.URLEncoder
+import java.security.SecureRandom
 import java.util.Locale
 
 class AniListApi : SyncAPI() {
@@ -48,16 +50,28 @@ class AniListApi : SyncAPI() {
     override val createAccountUrl = "$mainUrl/signup"
     override val syncIdName = SyncIdName.Anilist
 
-    override fun loginRequest(): AuthLoginPage? =
-        AuthLoginPage("https://anilist.co/api/v2/oauth/authorize?client_id=$key&response_type=token")
+    override fun loginRequest(): AuthLoginPage? {
+        val state = BigInteger(130, SecureRandom()).toString(32)
+        return AuthLoginPage(
+            url = "https://anilist.co/api/v2/oauth/authorize?client_id=$key&response_type=token&state=$state",
+            payload = state,
+        )
+    }
 
     override suspend fun login(redirectUrl: String, payload: String?): AuthToken? {
         val sanitizer = splitRedirectUrl(redirectUrl)
+        val state = sanitizer["state"]
+        if (payload.isNullOrBlank() || state.isNullOrBlank() || state != payload) {
+            android.util.Log.e("AniListApi", "Cannot login to AniList: invalid OAuth state")
+            return null
+        }
+        val expiresIn = sanitizer["expires_in"]?.toLongOrNull()
+            ?: throw ErrorLoadingException("No token expiration")
         val token = AuthToken(
             accessToken = sanitizer["access_token"]
                 ?: throw ErrorLoadingException("No access token"),
             // refreshToken = sanitizer["refresh_token"],
-            accessTokenLifetime = APIHolder.unixTime + sanitizer["expires_in"]!!.toLong(),
+            accessTokenLifetime = APIHolder.unixTime + expiresIn,
         )
         return token
     }
