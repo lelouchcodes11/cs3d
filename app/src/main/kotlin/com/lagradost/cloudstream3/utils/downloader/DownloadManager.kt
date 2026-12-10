@@ -1929,6 +1929,22 @@ object VideoDownloadManager {
         return context.getKey<DownloadQueueWrapper>(KEY_RESUME_IN_QUEUE, id.toString())
     }
 
+    /**
+     * Resolves the [DownloadResumePackage] to run for a download start request.
+     *
+     * When [info] is supplied (fresh download, details-page retry, or chosen mirror),
+     * always start fresh from [info] with `linkIndex = null` instead of loading a stale
+     * [KEY_RESUME_PACKAGES] entry. Explicit resume callers pass `info = null` with [pkg].
+     */
+    internal fun resolveStartPackage(
+        info: DownloadItem?,
+        pkg: DownloadResumePackage?,
+    ): DownloadResumePackage? = when {
+        info != null -> if (info.links.isEmpty()) null else DownloadResumePackage(info, null)
+        pkg != null -> pkg
+        else -> null
+    }
+
     fun getDownloadEpisodeMetadata(
         episode: ResultEpisode,
         titleName: String,
@@ -2178,23 +2194,9 @@ object VideoDownloadManager {
             pkg: DownloadResumePackage?
         ) {
             try {
-                if (info != null) {
-                    getDownloadResumePackage(context, info.ep.id)?.let { dpkg ->
-                        downloadFromResume(dpkg) { id, notification ->
-                            displayNotification(context, id, notification)
-                        }
-                    } ?: run {
-                        if (info.links.isEmpty()) return
-                        downloadFromResume(
-                            DownloadResumePackage(info, null)
-                        ) { id, notification ->
-                            displayNotification(context, id, notification)
-                        }
-                    }
-                } else if (pkg != null) {
-                    downloadFromResume(pkg) { id, notification ->
-                        displayNotification(context, id, notification)
-                    }
+                val target = resolveStartPackage(info, pkg) ?: return
+                downloadFromResume(target) { id, notification ->
+                    displayNotification(context, id, notification)
                 }
                 return
             } catch (e: Exception) {
