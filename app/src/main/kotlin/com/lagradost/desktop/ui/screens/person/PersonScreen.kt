@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -36,10 +37,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.core.Route
+import com.lagradost.desktop.net.Online
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbPersonInfo
 import com.lagradost.desktop.ui.components.RemoteImage
 import com.lagradost.desktop.ui.fluent.Appearance
+import com.lagradost.desktop.ui.fluent.Button
+import com.lagradost.desktop.ui.fluent.ButtonKind
 import com.lagradost.desktop.ui.fluent.EmptyState
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
@@ -58,6 +62,7 @@ import com.lagradost.desktop.ui.shell.TopBarHeight
 import com.lagradost.desktop.ui.shell.TopBarOverlay
 import java.time.LocalDate
 import java.time.Period
+import kotlinx.coroutines.ensureActive
 
 private val gutter = 36.dp
 
@@ -65,8 +70,14 @@ private val gutter = 36.dp
 @Composable
 fun PersonScreen(route: Route.Person) {
     val c = Fluent.colors
+    var tries by remember(route.id) { mutableIntStateOf(0) }
     // (finished, result)
-    val loaded by produceState(false to (null as TmdbPersonInfo?), route.id) { value = true to runCatching { Tmdb.person(route.id) }.getOrNull() }
+    val loaded by produceState(false to (null as TmdbPersonInfo?), route.id, tries) {
+        value = false to null
+        val got = runCatching { Tmdb.person(route.id) }.getOrNull()
+        ensureActive()
+        value = true to got
+    }
     val info = loaded.second
     val listState = rememberLazyListState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -79,7 +90,17 @@ fun PersonScreen(route: Route.Person) {
             item(key = "header") { Header(route, info) }
             when {
                 !loaded.first -> item(key = "loading") { Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) { ProgressRing() } }
-                info == null -> item(key = "failed") { EmptyState(Icons.Warning, "This page could not be loaded", "TMDB did not answer. Check the connection and try again.") }
+                info == null -> item(key = "failed") {
+                    Online.Watch { tries++ }
+                    val offline = Online.offline
+                    EmptyState(
+                        Icons.Warning,
+                        if (offline) Online.TITLE else "This page could not be loaded",
+                        if (offline) Online.TEXT else "TMDB did not answer. Check the connection and try again.",
+                    ) {
+                        Button("Try again", { tries++ }, kind = ButtonKind.Accent, icon = Icons.Refresh, height = 36.dp)
+                    }
+                }
                 else -> {
                     if (info.known.isNotEmpty()) item(key = "known") {
                         Column(Modifier.padding(bottom = 30.dp, top = 8.dp)) {

@@ -54,6 +54,7 @@ import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbInfo
 import com.lagradost.desktop.tmdb.TmdbReview
+import com.lagradost.desktop.ui.Toasts
 import com.lagradost.desktop.ui.components.RemoteImage
 import com.lagradost.desktop.ui.fluent.ChevronButton
 import com.lagradost.desktop.ui.fluent.FText
@@ -63,8 +64,10 @@ import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Overlays
+import com.lagradost.desktop.ui.fluent.ProgressRing
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private val gutter: Dp
@@ -80,15 +83,21 @@ private fun InfoPill(text: String, accent: Boolean = false) {
 }
 
 @Composable
-private fun MakerChip(text: String, onClick: () -> Unit) {
+private fun MakerChip(text: String, loading: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(50)
+    val interactive = enabled && !loading
     Box(
-        Modifier.background(if (hovered) c.control else c.card, shape).hairBorder(if (hovered) c.strokeStrong else c.stroke, shape)
-            .hoverable(source).fluentClickable(source, true, shape, Role.Button, onClick).padding(horizontal = 14.dp, vertical = 7.dp),
-    ) { FText(text, style = Fluent.type.body, color = c.text, maxLines = 1, softWrap = false) }
+        Modifier.background(if (hovered && interactive) c.control else c.card, shape).hairBorder(if (hovered && interactive) c.strokeStrong else c.stroke, shape)
+            .hoverable(source, enabled = interactive).fluentClickable(source, interactive, shape, Role.Button, onClick).padding(horizontal = 14.dp, vertical = 7.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (loading) ProgressRing(size = 14.dp, strokeWidth = 2.dp)
+            FText(text, style = Fluent.type.body, color = if (enabled || loading) c.text else c.textTertiary, maxLines = 1, softWrap = false)
+        }
+    }
 }
 
 private fun runtimeText(min: Int): String = if (min >= 60) "${min / 60} h ${min % 60} min" else "$min min"
@@ -102,18 +111,26 @@ private fun moneyText(n: Long): String = when {
 
 /** A studio or a network as a tile with its logo (the name when it has none); a click opens everything it made */
 @Composable
-private fun MakerTile(name: String, logo: String?, onClick: () -> Unit) {
+private fun MakerTile(name: String, logo: String?, loading: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(FluentShapes.control)
-    if (logo == null) { MakerChip(name, onClick); return }
+    if (logo == null) { MakerChip(name, loading = loading, enabled = enabled, onClick = onClick); return }
+    val interactive = enabled && !loading
     // the logos are made for a light ground (dark marks, transparent): a pale tile shows all of them
     Box(
-        Modifier.size(width = 132.dp, height = 68.dp).clip(shape).background(Color(if (hovered) 0xFFFFFFFF else 0xEEF4F4F4)).hairBorder(if (hovered) c.hoverEdge else c.stroke, shape)
-            .hoverable(source).fluentClickable(source, true, shape, Role.Button, onClick).padding(horizontal = 14.dp, vertical = 10.dp),
+        Modifier.size(width = 132.dp, height = 68.dp).clip(shape).background(Color(if (hovered && interactive) 0xFFFFFFFF else 0xEEF4F4F4)).hairBorder(if (hovered && interactive) c.hoverEdge else c.stroke, shape)
+            .hoverable(source, enabled = interactive).fluentClickable(source, interactive, shape, Role.Button, onClick),
         contentAlignment = Alignment.Center,
-    ) { RemoteImage(logo, null, name, Modifier.fillMaxSize(), ContentScale.Fit) }
+    ) {
+        RemoteImage(logo, null, name, Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp), ContentScale.Fit)
+        if (loading) {
+            Box(Modifier.fillMaxSize().background(Color(0x99FFFFFF)), contentAlignment = Alignment.Center) {
+                ProgressRing(size = 24.dp, strokeWidth = 2.5.dp)
+            }
+        }
+    }
 }
 
 @Composable
@@ -130,7 +147,37 @@ private fun SectionLabel(text: String) {
 fun TmdbStrip(info: TmdbInfo, pageWidth: Dp) {
     val c = Fluent.colors
     val scope = rememberCoroutineScope()
-    fun open(id: Int, name: String, company: Boolean) = scope.launch { Tmdb.byMaker(id, company, info.isMovie).takeIf { it.isNotEmpty() }?.let { Navigator.go(Route.Section(name, it)) } }
+    var loadingKey by remember(info) { mutableStateOf<String?>(null) }
+    fun openMaker(key: String, id: Int, name: String, company: Boolean) {
+        if (loadingKey != null) return
+        loadingKey = key
+        scope.launch {
+            try {
+                val items = runCatching { Tmdb.byMaker(id, company, info.isMovie) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrDefault(emptyList())
+                if (items.isNotEmpty()) Navigator.go(Route.Section(name, items))
+                else Toasts.show("Could not load titles for $name", false)
+            } finally {
+                if (loadingKey == key) loadingKey = null
+            }
+        }
+    }
+    fun openCollection(key: String, id: Int, name: String) {
+        if (loadingKey != null) return
+        loadingKey = key
+        scope.launch {
+            try {
+                val col = runCatching { Tmdb.collection(id) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+                if (col != null && col.second.isNotEmpty()) Navigator.go(Route.Section(col.first.ifBlank { name }, col.second))
+                else Toasts.show("Could not load $name", false)
+            } finally {
+                if (loadingKey == key) loadingKey = null
+            }
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 6.dp, bottom = 22.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
         info.tagline?.let { FText("“$it”", style = Fluent.type.bodyLarge, color = c.textSecondary, maxLines = 3, modifier = Modifier.widthIn(max = 900.dp)) }
         // the facts: a label over its value, two to a row
@@ -181,13 +228,19 @@ fun TmdbStrip(info: TmdbInfo, pageWidth: Dp) {
         if (info.studios.isNotEmpty()) {
             SectionLabel("Production studios")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                info.studios.take(6).forEach { (id, name) -> MakerTile(name, info.logos[id]) { open(id, name, true) } }
+                info.studios.take(6).forEach { (id, name) ->
+                    val key = "studio:$id"
+                    MakerTile(name, info.logos[id], loading = loadingKey == key, enabled = loadingKey == null) { openMaker(key, id, name, true) }
+                }
             }
         }
         if (info.networks.isNotEmpty()) {
             SectionLabel("Networks")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                info.networks.take(4).forEach { (id, name) -> MakerTile(name, info.logos[id]) { open(id, name, false) } }
+                info.networks.take(4).forEach { (id, name) ->
+                    val key = "network:$id"
+                    MakerTile(name, info.logos[id], loading = loadingKey == key, enabled = loadingKey == null) { openMaker(key, id, name, false) }
+                }
             }
         }
         if (info.providers.isNotEmpty()) {
@@ -202,8 +255,9 @@ fun TmdbStrip(info: TmdbInfo, pageWidth: Dp) {
             }
         }
         info.collection?.let { (id, name) ->
+            val key = "collection:$id"
             SectionLabel("Collection")
-            MakerChip("Part of $name") { scope.launch { Tmdb.collection(id)?.let { (title, parts) -> if (parts.isNotEmpty()) Navigator.go(Route.Section(title, parts)) } } }
+            MakerChip("Part of $name", loading = loadingKey == key, enabled = loadingKey == null) { openCollection(key, id, name) }
         }
     }
 }

@@ -62,29 +62,97 @@ object HomeLayout {
     const val MIX_MAX = 3
     private const val MIX_ROWS = 3
     private const val MIX_KEY = "desktop_home_mix"
+    internal const val MIX_TTL_MS = 10 * 60_000L
+
+    private data class MixedKey(
+        val current: String?,
+        val sources: List<String>,
+        val kidsVersion: Int,
+        val profileIndex: Int,
+    )
+
+    private val mixedScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val mixedCache = java.util.concurrent.ConcurrentHashMap<MixedKey, Pair<Long, List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>>>>()
+    private val mixedInFlight = java.util.concurrent.ConcurrentHashMap<MixedKey, kotlinx.coroutines.Deferred<List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>>>>()
+    private val mixedCacheGen = java.util.concurrent.atomic.AtomicLong(0L)
+    internal var nowMs: () -> Long = System::currentTimeMillis
+
+    private fun mixedKey(current: String?, sources: List<String> = mixed()): MixedKey = MixedKey(
+        current = current,
+        sources = sources,
+        kidsVersion = com.lagradost.desktop.core.Kids.version,
+        profileIndex = runCatching { com.lagradost.cloudstream3.utils.DataStoreHelper.selectedKeyIndex }.getOrDefault(0),
+    )
 
     /** The other sources whose first rows are shown under the rows of the Home source */
     fun mixed(): List<String> { version; return read(MIX_KEY) }
-    fun setMixed(list: List<String>) = write(MIX_KEY, list.take(MIX_MAX))
+    fun setMixed(list: List<String>) {
+        write(MIX_KEY, list.take(MIX_MAX))
+        clearMixedCache()
+    }
+
+    /** Cached mixed rows for [current] if still within TTL, otherwise empty */
+    fun cachedMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> {
+        val sources = mixed()
+        if (sources.isEmpty()) return emptyList()
+        val key = mixedKey(current, sources)
+        val entry = mixedCache[key] ?: return emptyList()
+        if (nowMs() - entry.first < MIX_TTL_MS) return entry.second
+        mixedCache.remove(key, entry)
+        return emptyList()
+    }
+
+    /** Clears cached mixed rows and detaches any in-flight fetches so the next load fetches fresh rows */
+    fun clearMixedCache() {
+        mixedCacheGen.incrementAndGet()
+        mixedCache.clear()
+        mixedInFlight.clear()
+    }
 
     /** The first rows of every mixed-in source but [current], named "Row · Source"; loaded after the source's own rows, slow ones are left out */
-    suspend fun loadMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> = kotlinx.coroutines.coroutineScope {
-        val apis = mixed().filter { it != current }.mapNotNull { com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(it) }
-            .filter { it.hasMainPage && com.lagradost.desktop.core.Kids.allows(it) }
-        apis.map { api ->
-            async(kotlinx.coroutines.Dispatchers.IO) {
-                val repo = com.lagradost.cloudstream3.ui.APIRepository(api)
-                (0 until minOf(MIX_ROWS, api.mainPage.size)).map { i ->
-                    async {
-                        kotlinx.coroutines.withTimeoutOrNull(20_000L) { (repo.getMainPage(1, i) as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value }.orEmpty()
-                            .filterNotNull().flatMap { it.items }.filter { it.list.isNotEmpty() }
-                    }
-                }.flatMap { it.await() }.map { list ->
-                    val name = "${list.name} · ${api.name}"
-                    name to com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList(com.lagradost.cloudstream3.HomePageList(name, list.list, list.isHorizontalImages), 1, false)
+    suspend fun loadMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> {
+        val sources = mixed()
+        if (sources.isEmpty()) return emptyList()
+        val key = mixedKey(current, sources)
+        mixedCache[key]?.let { entry ->
+            if (nowMs() - entry.first < MIX_TTL_MS) return entry.second
+            mixedCache.remove(key, entry)
+        }
+        val gen = mixedCacheGen.get()
+        val deferred = mixedInFlight.computeIfAbsent(key) {
+            mixedScope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                val apis = sources.filter { it != current }.mapNotNull { com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(it) }
+                    .filter { it.hasMainPage && com.lagradost.desktop.core.Kids.allows(it) }
+                if (apis.isEmpty()) return@async emptyList()
+                val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+                val rows = kotlinx.coroutines.coroutineScope {
+                    apis.map { api ->
+                        async(kotlinx.coroutines.Dispatchers.IO) {
+                            val repo = com.lagradost.cloudstream3.ui.APIRepository(api)
+                            (0 until minOf(MIX_ROWS, api.mainPage.size)).map { i ->
+                                async {
+                                    val res = kotlinx.coroutines.withTimeoutOrNull(20_000L) { repo.getMainPage(1, i) }
+                                    if (res == null) timedOut.set(true)
+                                    (res as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value.orEmpty()
+                                        .filterNotNull().flatMap { it.items }.filter { it.list.isNotEmpty() }
+                                }
+                            }.flatMap { it.await() }.map { list ->
+                                val name = "${list.name} · ${api.name}"
+                                name to com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList(com.lagradost.cloudstream3.HomePageList(name, list.list, list.isHorizontalImages), 1, false)
+                            }
+                        }
+                    }.flatMap { it.await() }.distinctBy { it.first } // a source that answers every request with the same rows: one of each (a repeated row key crashes Home)
                 }
+                if (rows.isNotEmpty() && !timedOut.get() && mixedCacheGen.get() == gen) {
+                    mixedCache[key] = nowMs() to rows
+                }
+                rows
+            }.also { d ->
+                d.invokeOnCompletion { mixedInFlight.remove(key, d) }
             }
-        }.flatMap { it.await() }.distinctBy { it.first } // a source that answers every request with the same rows: one of each (a repeated row key crashes Home)
+        }
+        deferred.start()
+        return deferred.await()
     }
 
     /** The "Customise Home" window: a switch and two arrows for every row of the page that is showing */

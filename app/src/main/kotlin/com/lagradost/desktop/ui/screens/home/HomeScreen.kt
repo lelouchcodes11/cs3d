@@ -170,20 +170,28 @@ fun HomeScreen() {
     }
     val page by vm.page.observeAsState()
     val preview by vm.preview.observeAsState()
+    val apiName by vm.apiName.observeAsState()
+    val mixedSources = HomeLayout.mixed()
+    val kidsVersion = com.lagradost.desktop.core.Kids.version
+    val initialMixed = if (page is Resource.Success && mixedSources.isNotEmpty()) HomeLayout.cachedMixed(apiName) else emptyList()
     // rows of other sources chosen in Customise Home: asked for only once the source's own rows are there, so they never hold those up
-    val mixedRows by androidx.compose.runtime.produceState(emptyList<Pair<String, HomeViewModel.ExpandableHomepageList>>(), vm.apiName.value, HomeLayout.mixed(), page is Resource.Success) {
-        value = emptyList()
-        if (page is Resource.Success && HomeLayout.mixed().isNotEmpty()) {
-            val got = runCatching { HomeLayout.loadMixed(vm.apiName.value) }.getOrDefault(emptyList())
-            // a load that was replaced (reload, another source) ends with the cancellation runCatching swallowed: its empty answer wiped the rows of the newer one
-            ensureActive()
-            value = got
+    val mixedRows by androidx.compose.runtime.produceState(initialMixed, apiName, mixedSources, kidsVersion, page is Resource.Success) {
+        if (page is Resource.Success && mixedSources.isNotEmpty()) {
+            val cached = HomeLayout.cachedMixed(apiName)
+            value = cached
+            if (cached.isEmpty()) {
+                val got = runCatching { HomeLayout.loadMixed(apiName) }.getOrDefault(emptyList())
+                // a load that was replaced (reload, another source) ends with the cancellation runCatching swallowed: its empty answer wiped the rows of the newer one
+                ensureActive()
+                value = got
+            }
+        } else {
+            value = emptyList()
         }
     }
     val resume by vm.resumeWatching.observeAsState()
     val bookmarks by vm.bookmarks.observeAsState()
     val statusTypes by vm.availableWatchStatusTypes.observeAsState()
-    val apiName by vm.apiName.observeAsState()
     // the page of the last visit is on screen because the fresh one could not be loaded
 
     // customise and reload live in the top bar of the floating-dock look (no "Browse" header on Home)
@@ -192,7 +200,10 @@ fun HomeScreen() {
         val name = apiName
         com.lagradost.desktop.ui.shell.ShellState.homeActions = com.lagradost.desktop.ui.shell.HomeActions(
             customise = if (rowNames.isNotEmpty() && !name.isNullOrBlank()) ({ HomeLayout.showDialog(name, rowNames) }) else null,
-            reload = { vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) },
+            reload = {
+                HomeLayout.clearMixedCache()
+                vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false)
+            },
         )
         onDispose { com.lagradost.desktop.ui.shell.ShellState.homeActions = null }
     }
@@ -436,6 +447,7 @@ private fun HomeHeader(vm: HomeViewModel, apiName: String?, rowNames: List<Strin
                 com.lagradost.desktop.runtime.web.CloudflareGate.cancelSolves()
                 com.lagradost.desktop.isolate.RemoteBrowserHost.cancelWindows()
                 com.lagradost.desktop.ui.DesktopUiHost.cancelPageDialogs()
+                HomeLayout.clearMixedCache()
                 vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false)
             }, tooltip = "Reload home page", kind = ButtonKind.Standard, size = 36.dp)
         }
