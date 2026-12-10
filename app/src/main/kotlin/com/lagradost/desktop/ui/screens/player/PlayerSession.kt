@@ -319,14 +319,14 @@ class PlayerSession(
     /** Subtitles of this episode that could not be loaded: the automatic choice goes on with the next one */
     private val failedSubtitles = HashSet<String>()
     private var preferredSubLang: String? = getAutoSelectLanguageTagIETF()
-    private var playerActive = false
+    internal var playerActive = false
     private var isNextEpisode = false
     private var qualityProfile = 1
     private var maxEpisodeSet: Int? = null
     private var requestedStamps = false
     private var progressSavedAt = 0L
-    private var progressLastPosition = -1L
-    private var pendingProgress: (() -> Unit)? = null
+    internal var progressLastPosition = -1L
+    internal var pendingProgress: (() -> Unit)? = null
     private var verifyJob: Job? = null
     // where the next source of this episode picks up: the saved position at first, then wherever the video was
     private var resumeMs = 0L
@@ -828,11 +828,13 @@ class PlayerSession(
     /** One line for the loading screen while a torrent is opened */
     private fun torrentLine(p: com.lagradost.desktop.torrent.TorrentProgress): String = p.phase + if (p.percent > 0 && p.phase.startsWith("Buffer")) " · ${p.percent} %" else ""
 
-    private fun releaseForReload(clearNextEpisode: Boolean = true) {
+    internal fun releaseForReload(clearNextEpisode: Boolean = true) {
         stopThumbs()
         flushProgress()
         SubtitleSync.cancel()
         player.release()
+        progressLastPosition = -1L
+        pendingProgress = null
         durationMs = 0L
         positionMs = 0L
         bufferedMs = 0L
@@ -1013,7 +1015,8 @@ class PlayerSession(
 
     // ------------------------------------------------------------------ events
 
-    private fun onEvent(event: PlayerEvent) {
+    internal fun onEvent(event: PlayerEvent) {
+        if (released || !playerActive) return
         when (event) {
             is StatusEvent -> {
                 status = event.isPlaying

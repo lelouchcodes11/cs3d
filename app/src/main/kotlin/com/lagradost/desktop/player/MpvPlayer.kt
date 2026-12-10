@@ -28,9 +28,11 @@ data class SubtitleLoadEvent(
     override val source: PlayerEventSource = PlayerEventSource.Player,
 ) : PlayerEvent()
 
-open class MpvPlayer internal constructor(private val mpv: Mpv) : IPlayer {
-    constructor() : this(Mpv.INSTANCE)
-
+open class MpvPlayer internal constructor(
+    private val mpvProvider: () -> Mpv = { Mpv.INSTANCE },
+) : IPlayer {
+    constructor() : this({ Mpv.INSTANCE })
+    internal constructor(mpv: Mpv) : this({ mpv })
     companion object {
         /** A pool of up to [n] daemon threads that end when idle for 30 s (tasks wait in order when all are busy) */
         internal fun idlePool(n: Int, name: String): java.util.concurrent.ExecutorService =
@@ -243,6 +245,8 @@ open class MpvPlayer internal constructor(private val mpv: Mpv) : IPlayer {
         }
     }
 
+    private val mpv: Mpv by lazy { mpvProvider() }
+
     /**
      * Per-core reference-counted lease around a single native `mpv_handle`.
      * Bit 31 of [state] is the closed flag; bits 0..30 are the active lease count
@@ -433,11 +437,17 @@ open class MpvPlayer internal constructor(private val mpv: Mpv) : IPlayer {
     private var lastPlaybackState = Player.STATE_IDLE
     private var lastIsPlaying = false
 
-    private fun notifyListeners(block: (Player.Listener) -> Unit) {
-        mainHandler.post { for (l in playerListeners) block(l) }
+    internal fun notifyListeners(block: (Player.Listener) -> Unit) {
+        if (isReleased) return
+        val capturedGeneration = eventGeneration.get()
+        mainHandler.post {
+            if (!isReleased && eventGeneration.get() == capturedGeneration) {
+                for (l in playerListeners) block(l)
+            }
+        }
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    internal val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var isPlaying: Boolean = false
@@ -551,6 +561,7 @@ open class MpvPlayer internal constructor(private val mpv: Mpv) : IPlayer {
 
     @Volatile
     private var isReleased: Boolean = false
+    private val eventGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
     val exoPlayer: ExoPlayer = object : ExoPlayer, com.lagradost.desktop.runtime.ui.DesktopVideoOutput {
         override val duration: Long get() = this@MpvPlayer.getDuration() ?: 0L
@@ -594,9 +605,13 @@ open class MpvPlayer internal constructor(private val mpv: Mpv) : IPlayer {
         else -> Player.STATE_READY
     }
 
-    private fun postEvent(event: PlayerEvent) {
+    internal fun postEvent(event: PlayerEvent) {
+        if (isReleased) return
+        val capturedGeneration = eventGeneration.get()
         mainHandler.post {
-            eventHandler?.invoke(event)
+            if (!isReleased && eventGeneration.get() == capturedGeneration) {
+                eventHandler?.invoke(event)
+            }
         }
     }
 
@@ -2325,6 +2340,8 @@ open class MpvPlayer internal constructor(private val mpv: Mpv) : IPlayer {
 
     override fun release() {
         isReleased = true
+        eventGeneration.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
         com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent -= styleListener
         com.lagradost.desktop.runtime.DesktopAudio.removeListener(volumeListener)
         // the surface stays attached (the PlayerView keeps this player) and shows nothing until the next load
