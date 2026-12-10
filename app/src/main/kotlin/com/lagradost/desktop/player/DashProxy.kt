@@ -506,6 +506,7 @@ object DashProxy {
             executor = Executors.newCachedThreadPool { r -> Thread(r, "DashProxy").apply { isDaemon = true } }
             createContext("/d") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: ${it.message}") }; ex.close() }
             start()
+            com.lagradost.desktop.net.NetProxy.allowLocalPort(address.port)
         }
     }
 

@@ -700,6 +700,7 @@ object HlsProxy {
             createContext("/gen") { ex -> runCatching { generated(ex) }.onFailure { fail(ex, it) } }
             createContext("/seg") { ex -> runCatching { firstSegment(ex) }.onFailure { fail(ex, it) } }
             start()
+            com.lagradost.desktop.net.NetProxy.allowLocalPort(address.port)
         }
     }
 

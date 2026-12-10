@@ -377,6 +377,18 @@ object TorrentEngine {
     // ------------------------------------------------------------------ process
 
     private val base: String get() = "http://127.0.0.1:$port"
+    @Volatile private var allowedNetProxyPort: Int = -1
+    private fun allowNetProxyPort(p: Int) {
+        val prev = allowedNetProxyPort
+        if (prev > 0 && prev != p) com.lagradost.desktop.net.NetProxy.disallowLocalPort(prev)
+        com.lagradost.desktop.net.NetProxy.allowLocalPort(p)
+        allowedNetProxyPort = p
+    }
+    private fun clearNetProxyPort() {
+        val prev = allowedNetProxyPort
+        if (prev > 0) com.lagradost.desktop.net.NetProxy.disallowLocalPort(prev)
+        allowedNetProxyPort = -1
+    }
     /** An address of a file of a torrent this engine serves (the video, a subtitle file) */
     fun isOwnAddress(url: String): Boolean = url.startsWith("http://127.0.0.1:" + port + "/stream/")
     private interface ManagedProcess {
@@ -580,6 +592,7 @@ object TorrentEngine {
                 throw TorrentException("The torrent engine did not start in time")
             }
         }
+        allowNetProxyPort(port)
         applySettings()
     }
 
@@ -628,6 +641,7 @@ object TorrentEngine {
     fun stop() { scope.launch { stopNow() } }
 
     private fun stopNow() {
+        clearNetProxyPort()
         val (startJobToCancel, startDeferredToCancel, p) = synchronized(startStateLock) {
             val j = startupJob
             val d = startupDeferred

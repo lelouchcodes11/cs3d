@@ -176,6 +176,8 @@ object TorrServer {
                     return -1
                 }
                 if (echo(realPort)) {
+                    com.lagradost.desktop.net.NetProxy.allowLocalPort(realPort)
+                    activePort = realPort
                     Log.i(TAG, "TorrServer $VERSION listening on $realPort")
                     return realPort.toLong()
                 }
@@ -204,9 +206,14 @@ object TorrServer {
         }
     }
 
+    @Volatile private var activePort: Int = -1
+
     @JvmStatic
     @Synchronized
     fun stopTorrentServer() {
+        val prev = activePort
+        if (prev > 0) com.lagradost.desktop.net.NetProxy.disallowLocalPort(prev)
+        activePort = -1
         process?.destroy()
         process = null
     }

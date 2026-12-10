@@ -82,6 +82,7 @@ object RangeProxy {
             executor = Executors.newCachedThreadPool { r -> Thread(r, "RangeProxy").apply { isDaemon = true } }
             createContext("/m") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: ${it.message}") }; ex.close() }
             start()
+            com.lagradost.desktop.net.NetProxy.allowLocalPort(address.port)
         }
     }
 

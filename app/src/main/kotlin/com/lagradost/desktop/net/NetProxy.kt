@@ -2,6 +2,7 @@ package com.lagradost.desktop.net
 
 import android.util.Log
 import com.lagradost.cloudstream3.app
+import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -12,6 +13,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -25,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object NetProxy {
     private const val TAG = "NetProxy"
+    private const val AUTH_USER = "cs"
     private const val CONNECT_TIMEOUT_MS = 9_000
     /** Bidirectional tunnel idle limit: only closes when NEITHER side sends a byte for this long (15 min covers long pauses) */
     internal var idleTimeoutMs = 15 * 60_000
@@ -33,8 +38,33 @@ object NetProxy {
     private const val FIRST_FLIGHT_WAIT_MS = 1_500
     private const val FIRST_BYTE_TIMEOUT_MS = 8_000
     private const val MAX_TUNNEL_ATTEMPTS = 5
+    private val ALLOWED_CONNECT_PORTS = setOf(443, 8443, 2053, 2083, 2087, 2096)
+    private val HOP_BY_HOP_HEADERS = setOf(
+        "proxy-authorization",
+        "proxy-authenticate",
+        "proxy-connection",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+    )
+
+    private val authToken: String = PrivateNetworkHttp.newSessionId()
+    private val expectedBasicTokenBytes: ByteArray =
+        Base64.getEncoder().encodeToString("$AUTH_USER:$authToken".toByteArray(Charsets.UTF_8)).toByteArray(Charsets.UTF_8)
 
     private val dnsCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+    private val allowedLocalPorts = ConcurrentHashMap.newKeySet<Int>()
+
+    /** Registers an app-owned loopback HTTP server port (e.g. HlsProxy, DashProxy, RangeProxy, TorrServer) that authenticated proxy clients may reach over plain HTTP. */
+    fun allowLocalPort(port: Int) {
+        if (port in 1..65535) allowedLocalPorts.add(port)
+    }
+
+    /** Unregisters a previously allowed app-owned loopback HTTP server port. */
+    fun disallowLocalPort(port: Int) {
+        allowedLocalPorts.remove(port)
+    }
 
     private val server: ServerSocket? by lazy {
         runCatching {
@@ -50,33 +80,110 @@ object NetProxy {
         }.onFailure { Log.w(TAG, "could not start: ${it.message}") }.getOrNull()
     }
 
-    /** `http://127.0.0.1:<port>`, or null when it could not start (the player then connects directly) */
-    val address: String? get() = server?.let { "http://127.0.0.1:${it.localPort}" }
+    /** `http://cs:<token>@127.0.0.1:<port>`, or null when it could not start (the player then connects directly) */
+    val address: String? get() = server?.let { "http://$AUTH_USER:$authToken@127.0.0.1:${it.localPort}" }
 
     // ---------------------------------------------------------------------------------------------
 
+    private fun normalizeHost(host: String): String = host.trim().lowercase(Locale.ROOT).trim('[', ']', '.')
+
+    private fun isTestAllowedHost(host: String): Boolean = normalizeHost(host) in PrivateNetworkGuard.testAllowedHosts
+
+    private fun isAllowedLocalTarget(host: String, port: Int): Boolean =
+        normalizeHost(host) == "127.0.0.1" && port in allowedLocalPorts
+
+    private fun isAuthorized(headerLines: List<String>): Boolean {
+        var matchedHeader: String? = null
+        for (line in headerLines) {
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val name = line.substring(0, colon).trim()
+            if (name.equals("Proxy-Authorization", ignoreCase = true)) {
+                // Fail closed on duplicate Proxy-Authorization headers
+                if (matchedHeader != null) return false
+                matchedHeader = line.substring(colon + 1).trim()
+            }
+        }
+        val raw = matchedHeader ?: return false
+        if (raw.length <= 6 || !raw.regionMatches(0, "Basic ", 0, 6, ignoreCase = true)) return false
+        val provided = raw.substring(6).trim().toByteArray(Charsets.UTF_8)
+        return MessageDigest.isEqual(expectedBasicTokenBytes, provided)
+    }
+
+    private fun sendError(out: OutputStream, code: Int, reason: String, extraHeaders: String = "") {
+        val resp = "HTTP/1.1 $code $reason\r\n${extraHeaders}Connection: close\r\n\r\n"
+        out.write(resp.toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+    }
+
+    private fun parseConnectTarget(target: String): Pair<String, Int>? {
+        if (target.isEmpty() || target.any { it.isWhitespace() || it == '/' || it == '@' || it == '?' || it == '#' }) return null
+        val host: String
+        val portStr: String
+        if (target.startsWith("[")) {
+            val end = target.indexOf(']')
+            if (end <= 1 || end + 2 > target.length || target[end + 1] != ':') return null
+            host = target.substring(1, end)
+            portStr = target.substring(end + 2)
+        } else {
+            val colon = target.indexOf(':')
+            if (colon <= 0 || colon != target.lastIndexOf(':')) return null
+            host = target.substring(0, colon)
+            portStr = target.substring(colon + 1)
+        }
+        if (host.isEmpty() || portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return null
+        val port = portStr.toIntOrNull() ?: return null
+        if (port !in 1..65535) return null
+        return host to port
+    }
+
     private fun resolve(host: String): List<InetAddress> {
+        val normalized = normalizeHost(host)
+        val testAllowed = normalized in PrivateNetworkGuard.testAllowedHosts
+        if (!testAllowed && !PrivateNetworkGuard.isAllowedHostSyntax(normalized)) {
+            throw PrivateNetworkBlockedException("Blocked private-network host: $host")
+        }
         val now = System.currentTimeMillis()
-        dnsCache[host]?.let { (at, list) -> if (now - at < DNS_TTL_MS) return list }
+        dnsCache[normalized]?.let { (at, list) ->
+            if (now - at < DNS_TTL_MS) {
+                if (!testAllowed && list.any { PrivateNetworkGuard.isPrivate(it) }) {
+                    dnsCache.remove(normalized)
+                    throw PrivateNetworkBlockedException("Blocked private-network address for $host")
+                }
+                return list
+            }
+        }
         val found = try {
-            app.baseClient.dns.lookup(host)
+            app.baseClient.dns.lookup(normalized)
         } catch (t: Throwable) {
+            if (t is PrivateNetworkBlockedException) throw t
             // the chosen resolver does not know it: the system's may
-            runCatching { InetAddress.getAllByName(host).toList() }.getOrElse { throw t }
+            runCatching { InetAddress.getAllByName(normalized).toList() }.getOrElse { throw t }
+        }
+        if (found.isEmpty()) throw java.net.UnknownHostException(host)
+        if (!testAllowed && found.any { PrivateNetworkGuard.isPrivate(it) }) {
+            throw PrivateNetworkBlockedException("Blocked private-network address for $host")
         }
         // IPv4 first: an IPv6 address on a machine without IPv6 routes costs seconds
         val ordered = found.sortedBy { if (it is Inet4Address) 0 else 1 }
-        if (ordered.isEmpty()) throw java.net.UnknownHostException(host)
-        dnsCache[host] = now to ordered
+        dnsCache[normalized] = now to ordered
         return ordered
     }
 
     /** The first address of [host] that accepts a connection, not one of [skip]; addresses that recently failed (Quarantine) come last */
-    private fun connect(host: String, port: Int, skip: Set<InetAddress> = emptySet()): Socket {
+    private fun connect(host: String, port: Int, skip: Set<InetAddress> = emptySet(), allowLocal: Boolean = false): Socket {
+        val testAllowed = isTestAllowedHost(host)
+        val addresses = if (allowLocal) {
+            listOf(InetAddress.getByName("127.0.0.1"))
+        } else {
+            resolve(host).let { l -> if (l.size > 1) l.sortedBy { if (Quarantine.isBad(host, it)) 1 else 0 } else l }
+        }
         var last: Throwable? = null
-        val addresses = resolve(host).let { l -> if (l.size > 1) l.sortedBy { if (Quarantine.isBad(host, it)) 1 else 0 } else l }
         for (address in addresses) {
             if (address in skip) continue
+            if (!allowLocal && !testAllowed && PrivateNetworkGuard.isPrivate(address)) {
+                throw PrivateNetworkBlockedException("Blocked private-network address for $host")
+            }
             val socket = Socket()
             try {
                 socket.tcpNoDelay = true
@@ -167,19 +274,42 @@ object NetProxy {
                 val head = readHead(input) ?: return
                 val lines = head.split("\r\n")
                 val request = lines[0].split(" ")
-                if (request.size < 3) return
+                if (request.size != 3 || !request[2].startsWith("HTTP/")) {
+                    sendError(out, 400, "Bad Request")
+                    return
+                }
+                val headerLines = lines.drop(1)
+                if (!isAuthorized(headerLines)) {
+                    sendError(out, 407, "Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"NetProxy\"\r\n")
+                    return
+                }
                 val method = request[0]
                 val target = request[1]
+                val version = request[2]
                 val upstream: Socket
                 if (method.equals("CONNECT", true)) {
-                    val host = target.substringBeforeLast(':').removePrefix("[").removeSuffix("]")
-                    val port = target.substringAfterLast(':').toIntOrNull() ?: 443
-                    upstream = try { connect(host, port) } catch (t: Throwable) {
+                    val (host, port) = parseConnectTarget(target) ?: run {
+                        sendError(out, 400, "Bad Request")
+                        return
+                    }
+                    if (!isTestAllowedHost(host)) {
+                        if (!PrivateNetworkGuard.isAllowedHostSyntax(host) || port !in ALLOWED_CONNECT_PORTS) {
+                            sendError(out, 403, "Forbidden")
+                            return
+                        }
+                    }
+                    upstream = try {
+                        connect(host, port, allowLocal = false)
+                    } catch (_: PrivateNetworkBlockedException) {
+                        sendError(out, 403, "Forbidden")
+                        return
+                    } catch (t: Throwable) {
                         Log.w(TAG, "$host:$port: ${t.javaClass.simpleName} ${t.message}")
-                        out.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".toByteArray()); return
+                        sendError(out, 502, "Bad Gateway")
+                        return
                     }
                     opened = upstream
-                    out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                    out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                     out.flush()
                     val first = readFirstFlight(client, input)
                     val (up, firstByte) = tunnel(host, port, first, upstream) ?: return
@@ -187,23 +317,61 @@ object NetProxy {
                     up.use { pipe(client, input, out, it) }
                     return
                 } else {
-                    val uri = URI(target)
-                    val host = uri.host ?: return
-                    val port = if (uri.port > 0) uri.port else 80
-                    upstream = try { connect(host, port) } catch (t: Throwable) {
+                    val uri = runCatching { URI(target) }.getOrNull()
+                    val scheme = uri?.scheme?.lowercase(Locale.ROOT)
+                    val rawHost = uri?.host?.takeIf { it.isNotBlank() }
+                    if (uri == null || scheme != "http" || rawHost == null) {
+                        sendError(out, 400, "Bad Request")
+                        return
+                    }
+                    val port = when {
+                        uri.port == -1 -> 80
+                        uri.port in 1..65535 -> uri.port
+                        else -> {
+                            sendError(out, 400, "Bad Request")
+                            return
+                        }
+                    }
+                    val host = rawHost.removePrefix("[").removeSuffix("]")
+                    val allowLocal = isAllowedLocalTarget(host, port)
+                    if (!allowLocal && !isTestAllowedHost(host) && !PrivateNetworkGuard.isAllowedHostSyntax(host)) {
+                        sendError(out, 403, "Forbidden")
+                        return
+                    }
+                    upstream = try {
+                        connect(host, port, allowLocal = allowLocal)
+                    } catch (_: PrivateNetworkBlockedException) {
+                        sendError(out, 403, "Forbidden")
+                        return
+                    } catch (t: Throwable) {
                         Log.w(TAG, "$host:$port: ${t.javaClass.simpleName} ${t.message}")
-                        out.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".toByteArray()); return
+                        sendError(out, 502, "Bad Gateway")
+                        return
                     }
                     opened = upstream
+                    val connectionTokens = HashSet<String>()
+                    for (line in headerLines) {
+                        val colon = line.indexOf(':')
+                        if (colon <= 0) continue
+                        if (line.substring(0, colon).trim().equals("Connection", ignoreCase = true)) {
+                            line.substring(colon + 1).split(',').forEach { token ->
+                                val t = token.trim().lowercase(Locale.ROOT)
+                                if (t.isNotEmpty()) connectionTokens += t
+                            }
+                        }
+                    }
                     val path = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
-                    val rewritten = StringBuilder("$method $path ${request[2]}\r\n")
-                    for (line in lines.drop(1)) {
-                        val name = line.substringBefore(':').trim()
-                        if (name.equals("Proxy-Connection", true) || name.equals("Connection", true) || name.isEmpty()) continue
+                    val rewritten = StringBuilder("$method $path $version\r\n")
+                    for (line in headerLines) {
+                        val colon = line.indexOf(':')
+                        if (colon <= 0) continue
+                        val name = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+                        if (name.isEmpty() || name in HOP_BY_HOP_HEADERS || name in connectionTokens) continue
                         rewritten.append(line).append("\r\n")
                     }
                     rewritten.append("Connection: close\r\n\r\n")
                     upstream.getOutputStream().write(rewritten.toString().toByteArray(Charsets.ISO_8859_1))
+                    upstream.getOutputStream().flush()
                 }
                 upstream.use { up -> pipe(client, input, out, up) }
             } catch (_: IOException) {
