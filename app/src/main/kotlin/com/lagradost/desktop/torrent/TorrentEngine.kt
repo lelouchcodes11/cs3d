@@ -11,15 +11,15 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -378,11 +378,35 @@ object TorrentEngine {
     private val base: String get() = "http://127.0.0.1:$port"
     /** An address of a file of a torrent this engine serves (the video, a subtitle file) */
     fun isOwnAddress(url: String): Boolean = url.startsWith("http://127.0.0.1:" + port + "/stream/")
-    @Volatile private var process: ProcessConfine.ConfinedProcess? = null
+    private interface ManagedProcess {
+        fun isAlive(): Boolean
+        fun waitFor(millis: Long): Boolean
+        fun destroy()
+    }
+
+    private fun ProcessConfine.ConfinedProcess.asManaged(): ManagedProcess = object : ManagedProcess {
+        override fun isAlive(): Boolean = this@asManaged.isAlive()
+        override fun waitFor(millis: Long): Boolean = this@asManaged.waitFor(millis)
+        override fun destroy() = this@asManaged.destroy()
+    }
+
+    private fun Process.asManaged(): ManagedProcess = object : ManagedProcess {
+        override fun isAlive(): Boolean = this@asManaged.isAlive
+        override fun waitFor(millis: Long): Boolean = this@asManaged.waitFor(millis, TimeUnit.MILLISECONDS)
+        override fun destroy() {
+            this@asManaged.destroyForcibly()
+            runCatching { this@asManaged.waitFor(3, TimeUnit.SECONDS) }
+        }
+    }
+
+    @Volatile private var process: ManagedProcess? = null
     @Volatile private var settingsApplied = false
     @Volatile private var lastUse = 0L
     private var idleJob: Job? = null
-    private val startLock = Any()
+    private val startStateLock = Any()
+    private var startupDeferred: CompletableDeferred<Unit>? = null
+    private var startupJob: Job? = null
+    internal var startEngineHook: (suspend () -> Unit)? = null
 
     init {
         Runtime.getRuntime().addShutdownHook(Thread({ runCatching { stopNow() } }, "torrserver-shutdown"))
@@ -450,11 +474,51 @@ object TorrentEngine {
         load()
         if (!installed) throw TorrentException("The torrent engine is not installed. Turn on torrent streaming in Settings > Stremio & torrents.")
         lastUse = System.currentTimeMillis()
-        synchronized(startLock) {
-            if (process?.isAlive() == true && echo()) return@synchronized
-            process?.let { it.destroy(); process = null }
+        if (process?.isAlive() == true && settingsApplied && echo()) {
+            startIdleWatch()
+            return@withContext
+        }
+        val deferred = synchronized(startStateLock) {
+            startupDeferred?.takeIf { !it.isCompleted } ?: CompletableDeferred<Unit>().also { d ->
+                startupDeferred = d
+                val job = scope.launch {
+                    try {
+                        val hook = startEngineHook
+                        if (hook != null) hook() else startEngine()
+                        d.complete(Unit)
+                    } catch (c: kotlinx.coroutines.CancellationException) {
+                        d.completeExceptionally(c)
+                        throw c
+                    } catch (t: Throwable) {
+                        d.completeExceptionally(t)
+                    } finally {
+                        synchronized(startStateLock) {
+                            if (startupDeferred === d) {
+                                startupDeferred = null
+                                startupJob = null
+                            }
+                        }
+                    }
+                }
+                startupJob = job
+            }
+        }
+        deferred.await()
+        startIdleWatch()
+    }
+
+    private suspend fun startEngine() {
+        val myJob = currentCoroutineContext()[Job]
+        if (!(process?.isAlive() == true && echo())) {
+            val stale = synchronized(startStateLock) {
+                process.also { process = null }
+            }
+            stale?.let { runCatching { it.destroy() } }
             // an engine of an earlier run that was left behind on the port: closed first
-            if (echo()) runCatching { http.newCall(Request.Builder().url("$base/shutdown").build()).execute().close() }.also { Thread.sleep(500) }
+            if (echo()) {
+                runCatching { http.newBuilder().callTimeout(2, TimeUnit.SECONDS).build().newCall(Request.Builder().url("$base/shutdown").build()).execute().close() }
+                delay(500)
+            }
             if (!runCatching { ServerSocket(port, 1, java.net.InetAddress.getByName("127.0.0.1")).use { true } }.getOrDefault(false)) {
                 port = freePort(port + 1)
                 savePrefs()
@@ -473,35 +537,49 @@ object TorrentEngine {
                         command = command,
                         workingDir = dir,
                         writableFolders = listOf(dataDir, cacheDir),
-                    )
+                    ).asManaged()
                 } catch (e: ProcessConfine.ConfinementException) {
                     Log.e(TAG, "refusing to start TorrServer unconfined: ${e.message}")
                     throw TorrentException("The torrent engine could not be started in its Windows sandbox: ${e.message}")
                 }
-                process = launched
+                val adopted = synchronized(startStateLock) {
+                    if (myJob == null || (myJob.isActive && startupJob === myJob)) {
+                        process = launched
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!adopted) {
+                    runCatching { launched.destroy() }
+                    throw kotlinx.coroutines.CancellationException()
+                }
                 val until = System.currentTimeMillis() + 25_000
                 var closed = false
                 while (System.currentTimeMillis() < until) {
                     if (echo()) break
                     if (!launched.isAlive()) { closed = true; break }
-                    Thread.sleep(250)
+                    delay(250)
                 }
                 if (!closed) break
-                launched.destroy()
-                process = null
+                synchronized(startStateLock) {
+                    if (process === launched) process = null
+                }
+                runCatching { launched.destroy() }
                 val why = runCatching { java.io.RandomAccessFile(logFile, "r").use { f -> f.seek(logBefore.coerceAtMost(f.length())); ByteArray((f.length() - f.filePointer).toInt().coerceAtMost(8192)).also { f.readFully(it) }.decodeToString() } }.getOrDefault("")
                 val portRefused = "BTS.Connect() error" in why
                 Log.w(TAG, "the engine closed at its start" + if (portRefused) ": the port for peers could not be used" else "")
                 if (!portRefused || attempt == 1) throw TorrentException("The torrent engine closed right after it started (see ${logFile.path})")
             }
             if (!echo()) {
-                process?.destroy()
-                process = null
+                val timedOut = synchronized(startStateLock) {
+                    process.also { process = null }
+                }
+                timedOut?.let { runCatching { it.destroy() } }
                 throw TorrentException("The torrent engine did not start in time")
             }
         }
         applySettings()
-        startIdleWatch()
     }
 
     private fun post(path: String, body: JSONObject, timeoutSec: Long = 20): String? = runCatching {
@@ -511,7 +589,7 @@ object TorrentEngine {
     }.onFailure { Log.w(TAG, "POST $path: ${it.message}") }.getOrNull()
 
     /** The settings this app wants: a disk buffer of its own that is deleted with the torrent, no discovery on the home network, a bigger swarm */
-    private fun applySettings() {
+    private suspend fun applySettings() {
         if (settingsApplied) return
         val current = post("/settings", JSONObject().put("action", "get"))?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
         current.put("CacheSize", cacheMb.toLong() * 1024 * 1024)
@@ -526,7 +604,7 @@ object TorrentEngine {
         post("/settings", JSONObject().put("action", "set").put("sets", current))
         settingsApplied = true
         // the engine restarts its client with the new settings
-        Thread.sleep(800)
+        delay(800)
     }
 
     private fun startIdleWatch() {
@@ -534,7 +612,9 @@ object TorrentEngine {
         idleJob = scope.launch {
             while (isActive) {
                 delay(30_000)
-                val busy = progress != null || currentHash != null || downloading.isNotEmpty()
+                val busy = synchronized(stateLock) {
+                    progress != null || currentHash != null || downloading.isNotEmpty() || inFlightAdds.isNotEmpty()
+                }
                 if (!busy && System.currentTimeMillis() - lastUse > IDLE_STOP_MS) {
                     Log.i(TAG, "idle for ${IDLE_STOP_MS / 60_000} minutes: stopping the engine")
                     stopNow()
@@ -547,19 +627,44 @@ object TorrentEngine {
     fun stop() { scope.launch { stopNow() } }
 
     private fun stopNow() {
-        pollJob?.cancel()
-        prepared.clear()
-        currentHash = null
-        currentOwner = null
-        currentTicket = 0L
-        lingerJob?.cancel()
-        lingering = null
-        progress = null
-        val p = process ?: return
+        val (startJobToCancel, startDeferredToCancel, p) = synchronized(startStateLock) {
+            val j = startupJob
+            val d = startupDeferred
+            val cur = process
+            startupJob = null
+            startupDeferred = null
+            process = null
+            Triple(j, d, cur)
+        }
+        startJobToCancel?.cancel()
+        startDeferredToCancel?.cancel()
+
+        val jobsToCancel = synchronized(stateLock) {
+            val jobs = listOfNotNull(pollJob, lingerJob, dropReaperJob)
+            pollJob = null
+            lingerJob = null
+            dropReaperJob = null
+            prepared.clear()
+            pendingDrops.clear()
+            inFlightAdds.clear()
+            inFlightDrops.clear()
+            lastDropEpoch.clear()
+            currentHash = null
+            currentOwner = null
+            currentTicket = 0L
+            lingering = null
+            progress = null
+            jobs
+        }
+        jobsToCancel.forEach { it.cancel() }
+
+        if (p == null) {
+            settingsApplied = false
+            return
+        }
         runCatching { http.newBuilder().callTimeout(2, TimeUnit.SECONDS).build().newCall(Request.Builder().url("$base/shutdown").build()).execute().close() }
         runCatching { p.waitFor(2_000) }
         runCatching { p.destroy() }
-        process = null
         settingsApplied = false
         Log.i(TAG, "engine stopped")
     }
@@ -611,8 +716,9 @@ object TorrentEngine {
     // ------------------------------------------------------------------ the next torrent, made ready
 
     /** Torrents added ahead (peers found, file list fetched, nothing downloaded) in case the one being opened does not play, by hash */
-    private val prepared = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val prepared = HashMap<String, Long>()
     private const val PREPARED_MS = 120_000L
+    internal var preparedTtlMs: Long = PREPARED_MS
 
     /**
      * Adds the torrent the player would try next while this one is opened: the engine finds its peers and its file list, and downloads nothing
@@ -622,15 +728,37 @@ object TorrentEngine {
     private fun prepare(next: ExtractorLink?) {
         if (next == null || !isTorrent(next)) return
         val known = hashOf(next)
-        if (known != null && (known == currentHash || prepared.containsKey(known))) return
+        if (known != null && synchronized(stateLock) { known == currentHash || known == lingering || prepared.containsKey(known) }) return
         scope.launch {
-            val added = post("/torrents", JSONObject().put("action", "add").put("link", next.url).put("title", next.name.take(80)).put("save_to_db", false), 40) ?: return@launch
-            val h = runCatching { JSONObject(added).optString("hash") }.getOrNull()?.takeIf { it.isNotBlank() }?.lowercase() ?: return@launch
-            if (h == currentHash || h == lingering || prepared.putIfAbsent(h, System.currentTimeMillis()) != null) return@launch
-            Log.i(TAG, "made ready in case it is needed: ${next.name.take(70)} ($h)")
-            delay(PREPARED_MS)
-            // under the hand-over lock: an open of this very torrent at that moment (added again, not yet the one in use) had it dropped under it
-            handover.withLock { if (prepared.remove(h) != null && h != currentHash && h != lingering) drop(h) }
+            val pinned = ArrayList<String>(2)
+            try {
+                val h = addAndPinOffLock(next, pinned) ?: return@launch
+                val registered = synchronized(stateLock) {
+                    pinned.forEach { unpinInFlightAddLocked(it) }
+                    pinned.clear()
+                    if (h == currentHash || h == lingering || prepared.containsKey(h)) {
+                        false
+                    } else {
+                        prepared[h] = System.currentTimeMillis()
+                        pendingDrops.remove(h)
+                        true
+                    }
+                }
+                if (!registered) return@launch
+                Log.i(TAG, "made ready in case it is needed: ${next.name.take(70)} ($h)")
+                delay(preparedTtlMs)
+                val toDrop = synchronized(stateLock) {
+                    if (prepared.remove(h) != null && !isActiveLocked(h)) h else null
+                }
+                if (toDrop != null) drop(toDrop)
+            } finally {
+                if (pinned.isNotEmpty()) {
+                    synchronized(stateLock) {
+                        pinned.forEach { unpinInFlightAddLocked(it) }
+                        pinned.clear()
+                    }
+                }
+            }
         }
     }
 
@@ -685,9 +813,72 @@ object TorrentEngine {
     @Volatile private var lingering: String? = null
     private var lingerJob: Job? = null
     private const val LINGER_MS = 60_000L
-    /** One at a time: adding a torrent, and keeping or dropping the one before */
-    private val handover = Mutex()
+    internal var lingerTtlMs: Long = LINGER_MS
+    /** Short-lived in-memory state lock: never held across blocking I/O or suspending calls */
+    private val stateLock = Any()
+    private val inFlightAdds = HashMap<String, Int>()
+    private val pendingDrops = LinkedHashMap<String, Int>()
+    private var dropReaperJob: Job? = null
+    private const val DROP_RETRIES = 24
+    internal var dropReaperIntervalMs: Long = 5_000L
+    private var dropSeq = 0L
+    private val lastDropEpoch = HashMap<String, Long>()
+    private val inFlightDrops = HashMap<String, Int>()
+    private var latestOpenTicket = 0L
     private var pollJob: Job? = null
+
+    private fun isActiveLocked(hash: String): Boolean =
+        hash == currentHash || hash == lingering || prepared.containsKey(hash) || downloading.containsKey(hash) || inFlightAdds.containsKey(hash)
+
+    private fun pinInFlightAddLocked(hash: String) {
+        inFlightAdds[hash] = (inFlightAdds[hash] ?: 0) + 1
+        pendingDrops.remove(hash)
+    }
+
+    private fun unpinInFlightAddLocked(hash: String) {
+        val left = (inFlightAdds[hash] ?: 0) - 1
+        if (left <= 0) inFlightAdds.remove(hash) else inFlightAdds[hash] = left
+    }
+
+    private fun addAndPinOffLock(link: ExtractorLink, pinned: MutableList<String>): String? {
+        val known = hashOf(link)
+        val epochBefore = synchronized(stateLock) {
+            if (known != null) {
+                pinInFlightAddLocked(known)
+                pinned.add(known)
+            }
+            dropSeq
+        }
+        val added = post("/torrents", JSONObject().put("action", "add").put("link", link.url).put("title", link.name.take(80)).put("save_to_db", false), 40)
+        var h = added?.let { runCatching { JSONObject(it).optString("hash") }.getOrNull() }?.takeIf { it.isNotBlank() }?.lowercase()
+            ?: return null
+        val raced = synchronized(stateLock) {
+            if (h !in pinned) {
+                pinInFlightAddLocked(h)
+                pinned.add(h)
+            } else {
+                pendingDrops.remove(h)
+            }
+            known == null && (((lastDropEpoch[h] ?: 0L) > epochBefore) || ((inFlightDrops[h] ?: 0) > 0))
+        }
+        if (raced) {
+            // A drop for this hash raced with our initial add of a .torrent URL: re-issue add once now that h is pinned
+            val reAdded = post("/torrents", JSONObject().put("action", "add").put("link", link.url).put("title", link.name.take(80)).put("save_to_db", false), 40)
+            val h2 = reAdded?.let { runCatching { JSONObject(it).optString("hash") }.getOrNull() }?.takeIf { it.isNotBlank() }?.lowercase()
+            if (h2 != null) {
+                if (h2 != h) {
+                    synchronized(stateLock) {
+                        if (h2 !in pinned) {
+                            pinInFlightAddLocked(h2)
+                            pinned.add(h2)
+                        }
+                    }
+                }
+                h = h2
+            }
+        }
+        return h
+    }
     private val videoExtensions = setOf("mkv", "mp4", "avi", "mov", "webm", "ts", "m4v", "wmv", "flv", "mpg", "mpeg", "m2ts", "ogv")
 
     internal class TFile(val id: Int, val path: String, val length: Long)
@@ -852,27 +1043,64 @@ object TorrentEngine {
         // the torrent of the video before is let go of here, but only dropped once the new one is known: the next episode of a season pack is
         // the same torrent, and dropping it first made the engine find its peers and its file list all over again (or, as the drop was sent
         // in the background, removed the torrent the new episode had just been given)
-        val previous = currentHash
-        currentHash = null
-        pollJob?.cancel()
-        progress = null
+        val previous = synchronized(stateLock) {
+            if (mine > latestOpenTicket) latestOpenTicket = mine
+            val prev = currentHash
+            currentHash = null
+            currentOwner = null
+            currentTicket = 0L
+            pollJob?.cancel()
+            pollJob = null
+            progress = null
+            prev
+        }
         val data = link.extractorData?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val hash = handover.withLock {
-            // re-read currentHash inside the lock so an overlapping open() still drops a torrent added while it waited
-            val prevInLock = currentHash
-            val added = post("/torrents", JSONObject().put("action", "add").put("link", link.url).put("title", link.name.take(80)).put("save_to_db", false), 40)
-            val h = added?.let { runCatching { JSONObject(it).optString("hash") }.getOrNull() }?.takeIf { it.isNotBlank() }?.lowercase()
-            val kept = h != null && (h == previous || h == prevInLock || h == lingering)
-            val ready = h != null && prepared.remove(h) != null
-            listOfNotNull(previous, prevInLock, lingering).distinct().filter { it != h }.forEach { drop(it) }
-            lingering = null
-            lingerJob?.cancel()
-            if (h == null) throw TorrentException("The torrent engine did not accept this source")
-            currentHash = h
-            currentOwner = owner
-            currentTicket = mine
-            Log.i(TAG, (if (kept) "kept the open torrent for " else if (ready) "made ready before, now opened: " else "added ") + "${link.name.take(80)} ($h)")
-            h
+        val pinned = ArrayList<String>(2)
+        var committed = false
+        var handledDrop = false
+        val hash = try {
+            val h = addAndPinOffLock(link, pinned)
+            var toDrop: List<String> = emptyList()
+            var superseded = false
+            synchronized(stateLock) {
+                pinned.forEach { unpinInFlightAddLocked(it) }
+                pinned.clear()
+                if (mine < latestOpenTicket) {
+                    superseded = true
+                    toDrop = listOfNotNull(previous, h).distinct().filter { !isActiveLocked(it) }
+                } else {
+                    // re-read currentHash inside the lock so an overlapping open() still drops a torrent added while it waited
+                    val prevInLock = currentHash
+                    val prevLinger = lingering
+                    val kept = h != null && (h == previous || h == prevInLock || h == prevLinger)
+                    val ready = h != null && prepared.remove(h) != null
+                    lingering = null
+                    lingerJob?.cancel()
+                    lingerJob = null
+                    if (h != null) {
+                        currentHash = h
+                        currentOwner = owner
+                        currentTicket = mine
+                        pendingDrops.remove(h)
+                        committed = true
+                        Log.i(TAG, (if (kept) "kept the open torrent for " else if (ready) "made ready before, now opened: " else "added ") + "${link.name.take(80)} ($h)")
+                    }
+                    toDrop = listOfNotNull(previous, prevInLock, prevLinger).distinct().filter { it != h && !isActiveLocked(it) }
+                }
+            }
+            handledDrop = true
+            toDrop.forEach { drop(it) }
+            if (superseded) throw kotlinx.coroutines.CancellationException()
+            h ?: throw TorrentException("The torrent engine did not accept this source")
+        } finally {
+            if (pinned.isNotEmpty() || (!handledDrop && !committed && previous != null)) {
+                val dropPrev = synchronized(stateLock) {
+                    pinned.forEach { unpinInFlightAddLocked(it) }
+                    pinned.clear()
+                    if (!handledDrop && !committed && previous != null && !isActiveLocked(previous)) previous else null
+                }
+                if (dropPrev != null) drop(dropPrev)
+            }
         }
         // the one after it, in case this one does not play
         if (hasAlternative) prepare(next)
@@ -1008,21 +1236,30 @@ object TorrentEngine {
     }
 
     private fun startPolling(hash: String) {
-        pollJob?.cancel()
-        pollJob = scope.launch {
-            while (isActive && currentHash == hash) {
-                statsOf(hash)?.let { progress = progressOf(it, "Streaming") }
-                lastUse = System.currentTimeMillis()
-                delay(1000)
+        val old = synchronized(stateLock) {
+            val prev = pollJob
+            if (currentHash != hash) {
+                pollJob = null
+                prev
+            } else {
+                pollJob = scope.launch {
+                    while (isActive && currentHash == hash) {
+                        statsOf(hash)?.let { progress = progressOf(it, "Streaming") }
+                        lastUse = System.currentTimeMillis()
+                        delay(1000)
+                    }
+                }
+                prev
             }
         }
+        old?.cancel()
     }
 
     /** The engine removes a torrent and deletes its buffer */
     // ------------------------------------------------------------------ downloads
 
     /** Torrents being saved to disk (hash -> how many downloads read it): never dropped by playback, and the engine is not stopped as idle */
-    private val downloading = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val downloading = HashMap<String, Int>()
 
     /**
      * The address on this PC to save [link]'s video from (the episode asked for, when it is a season pack): the downloader reads it like any
@@ -1034,12 +1271,24 @@ object TorrentEngine {
         ensureRunning()
         startIdleWatch()
         val data = link.extractorData?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val hash = handover.withLock {
-            val added = post("/torrents", JSONObject().put("action", "add").put("link", link.url).put("title", link.name.take(80)).put("save_to_db", false), 40)
-            val h = added?.let { runCatching { JSONObject(it).optString("hash") }.getOrNull() }?.takeIf { it.isNotBlank() }?.lowercase()
+        val pinned = ArrayList<String>(2)
+        val hash = try {
+            val h = addAndPinOffLock(link, pinned)
                 ?: throw TorrentException("The torrent engine did not accept this source")
-            downloading.merge(h, 1, Int::plus)
+            synchronized(stateLock) {
+                pinned.forEach { unpinInFlightAddLocked(it) }
+                pinned.clear()
+                pendingDrops.remove(h)
+                downloading[h] = (downloading[h] ?: 0) + 1
+            }
             h
+        } finally {
+            if (pinned.isNotEmpty()) {
+                synchronized(stateLock) {
+                    pinned.forEach { unpinInFlightAddLocked(it) }
+                    pinned.clear()
+                }
+            }
         }
         try {
             var files: List<TFile> = emptyList()
@@ -1069,31 +1318,117 @@ object TorrentEngine {
 
     private fun downloadDone(hash: String?) {
         hash ?: return
-        val left = downloading.computeIfPresent(hash) { _, n -> if (n <= 1) null else n - 1 }
-        lastUse = System.currentTimeMillis()
-        if (left == null && hash != currentHash && hash != lingering) scope.launch { handover.withLock { if (!downloading.containsKey(hash) && hash != currentHash && hash != lingering) drop(hash) } }
+        val shouldDrop = synchronized(stateLock) {
+            val n = downloading[hash]
+            if (n != null) {
+                if (n <= 1) downloading.remove(hash) else downloading[hash] = n - 1
+            }
+            lastUse = System.currentTimeMillis()
+            !isActiveLocked(hash)
+        }
+        if (shouldDrop) drop(hash)
+    }
+
+    private fun sendDropOffLock(hash: String, logRetry: Boolean = false) {
+        val allowed = synchronized(stateLock) {
+            if (isActiveLocked(hash)) {
+                pendingDrops.remove(hash)
+                false
+            } else {
+                inFlightDrops[hash] = (inFlightDrops[hash] ?: 0) + 1
+                lastDropEpoch[hash] = ++dropSeq
+                true
+            }
+        }
+        if (!allowed) return
+        try {
+            if (logRetry) Log.i(TAG, "dropped again: $hash was asked for after it was dropped")
+            post("/torrents", JSONObject().put("action", "drop").put("hash", hash), 10)
+        } finally {
+            synchronized(stateLock) {
+                val left = (inFlightDrops[hash] ?: 0) - 1
+                if (left <= 0) inFlightDrops.remove(hash) else inFlightDrops[hash] = left
+                lastDropEpoch[hash] = ++dropSeq
+            }
+        }
     }
 
     private fun drop(hash: String) {
-        // a torrent being saved to disk stays: playback switching away from it (the same pack) would have cut the download
-        if (downloading.containsKey(hash)) return
-        post("/torrents", JSONObject().put("action", "drop").put("hash", hash), 10)
-        // a read of the torrent that is still going on adds it again at once (the video that plays on while a source picked by hand is tried):
-        // a torrent the app switched away from kept downloading from its peers. Dropped again until it stays gone
-        scope.launch {
-            repeat(24) {
-                delay(5_000)
-                // under the hand-over lock: the same torrent opened again within these two minutes was added, then dropped here before it became
-                // the one in use (the open then waited for a file list that never came and called it dead). One made ready for the next try is kept
-                val stop = handover.withLock {
-                    if (hash == currentHash || hash == lingering || prepared.containsKey(hash) || downloading.containsKey(hash)) return@withLock true
-                    val held = post("/torrents", JSONObject().put("action", "list"), 10)?.contains(hash, ignoreCase = true) ?: return@withLock true
-                    if (!held) return@withLock true
-                    Log.i(TAG, "dropped again: $hash was asked for after it was dropped")
-                    post("/torrents", JSONObject().put("action", "drop").put("hash", hash), 10)
-                    false
+        val scheduled = synchronized(stateLock) {
+            // a torrent being saved to disk (or active in playback/prepare/inFlightAdds) stays
+            if (isActiveLocked(hash)) return
+            pendingDrops[hash] = DROP_RETRIES
+            if (dropReaperJob?.isActive != true) {
+                dropReaperJob = scope.launch { runDropReaper() }
+            }
+            true
+        }
+        if (scheduled) {
+            // initial drop runs off-lock on scope so foreground open()/downloadLink() never wait on a slow drop call
+            scope.launch { sendDropOffLock(hash, logRetry = false) }
+        }
+    }
+
+    /** Single coalesced reaper: polls action="list" once per 5 s tick for all pending hashes off-lock */
+    private suspend fun runDropReaper() {
+        val myJob = currentCoroutineContext()[Job]
+        while (currentCoroutineContext().isActive) {
+            delay(dropReaperIntervalMs)
+            val candidates = synchronized(stateLock) {
+                val iter = pendingDrops.entries.iterator()
+                val active = ArrayList<String>()
+                while (iter.hasNext()) {
+                    val (hash, left) = iter.next()
+                    if (left <= 0 || isActiveLocked(hash)) {
+                        iter.remove()
+                    } else {
+                        active.add(hash)
+                    }
                 }
-                if (stop) return@launch
+                if (active.isEmpty()) {
+                    if (dropReaperJob === myJob) dropReaperJob = null
+                    return
+                }
+                active
+            }
+            val listed = post("/torrents", JSONObject().put("action", "list"), 10)
+            if (!currentCoroutineContext().isActive) return
+            if (listed == null) {
+                synchronized(stateLock) {
+                    candidates.forEach { pendingDrops.remove(it) }
+                    if (pendingDrops.isEmpty()) {
+                        if (dropReaperJob === myJob) dropReaperJob = null
+                        return
+                    }
+                }
+                continue
+            }
+            val toDropNow = synchronized(stateLock) {
+                val list = ArrayList<String>()
+                for (hash in candidates) {
+                    val left = pendingDrops[hash] ?: continue
+                    if (isActiveLocked(hash)) {
+                        pendingDrops.remove(hash)
+                        continue
+                    }
+                    if (!listed.contains(hash, ignoreCase = true)) {
+                        pendingDrops.remove(hash)
+                    } else {
+                        if (left <= 1) pendingDrops.remove(hash) else pendingDrops[hash] = left - 1
+                        list.add(hash)
+                    }
+                }
+                list
+            }
+            for (hash in toDropNow) {
+                if (!currentCoroutineContext().isActive) return
+                sendDropOffLock(hash, logRetry = true)
+            }
+            synchronized(stateLock) {
+                if (pendingDrops.isEmpty()) {
+                    if (dropReaperJob === myJob) dropReaperJob = null
+                    return
+                }
             }
         }
     }
@@ -1104,35 +1439,71 @@ object TorrentEngine {
      * start from nothing; another torrent opened in that minute drops it at once.
      */
     fun release(owner: Any? = null) {
-        if (owner != null && owner !== currentOwner) return
-        releaseNow()
+        val toDrop = synchronized(stateLock) {
+            if (owner != null && owner !== currentOwner) return
+            releaseLocked()
+        }
+        if (toDrop != null) drop(toDrop)
     }
 
     /** Lets go of the torrent of one open, when it is still the one in use */
     private fun releaseTicket(ticket: Long) {
-        if (ticket == currentTicket) releaseNow()
+        val toDrop = synchronized(stateLock) {
+            if (ticket != currentTicket) return
+            releaseLocked()
+        }
+        if (toDrop != null) drop(toDrop)
     }
 
-    private fun releaseNow() {
-        val hash = currentHash ?: return
+    private fun releaseLocked(): String? {
+        val hash = currentHash ?: return null
         currentHash = null
         currentOwner = null
         currentTicket = 0L
         pollJob?.cancel()
+        pollJob = null
         progress = null
-        scope.launch {
-            handover.withLock {
-                // opened again meanwhile, or another torrent plays now: kept / dropped at once
-                if (currentHash == hash) return@withLock
-                if (currentHash != null) { drop(hash); return@withLock }
-                lingering?.takeIf { it != hash }?.let { drop(it) }
-                lingering = hash
-                lingerJob?.cancel()
-                lingerJob = scope.launch {
-                    delay(LINGER_MS)
-                    handover.withLock { if (lingering == hash && currentHash != hash) { lingering = null; drop(hash) } }
-                }
+        val prevLinger = lingering?.takeIf { it != hash }
+        lingering = hash
+        lingerJob?.cancel()
+        lingerJob = scope.launch {
+            delay(lingerTtlMs)
+            val dropHash = synchronized(stateLock) {
+                if (lingering == hash && currentHash != hash) {
+                    lingering = null
+                    if (!isActiveLocked(hash)) hash else null
+                } else null
             }
+            if (dropHash != null) drop(dropHash)
         }
+        return prevLinger?.takeIf { !isActiveLocked(it) }
     }
+
+    // ------------------------------------------------------------------ test hooks (internal only)
+
+    internal fun attachRunningForTest(testPort: Int, testProcess: Process, applied: Boolean = true) {
+        port = testPort
+        synchronized(startStateLock) {
+            process = testProcess.asManaged()
+        }
+        settingsApplied = applied
+    }
+
+    internal fun resetForTest() {
+        stopNow()
+        synchronized(stateLock) {
+            downloading.clear()
+            latestOpenTicket = 0L
+            dropSeq = 0L
+        }
+        startEngineHook = null
+        dropReaperIntervalMs = 5_000L
+        preparedTtlMs = PREPARED_MS
+        lingerTtlMs = LINGER_MS
+    }
+
+    internal fun scheduleDropForTest(hash: String) = drop(hash)
+    internal fun activeReaperJobForTest(): Job? = synchronized(stateLock) { dropReaperJob?.takeIf { it.isActive } }
+    internal fun pendingDropsSnapshotForTest(): Map<String, Int> = synchronized(stateLock) { HashMap(pendingDrops) }
+    internal fun currentHashForTest(): String? = synchronized(stateLock) { currentHash }
 }
