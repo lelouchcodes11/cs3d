@@ -203,8 +203,8 @@ abstract class AuthRepo(open val api: AuthAPI) {
     @Throws
     suspend fun login(redirectUrl: String): Boolean {
         val payload = getOAuthPayload(api.idPrefix)
-        return setupLogin(
-            api.login(redirectUrl, payload) ?: return false
-        )
+        val token = api.login(redirectUrl, payload) ?: return false
+        setOAuthPayload(api.idPrefix, null)
+        return setupLogin(token)
     }
 }

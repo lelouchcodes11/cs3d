@@ -39,6 +39,7 @@ import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.time.Instant
@@ -1119,8 +1120,16 @@ class SimklApi : SyncAPI() {
     override suspend fun login(redirectUrl: String, payload: String?): AuthToken? {
         val uri = redirectUrl.toUri()
         val state = uri.getQueryParameter("state")
-        // Ensure consistent state
-        if (state != payload) return null
+        // Ensure non-blank, constant-time matching state
+        if (payload.isNullOrBlank() || state.isNullOrBlank() ||
+            !MessageDigest.isEqual(
+                state.toByteArray(Charsets.UTF_8),
+                payload.toByteArray(Charsets.UTF_8),
+            )
+        ) {
+            android.util.Log.e("SimklApi", "Cannot login to Simkl: invalid OAuth state")
+            return null
+        }
 
         val code = uri.getQueryParameter("code") ?: return null
         val tokenResponse = app.post(
