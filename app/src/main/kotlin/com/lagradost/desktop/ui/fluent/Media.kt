@@ -4,7 +4,6 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.background
@@ -35,6 +34,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,6 +59,7 @@ import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import com.lagradost.desktop.ui.components.RemoteImage
 import kotlinx.coroutines.launch
 
@@ -66,8 +67,9 @@ import kotlinx.coroutines.launch
 @Composable
 fun Modifier.shimmer(): Modifier {
     val c = Fluent.colors
-    val phase = shimmerPhase()
+    val phaseState = shimmerPhase()
     return this.drawBehind {
+        val phase = phaseState.value
         val x = (phase * 2f - 0.5f) * size.width
         // Light mode: a grey block with a white glint (a white card on the pale page left the skeleton of a loading banner invisible)
         // dark: a lit block you can see on the black page (the card tint, 4 % white, was close to invisible on it)
@@ -78,10 +80,9 @@ fun Modifier.shimmer(): Modifier {
 }
 
 @Composable
-private fun shimmerPhase(): Float {
-    val t = rememberInfiniteTransition()
-    val phase by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing)))
-    return phase
+private fun shimmerPhase(): State<Float> {
+    val t = LocalSharedInfiniteTransition.current
+    return t.animateFloat(0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing)))
 }
 
 fun qualityLabel(q: SearchQuality?): String? = when (q) {

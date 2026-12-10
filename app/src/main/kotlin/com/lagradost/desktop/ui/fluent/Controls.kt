@@ -9,8 +9,8 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
@@ -590,10 +590,11 @@ fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.
             Box(Modifier.fillMaxHeight().fillMaxWidth(progress.coerceIn(0f, 1f)).background(color, shape))
         }
     } else {
-        val transition = rememberInfiniteTransition()
-        val t by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart))
+        val transition = LocalSharedInfiniteTransition.current
+        val tState = transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart))
         Box(
             modifier.fillMaxWidth().height(height).clip(shape).background(c.strokeStrong.copy(alpha = 0.25f)).drawWithContent {
+                val t = tState.value
                 val w = size.width
                 val start = (t * 1.6f - 0.3f) * w
                 drawRoundRect(
@@ -608,9 +609,9 @@ fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.
 
 @Composable
 fun ProgressRing(modifier: Modifier = Modifier, size: Dp = 32.dp, strokeWidth: Dp = 3.dp, color: Color = Fluent.colors.accent) {
-    val transition = rememberInfiniteTransition()
-    val rotation by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(1100, easing = LinearEasing)))
-    val sweep by transition.animateFloat(
+    val transition = LocalSharedInfiniteTransition.current
+    val rotationState = transition.animateFloat(0f, 360f, infiniteRepeatable(tween(1100, easing = LinearEasing)))
+    val sweepState = transition.animateFloat(
         20f, 250f,
         infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
     )
@@ -618,7 +619,7 @@ fun ProgressRing(modifier: Modifier = Modifier, size: Dp = 32.dp, strokeWidth: D
         modifier.size(size).drawWithContent {
             val sw = strokeWidth.toPx()
             drawArc(
-                color, rotation, sweep, false,
+                color, rotationState.value, sweepState.value, false,
                 topLeft = Offset(sw / 2, sw / 2), size = Size(this.size.width - sw, this.size.height - sw),
                 style = Stroke(sw, cap = StrokeCap.Round),
             )

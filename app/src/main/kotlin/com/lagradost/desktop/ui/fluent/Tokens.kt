@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.fluent
 
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -21,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import com.lagradost.desktop.platform.AccentPalette
 import com.lagradost.desktop.platform.WinTheme
 import kotlinx.coroutines.delay
@@ -324,7 +326,14 @@ fun FluentTheme(content: @Composable () -> Unit) {
     }
     val darkColors = remember(dark, colors, accent, black, preset, btnOverride, tintStrength) { if (dark) colors else fluentColors(true, accent, btnOverride).themed(preset, tintStrength) }
     val type = remember { fluentType(FluentFonts.text) }
-    CompositionLocalProvider(LocalFluentColors provides colors, LocalFluentDarkColors provides darkColors, LocalFluentType provides type, content = content)
+    val transition = rememberInfiniteTransition(label = "GlobalSharedTransition")
+    CompositionLocalProvider(
+        LocalFluentColors provides colors,
+        LocalFluentDarkColors provides darkColors,
+        LocalFluentType provides type,
+        LocalSharedInfiniteTransition provides transition,
+        content = content,
+    )
 }
 
 /** Everything but the window's caption buttons (which the title bar hit test places at the Windows scale) follows the UI scale */
