@@ -57,7 +57,7 @@ object DashProxy {
      */
     private val PERIOD = Regex("""<(\w+:)?Period\b""")
     private val DYNAMIC_MPD = Regex("""<MPD\b[^>]*\btype\s*=\s*["']dynamic["']""")
-    private val TEMPLATE_URL_ATTR = Regex("""(\b(?:initialization|media)\s*=\s*)(["'])([^"']+)\2""")
+    private val TEMPLATE_URL_ATTR = Regex("""(\b(?:initialization|media|sourceURL)\s*=\s*)(["'])([^"']+)\2""")
 
     private fun hasPeriod(manifest: ByteArray): Boolean = PERIOD.containsMatchIn(String(manifest, Charsets.ISO_8859_1))
 
@@ -106,8 +106,13 @@ object DashProxy {
             PrivateNetworkHttp.requireAllowedHttpUrl(resolved)
         }
         for (t in TEMPLATE_URL_ATTR.findAll(text)) {
-            splitAbsoluteTemplateUrl(t.groupValues[3], entry.baseDir)?.let { (base, _) ->
-                PrivateNetworkHttp.requireAllowedHttpUrl(base)
+            val rawAttr = t.groupValues[3].trim().replace("&amp;", "&")
+            val split = splitAbsoluteTemplateUrl(rawAttr, entry.baseDir)
+            if (split != null) {
+                PrivateNetworkHttp.requireAllowedHttpUrl(split.first)
+            } else if (rawAttr.startsWith("http://", ignoreCase = true) || rawAttr.startsWith("https://", ignoreCase = true) || rawAttr.startsWith("//")) {
+                val resolved = if (rawAttr.startsWith("//")) entry.baseDir.toHttpUrlOrNull()?.resolve(rawAttr)?.toString() ?: rawAttr else rawAttr
+                PrivateNetworkHttp.requireAllowedHttpUrl(resolved)
             }
         }
         val m = HEX_NUMBER.find(text)
@@ -119,7 +124,14 @@ object DashProxy {
             text
         }
         val isLive = entry.live || DYNAMIC_MPD.containsMatchIn(transformed.substring(0, minOf(transformed.length, 4096)))
-        if (m == null && entry.interceptor == null && !isLive) {
+        val hasAbsoluteBase = BASE_URL.findAll(transformed).any { b ->
+            val rawAddress = b.groupValues[2].trim().replace("&amp;", "&")
+            rawAddress.startsWith("http://", ignoreCase = true) || rawAddress.startsWith("https://", ignoreCase = true) || rawAddress.startsWith("//")
+        }
+        val hasAbsoluteTemplate = TEMPLATE_URL_ATTR.findAll(transformed).any { t ->
+            splitAbsoluteTemplateUrl(t.groupValues[3], entry.baseDir) != null
+        }
+        if (m == null && entry.interceptor == null && !isLive && !hasAbsoluteBase && !hasAbsoluteTemplate) {
             return if (text === raw) bytes else text.toByteArray(Charsets.UTF_8)
         }
         // Route absolute <BaseURL> and absolute <SegmentTemplate initialization/media> URLs through this proxy so live manifests

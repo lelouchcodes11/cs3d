@@ -1,13 +1,13 @@
 package com.lagradost.desktop.player
 
 import com.lagradost.desktop.net.PrivateNetworkHttp
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -20,13 +20,57 @@ import java.util.concurrent.TimeUnit
  * Both are given as hex or base64url; [parse] returns hex pairs (key id, key).
  */
 object ClearKeyLicense {
-    private val cache = ConcurrentHashMap<String, List<Pair<String, String>>>()
+    internal const val DEFAULT_CACHE_TTL_MS = 10L * 60 * 1000
+    internal const val MAX_CACHE_ENTRIES = 64
 
-    /** The keys fetched earlier for [licenseUrl] (kept for the run: a channel is opened again and again while zapping) */
-    fun cached(licenseUrl: String): List<Pair<String, String>>? = cache[licenseUrl]
+    @Volatile
+    internal var cacheTtlMs: Long = DEFAULT_CACHE_TTL_MS
+
+    @Volatile
+    internal var nowMs: () -> Long = System::currentTimeMillis
+
+    private class CacheEntry(val keys: List<Pair<String, String>>, val expiresAtMs: Long)
+
+    private val cacheLock = Any()
+    private val cache = LinkedHashMap<String, CacheEntry>(MAX_CACHE_ENTRIES, 0.75f, true)
+
+    /** The keys fetched earlier for [licenseUrl] if still within TTL (kept for channel zapping while allowing key rotation). */
+    fun cached(licenseUrl: String): List<Pair<String, String>>? = synchronized(cacheLock) {
+        val entry = cache[licenseUrl] ?: return null
+        if (nowMs() >= entry.expiresAtMs) {
+            cache.remove(licenseUrl)
+            return null
+        }
+        entry.keys
+    }
 
     fun remember(licenseUrl: String, keys: List<Pair<String, String>>) {
-        if (keys.isNotEmpty()) cache[licenseUrl] = keys
+        if (keys.isEmpty()) return
+        val now = nowMs()
+        synchronized(cacheLock) {
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                if (now >= it.next().value.expiresAtMs) it.remove()
+            }
+            cache[licenseUrl] = CacheEntry(keys, now + cacheTtlMs)
+            while (cache.size > MAX_CACHE_ENTRIES) {
+                val eldest = cache.entries.iterator().next().key
+                cache.remove(eldest)
+            }
+        }
+    }
+
+    /** Removes cached keys for [licenseUrl] so the next load re-fetches from the license server (e.g. after key rotation or decryption failure). */
+    fun invalidate(licenseUrl: String) {
+        synchronized(cacheLock) {
+            cache.remove(licenseUrl)
+        }
+    }
+
+    internal fun clearCache() {
+        synchronized(cacheLock) {
+            cache.clear()
+        }
     }
 
     private fun hexOf(text: String): String? {
@@ -80,23 +124,38 @@ object ClearKeyLicense {
         "{\"kids\":" + JSONArray(kidsHex.map { kidToBase64Url(it) }).toString() + ",\"type\":\"temporary\"}"
 
     /**
-     * Asks the license server for the keys of the channel. [manifestUrl] (the DASH manifest, fetched with the same [headers]) names the key ids to ask for.
+     * Asks the license server for the keys of the channel. [manifestUrl] (the DASH manifest, fetched with [manifestHeaders]) names the key ids to ask for,
+     * while [licenseUrl] is queried with [licenseHeaders]. Any extension [interceptor] is applied before [PrivateNetworkHttp.guard].
      * Blocking: call it off the UI thread. Returns the pairs, empty when the server gave none.
      */
-    fun fetch(licenseUrl: String, manifestUrl: String?, headers: Map<String, String>, client: OkHttpClient = com.lagradost.cloudstream3.app.baseClient): List<Pair<String, String>> {
-        val http = PrivateNetworkHttp.guard(client.newBuilder().callTimeout(12, TimeUnit.SECONDS), client.dns).build()
-        fun request(url: String, body: String?): String? = runCatching {
+    fun fetch(
+        licenseUrl: String,
+        manifestUrl: String?,
+        manifestHeaders: Map<String, String>,
+        licenseHeaders: Map<String, String>,
+        interceptor: Interceptor? = null,
+        client: OkHttpClient = com.lagradost.cloudstream3.app.baseClient,
+    ): List<Pair<String, String>> {
+        val builder = client.newBuilder().callTimeout(if (interceptor != null) 30 else 12, TimeUnit.SECONDS)
+        if (interceptor != null) builder.addInterceptor(interceptor)
+        val http = PrivateNetworkHttp.guard(builder, client.dns).build()
+        fun request(url: String, reqHeaders: Map<String, String>, body: String?): String? = runCatching {
             val httpUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
             val b = Request.Builder().url(httpUrl)
-            for ((k, v) in headers) if (!k.equals("Content-Length", true) && !k.equals("Content-Type", true) && !k.equals("Host", true)) com.lagradost.desktop.net.RawHeaders.set(b, k, v)
+            for ((k, v) in reqHeaders) {
+                if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) ||
+                    k.equals("Accept-Encoding", true) || k.equals("Range", true) || k.equals("Content-Type", true)
+                ) continue
+                com.lagradost.desktop.net.RawHeaders.set(b, k, v)
+            }
             if (body != null) b.post(body.toRequestBody("application/json".toMediaType()))
             http.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
         }.getOrNull()
-        val kids = manifestUrl?.let { request(it, null) }?.let { manifestKids(it) }.orEmpty()
+        val kids = manifestUrl?.let { request(it, manifestHeaders, null) }?.let { manifestKids(it) }.orEmpty()
         // the way the phone asks first (a POST naming the key ids), then the plain address: the simple servers answer the same to both
         val tries: List<String?> = if (kids.isNotEmpty()) listOf(requestBody(kids), null) else listOf(null, requestBody(emptyList()))
         for (body in tries) {
-            val keys = request(licenseUrl, body)?.let { parse(it) }.orEmpty()
+            val keys = request(licenseUrl, licenseHeaders, body)?.let { parse(it) }.orEmpty()
             if (keys.isNotEmpty()) {
                 // the keys of this channel's key ids first (a server may send more)
                 return keys.sortedBy { (kid, _) -> if (kid in kids) 0 else 1 }
@@ -104,4 +163,19 @@ object ClearKeyLicense {
         }
         return emptyList()
     }
+
+    /** Convenience overload when manifest and license share the same headers and no interceptor is needed. */
+    fun fetch(
+        licenseUrl: String,
+        manifestUrl: String?,
+        headers: Map<String, String>,
+        client: OkHttpClient = com.lagradost.cloudstream3.app.baseClient,
+    ): List<Pair<String, String>> = fetch(
+        licenseUrl = licenseUrl,
+        manifestUrl = manifestUrl,
+        manifestHeaders = headers,
+        licenseHeaders = headers,
+        interceptor = null,
+        client = client,
+    )
 }

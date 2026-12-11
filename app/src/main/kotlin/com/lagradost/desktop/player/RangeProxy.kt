@@ -1,10 +1,12 @@
 package com.lagradost.desktop.player
 
 import android.util.Log
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.desktop.net.PrivateNetworkBlockedException
 import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.io.IOException
@@ -31,12 +33,23 @@ object RangeProxy {
     private const val CHUNK = 4L * 1024 * 1024
     private const val RETRIES = 6
 
-    private class Entry(val url: String, val headers: Map<String, String>, val interceptor: okhttp3.Interceptor? = null) {
+    private class Entry(
+        val url: String,
+        val headers: Map<String, String>,
+        val name: String,
+        val interceptor: okhttp3.Interceptor? = null,
+    ) {
         @Volatile
         var total = -1L
 
         @Volatile
         var contentType: String? = null
+
+        @Volatile
+        var finalUrl: HttpUrl? = null
+
+        @Volatile
+        var detectedType: ExtractorLinkType? = null
 
         @Volatile
         var ranges = true
@@ -101,13 +114,17 @@ object RangeProxy {
         entries.clear()
     }
 
+    /** Returns the sniffed manifest type ([ExtractorLinkType.M3U8] or [ExtractorLinkType.DASH]) for a [wrap] address, if detected. */
+    fun detectedType(address: String?): ExtractorLinkType? =
+        address?.substringAfter("/m/", "")?.substringBefore("/")?.let { entries[it]?.detectedType }
+
     /** Address to give the player instead of [url]; the file name (and with it the extension) is kept, players guess the format from it */
     fun wrap(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null): String {
         require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
-        entries[id] = Entry(url, headers, interceptor)
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "video" }
+        entries[id] = Entry(url, headers, name, interceptor)
         return "http://127.0.0.1:${server.address.port}/m/$id/$name"
     }
 
@@ -122,9 +139,15 @@ object RangeProxy {
     }
 
     /** [fresh]: on a new connection; some hosts decide per connection (edge server) whether they serve a request, a retry on the same one fails again */
-    private fun upstream(entry: Entry, range: String?, fresh: Boolean = false): UpstreamResult {
+    private fun upstream(
+        entry: Entry,
+        range: String?,
+        fresh: Boolean = false,
+        target: String = entry.url,
+        head: Boolean = false,
+    ): UpstreamResult {
         if (entry.cancelled) throw IOException("cancelled")
-        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(entry.url)
+        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(target)
         val builder = Request.Builder().url(targetUrl)
         var userAgent = false
         for ((k, v) in entry.headers) {
@@ -135,6 +158,7 @@ object RangeProxy {
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
         if (range != null) builder.header("Range", range)
         if (fresh) builder.header("Connection", "close")
+        if (head) builder.head()
         // the extension's video interceptor (getVideoInterceptor) sees every request, as with ExoPlayer on Android
         val base = if (fresh) freshClient else sharedClient
         val client = entry.interceptor?.let {
@@ -167,15 +191,20 @@ object RangeProxy {
                 upstream(entry, "bytes=0-0", fresh = attempt > 1).use { res ->
                     val r = res.response
                     if (r.code == 206) {
+                        entry.finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
                         entry.total = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
                         entry.contentType = r.header("Content-Type")
+                        entry.detectedType = VideoProxyRouter.sniffManifestType(entry.contentType, null)
                         return if (entry.total >= 0) 206 else 502
                     }
                     if (r.code == 200) {
                         // no range support: the whole file comes on one connection
+                        entry.finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
                         entry.ranges = false
                         entry.total = r.header("Content-Length")?.toLongOrNull() ?: -1L
                         entry.contentType = r.header("Content-Type")
+                        val head = runCatching { r.body.byteStream().readNBytes(512) }.getOrNull()
+                        entry.detectedType = VideoProxyRouter.sniffManifestType(entry.contentType, head)
                         return 200
                     }
                     if (r.code == 404 || r.code == 410) return r.code
@@ -192,11 +221,85 @@ object RangeProxy {
         return if (refused != 0) refused else 502
     }
 
+    private fun effectiveContentType(entry: Entry): String {
+        val raw = entry.contentType
+        val isGeneric = raw.isNullOrBlank() ||
+            raw.startsWith("application/octet-stream", ignoreCase = true) ||
+            raw.startsWith("text/plain", ignoreCase = true)
+        return when {
+            isGeneric && entry.detectedType == ExtractorLinkType.M3U8 -> "application/vnd.apple.mpegurl"
+            isGeneric && entry.detectedType == ExtractorLinkType.DASH -> "application/dash+xml"
+            else -> raw ?: "application/octet-stream"
+        }
+    }
+
+    /** Resolves and serves a relative path/query (e.g. HLS/DASH segment or sub-playlist) against the entry's final redirected upstream URL. */
+    private fun handleRelative(ex: HttpExchange, entry: Entry, suffix: String, rawQuery: String?) {
+        val base = entry.finalUrl ?: entry.url.toHttpUrlOrNull()
+        val relativeRef = if (rawQuery != null) "$suffix?$rawQuery" else suffix
+        val resolved = base?.resolve(relativeRef)
+        if (resolved == null || !PrivateNetworkHttp.isAllowedHttpUrl(resolved)) {
+            ex.sendResponseHeaders(403, -1)
+            return
+        }
+        val reqRange = ex.requestHeaders.getFirst("Range")
+        val isHead = ex.requestMethod.equals("HEAD", true)
+        var started = false
+        for (attempt in 1..RETRIES) {
+            if (entry.cancelled) return
+            try {
+                upstream(entry, range = reqRange, fresh = attempt > 1, target = resolved.toString(), head = isHead).use { res ->
+                    val r = res.response
+                    if (r.code !in 200..299) {
+                        ex.sendResponseHeaders(r.code, -1)
+                        return
+                    }
+                    r.header("Content-Type")?.let { ex.responseHeaders.add("Content-Type", it) }
+                    r.header("Content-Range")?.let { ex.responseHeaders.add("Content-Range", it) }
+                    r.header("Accept-Ranges")?.let { ex.responseHeaders.add("Accept-Ranges", it) }
+                    val length = r.body.contentLength()
+                    if (isHead) {
+                        if (length >= 0) ex.responseHeaders.add("Content-Length", length.toString())
+                        ex.sendResponseHeaders(r.code, -1)
+                        return
+                    }
+                    started = true
+                    ex.sendResponseHeaders(r.code, if (length >= 0) length else 0)
+                    val input = r.body.byteStream()
+                    val out = ex.responseBody
+                    val buffer = ByteArray(64 * 1024)
+                    while (!entry.cancelled) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        try { out.write(buffer, 0, n) } catch (_: IOException) { return }
+                    }
+                    return
+                }
+            } catch (e: PrivateNetworkBlockedException) {
+                Log.w(TAG, "relative request blocked: ${e.message}")
+                if (!started) runCatching { ex.sendResponseHeaders(403, -1) }
+                return
+            } catch (e: IOException) {
+                if (entry.cancelled || started) return
+                Log.w(TAG, "relative request attempt $attempt failed: ${e.message}")
+            }
+        }
+        if (!started && !entry.cancelled) runCatching { ex.sendResponseHeaders(502, -1) }
+    }
+
     private fun handle(ex: HttpExchange) {
-        val id = ex.requestURI.path.removePrefix("/m/").substringBefore('/')
+        val rawPath = ex.requestURI.rawPath.removePrefix("/m/")
+        val id = rawPath.substringBefore('/')
         val entry = entries[id]
         if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(entry?.headers))) return
         if (entry == null) { ex.sendResponseHeaders(404, -1); return }
+        val suffix = rawPath.substringAfter('/', "")
+        val rawQuery = ex.requestURI.rawQuery
+        val isRoot = (suffix.isEmpty() || suffix == entry.name) && rawQuery.isNullOrEmpty()
+        if (!isRoot) {
+            handleRelative(ex, entry, suffix, rawQuery)
+            return
+        }
         // the host refused this file a moment ago: say so again at once, mpv would only start another round of retries
         if (System.currentTimeMillis() < entry.refusedUntil) {
             ex.sendResponseHeaders(entry.refusedCode, -1)
@@ -208,10 +311,9 @@ object RangeProxy {
             return
         }
         val total = entry.total
-        val type = entry.contentType ?: "application/octet-stream"
-        ex.responseHeaders.add("Content-Type", type)
         ex.responseHeaders.add("Accept-Ranges", if (entry.ranges) "bytes" else "none")
         if (ex.requestMethod.equals("HEAD", true)) {
+            ex.responseHeaders.add("Content-Type", effectiveContentType(entry))
             if (total >= 0) ex.responseHeaders.add("Content-Length", total.toString())
             ex.sendResponseHeaders(200, -1)
             return
@@ -272,7 +374,19 @@ object RangeProxy {
             return
         }
         var pending: UpstreamResult? = first
+        var sniffBuf: ByteArray? = null
+        var sniffLen = 0
         try {
+            if (start == 0L && entry.detectedType == null && pending != null) {
+                val peek = ByteArray(512)
+                val n = runCatching { pending.response.body.byteStream().read(peek) }.getOrDefault(-1)
+                if (n > 0) {
+                    sniffBuf = peek
+                    sniffLen = n
+                    entry.detectedType = VideoProxyRouter.sniffManifestType(entry.contentType, peek.copyOf(n))
+                }
+            }
+            ex.responseHeaders.add("Content-Type", effectiveContentType(entry))
             val length = if (total >= 0) end - start + 1 else -1L
             if (partial) {
                 ex.responseHeaders.add("Content-Range", "bytes $start-$end/${if (total >= 0) total else "*"}")
@@ -292,6 +406,7 @@ object RangeProxy {
                 if (failures == 0) chunkStart = position
                 val last = if (pending != null) firstLast else if (entry.ranges) minOf(end, from + CHUNK - 1) else end
                 try {
+                    val usingPending = pending != null
                     val opened = pending ?: upstream(entry, if (entry.ranges) "bytes=$from-$last" else null, fresh = failures > 0)
                     pending = null
                     opened.use { res ->
@@ -304,6 +419,12 @@ object RangeProxy {
                         if (position > from) input.skipNBytes(position - from)
                         val buffer = ByteArray(64 * 1024)
                         if (total < 0) {
+                            if (usingPending && sniffBuf != null && sniffLen > 0) {
+                                try { out.write(sniffBuf!!, 0, sniffLen) } catch (e: IOException) { return }
+                                position += sniffLen
+                                sniffBuf = null
+                                sniffLen = 0
+                            }
                             while (!entry.cancelled) {
                                 val n = input.read(buffer)
                                 if (n < 0) {
@@ -322,6 +443,14 @@ object RangeProxy {
                             } else null
                             val upTo = if (served != null && served >= position) minOf(last, served) else last
                             var left = upTo - position + 1
+                            if (usingPending && sniffBuf != null && sniffLen > 0) {
+                                val toWrite = minOf(sniffLen.toLong(), left).toInt()
+                                try { out.write(sniffBuf!!, 0, toWrite) } catch (e: IOException) { return }
+                                position += toWrite
+                                left -= toWrite
+                                sniffBuf = null
+                                sniffLen = 0
+                            }
                             while (left > 0 && !entry.cancelled) {
                                 val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
                                 if (n < 0) break
