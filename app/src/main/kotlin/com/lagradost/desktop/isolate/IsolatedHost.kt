@@ -758,7 +758,7 @@ object IsolatedHost {
     }
 
     /** A hidden browser for the sandbox: opened here, with the app's cookies, and only for http(s) pages; what it sees goes back as events */
-    private suspend fun webview(req: RpcPeer.Incoming): JsonNode = webview(req.body) { op, body -> req.emit(op, body) }
+    internal suspend fun webview(req: RpcPeer.Incoming): JsonNode = webview(req.body) { op, body -> req.emit(op, body) }
 
     internal suspend fun webview(b: JsonNode, emitEvent: (String, Any?) -> Unit = { _, _ -> }): JsonNode {
         val url = b.get("url")?.asText().orEmpty()

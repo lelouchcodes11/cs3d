@@ -2,6 +2,7 @@ package com.lagradost.desktop.ui.screens.settings
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -18,6 +19,8 @@ import androidx.compose.ui.unit.Density
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.R
 import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.core.Entry
+import com.lagradost.desktop.core.LocalNavEntry
 import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.ContextImpl
@@ -125,11 +128,15 @@ class SettingsSearchCachingAndAsyncResourcesTest {
     fun settingsSearchDebouncesTypingAndClearsImmediately() {
         ensureBootstrapped()
         compose.mainClock.autoAdvance = false
+        val route = Route.Settings(page = "overview")
+        val entry = Entry(route)
 
         compose.setContent {
             FluentTheme {
                 Box(Modifier.fillMaxSize()) {
-                    SettingsScreen(Route.Settings(page = "overview"), entryId = 9001L)
+                    CompositionLocalProvider(LocalNavEntry provides entry) {
+                        SettingsScreen(route)
+                    }
                 }
             }
         }
