@@ -267,19 +267,29 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         handler.releaseOwn()
     }
 
-    protected fun navigate(c: Pointer, url: String, headers: Map<String, String>, postData: ByteArray?) {
+    protected fun navigate(
+        c: Pointer,
+        url: String,
+        headers: Map<String, String>,
+        postData: ByteArray?,
+        method: String = if (postData != null) "POST" else "GET",
+    ) {
         val env2 = rt.environment2
         val c2 = core2
-        if ((headers.isEmpty() && postData == null) || env2 == null || c2 == null) {
+        val effectiveMethod = method.trim().uppercase(java.util.Locale.ROOT).ifEmpty { if (postData != null) "POST" else "GET" }
+        if ((headers.isEmpty() && postData == null && effectiveMethod == "GET") || env2 == null || c2 == null) {
             val hr = Com.call(c, 5, WString(url))
             if (hr < 0 || debug) Log.i(TAG, "Navigate $url: 0x${Integer.toHexString(hr)}")
             return
         }
-        val stream = postData?.let { Com.memStream(it) }
+        val bodyBytes = postData ?: if (effectiveMethod == "POST") ByteArray(0) else null
+        val stream = bodyBytes?.let { Com.memStream(it) }
         val all = LinkedHashMap(headers)
-        if (postData != null && all.keys.none { it.equals("Content-Type", true) }) all["Content-Type"] = "application/x-www-form-urlencoded"
+        if ((postData != null || effectiveMethod == "POST") && all.keys.none { it.equals("Content-Type", true) }) {
+            all["Content-Type"] = "application/x-www-form-urlencoded"
+        }
         val headerText = all.entries.joinToString("\r\n") { "${it.key}: ${it.value}" }
-        val request = Com.getPtr(env2, 8, WString(url), WString(if (postData != null) "POST" else "GET"), stream, WString(headerText))
+        val request = Com.getPtr(env2, 8, WString(url), WString(effectiveMethod), stream, WString(headerText))
         Com.release(stream)
         if (request == null) {
             Com.call(c, 5, WString(url))

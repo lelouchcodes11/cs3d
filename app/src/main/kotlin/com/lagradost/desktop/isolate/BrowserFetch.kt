@@ -38,11 +38,13 @@ internal object BrowserFetch {
     private const val MAX_HEADERS = 12
     private const val MAX_HEADER_VALUE_BYTES = 4_096
     private const val MAX_TOTAL_HEADER_BYTES = 16_384
+    internal const val MAX_REQUEST_BODY_BYTES = 1_048_576
 
     private val allowedHeaders = mapOf(
         "accept" to "Accept",
         "accept-language" to "Accept-Language",
         "authorization" to "Authorization",
+        "content-type" to "Content-Type",
         "referer" to "Referer",
         "x-requested-with" to "X-Requested-With",
         "x-api-key" to "X-API-Key",
@@ -63,6 +65,9 @@ internal object BrowserFetch {
         return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
     }
 
+    private fun isValidContentType(s: String): Boolean =
+        okhttp3.MediaType.run { s.toMediaTypeOrNull() } != null
+
     internal fun sanitizeHeaders(raw: Map<String, String>): Map<String, String> {
         if (raw.isEmpty()) return emptyMap()
         val out = LinkedHashMap<String, String>()
@@ -76,6 +81,7 @@ internal object BrowserFetch {
             val valueTrimmed = v.trim()
             if (valueTrimmed.isEmpty() || hasControlChars(nameTrimmed) || hasControlChars(valueTrimmed)) continue
             if (canonical == "Referer" && !isSafeHttpUrl(valueTrimmed)) continue
+            if (canonical == "Content-Type" && !isValidContentType(valueTrimmed)) continue
             val valueBytes = valueTrimmed.toByteArray(Charsets.UTF_8).size
             if (valueBytes > MAX_HEADER_VALUE_BYTES) continue
             val entryBytes = canonical.toByteArray(Charsets.UTF_8).size + valueBytes
@@ -103,8 +109,15 @@ internal object BrowserFetch {
         return sanitizeHeaders(map)
     }
 
-    internal fun buildInPageFetchScript(url: String, pageOrigin: String, headers: Map<String, String>): String {
+    internal fun buildInPageFetchScript(
+        url: String,
+        pageOrigin: String,
+        headers: Map<String, String>,
+        method: String = "GET",
+        body: String? = null,
+    ): String {
         val safe = sanitizeHeaders(headers)
+        val effectiveMethod = method.trim().uppercase(java.util.Locale.ROOT).takeIf { it == "GET" || it == "POST" } ?: "GET"
         val fetchHeaders = LinkedHashMap<String, String>()
         if (safe.keys.none { it.equals("Accept", ignoreCase = true) }) {
             fetchHeaders["Accept"] = DEFAULT_ACCEPT
@@ -118,11 +131,13 @@ internal object BrowserFetch {
             }
         }
         val urlLiteral = mapper.writeValueAsString(url)
+        val methodLiteral = mapper.writeValueAsString(effectiveMethod)
         val headersLiteral = mapper.writeValueAsString(fetchHeaders)
         val referrerPart = sameOriginReferrer?.let { ",referrer:${mapper.writeValueAsString(it)}" } ?: ""
+        val bodyPart = if (effectiveMethod == "POST" && body != null) ",body:${mapper.writeValueAsString(body)}" else ""
         return "(function(){var i='f'+Math.random().toString(36).slice(2);window.__bf=window.__bf||{};window.__bf[i]=null;" +
-            "fetch($urlLiteral,{mode:'same-origin',redirect:'error',credentials:'include',headers:$headersLiteral$referrerPart}).then(function(r){return r.text().then(function(t){window.__bf[i]={s:r.status,t:r.headers.get('content-type')||'',b:t};});})" +
-            ".catch(function(){window.__bf[i]={s:0,t:'',b:''};});return i;})()"
+            "fetch($urlLiteral,{method:$methodLiteral,mode:'same-origin',redirect:'follow',credentials:'include',headers:$headersLiteral$referrerPart$bodyPart}).then(function(r){return r.text().then(function(t){window.__bf[i]={s:r.status,t:r.headers.get('content-type')||'',b:t,u:r.url||''};});})" +
+            ".catch(function(){window.__bf[i]={s:0,t:'',b:'',u:''};});return i;})()"
     }
 
     private fun navigationHeaders(headers: Map<String, String>): Map<String, String> {
@@ -142,14 +157,23 @@ internal object BrowserFetch {
 
     internal interface PageHandle {
         val destroyed: Boolean
+        val lastHttpStatusCode: Int get() = 0
+        fun load(url: String, headers: Map<String, String>) {}
         fun evaluate(script: String, callback: ((String) -> Unit)?)
         fun destroy()
     }
 
     private class BrowserPageHandle(private val browser: HeadlessBrowser) : PageHandle {
         override val destroyed: Boolean get() = browser.destroyed
+        override val lastHttpStatusCode: Int get() = browser.lastHttpStatusCode
+        override fun load(url: String, headers: Map<String, String>) = browser.load(url, headers)
         override fun evaluate(script: String, callback: ((String) -> Unit)?) = browser.evaluate(script, callback)
         override fun destroy() = browser.destroy()
+    }
+
+    @Volatile
+    internal var pageHandleFactory: ((onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision) -> PageHandle) = { onRequest ->
+        BrowserPageHandle(HeadlessBrowser(userAgent = null, onRequest = onRequest))
     }
 
     /** A hidden page that is open on [origin] with the clearance in it */
@@ -187,25 +211,47 @@ internal object BrowserFetch {
         host: String,
         timeoutMs: Long = com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 30_000,
         headers: Map<String, String> = emptyMap(),
-    ): Page = getWithSolve(url, host, timeoutMs, headers).first
+        method: String = "GET",
+        body: String? = null,
+    ): Page = getWithSolve(url, host, timeoutMs, headers, method, body).first
 
     private suspend fun getWithSolve(
         url: String,
         host: String,
         timeoutMs: Long = com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 30_000,
         headers: Map<String, String> = emptyMap(),
+        method: String = "GET",
+        body: String? = null,
     ): Pair<Page, CloudflareGate.Solve?> {
         janitor
         val safeHeaders = sanitizeHeaders(headers)
-        sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders)?.let { return it to null } }
+        val effectiveMethod = method.trim().uppercase(java.util.Locale.ROOT).takeIf { it == "GET" || it == "POST" } ?: "GET"
+        sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders, method = effectiveMethod, body = body)?.let { return it to null } }
         // one page per site at a time: the others wait for it and ask it (see the description)
         val gate = making.getOrPut(host) { Mutex() }
         return gate.withLock {
-            sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders)?.let { return@withLock it to null } }
+            sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders, method = effectiveMethod, body = body)?.let { return@withLock it to null } }
             val job = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
             // the bar with Cancel is for a page that has to be made, which takes seconds; a request in an open page takes none
             val solve = CloudflareGate.beginSolve(host) { job?.cancel() }
-            try { loadPage(url, host, timeoutMs, safeHeaders) to solve } finally { CloudflareGate.endSolve(solve) }
+            try {
+                val page =
+                if (effectiveMethod == "POST") {
+                    val bootstrapUrl = originOf(url)?.let { "$it/" } ?: url
+                    val loaded = loadPage(bootstrapUrl, host, timeoutMs, safeHeaders)
+                    val session = sessions[host]
+                    if (session != null && loaded.code != 403 && loaded.code != 503) {
+                        inOpenPage(session, host, url, headers = safeHeaders, method = "POST", body = body) ?: Page(403, "text/html", "")
+                    } else {
+                        Page(403, "text/html", "")
+                    }
+                } else {
+                    loadPage(url, host, timeoutMs, safeHeaders)
+                }
+                page to solve
+            } finally {
+                CloudflareGate.endSolve(solve)
+            }
         }
     }
 
@@ -217,6 +263,8 @@ internal object BrowserFetch {
         evalTimeoutMs: Long = 5_000,
         answerTimeoutMs: Long = 20_000,
         headers: Map<String, String> = emptyMap(),
+        method: String = "GET",
+        body: String? = null,
     ): Page? = inPage.withPermit {
         if (originOf(url) != s.origin || s.browser.destroyed) {
             if (sessions.remove(host, s)) close(s.browser)
@@ -224,7 +272,7 @@ internal object BrowserFetch {
         }
         val id = evaluate(
             s.browser,
-            buildInPageFetchScript(url, s.origin, headers),
+            buildInPageFetchScript(url, s.origin, headers, method, body),
             evalTimeoutMs,
         )
         if (id == null) {
@@ -245,47 +293,57 @@ internal object BrowserFetch {
             if (sessions.remove(host, s)) close(s.browser)
             return@withPermit null
         }
+        val finalUrl = answer.get("u")?.asText().orEmpty()
+        if (finalUrl.isNotBlank()) {
+            val finalAllowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                PrivateNetworkGuard.isAllowed(finalUrl)
+            }
+            if (!finalAllowed) {
+                Log.w(TAG, "Refused in-page fetch redirect to private/disallowed URL: ${finalUrl.take(120)}")
+                return@withPermit Page(403, "text/html", "")
+            }
+        }
         val code = answer.get("s")?.asInt() ?: 0
-        val body = answer.get("b")?.asText().orEmpty()
-        val refused = code == 0 || ((code == 403 || code == 503) && (body.contains("Just a moment", true) || body.contains("challenge-platform", true) || body.isBlank()))
+        val responseBody = answer.get("b")?.asText().orEmpty()
+        val refused = code == 0 || ((code == 403 || code == 503) && (responseBody.contains("Just a moment", true) || responseBody.contains("challenge-platform", true) || responseBody.isBlank()))
         if (refused) {
             if (sessions.remove(host, s)) close(s.browser)
             return@withPermit null
         }
         s.lastUsed = System.currentTimeMillis()
-        Page(code, answer.get("t")?.asText().orEmpty().ifBlank { "text/html" }, body.take(MAX_CHARS))
+        Page(code, answer.get("t")?.asText().orEmpty().ifBlank { "text/html" }, responseBody.take(MAX_CHARS))
     }
 
     /** [url] loaded in a new hidden page; the page is kept (as the page of the site) when it passed */
-    private suspend fun loadPage(url: String, host: String, timeoutMs: Long, headers: Map<String, String> = emptyMap()): Page = pageLoads.withPermit {
+    internal suspend fun loadPage(url: String, host: String, timeoutMs: Long, headers: Map<String, String> = emptyMap()): Page = pageLoads.withPermit {
         val allowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PrivateNetworkGuard.isAllowed(url) }
         if (!allowed) return@withPermit Page(403, "text/html", "")
         val navHeaders = navigationHeaders(headers)
-        var browser: HeadlessBrowser? = null
         var handle: PageHandle? = null
         var kept = false
         try {
-            browser = HeadlessBrowser(userAgent = null, onRequest = { r ->
+            handle = pageHandleFactory { r ->
                 // the page may not be used to reach this PC or its network, whatever it redirects to
-                if (PrivateNetworkGuard.isAllowed(r.url)) HeadlessBrowser.Decision.CONTINUE else HeadlessBrowser.Decision.BLOCK
-            })
-            handle = BrowserPageHandle(browser)
-            browser.load(url, navHeaders)
+                if (PrivateNetworkGuard.isAllowed(r.url)) HeadlessBrowser.Decision.Continue else HeadlessBrowser.Decision.Block
+            }
+            handle.load(url, navHeaders)
             // a check that does not pass by itself is shown to the user (a box to tick), and this page loads again once that page is through; one nobody can see
             // ends at the unattended limit (see CheckWindow)
             val stopped = CompletableDeferred<Unit>()
-            val hidden: HeadlessBrowser = browser
+            val activeHandle = handle
             val window = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                com.lagradost.desktop.net.CheckWindow.supervise(url, host, null, stop = { stopped.complete(Unit) }, onPassed = { runCatching { hidden.load(url, navHeaders) } })
+                com.lagradost.desktop.net.CheckWindow.supervise(url, host, null, stop = { stopped.complete(Unit) }, onPassed = { runCatching { activeHandle.load(url, navHeaders) } })
             }
             val found = try { withTimeoutOrNull(timeoutMs) {
                 var page: Page? = null
                 while (page == null && !stopped.isCompleted) {
                     delay(450)
-                    val s = state(handle) ?: continue
-                    if (s.ready == "complete" && !s.challenge && s.length > 0) {
-                        val text = evaluate(handle, CONTENT_SCRIPT) ?: continue
-                        page = Page(200, s.type.ifBlank { "text/html" }, text.take(MAX_CHARS))
+                    val s = state(activeHandle) ?: continue
+                    val observedStatus = activeHandle.lastHttpStatusCode
+                    if (s.ready == "complete" && !s.challenge && (s.length > 0 || observedStatus in 100..599)) {
+                        val text = evaluate(activeHandle, CONTENT_SCRIPT) ?: continue
+                        val status = observedStatus.takeIf { it in 100..599 } ?: 200
+                        page = Page(status, s.type.ifBlank { "text/html" }, text.take(MAX_CHARS))
                     }
                 }
                 page
@@ -323,12 +381,18 @@ internal object BrowserFetch {
         val url = b.get("url")?.asText().orEmpty()
         require(url.length <= 8_000 && (url.startsWith("https://") || url.startsWith("http://"))) { "not a web address" }
         require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
+        val method = b.get("method")?.asText()?.trim()?.uppercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: "GET"
+        require(method == "GET" || method == "POST") { "unsupported method" }
+        val body = b.get("body")?.takeIf { !it.isNull && it.isTextual }?.asText()
+        if (body != null) {
+            require(body.toByteArray(Charsets.UTF_8).size <= MAX_REQUEST_BODY_BYTES) { "request body too large" }
+        }
         val host = runCatching { java.net.URI(url).host }.getOrNull() ?: error("no host")
         val out = mapper.createObjectNode()
         if (!CloudflareGate.allowsSolving(host)) return out.put("code", 0)
         val headers = sanitizeHeaders(b.get("headers"))
         val started = System.currentTimeMillis()
-        val (page, solve) = getWithSolve(url, host, headers = headers)
+        val (page, solve) = getWithSolve(url, host, headers = headers, method = method, body = body)
         if (page.code == 403) {
             if (solve != null) CloudflareGate.markFailed(solve) else CloudflareGate.markFailed(host)
         }

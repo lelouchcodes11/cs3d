@@ -465,17 +465,41 @@ object ExtensionWorker {
 
     /** The hidden browser of an extension (a Cloudflare check, a page that shows the video address only to a browser) is the app's: the app opens it and sends what it sees */
     internal class RemoteBrowser(private val rpc: () -> RpcPeer) : WebViewResolver.Remote {
+        companion object {
+            internal const val MAX_REQUEST_BODY_BYTES = 1_048_576
+        }
+
         override suspend fun resolve(
             resolver: WebViewResolver, request: Request, requestCallBack: (Request) -> Boolean,
         ): Pair<Request?, List<Request>> {
             val resolveId = "wv-${resolveSeq.incrementAndGet()}"
             val body = mapper.createObjectNode()
                 .put("resolveId", resolveId)
-                .put("url", request.url.toString()).put("method", request.method)
-                .put("intercept", source(resolver.interceptUrl)).put("userAgent", resolver.userAgent).put("script", resolver.script)
+                .put("url", request.url.toString())
+                .put("method", request.method)
+                .put("useOkhttp", resolver.useOkhttp)
+                .put("intercept", source(resolver.interceptUrl))
+                .put("userAgent", resolver.userAgent)
+                .put("script", resolver.script)
                 .put("timeout", resolver.timeout)
             body.set<JsonNode>("headers", mapper.valueToTree(request.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() }))
             body.set<JsonNode>("additional", mapper.valueToTree(resolver.additionalUrls.map { source(it) }))
+            request.body?.takeIf { !it.isOneShot() }?.let { reqBody ->
+                val declared = runCatching { reqBody.contentLength() }.getOrDefault(-1L)
+                if (declared <= MAX_REQUEST_BODY_BYTES) {
+                    val buf = okio.Buffer()
+                    if (runCatching { reqBody.writeTo(buf) }.isSuccess && buf.size <= MAX_REQUEST_BODY_BYTES) {
+                        val bytes = buf.readByteArray()
+                        body.put("body", java.util.Base64.getEncoder().encodeToString(bytes))
+                        val contentType = reqBody.contentType()?.toString() ?: request.header("Content-Type")
+                        if (!contentType.isNullOrBlank()) body.put("contentType", contentType)
+                    } else {
+                        Log.w(TAG, "initial webview request body exceeded $MAX_REQUEST_BODY_BYTES bytes and was omitted")
+                    }
+                } else {
+                    Log.w(TAG, "initial webview request body ($declared bytes) exceeded $MAX_REQUEST_BODY_BYTES bytes and was omitted")
+                }
+            }
             val collected = ArrayList<Request>()
             var final: Request? = null
             // a Cloudflare check may be held until its extension is the one in use (see IsolatedHost.webview): the call waits as long
@@ -490,14 +514,16 @@ object ExtensionWorker {
                 val d = async {
                     peerRef.call("webview", body, resolver.timeout + hold) { op, node ->
                         when (op) {
-                            "request" -> runCatching { toRequest(node) }.getOrNull()?.let { r ->
-                                synchronized(collected) { collected += r }
-                                if (requestCallBack(r) && !cloudflareSolve && stop.compareAndSet(false, true)) {
-                                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                        runCatching { peerRef.call("webviewStop", stopBody, 5_000) }
+                            "request" -> runCatching { toRequest(node) }
+                                .onFailure { Log.w(TAG, "failed to reconstruct webview request: ${it.message ?: it.javaClass.simpleName}", it) }
+                                .getOrNull()?.let { r ->
+                                    synchronized(collected) { collected += r }
+                                    if (requestCallBack(r) && !cloudflareSolve && stop.compareAndSet(false, true)) {
+                                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                                            runCatching { peerRef.call("webviewStop", stopBody, 5_000) }
+                                        }
                                     }
                                 }
-                            }
                             "script" -> resolver.scriptCallback?.invoke(node.asText())
                         }
                     }
@@ -521,7 +547,11 @@ object ExtensionWorker {
             // the extension looks for the clearance in the cookies while its page works (CloudflareKiller does, at every request of the page); here the cookies come only when the page
             // has ended, so it looks once more now that they are in: without that look it never found the clearance the app's browser had earned and went on without it
             if (cloudflareSolve) runCatching { requestCallBack(request) }
-            reply.get("final")?.takeIf { !it.isNull }?.let { final = runCatching { toRequest(it) }.getOrNull() }
+            reply.get("final")?.takeIf { !it.isNull }?.let {
+                final = runCatching { toRequest(it) }
+                    .onFailure { err -> Log.w(TAG, "failed to reconstruct final webview request: ${err.message ?: err.javaClass.simpleName}", err) }
+                    .getOrNull()
+            }
             val extra = synchronized(collected) { collected.filter { it.url != final?.url } }
             return final to extra
         }
@@ -529,10 +559,28 @@ object ExtensionWorker {
         /** A pattern as text, with the case flag (the browser side builds a Regex from it) */
         private fun source(r: Regex) = if (RegexOption.IGNORE_CASE in r.options) "(?i)" + r.pattern else r.pattern
 
-        private fun toRequest(node: JsonNode): Request {
+        internal fun toRequest(node: JsonNode): Request {
             val builder = Request.Builder().url(node.get("url").asText())
-            node.get("headers")?.fields()?.forEach { (k, v) -> builder.header(k, v.asText()) }
-            return builder.method(node.get("method")?.asText() ?: "GET", null).build()
+            var contentType: String? = node.get("contentType")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotBlank() }
+            node.get("headers")?.fields()?.forEach { (k, v) ->
+                val value = v.asText()
+                if (contentType == null && k.equals("Content-Type", ignoreCase = true)) contentType = value
+                builder.header(k, value)
+            }
+            val method = node.get("method")?.asText()?.trim()?.uppercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: "GET"
+            val bodyBytes = node.get("body")?.takeIf { !it.isNull && it.isTextual }?.asText()?.let { encoded ->
+                val decoded = java.util.Base64.getDecoder().decode(encoded)
+                if (decoded.size <= MAX_REQUEST_BODY_BYTES) decoded else null
+            }
+            val mediaType = contentType?.let { okhttp3.MediaType.run { it.toMediaTypeOrNull() } }
+            val reqBody = when {
+                bodyBytes != null && okhttp3.internal.http.HttpMethod.permitsRequestBody(method) ->
+                    okhttp3.RequestBody.run { bodyBytes.toRequestBody(mediaType) }
+                okhttp3.internal.http.HttpMethod.requiresRequestBody(method) ->
+                    okhttp3.RequestBody.run { ByteArray(0).toRequestBody(mediaType) }
+                else -> null
+            }
+            return builder.method(method, reqBody).build()
         }
     }
 }

@@ -183,6 +183,17 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
                 builder.socketFactory(PublicSocketFactory())
             }
             return builder
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val tagged = if (req.tag(InitialHost::class.java) == null) {
+                        req.newBuilder()
+                            .tag(InitialHost::class.java, InitialHost(req.url.host.lowercase(java.util.Locale.ROOT)))
+                            .build()
+                    } else {
+                        req
+                    }
+                    chain.proceed(tagged)
+                }
                 .addNetworkInterceptor { chain ->
                     var req = chain.request()
                     val scheme = req.url.scheme.lowercase(java.util.Locale.ROOT)

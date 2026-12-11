@@ -817,9 +817,25 @@ object IsolatedHost {
         }
     }
 
+    private const val MAX_WEBVIEW_BODY_BYTES = 1_048_576
+    private const val MAX_WEBVIEW_BODY_BASE64_CHARS = 1_400_000
+
     private fun requestNode(r: Request): JsonNode =
         mapper.createObjectNode().put("url", r.url.toString()).put("method", r.method).also { n ->
             n.set<JsonNode>("headers", mapper.valueToTree(r.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() }))
+            r.body?.takeIf { !it.isOneShot() }?.let { reqBody ->
+                val declared = runCatching { reqBody.contentLength() }.getOrDefault(-1L)
+                if (declared <= MAX_WEBVIEW_BODY_BYTES) {
+                    val buf = okio.Buffer()
+                    if (runCatching { reqBody.writeTo(buf) }.isSuccess && buf.size <= MAX_WEBVIEW_BODY_BYTES) {
+                        val bytes = buf.readByteArray()
+                        if (bytes.isNotEmpty()) {
+                            n.put("body", java.util.Base64.getEncoder().encodeToString(bytes))
+                        }
+                        reqBody.contentType()?.toString()?.let { n.put("contentType", it) }
+                    }
+                }
+            }
         }
 
     internal enum class ClearanceProbeResult { ACCEPTED, CHALLENGED, ERROR }
@@ -888,12 +904,41 @@ object IsolatedHost {
         }
     }
 
+    internal fun buildWebviewInitialRequest(b: JsonNode, url: String): Request {
+        val headers = b.get("headers")?.fields()?.asSequence()?.associate { it.key to it.value.asText() }.orEmpty()
+        val method = b.get("method")?.asText()?.trim()?.uppercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: "GET"
+        require(method in setOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")) { "unsupported method" }
+        val rawBody = b.get("body")?.takeIf { !it.isNull && it.isTextual }?.asText()
+        val bodyBytes = rawBody?.let { encoded ->
+            require(encoded.length <= MAX_WEBVIEW_BODY_BASE64_CHARS) { "request body too large" }
+            val decoded = java.util.Base64.getDecoder().decode(encoded)
+            require(decoded.size <= MAX_WEBVIEW_BODY_BYTES) { "request body too large" }
+            decoded
+        }
+        val rawContentType = b.get("contentType")?.takeIf { !it.isNull && it.isTextual }?.asText()?.trim()
+            ?.takeIf { it.isNotEmpty() && it.length <= 256 && it.none { c -> c.code < 0x20 || c.code == 0x7F } }
+            ?: headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
+        val builder = Request.Builder().url(url)
+        for ((k, v) in headers) {
+            runCatching { builder.header(k, v) }
+        }
+        val mediaType = rawContentType?.let { okhttp3.MediaType.run { it.toMediaTypeOrNull() } }
+        val reqBody = when {
+            bodyBytes != null && okhttp3.internal.http.HttpMethod.permitsRequestBody(method) ->
+                okhttp3.RequestBody.run { bodyBytes.toRequestBody(mediaType) }
+            okhttp3.internal.http.HttpMethod.requiresRequestBody(method) ->
+                okhttp3.RequestBody.run { ByteArray(0).toRequestBody(mediaType) }
+            else -> null
+        }
+        return builder.method(method, reqBody).build()
+    }
+
     /** A hidden browser for the sandbox: opened here, with the app's cookies, and only for http(s) pages; what it sees goes back as events */
     private suspend fun webview(req: RpcPeer.Incoming): JsonNode = webview(req.body) { op, body -> req.emit(op, body) }
 
     internal suspend fun webview(b: JsonNode, emitEvent: (String, Any?) -> Unit = { _, _ -> }): JsonNode {
         val url = b.get("url")?.asText().orEmpty()
-        require(url.startsWith("https://") || url.startsWith("http://")) { "not a web address" }
+        require(url.length <= 8_000 && (url.startsWith("https://") || url.startsWith("http://"))) { "not a web address" }
         // the hidden browser may not be used to reach this PC or its network (pre-resolved off the UI thread)
         require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
         val intercept = b.get("intercept")?.asText().orEmpty()
@@ -902,8 +947,7 @@ object IsolatedHost {
         // the page of a Cloudflare check (the pattern the extension's CloudflareKiller uses) is not waited for as long as another page: see CloudflareGate.UNATTENDED_MS
         val cloudflareSolve = intercept == ".^"
         val timeout = (b.get("timeout")?.asLong() ?: WebViewResolver.DEFAULT_TIMEOUT).coerceIn(1_000L, 90_000L).let { if (cloudflareSolve) com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 30_000 else it }
-        val headers = b.get("headers")?.fields()?.asSequence()?.associate { it.key to it.value.asText() }.orEmpty()
-        val request = requestCreator(b.get("method")?.asText() ?: "GET", url, headers = headers)
+        val request = buildWebviewInitialRequest(b, url)
         val host = request.url.host
         val userAgent = runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull()
         val resolveId = b.get("resolveId")?.asText()?.takeIf { it.isNotBlank() }
@@ -947,10 +991,11 @@ object IsolatedHost {
             return mapper.createObjectNode().also { it.putNull("final"); it.set<JsonNode>("cookies", mapper.createArrayNode()); it.put("userAgent", userAgent) }
         }
         val resolver = WebViewResolver(
-            Regex(intercept), additional.map { Regex(it) }, b.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }, true,
+            Regex(intercept), additional.map { Regex(it) }, b.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }, b.get("useOkhttp")?.asBoolean() ?: true,
             b.get("script")?.asText()?.takeIf { it.isNotBlank() }, { text -> emitEvent("script", TextNode(text)) }, timeout,
         )
         resolver.urlGuard = com.lagradost.desktop.runtime.web.PrivateNetworkGuard::isAllowed
+        resolver.okHttpClientProvider = { com.lagradost.desktop.net.CloudflarePass.publicClient() }
         val visitedHosts = LinkedHashSet<String>().apply { add(host.lowercase()) }
         resolver.onAllowedNavigation = { navUrl ->
             hostOfUrl(navUrl)?.let { h ->
