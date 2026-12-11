@@ -157,7 +157,15 @@ object RemoteBrowserHost {
             "back" -> { onMain { page.view.goBack() }; null }
             "forward" -> { onMain { page.view.goForward() }; null }
             "clearCache" -> { onMain { page.view.clearCache(true) }; null }
-            "clearStorage" -> null
+            "clearStorage" -> {
+                val origin = b.get("origin")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotBlank() }
+                val current = onMain { page.view.getUrl() }
+                val validated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    validateClearStorage(origin, current)
+                }
+                onMain { page.view.clearStorage(validated) }
+                null
+            }
             "bridge" -> { onMain { bridge(page, b) }; null }
             "unbridge" -> { onMain { page.view.removeJavascriptInterface(b.get("name")?.asText().orEmpty()) }; null }
             "mouse" -> { onMain { mouse(page, b) }; null }
@@ -208,6 +216,19 @@ object RemoteBrowserHost {
         }
         requireWeb(url)
         return false
+    }
+
+    internal fun validateClearStorage(origin: String?, currentUrl: String?): String? {
+        if (origin == null) {
+            require(currentUrl == null || PrivateNetworkGuard.isAllowed(currentUrl)) { "the page is on an address that is not allowed" }
+            return null
+        }
+        requireWeb(origin)
+        require(origin != "about:blank") { "not a web address" }
+        val originHost = host(origin) ?: throw IllegalArgumentException("not a web address")
+        val currentHost = currentUrl?.let { host(it) }
+        require(currentHost != null && originHost == currentHost) { "origin does not match current page" }
+        return origin
     }
 
     private fun requireWeb(url: String) {
