@@ -141,6 +141,23 @@ private val blankCursor = PointerIcon(
 internal fun hasPlayerModalDialog(): Boolean =
     com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty()
 
+internal fun isMainWindowActive(window: java.awt.Window?): Boolean {
+    if (window == null || !window.isShowing || !window.isFocused) return false
+    if (window is java.awt.Frame && (window.extendedState and java.awt.Frame.ICONIFIED) != 0) return false
+    return true
+}
+
+internal fun shouldRestorePlayerFocus(
+    mainWindowActive: Boolean,
+    rootFocused: Boolean,
+    hasModalDialog: Boolean,
+    typing: Boolean,
+    delayEditing: Boolean,
+    overlayTextActive: Boolean,
+    isReleased: Boolean = false,
+): Boolean =
+    mainWindowActive && !rootFocused && !hasModalDialog && !typing && !delayEditing && !overlayTextActive && !isReleased
+
 internal fun fmt(ms: Long): String {
     val total = (ms / 1000).coerceAtLeast(0)
     val h = total / 3600
@@ -401,7 +418,12 @@ private fun PlayerContent(s: PlayerSession) {
                 val inside = r != null && sample.x in (r[0] + 6) until (r[2] - 6) && sample.y in (r[1] + 6) until (r[3] - 6)
                 when (health.sample(look.overlayVisible, moved && inside, sample.hit)) {
                     ControlsGuard.Verdict.Fine -> {}
-                    ControlsGuard.Verdict.Heal -> ControlsGuard.heal(look.overlay, if (look.overlayVisible) "the pointer goes through it to the video" else "it is not visible")
+                    ControlsGuard.Verdict.Heal -> {
+                        val reason = if (look.overlayVisible) "the pointer goes through it to the video" else "it is not visible"
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            ControlsGuard.heal(look.overlay, reason)
+                        }
+                    }
                     ControlsGuard.Verdict.GiveUp -> { ControlsGuard.giveUpNative(if (look.overlayVisible) "the pointer goes through it to the video" else "it is not visible"); return@LaunchedEffect }
                 }
             }
@@ -409,19 +431,42 @@ private fun PlayerContent(s: PlayerSession) {
     }
     LaunchedEffect(visible, hoveringControls) { PlayerDev.controlsShown = visible; PlayerDev.overControls = hoveringControls }
     LaunchedEffect(pinned) { PlayerDev.pinned = pinned }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    val restoreFocusIfActive = rememberUpdatedState { forceWhenFocused: Boolean ->
+        val frame = com.lagradost.desktop.ui.DesktopUiHost.window
+        val overlayTextActive = native && menuPage != null && !pip && sourcesSearchOpen
+        if (shouldRestorePlayerFocus(
+                mainWindowActive = isMainWindowActive(frame),
+                rootFocused = if (forceWhenFocused) false else rootFocused,
+                hasModalDialog = hasPlayerModalDialog(),
+                typing = s.typing,
+                delayEditing = delayEditing,
+                overlayTextActive = overlayTextActive,
+                isReleased = s.isReleased,
+            )
+        ) {
+            runCatching { focus.requestFocus() }
+        }
+    }
+    LaunchedEffect(Unit) { restoreFocusIfActive.value(true) }
     // the window changes size and may lose the keyboard focus when it enters or leaves full screen
-    LaunchedEffect(fullscreen, pip) { delay(250); runCatching { focus.requestFocus() } }
+    LaunchedEffect(fullscreen, pip) { delay(250); restoreFocusIfActive.value(true) }
     // the keyboard comes back to the player when a dialog (tracks, sources, search, source priority) closes
     val dialogCount = com.lagradost.desktop.ui.fluent.Overlays.dialogs.size + com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.size
-    LaunchedEffect(dialogCount) { if (dialogCount == 0) { delay(100); runCatching { focus.requestFocus() } } }
-    LaunchedEffect(menuPage == null, showEpisodes) { runCatching { focus.requestFocus() } }
-    // whatever took the focus away (a button that left with the controls, a closed popup), it comes back
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(500)
-            if (!rootFocused && !hasPlayerModalDialog() && !s.typing && !delayEditing && !(native && menuPage != null && !pip && sourcesSearchOpen)) runCatching { focus.requestFocus() }
+    LaunchedEffect(dialogCount) { if (dialogCount == 0) { delay(100); restoreFocusIfActive.value(true) } }
+    LaunchedEffect(menuPage == null, showEpisodes, visible, s.typing, delayEditing, sourcesSearchOpen) {
+        restoreFocusIfActive.value(false)
+    }
+    // restore keyboard focus when the main window regains OS focus (no idle polling when unfocused or minimized)
+    val mainWindow = com.lagradost.desktop.ui.DesktopUiHost.window
+    DisposableEffect(mainWindow) {
+        val frame = mainWindow ?: return@DisposableEffect onDispose {}
+        val focusListener = object : java.awt.event.WindowAdapter() {
+            override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {
+                restoreFocusIfActive.value(false)
+            }
         }
+        frame.addWindowFocusListener(focusListener)
+        onDispose { frame.removeWindowFocusListener(focusListener) }
     }
 
     fun toggleFullscreen() = AndroidRuntime.host.setFullscreen(!AndroidRuntime.host.isFullscreen())
@@ -856,8 +901,23 @@ private fun PlayerContent(s: PlayerSession) {
                 }
             }
             // the keys come back to the player when the dialog closes
-            // (the dialog's window had the keyboard: the main window gets it back, then the player's own focus)
-            LaunchedEffect(dialogsOpen) { if (!dialogsOpen && !s.isReleased) { delay(120); if (!s.isReleased) { runCatching { com.lagradost.desktop.ui.DesktopUiHost.window?.requestFocus() }; runCatching { focus.requestFocus() } } } }
+            // (the dialog's window had the keyboard: the main window gets it back, then the player's own focus, only if our app is active)
+            LaunchedEffect(dialogsOpen) {
+                if (!dialogsOpen && !s.isReleased) {
+                    delay(120)
+                    if (!s.isReleased) {
+                        val frame = com.lagradost.desktop.ui.DesktopUiHost.window
+                        val overlayWin = NativeVideo.overlayWindow
+                        val canRestore = frame != null && frame.isShowing &&
+                            (frame !is java.awt.Frame || (frame.extendedState and java.awt.Frame.ICONIFIED) == 0) &&
+                            (frame.isFocused || overlayWin?.isFocused == true)
+                        if (canRestore) {
+                            runCatching { frame.requestFocus() }
+                            runCatching { focus.requestFocus() }
+                        }
+                    }
+                }
+            }
         } else {
             overlay()
         }

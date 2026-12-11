@@ -18,14 +18,20 @@ object WinProbe {
     private const val SWP_NOACTIVATE = 0x10
     private const val SWP_SHOWWINDOW = 0x40
 
-    private val user: User32? by lazy { runCatching { User32.INSTANCE }.getOrNull() }
+    private val user: User32? by lazy {
+        if (!com.lagradost.desktop.DesktopPlatform.isWindows) null
+        else runCatching { User32.INSTANCE }.getOrNull()
+    }
 
     /** WindowFromPoint takes its POINT by value: x in the low 32 bits, y in the high ones (as WinChrome passes it to MonitorFromPoint) */
     private interface PointApi : com.sun.jna.win32.StdCallLibrary {
         fun WindowFromPoint(point: Long): Pointer?
     }
 
-    private val pointApi: PointApi? by lazy { runCatching { Native.load("user32", PointApi::class.java) }.getOrNull() }
+    private val pointApi: PointApi? by lazy {
+        if (!com.lagradost.desktop.DesktopPlatform.isWindows) null
+        else runCatching { Native.load("user32", PointApi::class.java) }.getOrNull()
+    }
 
     /** The pointer, in screen pixels */
     fun cursor(): IntArray? = runCatching {
@@ -45,7 +51,7 @@ object WinProbe {
 
     /** The native window of an AWT window (0: it has no peer yet). Asking AWT for it takes the surface lock, so the answer is kept while the window is the same one. */
     fun handleOf(window: Window?): Long = runCatching {
-        if (window == null || !window.isDisplayable) return 0L
+        if (!com.lagradost.desktop.DesktopPlatform.isWindows || window == null || !window.isDisplayable) return 0L
         val known = synchronized(handles) { handles[window] }
         if (known != null && known != 0L && user?.IsWindow(hwnd(known)) == true) return known
         val h = Native.getComponentID(window)
