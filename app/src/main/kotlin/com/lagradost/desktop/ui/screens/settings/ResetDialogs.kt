@@ -38,11 +38,12 @@ internal fun triggerResetSettings(
     if (!resetInFlight.compareAndSet(false, true)) return false
     try {
         launch {
-            try {
-                if (!request()) onRefused()
+            val accepted = try {
+                request()
             } finally {
                 resetInFlight.set(false)
             }
+            if (!accepted) onRefused()
         }
         return true
     } catch (t: Throwable) {

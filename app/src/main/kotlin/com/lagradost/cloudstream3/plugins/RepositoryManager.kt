@@ -252,7 +252,7 @@ object RepositoryManager {
     /**
      * Gets all plugins from repositories and pairs them with the repository url
      */
-    suspend fun getRepoPlugins(repositoryData: RepositoryData, bypassCache: Boolean): List<PluginWrapper>? {
+    suspend fun getRepoPlugins(repositoryData: RepositoryData, bypassCache: Boolean = false): List<PluginWrapper>? {
         val repo = parseRepository(repositoryData.url, bypassCache = bypassCache) ?: return null
         val list = repo.pluginLists.amap { url ->
             parsePlugins(url, bypassCache = bypassCache).map {

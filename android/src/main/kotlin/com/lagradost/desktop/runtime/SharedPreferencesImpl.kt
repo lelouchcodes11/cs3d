@@ -187,27 +187,21 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
 
         private fun migrateLegacyWalExclusive(xmlFile: File, legacyWal: File) {
             if (!legacyWal.isFile) return
-            val targetWal = walFileFor(xmlFile)
-            val legacyLen = legacyWal.length()
-            if (legacyLen > 0L && (!targetWal.isFile || targetWal.length() == 0L)) {
-                targetWal.parentFile?.mkdirs()
-                val moved = try {
-                    java.nio.file.Files.move(
-                        legacyWal.toPath(),
-                        targetWal.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    )
-                    true
-                } catch (_: Throwable) {
-                    runCatching {
-                        legacyWal.copyTo(targetWal, overwrite = true)
-                        legacyWal.delete()
-                        true
-                    }.getOrDefault(false)
-                }
-                if (moved) return
+            if (legacyWal.length() == 0L) {
+                java.nio.file.Files.deleteIfExists(legacyWal.toPath())
+                return
             }
-            runCatching { legacyWal.delete() }
+            val targetWal = walFileFor(xmlFile)
+            check(!targetWal.isFile || targetWal.length() == 0L) {
+                "Both preference logs contain data for ${xmlFile.name}"
+            }
+            java.nio.file.Files.createDirectories(targetWal.parentFile.toPath())
+            java.nio.file.Files.move(
+                legacyWal.toPath(),
+                targetWal.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
         }
 
         private fun lockKeyFor(file: File): String =

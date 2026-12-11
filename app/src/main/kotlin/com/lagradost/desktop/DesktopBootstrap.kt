@@ -126,7 +126,6 @@ object DesktopBootstrap {
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
             Security.addProvider(BouncyCastleProvider())
         }
-        android.security.keystore.AndroidKeyStoreProvider.install()
         ContextImpl.appResourceTable = resourceIndex()
         AndroidRuntime.startApplication(CloudStreamApp())
         com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
@@ -147,7 +146,6 @@ object DesktopBootstrap {
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
             Security.addProvider(BouncyCastleProvider())
         }
-        android.security.keystore.AndroidKeyStoreProvider.install()
 
         ContextImpl.appResourceTable = resourceIndex()
         val application = CloudStreamApp()

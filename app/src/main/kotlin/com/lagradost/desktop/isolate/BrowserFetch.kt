@@ -242,8 +242,7 @@ internal object BrowserFetch {
             // the bar with Cancel is for a page that has to be made, which takes seconds; a request in an open page takes none
             val solve = CloudflareGate.beginSolve(host) { job?.cancel() }
             try {
-                val page =
-                if (effectiveMethod == "POST") {
+                val page = if (effectiveMethod == "POST") {
                     val bootstrapUrl = originOf(url)?.let { "$it/" } ?: url
                     val loaded = loadPage(bootstrapUrl, host, timeoutMs, safeHeaders)
                     val session = sessions[host]
