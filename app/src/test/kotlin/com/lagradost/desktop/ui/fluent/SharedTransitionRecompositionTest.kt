@@ -22,6 +22,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
+import com.lagradost.desktop.DesktopLifecycle
+import com.lagradost.desktop.platform.PerformanceMode
+import org.junit.After
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
@@ -31,6 +35,27 @@ import kotlin.test.assertTrue
 class SharedTransitionRecompositionTest {
     @get:Rule
     val compose = createComposeRule()
+
+    private var savedPerformance: PerformanceMode = PerformanceMode.Auto
+    private var savedMotionChoice: Motion = Motion.Full
+
+    @Before
+    fun saveState() {
+        savedPerformance = Appearance.performance
+        savedMotionChoice = Appearance.motionChoice
+        Appearance.performance = PerformanceMode.Full
+        Appearance.motionChoice = Motion.Full
+        DesktopLifecycle.windowFocus(true)
+        DesktopLifecycle.windowMinimized(false)
+    }
+
+    @After
+    fun restoreState() {
+        Appearance.performance = savedPerformance
+        Appearance.motionChoice = savedMotionChoice
+        DesktopLifecycle.windowFocus(true)
+        DesktopLifecycle.windowMinimized(false)
+    }
 
     private fun Modifier.trackCompositions(onCompose: () -> Unit): Modifier = composed {
         SideEffect { onCompose() }

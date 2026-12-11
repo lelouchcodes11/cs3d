@@ -213,16 +213,65 @@ fun GroupBuilder.windowItems() {
 @Composable
 fun GroupBuilder.videoItems() {
     fun changed() = Appearance.save()
-    val gpuNote = if (!com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) {
-        "\nOverridden by safe graphics mode for this run (switch Graphics renderer in Settings > General > Performance and restart to use it)."
-    } else ""
+    val gpuAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
+    val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = null)
+    val gpuNote = when {
+        !com.lagradost.desktop.DesktopPlatform.isWindows ->
+            "\nOnly available on Windows."
+        !gpuAllowed ->
+            "\nOverridden by safe graphics mode for this run (switch Graphics renderer in Settings > General > Performance and restart to use it)."
+        else -> ""
+    }
     val hwdecNote = if (!com.lagradost.desktop.platform.Graphics.hwdecAllowed) {
         "\nOverridden by safe graphics mode for this run: software decoding (hwdec=no) is used until you switch back to a hardware renderer and restart."
     } else ""
     card("Native GPU player (experimental)", "Smoothest playback and least CPU. Still in testing; applies to the next video$gpuNote", "mpv renderer hardware") {
         ToggleSwitch(Appearance.nativePlayer, { Appearance.nativePlayer = it; changed() })
     }
-    card("Upscaling", "How small videos are enlarged (GPU player only). Anime4K by bloc97; FSR and CAS by AMD, ported by agyild (MIT).$gpuNote", "anime4k fsr scaler sharpen") {
+    val upscalerBadge: String? = when {
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics -> "Paused (safe graphics)"
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff -> "Inactive"
+        upscalerStatus.heavyOnLowEnd -> "Heavy GPU load"
+        else -> null
+    }
+    val showUpscalerBelow = !gpuAllowed ||
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff ||
+        upscalerStatus.heavyOnLowEnd
+    card(
+        "Upscaling",
+        "How small videos are enlarged (GPU player only). Anime4K by bloc97; FSR and CAS by AMD, ported by agyild (MIT).",
+        "anime4k fsr scaler sharpen",
+        titleBadge = upscalerBadge?.let { label -> { CautionBadge(label) } },
+        below = if (showUpscalerBelow) {
+            {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!gpuAllowed) {
+                        CautionNote("Paused by safe graphics mode for this run. Switch Graphics renderer in Settings > General > Performance and restart to use GPU upscaling.")
+                        Button(
+                            "Open Performance settings",
+                            { SettingsNav.page = "general" },
+                            kind = ButtonKind.Standard,
+                            height = 30.dp,
+                        )
+                    } else if (upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff) {
+                        CautionNote("Native GPU player is off, so ${upscalerStatus.shortModeLabel} will not run until you enable it.")
+                        Button(
+                            "Enable Native GPU player",
+                            {
+                                Appearance.nativePlayer = true
+                                changed()
+                            },
+                            kind = ButtonKind.Standard,
+                            height = 30.dp,
+                        )
+                    }
+                    if (upscalerStatus.heavyOnLowEnd) {
+                        CautionNote("Low-end PC mode is active: ${Appearance.upscaler.label} has a heavy GPU load and may drop frames.")
+                    }
+                }
+            }
+        } else null,
+    ) {
         ComboBox(Upscaler.entries.toList(), Appearance.upscaler, { it.label }, { Appearance.upscaler = it; changed() }, minWidth = 230.dp)
     }
     card("Hardware decoding", "${Appearance.videoDecoder.detail}$hwdecNote", "green flicker glitch decoder hwdec gpu intel dxva") {

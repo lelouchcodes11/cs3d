@@ -19,6 +19,7 @@ import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -73,7 +74,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.KeyEventType
@@ -109,6 +114,15 @@ object InputMode {
     /** When the user last pressed, turned the wheel or typed (work nobody asked for waits until they stop) */
     @Volatile
     var lastInputAt = 0L
+
+    private val focusedTextBoxes = java.util.Collections.synchronizedSet(mutableSetOf<Any>())
+
+    /** True while a TextBox holds keyboard focus (arrow keys move the caret rather than switching to keyboard-focus navigation). */
+    val textInputFocused: Boolean get() = focusedTextBoxes.isNotEmpty()
+
+    internal fun setTextInputFocused(token: Any, focused: Boolean) {
+        if (focused) focusedTextBoxes.add(token) else focusedTextBoxes.remove(token)
+    }
 }
 
 @Composable
@@ -515,6 +529,10 @@ fun TextBox(
 ) {
     val c = Fluent.colors
     var focused by remember { mutableStateOf(false) }
+    val focusToken = remember { Any() }
+    androidx.compose.runtime.DisposableEffect(focusToken) {
+        onDispose { InputMode.setTextInputFocused(focusToken, false) }
+    }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     // every text box is a pill (a taller multi-line one a rounded rectangle) with a neutral ring when it has the focus: the same ring the keyboard focus uses
@@ -562,11 +580,12 @@ fun TextBox(
                         .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
                         .onFocusChanged {
                             focused = it.isFocused
+                            InputMode.setTextInputFocused(focusToken, it.isFocused)
                             onFocusChange?.invoke(it.isFocused)
                         }
                         .onPreviewKeyEvent { event ->
                             if (onKey != null && onKey(event)) return@onPreviewKeyEvent true
-                            if (event.type == KeyEventType.KeyDown && event.key == Key.Enter && onSubmit != null) {
+                            if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter) && onSubmit != null) {
                                 onSubmit(); true
                             } else false
                         },
@@ -592,8 +611,13 @@ fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.
             Box(Modifier.fillMaxHeight().fillMaxWidth(progress.coerceIn(0f, 1f)).background(color, shape))
         }
     } else {
-        val transition = LocalSharedInfiniteTransition.current
-        val tState = transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart))
+        val tState = rememberPolicyInfiniteFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart),
+            staticValue = 0.4f,
+            label = "ProgressBarIndeterminate",
+        )
         Box(
             modifier.fillMaxWidth().height(height).clip(shape).background(c.strokeStrong.copy(alpha = 0.25f)).drawWithContent {
                 val t = tState.value
@@ -611,11 +635,19 @@ fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.
 
 @Composable
 fun ProgressRing(modifier: Modifier = Modifier, size: Dp = 32.dp, strokeWidth: Dp = 3.dp, color: Color = Fluent.colors.accent) {
-    val transition = LocalSharedInfiniteTransition.current
-    val rotationState = transition.animateFloat(0f, 360f, infiniteRepeatable(tween(1100, easing = LinearEasing)))
-    val sweepState = transition.animateFloat(
-        20f, 250f,
-        infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
+    val rotationState = rememberPolicyInfiniteFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+        staticValue = -90f,
+        label = "ProgressRingRotation",
+    )
+    val sweepState = rememberPolicyInfiniteFloat(
+        initialValue = 20f,
+        targetValue = 250f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
+        staticValue = 180f,
+        label = "ProgressRingSweep",
     )
     Box(
         modifier.size(size).drawWithContent {
@@ -659,17 +691,58 @@ fun Slider(
     val onFinish by androidx.compose.runtime.rememberUpdatedState(onValueChangeFinished)
     val stepNow by androidx.compose.runtime.rememberUpdatedState(steps)
     val rtlNow by androidx.compose.runtime.rememberUpdatedState(rtl)
+    val valueNow by androidx.compose.runtime.rememberUpdatedState(value)
     fun setFromX(x: Float) {
         var v = valueRange.start + ((if (rtlNow) width - x else x) / width).coerceIn(0f, 1f) * span
         val st = stepNow
         if (st != null && st > 0f) v = (v / st).roundToInt() * st
         onChange(v.coerceIn(valueRange.start, valueRange.endInclusive))
     }
+    fun stepSize(): Float {
+        val st = stepNow
+        return if (st != null && st > 0f) st else (span / 20f).coerceAtLeast(0f)
+    }
+    fun pageStepSize(): Float {
+        val st = stepNow
+        return if (st != null && st > 0f) {
+            maxOf(st, ((span / 10f) / st).roundToInt().coerceAtLeast(1) * st)
+        } else {
+            (span / 10f).coerceAtLeast(0f)
+        }
+    }
+    fun setKeyboardValue(target: Float) {
+        var next = target.coerceIn(valueRange.start, valueRange.endInclusive)
+        val st = stepNow
+        if (st != null && st > 0f && next != valueRange.start && next != valueRange.endInclusive) {
+            next = (valueRange.start + ((next - valueRange.start) / st).roundToInt() * st)
+                .coerceIn(valueRange.start, valueRange.endInclusive)
+        }
+        onChange(next)
+        onFinish?.invoke()
+    }
     Box(
         modifier
             .height(32.dp)
             .hoverable(source)
             .focusRing(source)
+            .onKeyEvent { event ->
+                if (!enabled || event.type != KeyEventType.KeyDown || span <= 0f) return@onKeyEvent false
+                if (event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) return@onKeyEvent false
+                val target = when (event.key) {
+                    Key.DirectionLeft -> valueNow + (if (rtlNow) stepSize() else -stepSize())
+                    Key.DirectionRight -> valueNow + (if (rtlNow) -stepSize() else stepSize())
+                    Key.DirectionUp -> valueNow + stepSize()
+                    Key.DirectionDown -> valueNow - stepSize()
+                    Key.PageUp -> valueNow + pageStepSize()
+                    Key.PageDown -> valueNow - pageStepSize()
+                    Key.MoveHome -> valueRange.start
+                    Key.MoveEnd -> valueRange.endInclusive
+                    else -> return@onKeyEvent false
+                }
+                setKeyboardValue(target)
+                true
+            }
+            .focusable(enabled, interactionSource = source)
             .onSizeChanged { width = it.width.toFloat().coerceAtLeast(1f) }
             .pointerInput(enabled, valueRange) {
                 if (!enabled) return@pointerInput

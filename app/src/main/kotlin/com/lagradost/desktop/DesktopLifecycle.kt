@@ -50,21 +50,34 @@ object DesktopLifecycle {
         }
     }
 
+    /** Whether the main window (or its native video overlay) currently holds keyboard focus. */
+    var windowFocused by androidx.compose.runtime.mutableStateOf(true)
+        private set
+
+    /** Whether the main window is currently minimized / iconified. */
+    var windowMinimized by androidx.compose.runtime.mutableStateOf(false)
+        private set
+
     /**
      * False while the main window is not the active one (another app in front, or the window minimised): what only decorates the page
      * (the Home banner turning its slides) stops then. Home kept redrawing the whole window 8 times a second for its banner's progress line,
      * also minimised: 9-10 % of a core for nothing, measured.
      */
-    var windowActive by androidx.compose.runtime.mutableStateOf(true)
-        private set
+    val windowActive: Boolean
+        get() = windowFocused && !windowMinimized
 
     /** Whether the callbacks were last told "paused", and the "resumed" that waits for the end of the gap */
     private var toldPaused = false
     private var pendingResume: javax.swing.Timer? = null
 
+    /** The main window was minimized (iconified) or restored (called on the UI thread). */
+    fun windowMinimized(minimized: Boolean) {
+        windowMinimized = minimized
+    }
+
     /** The main window gained or lost the keyboard focus (called on the UI thread) */
     fun windowFocus(gained: Boolean) {
-        windowActive = gained
+        windowFocused = gained
         val a: Activity = activity ?: return
         if (gained) com.lagradost.desktop.platform.PrefsBackup.maybeBackup("window focus")
         val app = AndroidRuntime.applicationContext as? Application ?: return

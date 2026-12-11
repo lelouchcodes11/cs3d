@@ -411,11 +411,26 @@ object WebView2Runtime {
         Log.i(TAG, "cookie jar given to WebView2 (${seed.size} cookies)")
     }
 
+    internal fun fromWv2SameSite(kind: Int?): String? = when (kind) {
+        0 -> "NONE"
+        1 -> "LAX"
+        2 -> "STRICT"
+        else -> null
+    }
+
+    internal fun toWv2SameSite(sameSite: String?): Int? = when (WebCookies.normalizeSameSite(sameSite)) {
+        "NONE" -> 0
+        "LAX" -> 1
+        "STRICT" -> 2
+        else -> null
+    }
+
     private fun addCookie(cm: Pointer, c: WebCookie) {
         val cookie = Com.getPtr(cm, 3, WString(c.name), WString(c.value), WString(c.domain), WString(c.path)) ?: return
         try {
             if (c.expires != null) Com.call(cookie, 9, c.expires / 1000.0)
             Com.putBool(cookie, 11, c.httpOnly)
+            toWv2SameSite(c.sameSite)?.let { Com.call(cookie, 13, it) }
             Com.putBool(cookie, 15, c.secure)
             Com.call(cm, 6, cookie)
         } finally {
@@ -449,6 +464,7 @@ object WebView2Runtime {
                     try {
                         val session = Com.getInt(c, 16) ?: continue
                         val secure = Com.getInt(c, 14) ?: continue
+                        val sameSiteKind = Com.getInt(c, 12) ?: continue
                         val httpOnly = Com.getInt(c, 10) ?: continue
                         val expires = if (session != 0) null else {
                             val seconds = Com.getDouble(c, 8) ?: continue
@@ -458,6 +474,7 @@ object WebView2Runtime {
                             WebCookie(
                                 Com.getString(c, 3) ?: continue, Com.getString(c, 4) ?: continue, Com.getString(c, 6) ?: continue,
                                 Com.getString(c, 7) ?: continue, expires, secure != 0, httpOnly != 0,
+                                fromWv2SameSite(sameSiteKind),
                             )
                         )
                     } finally {

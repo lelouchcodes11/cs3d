@@ -44,11 +44,10 @@ object ImageLoader {
             .diskCachePolicy(CachePolicy.ENABLED)
             .networkCachePolicy(CachePolicy.ENABLED)
             .memoryCache {
-                // desktop: the decoded pictures are Skia bitmaps in native memory, which the Java heap size says nothing about: 10 % of a 3.5 GB maximum heap
-                // let them take 350 MB on a PC that often has less than 2 GB free. 160 MB holds some 150 posters and the banners of the page in view.
-                MemoryCache.Builder().maxSizeBytes((if (com.lagradost.desktop.platform.HighPerformance.lightAtStart) 64L else if (com.lagradost.desktop.platform.HighPerformance.atStart) 512L else 160L) * 1024 * 1024)
-                    .strongReferencesEnabled(false)
-                    .build()
+                buildMemoryCache(
+                    lightAtStart = com.lagradost.desktop.platform.HighPerformance.lightAtStart,
+                    highPerformanceAtStart = com.lagradost.desktop.platform.HighPerformance.atStart,
+                )
             }
             .diskCache {
                 DiskCache.Builder()
@@ -77,6 +76,22 @@ object ImageLoader {
             .apply {
                 setupCoilLogger()
             }
+            .build()
+    }
+
+    internal fun buildMemoryCache(
+        lightAtStart: Boolean,
+        highPerformanceAtStart: Boolean,
+    ): MemoryCache {
+        // desktop: the decoded pictures are Skia bitmaps in native memory, which the Java heap size says nothing about: 10 % of a 3.5 GB maximum heap
+        // let them take 350 MB on a PC that often has less than 2 GB free. 160 MB holds some 150 posters and the banners of the page in view.
+        val maxSizeMb = when {
+            lightAtStart -> 64L
+            highPerformanceAtStart -> 512L
+            else -> 160L
+        }
+        return MemoryCache.Builder()
+            .maxSizeBytes(maxSizeMb * 1024 * 1024)
             .build()
     }
 

@@ -8,7 +8,9 @@ import android.os.Message
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import com.lagradost.desktop.runtime.web.BrowserIdentity
 import com.lagradost.desktop.runtime.web.JcefRuntime
+import com.lagradost.desktop.runtime.web.WebViewUrlKey
 import org.cef.CefClient
 import org.cef.CefSettings
 import org.cef.browser.CefBrowser
@@ -269,7 +271,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         val w = max(1, (pxW / scale).roundToInt())
         val h = max(1, (pxH / scale).roundToInt())
         val ua = view.jcefSettings().getUserAgentString()
-        val mobile = ua.contains("Mobile") || ua.contains("Android")
+        val mobile = BrowserIdentity.isMobileUserAgent(ua)
         devTools(b, "Emulation.setDeviceMetricsOverride", JSONObject().put("width", w).put("height", h).put("deviceScaleFactor", scale).put("mobile", mobile))
         devTools(b, "Emulation.setFocusEmulationEnabled", JSONObject().put("enabled", true))
         // A detached WebView still behaves like a laid out view for extensions
@@ -281,7 +283,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     }
 
     private fun applyUserAgentInternal(b: CefBrowser, ua: String) {
-        devTools(b, "Emulation.setUserAgentOverride", JcefRuntime.userAgentOverrideParams(ua))
+        devTools(b, "Emulation.setUserAgentOverride", BrowserIdentity.userAgentOverrideParams(ua))
     }
 
     override fun layoutChanged() {
@@ -301,6 +303,10 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         if (destroyed) return
         destroyed = true
         pending.clear()
+        programmatic.clear()
+        pendingHeaders.clear()
+        pendingPost.clear()
+        pendingData.clear()
         val b = browser
         val c = client
         browser = null
@@ -325,14 +331,15 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
 
     override fun load(url: String, headers: Map<String, String>, postData: ByteArray?) {
         if (originalUrl == null) originalUrl = url
-        programmatic.add(url)
-        if (headers.isNotEmpty()) pendingHeaders[url] = headers
-        if (postData != null) pendingPost[url] = postData
+        val key = WebViewUrlKey.canonicalize(url)
+        programmatic.add(key)
+        if (headers.isNotEmpty()) pendingHeaders[key] = headers
+        if (postData != null) pendingPost[key] = postData
         withBrowser { it.loadURL(url) }
     }
 
     override fun loadDataAt(baseUrl: String, data: String, mime: String, encoding: String) {
-        pendingData[baseUrl] = Triple(data, mime, encoding)
+        pendingData[WebViewUrlKey.canonicalize(baseUrl)] = Triple(data, mime, encoding)
         load(baseUrl, emptyMap(), null)
     }
 
@@ -355,7 +362,27 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         }
     }
 
-    override fun find(text: String) = withBrowser { b -> b.find(text, true, false, false) }
+    override fun find(text: String) {
+        evaluate(WebViewFind.findScript(text)) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
+
+    override fun findNext(forward: Boolean) {
+        evaluate(WebViewFind.findNextScript(forward)) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
+
+    override fun clearMatches() {
+        browser?.takeIf { created }?.let { runCatching { it.stopFinding(true) } }
+        evaluate(WebViewFind.clearMatchesScript()) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
 
     // ------------------------------------------------------------------ javascript
 
@@ -591,7 +618,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 val url = request.url ?: return false
                 if (url == "about:blank") return false
                 if (isBlockedByNetworkGuard(url, "navigation")) return true
-                if (!isRedirect && programmatic.remove(url)) return false
+                if (!isRedirect && programmatic.remove(WebViewUrlKey.canonicalize(url))) return false
                 if (!overridesOverrideUrl || !frame.isMain) return false
                 val req = toRequest(request, frame.isMain, isRedirect, userGesture)
                 return onMainSync(5000, false) { view.client.shouldOverrideUrlLoading(view, req) }
@@ -679,13 +706,14 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
             if (settings.blockNetwork && !isBridge) return true
             if ((settings.blockImages || !settings.loadImages) && request.resourceType == CefRequest.ResourceType.RT_IMAGE) return true
             if (mainNavigation) {
-                pendingHeaders.remove(url)?.let { headers ->
+                val key = WebViewUrlKey.canonicalize(url)
+                pendingHeaders.remove(key)?.let { headers ->
                     for ((k, v) in headers) {
                         if (k.equals("Referer", true)) request.setReferrer(v, CefRequest.ReferrerPolicy.REFERRER_POLICY_DEFAULT)
                         else request.setHeaderByName(k, v, true)
                     }
                 }
-                pendingPost.remove(url)?.let { body ->
+                pendingPost.remove(key)?.let { body ->
                     request.method = "POST"
                     val pd = CefPostData.create()
                     val el = CefPostDataElement.create()
@@ -707,17 +735,30 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
             val url = request.url ?: return null
             if (url.startsWith(JcefRuntime.BRIDGE_ORIGIN)) return BridgeResourceHandler()
             if (mainNavigation) {
-                pendingData.remove(url)?.let { (data, mime, enc) ->
+                pendingData.remove(WebViewUrlKey.canonicalize(url))?.let { (data, mime, enc) ->
                     return StaticResourceHandler(200, "OK", mime, enc, emptyMap(), ByteArrayInputStream(data.toByteArray(charset(enc))))
                 }
             }
-            if (!overridesIntercept) return null
+            val swClient = ServiceWorkerController.currentClient()
+            if (!overridesIntercept && swClient == null) return null
             val req = toRequest(request, frame?.isMain == true && mainNavigation)
-            val response = try {
-                JcefRuntime.inNativeCookieCallback { view.client.shouldInterceptRequest(view, req) }
-            } catch (t: Throwable) {
-                Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+            val clientResponse = if (overridesIntercept) {
+                try {
+                    JcefRuntime.inNativeCookieCallback { view.client.shouldInterceptRequest(view, req) }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                    null
+                }
+            } else {
                 null
+            }
+            val response = clientResponse ?: swClient?.let { sw ->
+                try {
+                    JcefRuntime.inNativeCookieCallback { sw.shouldInterceptRequest(req) }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "ServiceWorkerClient.shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                    null
+                }
             } ?: return null
             return StaticResourceHandler(
                 response.getStatusCode(), response.getReasonPhrase() ?: "OK", response.getMimeType() ?: "text/plain",

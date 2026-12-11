@@ -61,6 +61,8 @@ internal object Com {
         return if (ok(call(p, index, *args, ref))) ref.value else null
     }
 
+    @Volatile internal var freeCoTaskMemForTest: ((Pointer) -> Unit)? = null
+
     /** A method with one LPWSTR out parameter after [args] (freed here) */
     fun getString(p: Pointer, index: Int, vararg args: Any?): String? {
         val ref = PointerByReference()
@@ -69,7 +71,7 @@ internal object Com {
         return try {
             s.getWideString(0)
         } finally {
-            Ole32.INSTANCE.CoTaskMemFree(s)
+            freeCoTaskMemForTest?.invoke(s) ?: Ole32.INSTANCE.CoTaskMemFree(s)
         }
     }
 

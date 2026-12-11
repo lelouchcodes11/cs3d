@@ -24,9 +24,16 @@ import com.mihon.presentation.settings.collectAsState
 // The pages of Settings: which rows each one has and how they are grouped. The rows come from the upstream preference lists (picked by what they keep)
 // and from this app's own cards; what is not listed here (touch gestures, TV, APK installs, phone player layout) is not shown at all.
 
+/** Shared upstream preference lists for a single composition pass (e.g. Settings search across all pages). */
+internal class SettingsUpstreamBundle(
+    val general: Upstream? = null,
+    val player: Upstream? = null,
+    val updates: Upstream? = null,
+)
+
 @Composable
-internal fun generalGroups(): List<SettingGroup> {
-    val up = Upstream(SettingsGeneralScreen.getPreferences())
+internal fun generalGroups(bundle: SettingsUpstreamBundle? = null): List<SettingGroup> {
+    val up = bundle?.general ?: Upstream(SettingsGeneralScreen.getPreferences())
     return listOf(
         group("Language") {
             pref(up.key("app_locale"), "locale translate interface")
@@ -45,10 +52,10 @@ internal fun generalGroups(): List<SettingGroup> {
 
 /** Settings > Extensions and sources: everything that decides which sources are used, in what order, and how they are kept up to date */
 @Composable
-internal fun sourcesGroups(): List<SettingGroup> {
+internal fun sourcesGroups(bundle: SettingsUpstreamBundle? = null): List<SettingGroup> {
     com.lagradost.desktop.net.ExtensionPriority.names // read: the row says what is on the list
-    val general = Upstream(SettingsGeneralScreen.getPreferences())
-    val up = Upstream(SettingsUpdatesScreen.getPreferences())
+    val general = bundle?.general ?: Upstream(SettingsGeneralScreen.getPreferences())
+    val up = bundle?.updates ?: Upstream(SettingsUpdatesScreen.getPreferences())
     return listOf(
         group("Manage") {
             link("Extensions", "Repositories and installed extensions: add, remove, update and see where each one runs", "repository repositories plugins install add remove", icon = painterResource(R.drawable.extension_24px)) {
@@ -75,8 +82,8 @@ internal fun sourcesGroups(): List<SettingGroup> {
 
 /** Settings > Network and security: how the app reaches sites, and what keeps extensions (programs of strangers) in check */
 @Composable
-internal fun securityGroups(): List<SettingGroup> {
-    val up = Upstream(SettingsGeneralScreen.getPreferences())
+internal fun securityGroups(bundle: SettingsUpstreamBundle? = null): List<SettingGroup> {
+    val up = bundle?.general ?: Upstream(SettingsGeneralScreen.getPreferences())
     return listOf(
         group("Network") {
             pref(up.key("dns_key"), "doh resolver blocked")
@@ -89,8 +96,8 @@ internal fun securityGroups(): List<SettingGroup> {
 }
 
 @Composable
-internal fun playerGroups(): List<SettingGroup> {
-    val up = Upstream(SettingsPlayerScreen.getPreferences())
+internal fun playerGroups(bundle: SettingsUpstreamBundle? = null): List<SettingGroup> {
+    val up = bundle?.player ?: Upstream(SettingsPlayerScreen.getPreferences())
     return listOf(
         group("Playback") {
             pref(up.key("player_default_key"), "external vlc mpv open with")
@@ -119,8 +126,8 @@ internal fun playerGroups(): List<SettingGroup> {
 
 /** Settings > Player > Advanced player settings: video, audio, controls and cache */
 @Composable
-internal fun playerAdvancedGroups(): List<SettingGroup> {
-    val up = Upstream(SettingsPlayerScreen.getPreferences())
+internal fun playerAdvancedGroups(bundle: SettingsUpstreamBundle? = null): List<SettingGroup> {
+    val up = bundle?.player ?: Upstream(SettingsPlayerScreen.getPreferences())
     return listOf(
         group("Video") { videoItems() },
         group("Audio") {
@@ -220,8 +227,8 @@ internal fun updateGroups(): List<SettingGroup> = listOf(
 
 /** Settings > Backup and reset */
 @Composable
-internal fun backupGroups(): List<SettingGroup> {
-    val up = Upstream(SettingsUpdatesScreen.getPreferences())
+internal fun backupGroups(bundle: SettingsUpstreamBundle? = null): List<SettingGroup> {
+    val up = bundle?.updates ?: Upstream(SettingsUpdatesScreen.getPreferences())
     return listOf(
         group("Backup") {
             pref(up.title(stringResource(R.string.backup_settings)), "save export file")

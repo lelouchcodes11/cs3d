@@ -51,6 +51,7 @@ object RemoteBrowserHost {
     private const val MAX_PER_EXTENSION = 6
     private const val MAX_SCRIPT = 2_000_000
     private const val MAX_DATA = 4_000_000
+    internal const val MAX_FIND_QUERY = 1_000
     private val idPattern = Regex("r[0-9]{1,9}")
     private val namePattern = Regex("[A-Za-z_\$][A-Za-z0-9_\$]{0,63}")
 
@@ -64,13 +65,16 @@ object RemoteBrowserHost {
         @Volatile var alert = false
         @Volatile var confirm = false
         @Volatile var prompt = false
+        @Volatile var serviceWorker = false
     }
 
     private class Page(val id: String, val path: String) {
         lateinit var view: WebView
         val flags = Flags()
         val workerCookies = WorkerCookies()
-        @Volatile var dialog: android.app.Dialog? = null
+        @Volatile var dialog: CheckDialog? = null
+        @Volatile var handoffHost: String? = null
+        @Volatile var completing = false
         @Volatile var closed = false
         /** When the extension last used the page, or the page last told it something (see [sweepIdle]) */
         @Volatile var lastUse = System.currentTimeMillis()
@@ -136,6 +140,7 @@ object RemoteBrowserHost {
                     loadResource = b.get("loadResource")?.asBoolean() == true; httpError = b.get("httpError")?.asBoolean() == true
                     console = b.get("console")?.asBoolean() == true; alert = b.get("alert")?.asBoolean() == true
                     confirm = b.get("confirm")?.asBoolean() == true; prompt = b.get("prompt")?.asBoolean() == true
+                    serviceWorker = b.get("serviceWorker")?.asBoolean() == true
                 }
                 null
             }
@@ -180,6 +185,26 @@ object RemoteBrowserHost {
             "bridge" -> { onMain { bridge(page, b) }; null }
             "unbridge" -> { onMain { page.view.removeJavascriptInterface(b.get("name")?.asText().orEmpty()) }; null }
             "mouse" -> { onMain { mouse(page, b) }; null }
+            "find" -> {
+                val text = b.get("text")?.asText().orEmpty()
+                validateFindQuery(text)
+                val current = onMain { page.view.getUrl() }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    require(current == null || PrivateNetworkGuard.isAllowed(current)) { "the page is on an address that is not allowed" }
+                }
+                onMain { page.view.findAllAsync(text) }
+                null
+            }
+            "findNext" -> {
+                val forward = b.get("forward")?.asBoolean() != false
+                val current = onMain { page.view.getUrl() }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    require(current == null || PrivateNetworkGuard.isAllowed(current)) { "the page is on an address that is not allowed" }
+                }
+                onMain { page.view.findNext(forward) }
+                null
+            }
+            "clearMatches" -> { onMain { page.view.clearMatches() }; null }
             "eval" -> {
                 val script = b.get("script")?.asText().orEmpty()
                 require(script.length <= MAX_SCRIPT) { "script too long" }
@@ -199,8 +224,14 @@ object RemoteBrowserHost {
 
     private suspend fun open(id: String, path: String): JsonNode {
         val ok = owns(path) && pages.size < MAX_PAGES && pages.values.count { it.path == path } < MAX_PER_EXTENSION && !pages.containsKey(id)
+        if (!ok) return mapper.createObjectNode().put("ok", false)
         // the page of a sandboxed extension is only safe on the engine whose requests the app can all look at (WebView2)
-        if (!ok || !com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) return mapper.createObjectNode().put("ok", false)
+        if (!com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) {
+            val label = runCatching { APIHolder.allProviders.toList().firstOrNull { it.sourcePlugin == path }?.name }.getOrNull()
+                ?: File(path).nameWithoutExtension.ifBlank { "extension" }
+            CloudflareGate.publishNotice(label, CloudflareGate.NoticeReason.WEBVIEW2_MISSING)
+            return mapper.createObjectNode().put("ok", false)
+        }
         val page = Page(id, path)
         val made = runCatching {
             onMain {
@@ -210,11 +241,18 @@ object RemoteBrowserHost {
                     v.setBackgroundColor(com.lagradost.desktop.net.CheckWindow.pageColor())
                     v.setWebViewClient(forwardClient(page))
                     v.setWebChromeClient(forwardChrome(page))
+                    v.setFindListener { active, count, _ ->
+                        page.send("findResult", mapper.createObjectNode().put("active", active).put("count", count))
+                    }
                 }
             }
         }.onFailure { Log.w(TAG, "no page could be made for ${File(path).name}: $it") }.isSuccess
         if (made) { pages[id] = page; startSweep() } else page.shutdown()
         return mapper.createObjectNode().put("ok", made)
+    }
+
+    internal fun validateFindQuery(text: String) {
+        require(text.length <= MAX_FIND_QUERY) { "find query too long" }
     }
 
     internal fun validateLoad(url: String, hasPost: Boolean): Boolean {
@@ -298,6 +336,7 @@ object RemoteBrowserHost {
                     expires = node.get("expires")?.takeIf { it.isNumber }?.asLong(),
                     secure = node.get("secure")?.asBoolean() == true,
                     httpOnly = node.get("httpOnly")?.asBoolean() == true,
+                    sameSite = WebCookies.normalizeSameSite(node.get("sameSite")?.takeIf { it.isTextual }?.asText()),
                 )
                 val key = site to cookie.key
                 val previous = written.remove(key)
@@ -336,6 +375,7 @@ object RemoteBrowserHost {
         val data = b.get("data")?.asText().orEmpty()
         require(data.length <= android.webkit.RemoteBrowsers.MAX_INLINE_DATA_CHARS) { "too much data" }
         applySettings(page.view, b.get("settings"))
+        page.workerCookies.apply(base, b.get("cookies"))
         page.view.loadDataWithBaseURL(base, data, b.get("mime")?.asText()?.take(100) ?: "text/html", b.get("encoding")?.asText()?.take(40) ?: "utf-8", null)
     }
 
@@ -393,6 +433,8 @@ object RemoteBrowserHost {
             // the cookies are read from the browser itself on the page's queue (not on the main thread): the clearance a check has just given is what the extension must see
             page.later {
                 if (target != null) runCatching { WebCookies.freshHeader(target) }
+                val hosts = listOfNotNull(target?.let { host(it) }).distinct()
+                node.set<JsonNode>("hosts", mapper.valueToTree(hosts))
                 node.set<JsonNode>("cookies", cookiesFor(target))
                 page.ask("finished", node, 15_000)
             }
@@ -416,7 +458,7 @@ object RemoteBrowserHost {
 
         // called by the page's engine on its own threads: the answer is waited for, briefly
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-            if (request == null || !page.flags.intercept) return null
+            if (request == null || (!page.flags.intercept && !page.flags.serviceWorker)) return null
             val r = page.ask("intercept", requestNode(request), 4_000) ?: return null
             val body = runCatching { Base64.getDecoder().decode(r.get("body")?.asText().orEmpty()) }.getOrDefault(ByteArray(0))
             val headers = HashMap<String, String>()
@@ -505,7 +547,18 @@ object RemoteBrowserHost {
         } else {
             page.challengeSince = 0L
             page.refusalLogged = false
-            if (page.autoShown) { page.autoShown = false; hideWindow(page) }
+            if (page.autoShown) {
+                page.autoShown = false
+                val dialog = page.dialog
+                if (dialog != null && !page.completing) {
+                    page.completing = true
+                    dialog.passed = true
+                    page.handoffHost?.let { CloudflareGate.markCompleting(it) }
+                    main.postDelayed({
+                        if (page.dialog === dialog) hideWindow(page)
+                    }, 700)
+                }
+            }
         }
     }
 
@@ -554,6 +607,13 @@ object RemoteBrowserHost {
         dialog.show()
         // the app's own rules for such windows may have refused it: then there is no window to keep
         if (!dialog.isShowing()) { page.dialog = null; (page.view.getParent() as? ViewGroup)?.removeView(page.view); return false }
+        val handoffKey = runCatching { page.view.getUrl()?.let { host(it) } }.getOrNull()
+            ?: extension?.takeIf { it.isNotBlank() }
+            ?: File(page.path).nameWithoutExtension.ifBlank { page.id }
+        page.handoffHost = handoffKey
+        page.completing = false
+        CloudflareGate.markWindowOpen(handoffKey)
+        com.lagradost.desktop.net.CheckWindow.attention()
         // the extension lays its own clicks out by the size of its view (Turnstile's box): it is told the size the page really has
         for (delay in longArrayOf(600, 1_800)) main.postDelayed({
             val v = page.view
@@ -582,8 +642,12 @@ object RemoteBrowserHost {
     }
 
     private fun hideWindow(page: Page) {
-        val dialog = page.dialog ?: return
+        val dialog = page.dialog
         page.dialog = null
+        page.completing = false
+        page.handoffHost?.let { CloudflareGate.clearPhase(it) }
+        page.handoffHost = null
+        if (dialog == null) return
         runCatching { dialog.setOnCancelListener(null) }
         runCatching { dialog.dismiss() }
         (page.view.getParent() as? ViewGroup)?.removeView(page.view)

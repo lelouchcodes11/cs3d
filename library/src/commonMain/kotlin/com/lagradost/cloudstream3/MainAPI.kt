@@ -497,8 +497,13 @@ abstract class MainAPI {
         var settingsForProvider: SettingsJson = SettingsJson()
     }
 
+    /** Class-name key used by [init] to look up [overrideData]; overridden by proxy providers such as RemoteMainAPI */
+    open val overrideClassName: String?
+        get() = this::class.simpleName
+
     fun init() {
-        overrideData?.get(this::class.simpleName)?.let { data ->
+        val key = overrideClassName ?: return
+        overrideData?.get(key)?.let { data ->
             overrideWithNewData(data)
         }
     }

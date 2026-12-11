@@ -175,4 +175,88 @@ class ClearKeyLicenseTest {
             canary.stop(0)
         }
     }
+
+    @Test
+    fun shouldFetchClearKeyLicenseHandlesEmptyAndWhitespaceKeys() {
+        val emptyKeyLink = kotlinx.coroutines.runBlocking {
+            com.lagradost.cloudstream3.utils.newDrmExtractorLink(
+                "test", "Empty Key", "https://cdn.example/live.mpd",
+                com.lagradost.cloudstream3.utils.ExtractorLinkType.DASH,
+                com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID,
+            ) {
+                key = ""
+                licenseUrl = "https://lic.example/ck"
+            }
+        }
+        val blankKeyLink = kotlinx.coroutines.runBlocking {
+            com.lagradost.cloudstream3.utils.newDrmExtractorLink(
+                "test", "Blank Key", "https://cdn.example/live.mpd",
+                com.lagradost.cloudstream3.utils.ExtractorLinkType.DASH,
+                com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID,
+            ) {
+                key = "   "
+                licenseUrl = "https://lic.example/ck"
+            }
+        }
+        val inlineKeyLink = kotlinx.coroutines.runBlocking {
+            com.lagradost.cloudstream3.utils.newDrmExtractorLink(
+                "test", "Inline Key", "https://cdn.example/live.mpd",
+                com.lagradost.cloudstream3.utils.ExtractorLinkType.DASH,
+                com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID,
+            ) {
+                key = keyHex
+                licenseUrl = "https://lic.example/ck"
+            }
+        }
+        assertTrue(MpvPlayer.shouldFetchClearKeyLicense(emptyKeyLink))
+        assertTrue(MpvPlayer.shouldFetchClearKeyLicense(blankKeyLink))
+        kotlin.test.assertFalse(MpvPlayer.shouldFetchClearKeyLicense(inlineKeyLink))
+        kotlin.test.assertFalse(MpvPlayer.shouldFetchClearKeyLicense(null))
+    }
+
+    @Test
+    fun fetchSendsExplicitKidWhenManifestUrlIsNull() {
+        var posted: String? = null
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/license") { ex ->
+            posted = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+            val body = """{"keys":[{"kty":"oct","k":"${b64(keyHex)}","kid":"${b64(kidHex)}"}],"type":"temporary"}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            val keys = ClearKeyLicense.fetch(
+                licenseUrl = "http://127.0.0.1:${server.address.port}/license",
+                manifestUrl = null,
+                headers = emptyMap(),
+                client = OkHttpClient(),
+                explicitKid = kidHex,
+            )
+            assertEquals(listOf(kidHex to keyHex), keys)
+            assertEquals("""{"kids":["${b64(kidHex)}"],"type":"temporary"}""", posted)
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun buildDemuxerLavfOptionsUsesNativePluralKeysOnWindowsAndOmitsThemOnLinux() {
+        val byKid = listOf(kidHex to keyHex, "0123456789abcdef0123456789abcdef" to "fedcba9876543210fedcba9876543210")
+        val winOpts = MpvPlayer.buildDemuxerLavfOptions(keyHex, byKid, isWindows = true, proxyDecrypt = false)
+        assertTrue(winOpts.contains("cenc_decryption_keys="), winOpts)
+        assertTrue(winOpts.contains("decryption_keys="), winOpts)
+
+        val linuxProxyOpts = MpvPlayer.buildDemuxerLavfOptions(keyHex, byKid, isWindows = false, proxyDecrypt = true)
+        kotlin.test.assertFalse(linuxProxyOpts.contains("decryption_key"), linuxProxyOpts)
+        kotlin.test.assertFalse(linuxProxyOpts.contains("decryption_keys"), linuxProxyOpts)
+
+        val linuxSingleOpts = MpvPlayer.buildDemuxerLavfOptions(keyHex, byKid, isWindows = false, proxyDecrypt = false)
+        assertTrue(linuxSingleOpts.contains("decryption_key=$keyHex"), linuxSingleOpts)
+        kotlin.test.assertFalse(linuxSingleOpts.contains("decryption_keys="), linuxSingleOpts)
+        kotlin.test.assertFalse(linuxSingleOpts.contains("cenc_decryption_keys="), linuxSingleOpts)
+    }
 }

@@ -93,6 +93,7 @@ fun SettingsCard(
     /** content under the text instead of beside it (a slider on a narrow window) */
     below: (@Composable () -> Unit)? = null,
     glyph: String? = null,
+    titleBadge: (@Composable () -> Unit)? = null,
     trailing: @Composable () -> Unit = {},
 ) {
     val c = Fluent.colors
@@ -122,7 +123,14 @@ fun SettingsCard(
         // drop-down left the description a column of one or two words per line ("Follow / Windows, or / always use / light or dark / surfaces")
         BesideOrUnder(Modifier.weight(1f), text = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                FText(title, color = if (enabled) c.text else c.textDisabled, maxLines = 3)
+                if (titleBadge != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FText(title, color = if (enabled) c.text else c.textDisabled, maxLines = 3)
+                        titleBadge()
+                    }
+                } else {
+                    FText(title, color = if (enabled) c.text else c.textDisabled, maxLines = 3)
+                }
                 // a description is never cut
                 // one sentence has no full stop (half the rows had one, half not): the same rule for all of them, after the translation (the table is keyed by the English text)
                 if (!subtitle.isNullOrBlank()) FText(com.lagradost.desktop.i18n.Tr.t(subtitle).let { s -> if (s.endsWith(".") && s.count { it == '.' } == 1) s.dropLast(1) else s }, style = Fluent.type.caption, color = if (enabled) c.textSecondary else c.textDisabled, maxLines = 8)
@@ -203,11 +211,28 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
             val value by item.preference.collectAsState()
             SettingsCard(item.title, item.subtitle?.let { runCatching { it.format(value) }.getOrDefault(it) }, null, onClick = {
                 var text by mutableStateOf(value)
+                var saved = false
+                fun save() {
+                    if (saved) return
+                    saved = true
+                    prefScope.launch { if (item.onValueChanged(text)) item.preference.set(text) }
+                }
                 Overlays.show(
                     Overlays.Dialog(
                         title = item.title, primary = "Save", close = "Cancel", width = 460.dp,
-                        onPrimary = { prefScope.launch { if (item.onValueChanged(text)) item.preference.set(text) } },
-                    ) { TextBox(text, { text = it }, Modifier.fillMaxWidth(), singleLine = true) },
+                        onPrimary = { save() },
+                    ) { dismiss ->
+                        val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                        androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+                        TextBox(
+                            text,
+                            { text = it },
+                            Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            focusRequester = focus,
+                            onSubmit = { try { save() } finally { dismiss() } },
+                        )
+                    },
                 )
             }) { }
         }

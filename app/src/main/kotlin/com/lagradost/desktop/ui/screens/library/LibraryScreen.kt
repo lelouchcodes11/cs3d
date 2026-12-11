@@ -117,7 +117,8 @@ fun LibraryScreen() {
     val pages by vm.pages.observeAsState()
     val pageIndex by vm.currentPage.observeAsState()
     val apiName by vm.currentApiName.observeAsState()
-    var query by remember { mutableStateOf("") }
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    var query by com.lagradost.desktop.core.rememberEntryState("library:query") { mutableStateOf("") }
     var kind by remember { mutableStateOf(savedKind()) }
 
     LaunchedEffect(Unit) { vm.reloadPages(false) }
@@ -134,6 +135,15 @@ fun LibraryScreen() {
     }
 
     val res = pages
+    LaunchedEffect(res is Resource.Success) {
+        if (warming || res !is Resource.Success) return@LaunchedEffect
+        val desired = query.ifBlank { null }
+        if (desired != null) {
+            if (vm.activeQuery != desired) vm.sort(ListSorting.Query, desired)
+        } else if (vm.activeQuery != null) {
+            vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null)
+        }
+    }
     val titles = (res as? Resource.Success)?.value
     val index = (pageIndex ?: 0).coerceIn(0, ((titles?.size ?: 1) - 1).coerceAtLeast(0))
     val everything = titles?.getOrNull(index)?.items.orEmpty()
@@ -214,7 +224,7 @@ fun LibraryScreen() {
                             })
                             if (allTitles.isNotEmpty()) Box(Modifier.height(18.dp))
                             if (allTitles.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextBox(query, { query = it; vm.currentSortingMethod?.let { m -> if (it.isBlank()) vm.sort(m, null) else vm.sort(ListSorting.Query, it) } }, Modifier.weight(1f).widthIn(max = 420.dp), placeholder = "Search your library", leadingIcon = Icons.Search)
+                                TextBox(query, { query = it; if (it.isBlank()) vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null) else vm.sort(ListSorting.Query, it) }, Modifier.weight(1f).widthIn(max = 420.dp), placeholder = "Search your library", leadingIcon = Icons.Search)
                                 Box(Modifier.weight(0.01f))
                                 if (vm.sortingMethods.size > 1) ComboBox(
                                     vm.sortingMethods, vm.currentSortingMethod, { ctx.getString(it.stringRes) },

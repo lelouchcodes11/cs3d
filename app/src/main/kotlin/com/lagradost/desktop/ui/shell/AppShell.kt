@@ -118,9 +118,11 @@ object ShellState {
 
     private val searchFocusTargets = HashSet<Any>()
     private val extensionSearchTargets = HashSet<Any>()
+    private val openSearchSuggestionPopups = HashSet<Any>()
 
     val hasMountedSearchFocus: Boolean get() = searchFocusTargets.isNotEmpty()
     val hasMountedExtensionSearch: Boolean get() = extensionSearchTargets.isNotEmpty()
+    val hasOpenSearchSuggestions: Boolean get() = openSearchSuggestionPopups.isNotEmpty()
 
     fun registerSearchFocusTarget(): () -> Unit {
         val token = Any()
@@ -132,6 +134,12 @@ object ShellState {
         val token = Any()
         extensionSearchTargets.add(token)
         return { extensionSearchTargets.remove(token) }
+    }
+
+    fun registerOpenSearchSuggestions(): () -> Unit {
+        val token = Any()
+        openSearchSuggestionPopups.add(token)
+        return { openSearchSuggestionPopups.remove(token) }
     }
 
     /** Home (floating bar look): the search of the extension shown there is open as a box instead of a button */
@@ -417,13 +425,17 @@ private fun PageHost() {
         },
         label = "page",
     ) { e ->
-        holder.SaveableStateProvider(e.id) { Page(e) }
+        holder.SaveableStateProvider(e.id) {
+            androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.core.LocalNavEntry provides e) {
+                Page(e)
+            }
+        }
     }
     // pages that left the stack drop their saved state
     val ids = Navigator.stack.map { it.id }
     LaunchedEffect(ids) {
         // SaveableStateHolder keeps what it has seen; popped entries are removed here
-        lastSeen.filter { it !in ids }.forEach { holder.removeState(it); com.lagradost.desktop.ui.screens.settings.SettingsNav.views.remove(it) }
+        lastSeen.filter { it !in ids }.forEach { holder.removeState(it) }
         lastSeen = ids
     }
 }
@@ -604,7 +616,7 @@ private fun PageBody(entry: Entry) {
         Route.Stats -> com.lagradost.desktop.ui.screens.stats.StatsScreen()
         Route.Downloads -> DownloadsScreen()
         Route.Extensions -> ExtensionsScreen()
-        is Route.Settings -> SettingsScreen(r, entry.id)
+        is Route.Settings -> SettingsScreen(r)
         is Route.Details -> DetailsScreen(entry, r)
         is Route.Section -> SectionPage(r)
         is Route.Player -> PlayerScreen(entry, r)

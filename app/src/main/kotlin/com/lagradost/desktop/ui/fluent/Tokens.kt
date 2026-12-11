@@ -1,5 +1,7 @@
 package com.lagradost.desktop.ui.fluent
 
+import androidx.compose.animation.core.InfiniteRepeatableSpec
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
@@ -7,11 +9,14 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextStyle
@@ -23,6 +28,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
+import com.lagradost.desktop.DesktopLifecycle
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.platform.AccentPalette
 import com.lagradost.desktop.platform.WinTheme
@@ -339,13 +345,99 @@ fun FluentTheme(content: @Composable () -> Unit) {
     val darkColors = remember(dark, colors, accent, black, preset, btnOverride, tintStrength) { if (dark) colors else fluentColors(true, accent, btnOverride).themed(preset, tintStrength) }
     val type = remember { fluentType(FluentFonts.text) }
     val transition = rememberInfiniteTransition(label = "GlobalSharedTransition")
+    val windowActive = DesktopLifecycle.windowActive
+    val motion = Appearance.motion
+    val light = Appearance.light
+    val motionPolicy = remember(windowActive, motion, light) {
+        UiMotionPolicy(
+            windowActive = windowActive,
+            motion = motion,
+            light = light,
+        )
+    }
     CompositionLocalProvider(
         LocalFluentColors provides colors,
         LocalFluentDarkColors provides darkColors,
         LocalFluentType provides type,
         LocalSharedInfiniteTransition provides transition,
+        LocalHasSharedInfiniteTransition provides true,
+        LocalUiMotionPolicy provides motionPolicy,
         content = content,
     )
+}
+
+/**
+ * Centralized desktop motion and window-lifecycle policy derived from [DesktopLifecycle],
+ * [Appearance.motion], [Appearance.light], and [InputMode.lastInputAt].
+ */
+@Immutable
+data class UiMotionPolicy(
+    val windowActive: Boolean,
+    val motion: Motion,
+    val light: Boolean,
+    val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    val lastInputAtProvider: () -> Long = { InputMode.lastInputAt },
+) {
+    /** Whether continuous infinite animations (shimmer, indeterminate progress, live pulse) should run. */
+    val continuousAnimationsActive: Boolean
+        get() = windowActive && motion != Motion.Off && !light
+
+    /** Whether periodic UI timers and background-driven UI progress updates should run. */
+    val timersActive: Boolean
+        get() = windowActive
+
+    /** Whether continuous-motion controls should render their static fallback instead of attaching infinite animations. */
+    val staticFallback: Boolean
+        get() = !continuousAnimationsActive
+
+    /** Returns true when no user input has occurred within [idleTimeoutMs] since [sinceMs]. */
+    fun isUserIdle(sinceMs: Long = 0L, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val lastActivity = maxOf(lastInputAtProvider(), sinceMs)
+        return lastActivity > 0L && (nowMs - lastActivity) > idleTimeoutMs
+    }
+
+    companion object {
+        const val DEFAULT_IDLE_TIMEOUT_MS = 60_000L
+
+        val Default = UiMotionPolicy(
+            windowActive = true,
+            motion = Motion.Full,
+            light = false,
+        )
+    }
+}
+
+val LocalUiMotionPolicy = compositionLocalOf { UiMotionPolicy.Default }
+
+internal val LocalHasSharedInfiniteTransition = staticCompositionLocalOf { false }
+
+/**
+ * Attaches an infinite float animation to [LocalSharedInfiniteTransition] only while
+ * [UiMotionPolicy.continuousAnimationsActive] is true. Otherwise detaches from the shared
+ * transition and returns a static [State] holding [staticValue].
+ *
+ * Consumers should read [State.value] inside draw or graphicsLayer lambdas to preserve
+ * zero-recomposition animation frames while active.
+ */
+@Composable
+fun rememberPolicyInfiniteFloat(
+    initialValue: Float,
+    targetValue: Float,
+    animationSpec: InfiniteRepeatableSpec<Float>,
+    staticValue: Float = initialValue,
+    label: String = "PolicyInfiniteFloat",
+): State<Float> {
+    val policy = LocalUiMotionPolicy.current
+    return if (policy.continuousAnimationsActive) {
+        LocalSharedInfiniteTransition.current.animateFloat(
+            initialValue = initialValue,
+            targetValue = targetValue,
+            animationSpec = animationSpec,
+            label = label,
+        )
+    } else {
+        rememberUpdatedState(staticValue)
+    }
 }
 
 /** Everything but the window's caption buttons (which the title bar hit test places at the Windows scale) follows the UI scale */

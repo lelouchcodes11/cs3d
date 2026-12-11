@@ -122,7 +122,7 @@ class PlayerSession(
             showHud(Icons.Warning, if (step == 1) "This PC finds the video heavy: smooth motion off" else "This PC finds the video heavy: a lighter picture")
         },
         onStillSlow = {
-            if (com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) {
+            if (canOfferGpuPlayer()) {
                 com.lagradost.desktop.ui.fluent.Overlays.show(
                     com.lagradost.desktop.ui.fluent.Overlays.Dialog(
                         title = "This video is heavy for this PC",
@@ -140,13 +140,18 @@ class PlayerSession(
                     },
                 )
             } else {
+                val message = if (com.lagradost.desktop.DesktopPlatform.isWindows) {
+                    "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                } else {
+                    "The picture was made lighter and still does not keep up. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                }
                 com.lagradost.desktop.ui.fluent.Overlays.show(
                     com.lagradost.desktop.ui.fluent.Overlays.Dialog(
                         title = "This video is heavy for this PC",
                         close = "Close", width = androidx.compose.ui.unit.Dp(480f),
                     ) {
                         com.lagradost.desktop.ui.fluent.FText(
-                            "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance.",
+                            message,
                             color = com.lagradost.desktop.ui.fluent.Fluent.colors.textSecondary,
                         )
                     },
@@ -459,7 +464,14 @@ class PlayerSession(
                     }
                     if (live) updateLive()
                     // every 5 s: does this PC keep up with the picture (see PlaybackGovernor)
-                    if (++governorTicks % 20 == 0) withContext(Dispatchers.IO) { runCatching { governor.check() } }
+                    if (++governorTicks % 20 == 0) {
+                        try {
+                            governor.check()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                        }
+                    }
                     val pos = positionMs
                     val stamp = vm.state.stamps.firstOrNull { pos >= it.timestamp.startMs && pos < it.timestamp.endMs }
                     if (stamp != activeStamp) activeStamp = stamp
@@ -1903,7 +1915,20 @@ class PlayerSession(
         }
     }
 
-    private var subtitleSizeJob: kotlinx.coroutines.Job? = null
+    private var subtitleStyleJob: kotlinx.coroutines.Job? = null
+
+    private fun updateSubtitleStyle(transform: (com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle) -> com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle) {
+        val style = transform(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value)
+        com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value = style
+        subtitleStyleJob?.cancel()
+        subtitleStyleJob = scope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(100)
+            with(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion) {
+                com.lagradost.desktop.runtime.AndroidRuntime.context.saveStyle(style)
+                applyStyleEvent.invoke(style)
+            }
+        }
+    }
 
     /**
      * The subtitle size is the saved style's (the same setting as Settings > Subtitles), so it stays for every video:
@@ -1911,16 +1936,26 @@ class PlayerSession(
      * after the last change, a slider drag is many changes.
      */
     fun changeSubtitleSize(size: Float) {
-        val style = com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value.copy(fixedTextSize = Math.round(size).coerceIn(5, 60).toFloat())
-        com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value = style
-        subtitleSizeJob?.cancel()
-        subtitleSizeJob = scope.launch(Dispatchers.IO) {
-            kotlinx.coroutines.delay(100)
-            with(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion) {
-                com.lagradost.desktop.runtime.AndroidRuntime.context.saveStyle(style)
-                applyStyleEvent.invoke(style)
-            }
-        }
+        val clamped = Math.round(size).coerceIn(5, 60).toFloat()
+        updateSubtitleStyle { it.copy(fixedTextSize = clamped) }
+    }
+
+    /**
+     * Live SSA alignment (1..9, or null for Automatic) persisted through the saved subtitle style and applied to mpv
+     * through the same 100 ms debounced pipeline as size.
+     */
+    fun changeSubtitleAlignment(alignment: Int?) {
+        val normalized = alignment?.takeIf { it in 1..9 }
+        updateSubtitleStyle { it.copy(alignment = normalized) }
+    }
+
+    /**
+     * Live vertical margin / elevation (0..400) persisted through the saved subtitle style and applied to mpv
+     * through the same 100 ms debounced pipeline as size.
+     */
+    fun changeSubtitleElevation(elevation: Int) {
+        val clamped = elevation.coerceIn(0, 400)
+        updateSubtitleStyle { it.copy(elevation = clamped) }
     }
 
     /** Searches the subtitle providers for the title and loads the first result */
@@ -2694,6 +2729,12 @@ class PlayerSession(
     companion object {
         @Volatile
         var active: PlayerSession? = null
+
+        /** Whether the Windows-only native GPU player dialog may be offered (matches [NativeVideo.available] platform & policy gates). */
+        internal fun canOfferGpuPlayer(
+            isWindows: Boolean = com.lagradost.desktop.DesktopPlatform.isWindows,
+            gpuVideoAllowed: Boolean = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed,
+        ): Boolean = isWindows && gpuVideoAllowed
         const val VOLUME_KEY = "desktop_player_volume"
         const val AUDIO_LANG_KEY = "desktop_player_audio_lang"
         const val SPEED_KEY_PREFIX = "desktop_player_speed:"

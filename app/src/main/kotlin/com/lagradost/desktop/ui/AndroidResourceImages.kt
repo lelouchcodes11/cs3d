@@ -20,6 +20,12 @@ object AndroidResourceImages {
     private val cache = ConcurrentHashMap<Int, Any>()
     private val MISSING = Any()
 
+    /** Non-blocking cache lookup: returns the cached [ImageVector] or Skia [Image], or null on a cache miss or missing entry. */
+    fun getCached(id: Int): Any? = cache[id]?.takeIf { it !== MISSING }
+
+    /** True when [id] has already been resolved (either loaded or confirmed missing). */
+    fun isCached(id: Int): Boolean = cache.containsKey(id)
+
     /** @return an [ImageVector], a Skia [Image] or null */
     fun load(id: Int, density: Density, quiet: Boolean = false): Any? {
         val cached = cache[id]

@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import com.lagradost.desktop.player.ScreenText
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.lagradost.desktop.ui.fluent.tabletVerticalScroll as verticalScroll
 import androidx.compose.runtime.Composable
@@ -53,6 +54,9 @@ import com.lagradost.desktop.ui.fluent.scrollIndicator
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -78,7 +82,7 @@ import com.lagradost.desktop.ui.fluent.rememberInteraction
 // Same rows, sizes and colours on every page; the player is always dark, so the colours are fixed (not the app theme's).
 
 enum class MenuPage(val title: String) {
-    Root(""), Sources("Source"), Quality("Quality"), Audio("Audio"), Tracks("Video & Audio"), Subtitles("Subtitles"), SecondSubtitle("Second subtitle"), SubtitleTiming("Subtitle delay and size"),
+    Root(""), Sources("Source"), Quality("Quality"), Audio("Audio"), Tracks("Video & Audio"), Subtitles("Subtitles"), SecondSubtitle("Second subtitle"), SubtitleTiming("Timing, size, and position"),
     Speed("Playback speed"), Picture("Picture size"), Decoder("Audio output"), Compressor("Sound"),
     Upscaling("Upscaling"), Skip("Skip intro & credits"), ScreenText("Translate on-screen text"), Dimmer("Dimmer"), Sleep("Sleep timer"),
     AudioDelay("Audio delay"), VideoDecoder("Hardware decoding"), TranslateSubtitle("Translate subtitles"), More("More settings"),
@@ -235,7 +239,8 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
             ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyDynamicRange() }
         }
         NavRow(Icons.Volume, "Sound", listOfNotNull(Appearance.equalizer.takeIf { it.name != "Off" }?.label, Appearance.dynamicRange.takeIf { it.name != "Off" }?.label).joinToString(" · ").ifEmpty { "Off" }) { onPage(MenuPage.Compressor) }
-        NavRow(Icons.Anime, "Upscaling", if (com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) Appearance.upscaler.label.substringBefore(" (").substringBefore(", ") else "Off (safe graphics)") { onPage(MenuPage.Upscaling) }
+        val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native)
+        NavRow(Icons.Anime, "Upscaling", upscalerStatus.playerMenuSummary()) { onPage(MenuPage.Upscaling) }
         NavRow(Icons.Skip, "Skip intro & credits", if (Appearance.autoSkipStamps) (if (Appearance.autoSkipDelay5s) "Auto (5s)" else "Auto") else "Manual") { onPage(MenuPage.Skip) }
         NavRow(Icons.Language, "Translate on-screen text", ScreenText.version.let { ScreenText.fromName().substringBefore(" (") + " → " + ScreenText.toName().substringBefore(" (") }) { onPage(MenuPage.ScreenText) }
     }
@@ -462,28 +467,43 @@ private fun CompressorPage() {
     }
 }
 
-/** How the picture is enlarged: mpv's own filters, FSR, or Anime4K's neural filters (modes A, B, C). A click applies at once to the playing video */
+/** How the picture is enlarged: mpv's own filters, FSR, or Anime4K's neural filters (modes A, B, C). A click applies at once on the native GPU player */
 @Composable
 private fun UpscalingPage() {
-    var pick by remember { mutableStateOf(Appearance.upscaler) }
+    val pick = Appearance.upscaler
     val gpuAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
+    val sessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native == true
+    val lowEnd = Appearance.light
     Column(Modifier.verticalScrollIfNeeded()) {
         if (!gpuAllowed) {
             Note("Safe graphics mode is active: GPU upscaling is disabled for this run. Your choice will apply after you switch back to a hardware renderer (Settings > General > Performance) and restart.")
+        } else if (!sessionNative) {
+            val pendingText = if (pick != Upscaler.Off) {
+                "This video is using the standard player. ${pick.label.substringBefore(" (").substringBefore(", ")} is saved and will start on the next video."
+            } else {
+                "This video is using the standard player. Picking a mode enables the native GPU player and starts upscaling on the next video."
+            }
+            Note(pendingText)
         }
         Upscaler.entries.forEach { mode ->
-            CheckRow(mode.label, mode == pick, detail = mode.detail) {
+            val heavy = mode.isHeavyOnLowEnd(lowEnd)
+            CheckRow(
+                mode.label,
+                mode == pick,
+                detail = mode.detail,
+                badge = if (heavy) "Heavy" else null,
+                badgeTooltip = if (heavy) "Heavy GPU load while Low-end PC mode is active; may drop frames." else null,
+            ) {
                 if (mode != pick) {
-                    pick = mode
                     Appearance.upscaler = mode
                     // the scaling filters and shaders are the GPU player's: any mode but Off needs it (the next video when this one is not)
                     if (gpuAllowed && mode != Upscaler.Off) Appearance.nativePlayer = true
                     Appearance.save()
-                    if (gpuAllowed) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
+                    if (gpuAllowed && sessionNative) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
                 }
             }
         }
-        Note("Needs the native GPU player (Settings > Appearance). Anime4K by bloc97, FSR and CAS by AMD, ported by agyild (MIT).")
+        Note("Needs the native GPU player (Settings > Player > Advanced player settings). Anime4K by bloc97, FSR and CAS by AMD, ported by agyild (MIT).")
     }
 }
 
@@ -563,7 +583,7 @@ private fun SubtitlesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     // the options come first: with a long list of files they were far below it and had to be scrolled to
     val state = rememberLazyListState()
     LazyColumn(Modifier.fillMaxWidth().scrollIndicator(state), state = state) {
-        item { NavRow(Icons.Clock, "Delay and size", if (s.subtitleDelayMs != 0L) "${s.subtitleDelayMs} ms" else null) { onPage(MenuPage.SubtitleTiming) } }
+        item { NavRow(Icons.Clock, "Timing, size, and position", if (s.subtitleDelayMs != 0L) "${s.subtitleDelayMs} ms" else null) { onPage(MenuPage.SubtitleTiming) } }
         item { NavRow(Icons.Subtitles, "Second subtitle", s.secondarySubtitle()?.originalName?.trim() ?: "Off") { onPage(MenuPage.SecondSubtitle) } }
         item { ActionRow(Icons.Font, "Style…") { onPage(null); openSubtitleStyleDialog(s) } }
         item { NavRow(Icons.Code, "Encoding",com.lagradost.desktop.player.SubtitleEncoding.label()) { onPage(null); com.lagradost.desktop.ui.showSubtitleEncodingDialog() } }
@@ -592,10 +612,44 @@ private fun SubtitlesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     }
 }
 
-/** Delay (steps of 100 ms) and the saved size, applied while they change */
+private val subtitleAlignmentRows: List<List<Pair<Int, String>>> = listOf(
+    listOf(
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_TOP_LEFT to "Top left",
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_TOP_CENTER to "Top center",
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_TOP_RIGHT to "Top right",
+    ),
+    listOf(
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_MIDDLE_LEFT to "Middle left",
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_MIDDLE_CENTER to "Middle center",
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_MIDDLE_RIGHT to "Middle right",
+    ),
+    listOf(
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_BOTTOM_LEFT to "Bottom left",
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_BOTTOM_CENTER to "Bottom center",
+        com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_BOTTOM_RIGHT to "Bottom right",
+    ),
+)
+
+internal fun subtitleAlignmentLabel(alignment: Int?): String = when (alignment) {
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_BOTTOM_LEFT -> "Bottom left"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_BOTTOM_CENTER -> "Bottom center"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_BOTTOM_RIGHT -> "Bottom right"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_MIDDLE_LEFT -> "Middle left"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_MIDDLE_CENTER -> "Middle center"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_MIDDLE_RIGHT -> "Middle right"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_TOP_LEFT -> "Top left"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_TOP_CENTER -> "Top center"
+    com.lagradost.cloudstream3.ui.player.CustomDecoder.SSA_ALIGNMENT_TOP_RIGHT -> "Top right"
+    else -> "Automatic"
+}
+
+/** Delay (steps of 100 ms), automatic sync, saved size, alignment and elevation, applied live while they change */
 @Composable
-private fun SubtitleTimingPage(s: PlayerSession, onDelayEditing: (Boolean) -> Unit) {
-    val size = com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value.fixedTextSize ?: com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE
+internal fun SubtitleTimingPage(s: PlayerSession, onDelayEditing: (Boolean) -> Unit) {
+    val style = com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value
+    val size = style.fixedTextSize ?: com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE
+    val alignment = style.alignment
+    val elevation = style.elevation
     Column(Modifier.verticalScrollIfNeeded().padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column {
             FText("Delay", color = MenuColors.text)
@@ -628,11 +682,123 @@ private fun SubtitleTimingPage(s: PlayerSession, onDelayEditing: (Boolean) -> Un
                 FText("${Math.round(size)}", style = Fluent.type.bodyStrong.copy(fontFeatureSettings = "tnum"), color = MenuColors.secondary)
             }
             Slider(value = size, onValueChange = { s.changeSubtitleSize(it) }, valueRange = 5f..60f, modifier = Modifier.fillMaxWidth())
-            FText("Saved for all videos", style = Fluent.type.caption, color = MenuColors.tertiary)
         }
-        val changed = s.subtitleDelayMs != 0L || size != com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FText("Position", color = MenuColors.text)
+                AlignmentAutoPill(selected = alignment == null) { s.changeSubtitleAlignment(null) }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    FText(subtitleAlignmentLabel(alignment), style = Fluent.type.caption, color = MenuColors.secondary, maxLines = 1)
+                }
+            }
+            val gridCardShape = RoundedCornerShape(10.dp)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(gridCardShape)
+                    .background(Color(0x0FFFFFFF), gridCardShape)
+                    .border(1.dp, MenuColors.border, gridCardShape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                FText("Alignment", style = Fluent.type.caption, color = MenuColors.secondary)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (row in subtitleAlignmentRows) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            for ((code, label) in row) {
+                                AlignmentGridCell(label = label, selected = alignment == code) {
+                                    s.changeSubtitleAlignment(code)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FText("Elevation", Modifier.weight(1f), color = MenuColors.text)
+                FText("$elevation", style = Fluent.type.bodyStrong.copy(fontFeatureSettings = "tnum"), color = MenuColors.secondary)
+            }
+            Slider(
+                value = elevation.toFloat(),
+                onValueChange = { s.changeSubtitleElevation(Math.round(it)) },
+                valueRange = 0f..400f,
+                steps = 10f,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (!Appearance.subtitleUniversal) {
+            com.lagradost.desktop.ui.screens.settings.SubtitleAssOverrideNotice(
+                onSwitchToUniversal = { com.lagradost.desktop.ui.screens.settings.enableUniversalSubtitleMode() },
+                darkSurface = true,
+            )
+        }
+        FText("Saved for all videos", style = Fluent.type.caption, color = MenuColors.tertiary)
+        val changed = s.subtitleDelayMs != 0L ||
+            size != com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE ||
+            alignment != null ||
+            elevation != com.lagradost.cloudstream3.ui.subtitles.DEF_SUBS_ELEVATION
         if (changed) Box(Modifier.padding(top = 2.dp)) {
-            StepButton("Reset", wide = true) { s.setSubtitleDelay(0); s.changeSubtitleSize(com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE) }
+            StepButton("Reset", wide = true, fillWidth = true) {
+                s.setSubtitleDelay(0)
+                s.changeSubtitleSize(com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE)
+                s.changeSubtitleAlignment(null)
+                s.changeSubtitleElevation(com.lagradost.cloudstream3.ui.subtitles.DEF_SUBS_ELEVATION)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlignmentAutoPill(selected: Boolean, onClick: () -> Unit) {
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    val shape = CircleShape
+    val bg = when {
+        selected -> Fluent.colors.accent
+        hovered -> Color(0x33FFFFFF)
+        else -> Color(0x1AFFFFFF)
+    }
+    val fg = if (selected) Fluent.colors.onAccent else MenuColors.secondary
+    Box(
+        Modifier
+            .clip(shape)
+            .background(bg, shape)
+            .border(1.dp, if (selected) Fluent.colors.accent else MenuColors.border, shape)
+            .semantics { this.selected = selected; contentDescription = "Automatic alignment" }
+            .fluentClickable(source, true, shape, Role.RadioButton, onClick)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        FText("Auto", style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), color = fg, maxLines = 1, softWrap = false)
+    }
+}
+
+@Composable
+private fun AlignmentGridCell(label: String, selected: Boolean, onClick: () -> Unit) {
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(4.dp)
+    val bg = when {
+        selected -> Fluent.colors.accent
+        hovered -> Color(0x33FFFFFF)
+        else -> Color(0x1FFFFFFF)
+    }
+    val borderColor = if (selected) Fluent.colors.accent else MenuColors.border
+    Box(
+        Modifier
+            .size(width = 26.dp, height = 20.dp)
+            .clip(shape)
+            .background(bg, shape)
+            .border(1.dp, borderColor, shape)
+            .semantics { this.selected = selected; contentDescription = label }
+            .fluentClickable(source, true, shape, Role.RadioButton, onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(Fluent.colors.onAccent, CircleShape))
         }
     }
 }
@@ -847,12 +1013,18 @@ private fun DelayValue(s: PlayerSession, ms: Long, modifier: Modifier, onEditing
 }
 
 @Composable
-private fun StepButton(text: String, wide: Boolean = false, onClick: () -> Unit) {
+private fun StepButton(text: String, wide: Boolean = false, fillWidth: Boolean = false, onClick: () -> Unit) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(8.dp)
     Box(
-        Modifier.height(34.dp).let { if (wide) it.widthIn(min = 88.dp) else it.width(48.dp) }.clip(shape)
+        Modifier.height(34.dp).let {
+            when {
+                fillWidth -> it.fillMaxWidth()
+                wide -> it.widthIn(min = 88.dp)
+                else -> it.width(48.dp)
+            }
+        }.clip(shape)
             .background(if (hovered) Color(0x33FFFFFF) else Color(0x1FFFFFFF), shape)
             .fluentClickable(source, true, shape, Role.Button, onClick).padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,

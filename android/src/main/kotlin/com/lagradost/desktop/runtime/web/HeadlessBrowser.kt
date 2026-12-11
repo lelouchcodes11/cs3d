@@ -23,14 +23,34 @@ class HeadlessBrowser(
         val isMainFrame: Boolean,
         val isNavigation: Boolean,
         val resourceType: String?,
+        val body: ByteArray? = null,
     )
 
-    enum class Decision { CONTINUE, BLOCK }
+    sealed class Decision {
+        data object Continue : Decision()
+        data object Block : Decision()
+        class Respond(
+            val status: Int,
+            val reason: String,
+            val headers: Map<String, String>,
+            val body: ByteArray,
+        ) : Decision()
+
+        companion object {
+            @JvmField
+            val CONTINUE: Decision = Continue
+
+            @JvmField
+            val BLOCK: Decision = Block
+        }
+    }
 
     internal interface Impl {
         val destroyed: Boolean
-        fun load(url: String, headers: Map<String, String>)
-        fun evaluate(script: String, callback: ((String) -> Unit)?)
+        val lastHttpStatusCode: Int
+        fun load(url: String, headers: Map<String, String>, method: String = "GET", postData: ByteArray? = null)
+        val failedReason: String? get() = null
+        fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)? = null)
         fun currentUrl(): String?
         fun destroy()
     }
@@ -40,17 +60,30 @@ class HeadlessBrowser(
 
     val destroyed: Boolean get() = impl.destroyed
 
-    fun load(url: String, headers: Map<String, String> = emptyMap()) = impl.load(url, headers)
+    val failedReason: String? get() = impl.failedReason
+
+    val lastHttpStatusCode: Int get() = impl.lastHttpStatusCode
+
+    @JvmOverloads
+    fun load(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        method: String = "GET",
+        postData: ByteArray? = null,
+    ) = impl.load(url, headers, method, postData)
 
     /** Evaluate JavaScript in the page, [callback] gets the JSON encoded result */
-    fun evaluate(script: String, callback: ((String) -> Unit)?) = impl.evaluate(script, callback)
+    fun evaluate(script: String, callback: ((String) -> Unit)?) = impl.evaluate(script, callback, null)
+
+    /** Evaluate JavaScript in the page, invoking [onError] immediately if the browser runtime fails to initialize or closes. */
+    fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) = impl.evaluate(script, callback, onError)
 
     fun currentUrl(): String? = impl.currentUrl()
 
     fun destroy() = impl.destroy()
 }
 
-/** HeadlessBrowser on WebView2: [onRequest] runs on the WebView2 thread for every request, a blocked one gets an empty 403 */
+/** HeadlessBrowser on WebView2: [onRequest] runs off the WebView2 COM UI thread via deferral; a blocked one gets an empty 403 */
 internal class Wv2Headless(
     private val userAgent: String?,
     private val onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
@@ -59,6 +92,9 @@ internal class Wv2Headless(
     companion object {
         private const val TAG = "HeadlessBrowser"
         private const val CERT_ERROR_ACTION_CANCEL = 1
+        private val interceptExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+            Thread(r, "wv2-headless-intercept").apply { isDaemon = true }
+        }
         private val contexts = arrayOf(
             "All", "Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch", "TextTrack", "EventSource", "WebSocket",
             "Manifest", "SignedExchange", "Ping", "CSPViolationReport", "Other",
@@ -71,41 +107,122 @@ internal class Wv2Headless(
             onRequest(request)
         } catch (t: Throwable) {
             Log.w(TAG, "onRequest failed for ${request.url.take(120)}: ${t.message ?: t.javaClass.simpleName}", t)
-            HeadlessBrowser.Decision.BLOCK
+            HeadlessBrowser.Decision.Block
         }
     }
 
     @Volatile override var destroyed = false
         private set
+    @Volatile override var failedReason: String? = null
+        private set
+    @Volatile override var lastHttpStatusCode: Int = 0
+        private set
     @Volatile private var url: String? = null
+    private var mobileMetricsApplied = false
+    @Volatile private var mainFrameUrl: String? = null
 
-    override fun setup(core: Pointer) {
+    internal fun applyUserAgentNow(core: Pointer, ua: String) {
         Com.getPtr(core, 3)?.let { settings ->
-            Com.putBool(settings, 8, false)
-            if (userAgent != null && userAgent != WebView2Runtime.userAgent) {
-                Com.query(settings, IID_SETTINGS2)?.let { s2 ->
-                    Com.call(s2, 22, WString(userAgent))
-                    Com.release(s2)
-                }
+            Com.query(settings, IID_SETTINGS2)?.let { s2 ->
+                Com.call(s2, 22, WString(ua))
+                Com.release(s2)
             }
             Com.release(settings)
+        }
+        devTools(core, "Emulation.setUserAgentOverride", BrowserIdentity.userAgentOverrideParams(ua).toString())
+        syncDeviceMetrics(core, ua)
+    }
+
+    private fun syncDeviceMetrics(core: Pointer, ua: String) {
+        if (BrowserIdentity.isMobileUserAgent(ua)) {
+            val (w, h) = hiddenSize()
+            devTools(
+                core,
+                "Emulation.setDeviceMetricsOverride",
+                BrowserIdentity.deviceMetricsOverrideParams(w, h, 1.0, mobile = true).toString(),
+            )
+            mobileMetricsApplied = true
+        } else if (mobileMetricsApplied) {
+            devTools(core, "Emulation.clearDeviceMetricsOverride")
+            mobileMetricsApplied = false
+        }
+    }
+
+    override fun setup(core: Pointer) {
+        mobileMetricsApplied = false
+        Com.getPtr(core, 3)?.let { settings ->
+            Com.putBool(settings, 8, false)
+            Com.release(settings)
+        }
+        if (userAgent != null && userAgent != WebView2Runtime.userAgent) {
+            applyUserAgentNow(core, userAgent)
         }
         Com.call(core, 57, WString("*"), CONTEXT_ALL)
         on(core, 55, IID_RESOURCE_REQUESTED) { _, a ->
             if (a == null) return@on
             val request = Com.getPtr(a, 3) ?: return@on
+            val r: HeadlessBrowser.Request
             try {
                 val u = Com.getString(request, 3) ?: return@on
                 if (u == "about:blank") return@on
                 val context = Com.getInt(a, 7) ?: 0
-                val r = HeadlessBrowser.Request(
-                    u, Com.getString(request, 5) ?: "GET", requestHeaders(request), context == CONTEXT_DOCUMENT, context == CONTEXT_DOCUMENT,
+                if (context == CONTEXT_DOCUMENT) mainFrameUrl = u
+                r = HeadlessBrowser.Request(
+                    u,
+                    Com.getString(request, 5) ?: "GET",
+                    requestHeaders(request),
+                    context == CONTEXT_DOCUMENT,
+                    context == CONTEXT_DOCUMENT,
                     contexts.getOrNull(context),
                 )
-                val decision = evaluateRequest(r, onRequest)
-                if (decision == HeadlessBrowser.Decision.BLOCK) respond(a, 403, "Blocked", emptyMap(), null)
             } finally {
                 Com.release(request)
+            }
+            val deferral = Com.getPtr(a, 6)
+            if (deferral != null) {
+                Com.addRef(a)
+                val dispatched = runCatching {
+                    interceptExecutor.execute {
+                        val decision = evaluateRequest(r, onRequest)
+                        rt.post {
+                            try {
+                                applyDecision(a, decision)
+                            } finally {
+                                Com.call(deferral, 3)
+                                Com.release(deferral)
+                                Com.release(a)
+                            }
+                        }
+                    }
+                }.isSuccess
+                if (!dispatched) {
+                    Com.call(deferral, 3)
+                    Com.release(deferral)
+                    Com.release(a)
+                }
+            } else {
+                applyDecision(a, evaluateRequest(r, onRequest))
+            }
+        }
+        core2?.let { c2 ->
+            on(c2, 61, IID_RESPONSE_RECEIVED) { _, a ->
+                if (a == null) return@on
+                val req = Com.getPtr(a, 3)
+                val resp = Com.getPtr(a, 4)
+                try {
+                    if (req != null && resp != null) {
+                        val reqUrl = Com.getString(req, 3)
+                        val status = Com.getInt(resp, 4) ?: 0
+                        if (status in 100..599 && reqUrl != null && reqUrl != "about:blank") {
+                            if (reqUrl == mainFrameUrl || reqUrl == url) {
+                                lastHttpStatusCode = status
+                            }
+                        }
+                    }
+                } finally {
+                    Com.release(resp)
+                    Com.release(req)
+                }
             }
         }
         on(core, 11, IID_SOURCE_CHANGED) { _, _ -> url = source(core) }
@@ -134,14 +251,33 @@ internal class Wv2Headless(
         devTools(core, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
     }
 
-    override fun load(url: String, headers: Map<String, String>) {
-        if (destroyed) return
-        withCore { navigate(it, url, headers, null) }
+    private fun applyDecision(a: Pointer, decision: HeadlessBrowser.Decision) {
+        when (decision) {
+            is HeadlessBrowser.Decision.Continue -> {}
+            is HeadlessBrowser.Decision.Block -> respond(a, 403, "Blocked", emptyMap(), null)
+            is HeadlessBrowser.Decision.Respond -> respond(a, decision.status, decision.reason, decision.headers, decision.body)
+        }
     }
 
-    override fun evaluate(script: String, callback: ((String) -> Unit)?) {
+    override fun load(url: String, headers: Map<String, String>, method: String, postData: ByteArray?) {
         if (destroyed) return
-        withCore { core -> execute(core, script) { v -> runCatching { callback?.invoke(v) }.onFailure { Log.w(TAG, "callback: ${it.message}") } } }
+        lastHttpStatusCode = 0
+        mainFrameUrl = url
+        withCore(onFailed = { reason -> failedReason = reason }) { navigate(it, url, headers, postData, method) }
+    }
+
+    override fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) {
+        if (destroyed) {
+            val why = failedReason ?: "WebView2 browser destroyed"
+            if (onError != null) runCatching { onError(why) }.onFailure { Log.w(TAG, "error callback: ${it.message}") }
+            else runCatching { callback?.invoke("null") }.onFailure { Log.w(TAG, "callback: ${it.message}") }
+            return
+        }
+        withCore(onFailed = { reason ->
+            failedReason = reason
+            if (onError != null) runCatching { onError(reason) }.onFailure { Log.w(TAG, "error callback: ${it.message}") }
+            else runCatching { callback?.invoke("null") }.onFailure { Log.w(TAG, "callback: ${it.message}") }
+        }) { core -> execute(core, script) { v -> runCatching { callback?.invoke(v) }.onFailure { Log.w(TAG, "callback: ${it.message}") } } }
     }
 
     override fun currentUrl(): String? = url

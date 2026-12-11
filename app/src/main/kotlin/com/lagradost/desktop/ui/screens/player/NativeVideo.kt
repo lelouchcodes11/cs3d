@@ -81,8 +81,14 @@ object NativeVideo {
         fun GetStockObject(index: Int): Pointer?
     }
 
-    private val classApi: ClassApi? by lazy { runCatching { Native.load("user32", ClassApi::class.java) }.getOrNull() }
-    private val gdiApi: ClassApi? by lazy { runCatching { Native.load("gdi32", ClassApi::class.java) }.getOrNull() }
+    private val classApi: ClassApi? by lazy {
+        if (!DesktopPlatform.isWindows) null
+        else runCatching { Native.load("user32", ClassApi::class.java) }.getOrNull()
+    }
+    private val gdiApi: ClassApi? by lazy {
+        if (!DesktopPlatform.isWindows) null
+        else runCatching { Native.load("gdi32", ClassApi::class.java) }.getOrNull()
+    }
 
     /**
      * Done once at the start (see Warmups): a throwaway window of the video window's kind, off screen, gives that window class its black brush, so
@@ -108,7 +114,10 @@ object NativeVideo {
         fun DeleteObject(h: Pointer): Boolean
     }
 
-    private val brushApi: SolidBrushApi? by lazy { runCatching { Native.load("gdi32", SolidBrushApi::class.java) }.getOrNull() }
+    private val brushApi: SolidBrushApi? by lazy {
+        if (!DesktopPlatform.isWindows) null
+        else runCatching { Native.load("gdi32", SolidBrushApi::class.java) }.getOrNull()
+    }
     private var mainBrush: Pointer? = null
 
     /**
@@ -118,6 +127,7 @@ object NativeVideo {
      * the black video window, the frame before still the Home page, the one after black). In the colour of the page there is nothing to see.
      */
     fun paintClassBackground(window: java.awt.Window, argb: Int) {
+        if (!DesktopPlatform.isWindows) return
         runCatching {
             val h = Native.getComponentPointer(window) ?: return
             val r = (argb shr 16) and 0xFF
@@ -133,6 +143,7 @@ object NativeVideo {
 
     /** The window's own background brush is black from its first paint (a new window of the default class is white until something paints it) */
     fun blackBrush(c: java.awt.Component) {
+        if (!DesktopPlatform.isWindows) return
         runCatching {
             val h = Native.getComponentPointer(c) ?: return
             val brush = gdiApi?.GetStockObject(4) ?: return // BLACK_BRUSH
@@ -156,15 +167,46 @@ object NativeVideo {
         return hwndVal == value
     }
 
-    private var lastFitLog = 0L
+    private val win32Executor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "native-video-win32").apply { isDaemon = true }
+    }
+    private val fitChildrenPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val lastFitLog = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** Runs a Win32 task on the dedicated off-EDT worker thread. */
+    internal fun runOffEdt(task: () -> Unit) {
+        win32Executor.execute { runCatching(task) }
+    }
+
+    /**
+     * Schedules [fitChildren] on the dedicated off-EDT Win32 worker, coalescing rapid resize bursts.
+     */
+    fun fitChildrenAsync() {
+        if (!DesktopPlatform.isWindows || canvasHwnd == 0L) return
+        if (!fitChildrenPending.compareAndSet(false, true)) return
+        win32Executor.execute {
+            fitChildrenPending.set(false)
+            fitChildrenNow()
+        }
+    }
 
     /**
      * mpv's own window is a child of the canvas and keeps the size it was given at its start. After the page's window was enlarged, shrunk or
      * snapped it could stay at the old size: the picture sat too low and was cut at the bottom (a report with a 1246 x 764 window and a video
-     * window of 1246 x 828). Every child of the canvas is put back to the canvas's client size when it differs. Cheap (a few Win32 calls),
-     * looked at from the loop of the controls window.
+     * window of 1246 x 828). Every child of the canvas is put back to the canvas's client size when it differs.
+     * Never executes Win32 calls on the AWT EDT; EDT callers are dispatched to the dedicated Win32 worker.
      */
     fun fitChildren() {
+        if (!DesktopPlatform.isWindows) return
+        if (java.awt.EventQueue.isDispatchThread()) {
+            fitChildrenAsync()
+            return
+        }
+        fitChildrenNow()
+    }
+
+    private fun fitChildrenNow() {
+        if (!DesktopPlatform.isWindows) return
         val parentPtr = canvasHwnd.takeIf { it != 0L } ?: return
         runCatching {
             val u = com.sun.jna.platform.win32.User32.INSTANCE
@@ -184,8 +226,8 @@ object NativeVideo {
                         if (cw != w || ch != h) {
                             u.SetWindowPos(child, null, 0, 0, w, h, 0x0004 or 0x0010) // SWP_NOZORDER | SWP_NOACTIVATE
                             val now = System.currentTimeMillis()
-                            if (now - lastFitLog > 5_000) {
-                                lastFitLog = now
+                            val prev = lastFitLog.get()
+                            if (now - prev > 5_000 && lastFitLog.compareAndSet(prev, now)) {
                                 android.util.Log.i("NativeVideo", "video window was ${cw}x$ch, canvas is ${w}x$h: resized")
                             }
                         }
@@ -305,6 +347,58 @@ private fun videoOrigin(canvas: Canvas): java.awt.Point? {
     while (c != null && !c.isShowing) { x += c.x; y += c.y; c = c.parent }
     if (c == null) return null
     return c.locationOnScreen.also { it.translate(x, y) }
+}
+
+internal fun isOverlayOwnerPaused(window: java.awt.Window?): Boolean {
+    if (window == null || !window.isShowing) return true
+    if (window is java.awt.Frame && (window.extendedState and java.awt.Frame.ICONIFIED) != 0) return true
+    return false
+}
+
+internal class RecursiveContainerWatcher(
+    private val root: java.awt.Container,
+    private val onChildAdded: () -> Unit,
+) {
+    private val watched = LinkedHashSet<java.awt.Container>()
+    private val listener = object : java.awt.event.ContainerListener {
+        override fun componentAdded(e: java.awt.event.ContainerEvent?) {
+            (e?.child as? java.awt.Container)?.let { attachTree(it) }
+            onChildAdded()
+        }
+
+        override fun componentRemoved(e: java.awt.event.ContainerEvent?) {
+            (e?.child as? java.awt.Container)?.let { detachTree(it) }
+        }
+    }
+
+    fun attach() {
+        attachTree(root)
+    }
+
+    fun detach() {
+        val snapshot = synchronized(watched) {
+            val copy = watched.toList()
+            watched.clear()
+            copy
+        }
+        snapshot.forEach { it.removeContainerListener(listener) }
+    }
+
+    private fun attachTree(container: java.awt.Container) {
+        val added = synchronized(watched) { watched.add(container) }
+        if (added) container.addContainerListener(listener)
+        container.components.forEach { child ->
+            if (child is java.awt.Container) attachTree(child)
+        }
+    }
+
+    private fun detachTree(container: java.awt.Container) {
+        val removed = synchronized(watched) { watched.remove(container) }
+        if (removed) container.removeContainerListener(listener)
+        container.components.forEach { child ->
+            if (child is java.awt.Container) detachTree(child)
+        }
+    }
 }
 
 private fun applyBounds(d: java.awt.Window, position: WindowPosition, size: DpSize) {
@@ -452,12 +546,39 @@ fun NativeOverlayWindow(focusable: Boolean, content: @Composable () -> Unit) {
         // NOT here: a fade-in with window.opacity (0 until the first frames, then 1). On the owner's PC (measured 2026-10-22 with real mouse and touch input)
         // the see-through window was click-through after it: Windows gave every click to the window below, so no button worked and no controls showed. The
         // white flash of the first video is cured by what NativeVideoHost and EvenPixels.hold do, not by this.
-        // the controls window is what a finger touches over a native video: its input is observed as well
-        LaunchedEffect(window) {
-            while (true) {
-                com.lagradost.desktop.platform.WindowsTouch.install(window)
-                if (overlayTest == "blind") com.lagradost.desktop.platform.WinProbe.makeClickThrough(com.lagradost.desktop.platform.WinProbe.handleOf(window))
-                delay(2000)
+        // the controls window is what a finger touches over a native video: register once on displayability and on child additions (off-EDT)
+        DisposableEffect(window, overlayTest) {
+            if (!DesktopPlatform.isWindows) return@DisposableEffect onDispose {}
+            fun registerTouchAndTestHook() {
+                if (!window.isDisplayable) return
+                com.lagradost.desktop.platform.WindowsTouch.installAsync(window)
+                if (overlayTest == "blind") {
+                    NativeVideo.runOffEdt {
+                        com.lagradost.desktop.platform.WinProbe.makeClickThrough(com.lagradost.desktop.platform.WinProbe.handleOf(window))
+                    }
+                }
+            }
+            val displayListener = java.awt.event.HierarchyListener { e ->
+                if ((e.changeFlags and java.awt.event.HierarchyEvent.DISPLAYABILITY_CHANGED.toLong()) != 0L && window.isDisplayable) {
+                    registerTouchAndTestHook()
+                }
+            }
+            val containerWatcher = RecursiveContainerWatcher(window) {
+                registerTouchAndTestHook()
+            }
+            window.addHierarchyListener(displayListener)
+            containerWatcher.attach()
+            if (window.isDisplayable) registerTouchAndTestHook()
+            onDispose {
+                window.removeHierarchyListener(displayListener)
+                containerWatcher.detach()
+            }
+        }
+        LaunchedEffect(placed, overlayTest) {
+            if (placed && overlayTest == "blind" && DesktopPlatform.isWindows) {
+                NativeVideo.runOffEdt {
+                    com.lagradost.desktop.platform.WinProbe.makeClickThrough(com.lagradost.desktop.platform.WinProbe.handleOf(window))
+                }
             }
         }
         // a picture of a whole number of pixels at 125 / 150 / 175 %: the 1 px edges of the glass pills and menus are not smeared by a stretch
@@ -477,7 +598,19 @@ fun NativeOverlayWindow(focusable: Boolean, content: @Composable () -> Unit) {
             }
             NativeVideo.overlayActive = true
             NativeVideo.overlayWindow = d
-            onDispose { NativeVideo.overlayActive = false; if (NativeVideo.overlayWindow === d) NativeVideo.overlayWindow = null }
+            val focusListener = object : java.awt.event.WindowAdapter() {
+                override fun windowGainedFocus(e: java.awt.event.WindowEvent) = com.lagradost.desktop.DesktopLifecycle.windowFocus(true)
+                override fun windowLostFocus(e: java.awt.event.WindowEvent) {
+                    if (e.oppositeWindow === com.lagradost.desktop.ui.DesktopUiHost.window) return
+                    com.lagradost.desktop.DesktopLifecycle.windowFocus(false)
+                }
+            }
+            d.addWindowFocusListener(focusListener)
+            onDispose {
+                d.removeWindowFocusListener(focusListener)
+                NativeVideo.overlayActive = false
+                if (NativeVideo.overlayWindow === d) NativeVideo.overlayWindow = null
+            }
         }
         FluentTheme {
             androidx.compose.foundation.layout.Box {
@@ -488,66 +621,125 @@ fun NativeOverlayWindow(focusable: Boolean, content: @Composable () -> Unit) {
             }
         }
     }
-    // The window follows the video's place. It used to ask Windows for that place every 16 ms (`locationOnScreen` is a blocking call into the
-    // AWT toolkit thread, the same thread that runs the window procedure of the title bar and of mpv's child window): the UI-freeze log of a
-    // native video session shows `getLocationOnScreen` and `findHeavyweightUnderCursor` stuck for 1.5 to 2.5 s, which is the video page feeling hung.
-    // Now it asks when the canvas or any window above it moved, resized or was shown (those events arrive in step with a window drag); the
-    // timer is only a safety net.
+    // The window follows the video's place via AWT lifecycle events (ComponentListener, HierarchyBoundsListener, WindowStateListener,
+    // WindowFocusListener) with zero idle polling once placed, and pauses sync while the owning window is hidden or iconified.
     LaunchedEffect(canvas) {
         var lastX = Int.MIN_VALUE; var lastY = 0; var lastW = 0; var lastH = 0
+        var paused = false
         val openedAt = System.currentTimeMillis()
         val wake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
-        val listener = object : java.awt.event.ComponentAdapter() {
+        val pendingRestore = java.util.concurrent.atomic.AtomicBoolean(false)
+        val componentListener = object : java.awt.event.ComponentAdapter() {
             override fun componentMoved(e: java.awt.event.ComponentEvent?) { wake.trySend(Unit) }
             override fun componentResized(e: java.awt.event.ComponentEvent?) { wake.trySend(Unit) }
             override fun componentShown(e: java.awt.event.ComponentEvent?) { wake.trySend(Unit) }
+            override fun componentHidden(e: java.awt.event.ComponentEvent?) { wake.trySend(Unit) }
         }
-        val chain = generateSequence<java.awt.Component>(canvas) { it.parent }.toList()
-        chain.forEach { it.addComponentListener(listener) }
+        val hierarchyBoundsListener = object : java.awt.event.HierarchyBoundsAdapter() {
+            override fun ancestorMoved(e: java.awt.event.HierarchyEvent?) { wake.trySend(Unit) }
+            override fun ancestorResized(e: java.awt.event.HierarchyEvent?) { wake.trySend(Unit) }
+        }
+        val hierarchyListener = java.awt.event.HierarchyListener { e ->
+            val mask = java.awt.event.HierarchyEvent.SHOWING_CHANGED.toLong() or
+                java.awt.event.HierarchyEvent.DISPLAYABILITY_CHANGED.toLong() or
+                java.awt.event.HierarchyEvent.PARENT_CHANGED.toLong()
+            if ((e.changeFlags and mask) != 0L) wake.trySend(Unit)
+        }
+        val windowStateListener = java.awt.event.WindowStateListener { e ->
+            if ((e.oldState and java.awt.Frame.ICONIFIED) != 0 && (e.newState and java.awt.Frame.ICONIFIED) == 0) {
+                pendingRestore.set(true)
+            }
+            wake.trySend(Unit)
+        }
+        val windowFocusListener = object : java.awt.event.WindowAdapter() {
+            override fun windowGainedFocus(e: java.awt.event.WindowEvent?) { wake.trySend(Unit) }
+            override fun windowLostFocus(e: java.awt.event.WindowEvent?) { wake.trySend(Unit) }
+        }
+        val trackedWindow = javax.swing.SwingUtilities.getWindowAncestor(canvas) ?: owner
+        val chain = LinkedHashSet<java.awt.Component>().apply {
+            generateSequence<java.awt.Component>(canvas) { it.parent }.forEach { add(it) }
+            trackedWindow?.let { add(it) }
+        }.toList()
+        chain.forEach { it.addComponentListener(componentListener) }
+        canvas.addHierarchyBoundsListener(hierarchyBoundsListener)
+        canvas.addHierarchyListener(hierarchyListener)
+        trackedWindow?.addWindowStateListener(windowStateListener)
+        trackedWindow?.addWindowFocusListener(windowFocusListener)
         try {
             while (true) {
-                runCatching {
-                    val at = videoOrigin(canvas)
-                    if (at != null) {
-                        if (at.x != lastX || at.y != lastY) { state.position = WindowPosition(at.x.dp, at.y.dp); lastX = at.x; lastY = at.y }
-                        if (canvas.width != lastW || canvas.height != lastH) { state.size = DpSize(canvas.width.dp, canvas.height.dp); lastW = canvas.width; lastH = canvas.height }
-                        // in place: let the window take its bounds, then show it
-                        if (!placed && lastW > 0 && lastH > 0 && NativeVideo.pageDrawn) {
-                            delay(80); placed = true
-                            android.util.Log.i("NativeVideo", "controls window placed ${System.currentTimeMillis() - openedAt} ms after the page opened (${lastW}x$lastH at $lastX,$lastY)")
-                        }
-                        // the window itself must have the bounds of the video: after a maximise, a snap or a move to another display the
-                        // state said the right thing and the window kept its old size (the controls then covered only a part of the picture)
-                        if (placed) shown[0]?.let { w ->
-                            if (lastW > 0 && lastH > 0 && (w.x != at.x || w.y != at.y || w.width != lastW || w.height != lastH)) w.setBounds(at.x, at.y, lastW, lastH)
-                        }
-                        NativeVideo.fitChildren()
-                    }
-                    // Never leave the page without its controls: a controls window that is still not placed after 1.5 s (the video panel is not
-                    // shown or has no size yet) is put over the app window's client area, and the loop above corrects it as soon as the video's
-                    // own place is known. Without it the video played with nothing to click and no title bar, and only the taskbar could end it.
-                    if (!placed && System.currentTimeMillis() - openedAt > 1_500) {
-                        val top = javax.swing.SwingUtilities.getWindowAncestor(canvas)
-                        if (top != null && top.isShowing && top.width > 0 && top.height > 0) {
-                            val origin = top.locationOnScreen
-                            val ins = top.insets
-                            val x = origin.x + ins.left; val y = origin.y + ins.top
-                            val w = top.width - ins.left - ins.right; val h = top.height - ins.top - ins.bottom
-                            if (w > 0 && h > 0) {
-                                state.position = WindowPosition(x.dp, y.dp); state.size = DpSize(w.dp, h.dp)
-                                lastX = x; lastY = y; lastW = w; lastH = h
-                                android.util.Log.w("NativeVideo", "controls window not placed after 1.5 s (canvas showing=${canvas.isShowing}, size=${canvas.width}x${canvas.height}): placed over the window ${w}x$h at $x,$y")
+                val activeOwner = javax.swing.SwingUtilities.getWindowAncestor(canvas) ?: trackedWindow
+                val ownerPaused = isOverlayOwnerPaused(activeOwner)
+                if (ownerPaused) {
+                    paused = true
+                } else {
+                    val restored = paused || pendingRestore.getAndSet(false)
+                    paused = false
+                    var shouldFitChildren = restored
+                    runCatching {
+                        val at = videoOrigin(canvas)
+                        if (at != null) {
+                            if (at.x != lastX || at.y != lastY) {
+                                state.position = WindowPosition(at.x.dp, at.y.dp)
+                                lastX = at.x; lastY = at.y
+                            }
+                            val sizeChanged = canvas.width != lastW || canvas.height != lastH
+                            if (sizeChanged) {
+                                state.size = DpSize(canvas.width.dp, canvas.height.dp)
+                                lastW = canvas.width; lastH = canvas.height
+                                if (lastW > 0 && lastH > 0) shouldFitChildren = true
+                            }
+                            // in place: let the window take its bounds, then show it
+                            if (!placed && lastW > 0 && lastH > 0 && NativeVideo.pageDrawn) {
                                 delay(80); placed = true
+                                shouldFitChildren = true
+                                android.util.Log.i("NativeVideo", "controls window placed ${System.currentTimeMillis() - openedAt} ms after the page opened (${lastW}x$lastH at $lastX,$lastY)")
+                            }
+                            // the window itself must have the bounds of the video: after a maximise, a snap or a move to another display the
+                            // state said the right thing and the window kept its old size (the controls then covered only a part of the picture)
+                            if (placed) shown[0]?.let { w ->
+                                if (lastW > 0 && lastH > 0 && (w.x != at.x || w.y != at.y || w.width != lastW || w.height != lastH)) {
+                                    w.setBounds(at.x, at.y, lastW, lastH)
+                                }
+                            }
+                        }
+                        // Never leave the page without its controls: a controls window that is still not placed after 1.5 s (the video panel is not
+                        // shown or has no size yet) is put over the app window's client area, and the listeners above correct it as soon as the video's
+                        // own place is known. Without it the video played with nothing to click and no title bar, and only the taskbar could end it.
+                        if (!placed && System.currentTimeMillis() - openedAt > 1_500) {
+                            val top = activeOwner
+                            if (top != null && top.isShowing && top.width > 0 && top.height > 0) {
+                                val origin = top.locationOnScreen
+                                val ins = top.insets
+                                val x = origin.x + ins.left; val y = origin.y + ins.top
+                                val w = top.width - ins.left - ins.right; val h = top.height - ins.top - ins.bottom
+                                if (w > 0 && h > 0) {
+                                    state.position = WindowPosition(x.dp, y.dp); state.size = DpSize(w.dp, h.dp)
+                                    lastX = x; lastY = y; lastW = w; lastH = h
+                                    android.util.Log.w("NativeVideo", "controls window not placed after 1.5 s (canvas showing=${canvas.isShowing}, size=${canvas.width}x${canvas.height}): placed over the window ${w}x$h at $x,$y")
+                                    delay(80); placed = true
+                                    shouldFitChildren = true
+                                }
                             }
                         }
                     }
+                    if (shouldFitChildren) NativeVideo.fitChildrenAsync()
                 }
-                // a drag sends many events: look at most every 8 ms; with none, every quarter of a second (every frame until the window is placed)
-                kotlinx.coroutines.withTimeoutOrNull(if (placed) 250L else 16L) { wake.receive() }
-                delay(8)
+                // Once placed (or while the owning window is hidden/iconified), wait indefinitely for an AWT event;
+                // keep the 16 ms check only until initial placement completes so the 1.5 s fallback can run.
+                if (placed || ownerPaused) {
+                    wake.receive()
+                    delay(8)
+                } else {
+                    kotlinx.coroutines.withTimeoutOrNull(16L) { wake.receive() }
+                    delay(8)
+                }
             }
         } finally {
-            chain.forEach { it.removeComponentListener(listener) }
+            chain.forEach { it.removeComponentListener(componentListener) }
+            canvas.removeHierarchyBoundsListener(hierarchyBoundsListener)
+            canvas.removeHierarchyListener(hierarchyListener)
+            trackedWindow?.removeWindowStateListener(windowStateListener)
+            trackedWindow?.removeWindowFocusListener(windowFocusListener)
         }
     }
 }

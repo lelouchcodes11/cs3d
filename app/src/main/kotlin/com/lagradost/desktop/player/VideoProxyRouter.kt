@@ -5,9 +5,15 @@ import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.AudioFile
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.PlayListItem
+import com.lagradost.desktop.net.PrivateNetworkBlockedException
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.lagradost.desktop.net.UrlFix
 import okhttp3.Interceptor
+import java.util.Locale
+import kotlin.math.ceil
 
 /**
  * Shared proxy routing for [ExtractorLink]s across in-app playback ([MpvPlayer]), recording ([MpvRecorder]),
@@ -27,6 +33,60 @@ object VideoProxyRouter {
     fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
 
     fun isDashUrl(url: String): Boolean = url.substringBefore('?').endsWith(".mpd", ignoreCase = true)
+
+    /**
+     * Validates [link] for playback, recording, or external player launch.
+     * For [ExtractorLinkPlayList], requires a non-empty playlist where every item URL passes both
+     * [PrivateNetworkHttp.isAllowedPlaybackUrl] and [PrivateNetworkHttp.isAllowedHttpUrl].
+     */
+    fun isAllowedLink(link: ExtractorLink, allowOwnTorrent: Boolean = true): Boolean {
+        if (link is ExtractorLinkPlayList) {
+            if (link.playlist.isEmpty()) return false
+            return link.playlist.all { item ->
+                PrivateNetworkHttp.isAllowedPlaybackUrl(item.url, allowOwnTorrent = false) &&
+                    PrivateNetworkHttp.isAllowedHttpUrl(UrlFix.encode(item.url))
+            }
+        }
+        return PrivateNetworkHttp.isAllowedPlaybackUrl(link.url, allowOwnTorrent = allowOwnTorrent)
+    }
+
+    /**
+     * Builds a VOD HLS playlist with `#EXT-X-DISCONTINUITY` separators from [playlist] after
+     * validating every item URL against [PrivateNetworkHttp.isAllowedPlaybackUrl] and
+     * [PrivateNetworkHttp.isAllowedHttpUrl].
+     */
+    internal fun buildPlaylistM3u8(playlist: List<PlayListItem>): String {
+        if (playlist.isEmpty()) throw PrivateNetworkBlockedException("Blocked disallowed playback URL")
+        val validatedItems = playlist.map { item ->
+            if (!PrivateNetworkHttp.isAllowedPlaybackUrl(item.url, allowOwnTorrent = false)) {
+                throw PrivateNetworkBlockedException("Blocked disallowed playback URL")
+            }
+            val encoded = UrlFix.encode(item.url)
+            if (!PrivateNetworkHttp.isAllowedHttpUrl(encoded)) {
+                throw PrivateNetworkBlockedException("Blocked disallowed playback URL")
+            }
+            val durationSec = if (item.durationUs > 0L) {
+                (item.durationUs / 1_000_000.0).coerceAtLeast(0.001)
+            } else {
+                10.0
+            }
+            encoded to durationSec
+        }
+        val targetDuration = ceil(validatedItems.maxOf { it.second }).toLong().coerceAtLeast(1L)
+        val sb = StringBuilder(256 + validatedItems.size * 96)
+        sb.append("#EXTM3U\n")
+        sb.append("#EXT-X-VERSION:3\n")
+        sb.append("#EXT-X-PLAYLIST-TYPE:VOD\n")
+        sb.append("#EXT-X-MEDIA-SEQUENCE:0\n")
+        sb.append("#EXT-X-TARGETDURATION:").append(targetDuration).append('\n')
+        for ((index, pair) in validatedItems.withIndex()) {
+            if (index > 0) sb.append("#EXT-X-DISCONTINUITY\n")
+            sb.append("#EXTINF:").append(String.format(Locale.ROOT, "%.3f", pair.second)).append(",\n")
+            sb.append(pair.first).append('\n')
+        }
+        sb.append("#EXT-X-ENDLIST\n")
+        return sb.toString()
+    }
 
     /** Resolves the extension's video interceptor for [link], or null when none is defined or resolution fails. */
     fun resolveInterceptor(link: ExtractorLink): Interceptor? =
@@ -129,18 +189,29 @@ object VideoProxyRouter {
         dashExactBandwidth: Long = 0L,
         startBehindSeconds: Double = 0.0,
         audioLanguage: String? = null,
+        forcedType: ExtractorLinkType? = null,
+        clearKeys: Map<String, String> = emptyMap(),
     ): String {
+        if (link is ExtractorLinkPlayList) {
+            val playlist = buildPlaylistM3u8(link.playlist)
+            return HlsProxy.serve(
+                playlist = playlist,
+                headers = headers,
+                interceptor = interceptor,
+            )
+        }
         val address = UrlFix.encode(link.url)
         return when {
-            isDash(link) -> DashProxy.wrap(
+            forcedType == ExtractorLinkType.DASH || isDash(link) -> DashProxy.wrap(
                 url = address,
                 headers = headers,
                 maxBandwidth = dashMaxBandwidth,
                 startBehindSeconds = startBehindSeconds,
                 exactBandwidth = dashExactBandwidth,
                 interceptor = interceptor,
+                clearKeys = clearKeys,
             )
-            isHls(link) -> HlsProxy.wrap(
+            forcedType == ExtractorLinkType.M3U8 || isHls(link) -> HlsProxy.wrap(
                 url = address,
                 headers = headers,
                 interceptor = interceptor,

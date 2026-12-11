@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import com.lagradost.desktop.ui.fluent.TouchLazyColumn as LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -33,10 +35,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -103,15 +109,29 @@ fun ExtensionsScreen() {
     val stats by ext.pluginStats.observeAsState()
     val list by plugins.filteredPlugins.observeAsState()
     val loadState by plugins.loadState.observeAsState()
-    // what is installed, counted like the Installed list (one per file): the repository statistics counted an extension once per repository that
-    // lists it, so the header said 29 while the list below showed 26
-    val installedCount = remember(stats, list) {
-        runCatching { (com.lagradost.cloudstream3.plugins.PluginManager.getPluginsOnline() + com.lagradost.cloudstream3.plugins.PluginManager.getPluginsLocal()).distinctBy { it.filePath }.size }.getOrNull()
-    }
     // the page opens on what is installed (it opened on the first repository when the list of repositories was already there, and showed that repository's one extension)
     var selected by remember { mutableStateOf<String?>(INSTALLED) }
     var query by remember { mutableStateOf("") }
     var retryNonce by remember(selected) { mutableStateOf(0) }
+    var trustRevision by remember { mutableIntStateOf(0) }
+    val iconVersion = com.lagradost.desktop.net.ExtensionIcons.version.intValue
+    var snapshot by remember { mutableStateOf(ExtensionsScreenSnapshot()) }
+    val trustScope = rememberCoroutineScope()
+    val trustController = remember { TrustActionController() }
+    val listStates = remember { mutableMapOf<String, LazyListState>() }
+
+    // Build installed count and per-card presentation models off the Compose UI thread;
+    // LaunchedEffect automatically cancels superseded jobs when selection, filter, stats, or trust state changes.
+    LaunchedEffect(list, stats, selected, trustRevision, iconVersion) {
+        val sel = selected
+        val sourceItems = if (sel == STREMIO) emptyList() else list?.second.orEmpty()
+        snapshot = buildExtensionsSnapshot(
+            items = sourceItems,
+            selected = sel,
+            local = sel == INSTALLED,
+        )
+    }
+    val installedCount = snapshot.installedCount
 
     LaunchedEffect(Unit) {
         ext.loadRepositories()
@@ -261,17 +281,34 @@ fun ExtensionsScreen() {
                                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
                                 } else if (items.isEmpty()) {
                                     EmptyPlugins(sel == INSTALLED, query.isNotBlank())
+                                } else if (snapshot.selected != sel || snapshot.cards.isEmpty()) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
                                 } else {
-                                    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                                    val cards = snapshot.cards
                                     val columns = ((this@BoxWithConstraints.maxWidth - (if (compact) 250.dp else 320.dp) - 44.dp) / 410.dp).toInt().coerceIn(1, 3)
-                                    val rows = items.chunked(columns)
-                                    Box(Modifier.fillMaxSize()) {
-                                        FluentScrollbar(listState)
-                                        LazyColumn(Modifier.fillMaxSize().smoothWheel(listState), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 32.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current, end = 12.dp)) {
-                                            items(rows.size, key = { i -> rows[i].joinToString("|") { it.pluginWrapper.plugin.url + "|" + it.pluginWrapper.plugin.internalName } }) { i ->
-                                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                                    rows[i].forEach { item -> Box(Modifier.weight(1f)) { PluginCard(item, plugins, repo?.let { listOf(it) } ?: emptyList(), sel == INSTALLED) } }
-                                                    repeat(columns - rows[i].size) { Box(Modifier.weight(1f)) }
+                                    val rows = remember(cards, columns) { cards.chunked(columns) }
+                                    key(sel) {
+                                        val listState = remember(sel) { listStates.getOrPut(sel) { LazyListState() } }
+                                        Box(Modifier.fillMaxSize()) {
+                                            FluentScrollbar(listState)
+                                            LazyColumn(Modifier.fillMaxSize().smoothWheel(listState), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 32.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current, end = 12.dp)) {
+                                                items(rows.size, key = { i -> rows[i].joinToString("|") { it.key } }) { i ->
+                                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                        rows[i].forEach { card ->
+                                                            Box(Modifier.weight(1f)) {
+                                                                PluginCard(
+                                                                    card = card,
+                                                                    vm = plugins,
+                                                                    repos = repo?.let { listOf(it) } ?: emptyList(),
+                                                                    local = sel == INSTALLED,
+                                                                    trustController = trustController,
+                                                                    trustScope = trustScope,
+                                                                    onTrustUpdated = { trustRevision++ },
+                                                                )
+                                                            }
+                                                        }
+                                                        repeat(columns - rows[i].size) { Box(Modifier.weight(1f)) }
+                                                    }
                                                 }
                                             }
                                         }
@@ -384,71 +421,73 @@ private fun RepoRow(
 }
 
 @Composable
-private fun PluginCard(item: PluginViewData, vm: PluginsViewModel, repos: List<RepositoryData>, local: Boolean) {
+private fun PluginCardSurface(
+    shape: RoundedCornerShape,
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    Row(
+        modifier
+            .fillMaxWidth()
+            .hoverable(source)
+            .lightShadow(shape)
+            .clip(shape)
+            .cardSurface(shape, hovered)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun PluginCard(
+    card: PluginCardUiModel,
+    vm: PluginsViewModel,
+    repos: List<RepositoryData>,
+    local: Boolean,
+    trustController: TrustActionController,
+    trustScope: CoroutineScope,
+    onTrustUpdated: () -> Unit,
+) {
     val c = Fluent.colors
     val ctx = DesktopBootstrap.activity
+    val item = card.item
     val p = item.pluginWrapper.plugin
     val shape = RoundedCornerShape(FluentShapes.card)
-    val instance = (PluginManager.urlPlugins[p.url] ?: PluginManager.plugins[p.url]) as? Plugin
-    // an extension that runs in the sandbox has its settings page opened in the app on this click (see Isolation.openSettings)
-    val sandboxed = if (item.isDownloaded) com.lagradost.desktop.isolate.Isolation.sandboxedPathFor(p.url) else null
-    val hasSettings = item.isDownloaded && (instance?.openSettings != null || (sandboxed != null && com.lagradost.desktop.isolate.Isolation.hasSettings(sandboxed)))
-    val settingsScope = androidx.compose.runtime.rememberCoroutineScope()
+    val settingsScope = rememberCoroutineScope()
     val repoList = if (repos.isEmpty()) listOf(item.pluginWrapper.repositoryData) else repos
     var busy by remember(item) { mutableStateOf(false) }
     LaunchedEffect(item) { busy = false }
-    val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
-    // an installed extension's "description" is its file name on the disk (CNCVerse.-2008229843.cs3): what it offers is more use there, and where it runs (the sandbox is
-    // what makes an extension safe: the page says which ones are in it)
-    val about = p.description?.takeIf { it.isNotBlank() && !it.endsWith(".cs3", true) && !it.endsWith(".jar", true) } ?: (p.tvTypes?.take(5)?.joinToString(" · ") ?: "")
-    val sources = remember(item) { if (item.isDownloaded) com.lagradost.cloudstream3.APIHolder.allProviders.count { it.sourcePlugin == p.url } else 0 }
-    val installedData = remember(item, local) {
-        if (!item.isDownloaded) null
-        else (PluginManager.getPluginsOnline() + PluginManager.getPluginsLocal()).firstOrNull {
-            it.filePath == p.url || it.url == p.url
-        }
-    }
-    val installedFile = remember(installedData) { installedData?.filePath?.let { java.io.File(it) } }
-    val isSyncExtension = (installedData?.internalName ?: p.internalName).equals("ultima", ignoreCase = true)
-    var trusted by remember(item, installedData) {
-        mutableStateOf(installedData != null && com.lagradost.desktop.sandbox.PluginSandbox.isTrusted(installedData, installedFile))
-    }
-    val syncData = installedData?.takeIf {
-        item.isDownloaded && isSyncExtension && !trusted &&
-            com.lagradost.desktop.DesktopPlatform.isWindows &&
-            com.lagradost.desktop.isolate.Isolation.enabledSetting()
-    }
-    val effectivePath = installedData?.filePath ?: sandboxed ?: p.url
+    val syncData = card.syncData
     val runs = when {
         !item.isDownloaded -> ""
-        com.lagradost.desktop.isolate.Isolation.whereIs(effectivePath) == com.lagradost.desktop.isolate.Isolation.Where.Sandbox -> com.lagradost.desktop.i18n.Tr.t("Runs in the Windows sandbox")
-        else -> com.lagradost.desktop.isolate.Isolation.reasonInApp(effectivePath)?.let { com.lagradost.desktop.i18n.Tr.f("Not in the sandbox: {0}", it) } ?: ""
+        card.sandboxPlacement == com.lagradost.desktop.isolate.Isolation.Where.Sandbox -> com.lagradost.desktop.i18n.Tr.t("Runs in the Windows sandbox")
+        else -> card.reasonInApp?.let { com.lagradost.desktop.i18n.Tr.f("Not in the sandbox: {0}", it) } ?: ""
     }
-    val counts = when { sources == 1 -> com.lagradost.desktop.i18n.Tr.t("1 source"); sources > 1 -> com.lagradost.desktop.i18n.Tr.f("{0} sources", sources); else -> "" }
+    val counts = when {
+        card.sourceCount == 1 -> com.lagradost.desktop.i18n.Tr.t("1 source")
+        card.sourceCount > 1 -> com.lagradost.desktop.i18n.Tr.f("{0} sources", card.sourceCount)
+        else -> ""
+    }
     // one compact row: the icon, title + version inline, subtitle, and buttons at the right
-    Row(
-        Modifier.fillMaxWidth().hoverable(source).lightShadow(shape).clip(shape).cardSurface(shape, hovered).padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    PluginCardSurface(shape = shape) {
         Box(Modifier.size(42.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control), contentAlignment = Alignment.Center) {
             Icon(Icons.Extensions, size = 20.dp, tint = c.textTertiary)
-            // the Installed page lists what is on the disk, which has no icon: the repositories' icon of the same plugin is used
-            val iconUrl = p.iconUrl?.replace("%size%", "128")?.replace("%exact_size%", "128")
-                ?: if (local) com.lagradost.desktop.net.ExtensionIcons.iconForFile(p.url) else null
             // logos are made for the phone app's dark page: a white one with a see-through ground (AniVortex) vanished on the light tile of Light mode,
             // so it lies on a dark tile there (an opaque logo covers the tile, so it looks the same either way)
-            iconUrl?.let { RemoteImage(it, null, null, Modifier.size(42.dp).then(if (c.dark) Modifier else Modifier.background(androidx.compose.ui.graphics.Color(0xFF2C2C2E))), ContentScale.Crop) }
+            card.iconUrl?.let { RemoteImage(it, null, null, Modifier.size(42.dp).then(if (c.dark) Modifier else Modifier.background(androidx.compose.ui.graphics.Color(0xFF2C2C2E))), ContentScale.Crop) }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             // a local extension is named after its file (Multi.cs3): the name without the file ending; version sits inline beside it
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FText(p.name.replace(Regex("""(\.-?\d+)?\.(cs3|jar)$""", RegexOption.IGNORE_CASE), ""), Modifier.weight(1f, fill = false), style = Fluent.type.bodyStrong.copy(fontSize = 15.sp), maxLines = 1)
+                FText(card.displayName, Modifier.weight(1f, fill = false), style = Fluent.type.bodyStrong.copy(fontSize = 15.sp), maxLines = 1)
                 FText("v${p.version}", style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
             }
             val author = p.authors.takeIf { it.isNotEmpty() }?.joinToString(", ")?.let { "by $it" }
-            val line = listOfNotNull(author, about.ifBlank { counts }.takeIf { it.isNotBlank() }, runs.takeIf { it.isNotBlank() }).joinToString(" · ")
+            val line = listOfNotNull(author, card.about.ifBlank { counts }.takeIf { it.isNotBlank() }, runs.takeIf { it.isNotBlank() }).joinToString(" · ")
             if (line.isNotBlank()) FText(line, style = Fluent.type.caption.copy(lineHeight = 17.sp), color = c.textSecondary, maxLines = 2)
             if (syncData != null) {
                 FText(
@@ -470,31 +509,45 @@ private fun PluginCard(item: PluginViewData, vm: PluginsViewModel, repos: List<R
         }
         if (syncData != null) {
             Button(com.lagradost.desktop.i18n.Tr.t("Trust"), {
-                val identity = com.lagradost.desktop.sandbox.PluginSandbox.identityFor(syncData, installedFile)
-                val sourceLabel = identity?.url ?: identity?.sha256?.let { "SHA-256: ${it.take(16)}…" } ?: syncData.filePath
-                Overlays.message(
-                    com.lagradost.desktop.i18n.Tr.f("Trust {0}?", syncData.internalName),
-                    com.lagradost.desktop.i18n.Tr.f(
-                        "Trusted extensions run in the app outside the Windows sandbox so they can access app data for sync.\n\nSource: {0}\n\nOnly trust an extension from a repository you recognize. Takes effect after restarting the app.",
-                        sourceLabel,
-                    ),
-                    primary = com.lagradost.desktop.i18n.Tr.t("Trust"),
-                    onPrimary = {
-                        if (com.lagradost.desktop.sandbox.PluginSandbox.trust(syncData, installedFile) != null) {
-                            trusted = true
-                            Toasts.show(com.lagradost.desktop.i18n.Tr.f("{0} is trusted now. Restart the app for it to run with app data access.", syncData.internalName), false)
-                        } else {
-                            Toasts.show(com.lagradost.desktop.i18n.Tr.t("Could not verify this extension's identity."), true)
-                        }
+                trustController.requestTrust(
+                    cardKey = card.key,
+                    syncData = syncData,
+                    installedFile = card.installedFile,
+                    scope = trustScope,
+                    onShowConfirmation = { sourceLabel ->
+                        Overlays.message(
+                            com.lagradost.desktop.i18n.Tr.f("Trust {0}?", syncData.internalName),
+                            com.lagradost.desktop.i18n.Tr.f(
+                                "Trusted extensions run in the app outside the Windows sandbox so they can access app data for sync.\n\nSource: {0}\n\nOnly trust an extension from a repository you recognize. Takes effect after restarting the app.",
+                                sourceLabel,
+                            ),
+                            primary = com.lagradost.desktop.i18n.Tr.t("Trust"),
+                            onPrimary = {
+                                trustController.confirmTrust(
+                                    cardKey = card.key,
+                                    syncData = syncData,
+                                    installedFile = card.installedFile,
+                                    scope = trustScope,
+                                    onTrusted = {
+                                        onTrustUpdated()
+                                        Toasts.show(com.lagradost.desktop.i18n.Tr.f("{0} is trusted now. Restart the app for it to run with app data access.", syncData.internalName), false)
+                                    },
+                                    onVerificationFailed = {
+                                        Toasts.show(com.lagradost.desktop.i18n.Tr.t("Could not verify this extension's identity."), true)
+                                    },
+                                )
+                            },
+                        )
                     },
                 )
             }, kind = ButtonKind.Standard, height = 34.dp)
         }
-        if (hasSettings) IconButton(Icons.Settings, {
+        if (card.hasSettings) IconButton(Icons.Settings, {
+            val instance = (PluginManager.urlPlugins[p.url] ?: PluginManager.plugins[p.url]) as? Plugin
             if (instance?.openSettings != null) {
                 try { instance.openSettings?.invoke(ctx) } catch (t: Throwable) { logError(t); Toasts.show("Could not open settings: ${t.message}", true) }
-            } else if (sandboxed != null) settingsScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                if (!com.lagradost.desktop.isolate.Isolation.openSettings(ctx, sandboxed)) Toasts.show("Could not open the settings of ${p.name}", true)
+            } else if (card.sandboxedPath != null) settingsScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                if (!com.lagradost.desktop.isolate.Isolation.openSettings(ctx, card.sandboxedPath)) Toasts.show("Could not open the settings of ${p.name}", true)
             }
         }, tooltip = "Extension settings", kind = ButtonKind.Standard, size = 34.dp)
         if (item.isDownloaded) {

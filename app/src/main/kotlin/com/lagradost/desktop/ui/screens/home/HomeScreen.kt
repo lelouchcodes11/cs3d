@@ -526,7 +526,7 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
     val progress = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     // and while the window is not the active one (minimised, another app in front): it carries on where it stopped
-    val active = com.lagradost.desktop.DesktopLifecycle.windowActive
+    val active = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
     LaunchedEffect(index, hovered, items.size, active) {
         if (items.size <= 1) return@LaunchedEffect
         if (hovered || !active) return@LaunchedEffect

@@ -84,7 +84,98 @@ object SubtitleFiles {
     private val vttTime = Regex("""(?:\d{1,2}:)?\d{2}:\d{2}\.\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}\.\d{3}""")
     private val assDialogue = Regex("""(?m)^\s*Dialogue:""")
     private val microDvd = Regex("""(?m)^\{\d+\}\{\d+\}""")
-    private val ttmlCue = Regex("""<p\s[^>]*begin=""")
+    private val ttmlCue = Regex("""<(?:\w+:)?p\b[^>]*\bbegin\s*=""", RegexOption.IGNORE_CASE)
+    private val ttmlElement = Regex("""<(?:\w+:)?p\b([^>]*)>([\s\S]*?)</(?:\w+:)?p>""", RegexOption.IGNORE_CASE)
+    private val ttmlAttr = Regex("""\b(begin|end|dur)\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+    private val ttmlTickRate = Regex("""\btickRate\s*=\s*["'](\d+)["']""", RegexOption.IGNORE_CASE)
+    private val ttmlBr = Regex("""</?(?:\w+:)?br\b[^>]*/?>""", RegexOption.IGNORE_CASE)
+    private val xmlTag = Regex("""<[^>]+>""")
+    private val xmlNumericEntity = Regex("""&#(x[0-9a-fA-F]+|\d+);""")
+
+    private fun decodeXmlEntities(text: String): String {
+        val numeric = xmlNumericEntity.replace(text) { m ->
+            val raw = m.groupValues[1]
+            val code = if (raw.startsWith("x", ignoreCase = true)) raw.substring(1).toIntOrNull(16) else raw.toIntOrNull(10)
+            if (code != null && Character.isValidCodePoint(code)) String(Character.toChars(code)) else m.value
+        }
+        return numeric
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+    }
+
+    private fun parseTtmlTimeMs(raw: String, tickRate: Long): Long? {
+        val t = raw.trim()
+        if (t.isEmpty()) return null
+        if (':' in t) {
+            val parts = t.replace(',', '.').split(':')
+            if (parts.size == 4) {
+                // HH:MM:SS:FF
+                val h = parts[0].toLongOrNull() ?: return null
+                val m = parts[1].toLongOrNull() ?: return null
+                val s = parts[2].toLongOrNull() ?: return null
+                val f = parts[3].toLongOrNull() ?: return null
+                return ((h * 3600 + m * 60 + s) * 1000L) + (f * 1000L / 30L)
+            }
+            val ms = clock(t)
+            return if (ms >= 0L) ms else null
+        }
+        return when {
+            t.endsWith("ms", ignoreCase = true) -> t.dropLast(2).trim().toDoubleOrNull()?.toLong()
+            t.endsWith("h", ignoreCase = true) -> t.dropLast(1).trim().toDoubleOrNull()?.let { (it * 3_600_000.0).toLong() }
+            t.endsWith("m", ignoreCase = true) -> t.dropLast(1).trim().toDoubleOrNull()?.let { (it * 60_000.0).toLong() }
+            t.endsWith("s", ignoreCase = true) -> t.dropLast(1).trim().toDoubleOrNull()?.let { (it * 1_000.0).toLong() }
+            t.endsWith("t", ignoreCase = true) -> t.dropLast(1).trim().toDoubleOrNull()?.let { ((it * 1_000.0) / tickRate.coerceAtLeast(1L)).toLong() }
+            else -> t.toDoubleOrNull()?.let { (it * 1_000.0).toLong() }
+        }
+    }
+
+    private fun formatVttTime(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val hours = clamped / 3_600_000L
+        val minutes = (clamped % 3_600_000L) / 60_000L
+        val seconds = (clamped % 60_000L) / 1_000L
+        val millis = clamped % 1_000L
+        return String.format(java.util.Locale.ROOT, "%02d:%02d:%02d.%03d", hours, minutes, seconds, millis)
+    }
+
+    /** Safely converts TTML XML cues (`<p begin=... end=.../dur=...>`) into UTF-8 WebVTT without failing on malformed XML. */
+    internal fun ttmlToVtt(text: String): String? = runCatching {
+        val tickRate = ttmlTickRate.find(text)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L } ?: 10_000_000L
+        val cues = ArrayList<String>()
+        for (m in ttmlElement.findAll(text)) {
+            val attrs = m.groupValues[1]
+            var beginRaw: String? = null
+            var endRaw: String? = null
+            var durRaw: String? = null
+            for (a in ttmlAttr.findAll(attrs)) {
+                val value = a.groupValues[2].ifEmpty { a.groupValues[3] }
+                when (a.groupValues[1].lowercase(java.util.Locale.ROOT)) {
+                    "begin" -> beginRaw = value
+                    "end" -> endRaw = value
+                    "dur" -> durRaw = value
+                }
+            }
+            val startMs = beginRaw?.let { parseTtmlTimeMs(it, tickRate) } ?: continue
+            val endMs = endRaw?.let { parseTtmlTimeMs(it, tickRate) }
+                ?: durRaw?.let { parseTtmlTimeMs(it, tickRate) }?.let { startMs + it }
+                ?: continue
+            if (endMs <= startMs) continue
+            val body = decodeXmlEntities(
+                xmlTag.replace(ttmlBr.replace(m.groupValues[2], "\n"), ""),
+            )
+            val lines = body.split('\n')
+                .map { it.replace(Regex("""[ \t\r]+"""), " ").trim() }
+                .dropWhile { it.isEmpty() }
+                .dropLastWhile { it.isEmpty() }
+            if (lines.isEmpty()) continue
+            cues += "${formatVttTime(startMs)} --> ${formatVttTime(endMs)}\n${lines.joinToString("\n")}"
+        }
+        if (cues.isEmpty()) null else "WEBVTT\n\n" + cues.joinToString("\n\n") + "\n"
+    }.getOrNull()
 
     fun normalize(raw: ByteArray, language: String? = null): Clean? {
         var data = raw
@@ -120,7 +211,11 @@ object SubtitleFiles {
             srtTime.containsMatchIn(text) -> ".srt" to srtTime.findAll(text).count()
             // WebVTT cues without the "WEBVTT" line: the player recognises a WebVTT file by that line only, so it is put in
             vttTime.containsMatchIn(text) -> { text = "WEBVTT\n\n" + text.trimStart(); ".vtt" to vttTime.findAll(text).count() }
-            ttmlCue.containsMatchIn(text) -> ".ttml" to ttmlCue.findAll(text).count()
+            ttmlCue.containsMatchIn(text) -> {
+                val vtt = ttmlToVtt(text) ?: return null
+                text = vtt
+                ".vtt" to vttTime.findAll(text).count()
+            }
             microDvd.containsMatchIn(text) -> ".sub" to microDvd.findAll(text).count()
             else -> return null
         }

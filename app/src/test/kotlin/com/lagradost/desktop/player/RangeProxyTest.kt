@@ -33,7 +33,7 @@ class RangeProxyTest {
         val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
         server.createContext("/stream.mp4") { ex ->
             val range = ex.requestHeaders.getFirst("Range")
-            if (range == "bytes=0-0") {
+            if (range == "bytes=0-511") {
                 probeHits.incrementAndGet()
             } else {
                 fullGetHits.incrementAndGet()
@@ -130,7 +130,7 @@ class RangeProxyTest {
 
         val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
         server.createContext("/empty.mp4") { ex ->
-            if (ex.requestHeaders.getFirst("Range") == "bytes=0-0") {
+            if (ex.requestHeaders.getFirst("Range") == "bytes=0-511") {
                 probeHits.incrementAndGet()
             } else {
                 fullGetHits.incrementAndGet()
@@ -198,7 +198,7 @@ class RangeProxyTest {
                         }
                         out.write(headers.toByteArray(Charsets.US_ASCII))
 
-                        if (rangeHeader == "bytes=0-0") {
+                        if (rangeHeader == "bytes=0-511") {
                             probeHits.incrementAndGet()
                             writeChunk(out, payload, 0, 16)
                             writeEndChunk(out)
@@ -236,6 +236,47 @@ class RangeProxyTest {
             PrivateNetworkGuard.testAllowedHosts = prevAllowed
             runCatching { serverSocket.close() }
             acceptThread.join(2000)
+        }
+    }
+
+    @Test
+    fun http206WithOctetStreamSniffsExtM3uDuringProbe() {
+        val m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+        var probeRange: String? = null
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/extensionless-stream") { ex ->
+            val range = ex.requestHeaders.getFirst("Range")
+            if (probeRange == null) probeRange = range
+            val (s, e) = if (range != null && range.startsWith("bytes=")) {
+                range.removePrefix("bytes=").split('-').let {
+                    it[0].toInt() to (it[1].toIntOrNull()?.coerceAtMost(m3u8.lastIndex) ?: m3u8.lastIndex)
+                }
+            } else {
+                0 to m3u8.lastIndex
+            }
+            val slice = m3u8.copyOfRange(s, e + 1)
+            ex.responseHeaders.add("Content-Type", "application/octet-stream")
+            ex.responseHeaders.add("Content-Range", "bytes $s-$e/${m3u8.size}")
+            ex.sendResponseHeaders(206, slice.size.toLong())
+            ex.responseBody.use { it.write(slice) }
+            ex.close()
+        }
+        server.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        var wrapped: String? = null
+        try {
+            wrapped = RangeProxy.wrap("http://127.0.0.1:${server.address.port}/extensionless-stream", emptyMap())
+            httpClient().newCall(Request.Builder().url(wrapped).head().build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("application/vnd.apple.mpegurl", resp.header("Content-Type"))
+            }
+            assertEquals("bytes=0-511", probeRange, "Probe must request bytes=0-511")
+            assertEquals(com.lagradost.cloudstream3.utils.ExtractorLinkType.M3U8, RangeProxy.detectedType(wrapped))
+        } finally {
+            RangeProxy.cancel(wrapped)
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            server.stop(0)
         }
     }
 

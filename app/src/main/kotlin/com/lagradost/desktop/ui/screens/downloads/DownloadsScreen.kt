@@ -97,7 +97,7 @@ fun DownloadsScreen() {
     val used by vm.usedBytes.observeAsState()
     val free by vm.availableBytes.observeAsState()
     val downloaded by vm.downloadBytes.observeAsState()
-    var folder by remember { mutableStateOf<VisualDownloadCached.Header?>(null) }
+    var folder by com.lagradost.desktop.core.rememberEntryState("downloads:folder") { mutableStateOf<VisualDownloadCached.Header?>(null) }
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
 
     if (!warming) {
@@ -118,14 +118,39 @@ fun DownloadsScreen() {
         }
     }
 
+    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    val timersActiveRef = remember { java.util.concurrent.atomic.AtomicBoolean(timersActive) }
+    timersActiveRef.set(timersActive)
+
     LaunchedEffect(Unit) { vm.updateHeaderList(ctx) }
     val changes = remember { mutableStateOf(0) }
+    val statusVersion = remember { mutableStateOf(0) }
+    val pendingListRefresh = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     DisposableEffect(Unit) {
         // the downloader calls these from its worker threads, several at once: counted on the UI thread (increments were lost)
         val status: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = { (_, type) ->
-            if (type == VideoDownloadManager.DownloadType.IsDone || type == VideoDownloadManager.DownloadType.IsStopped || type == VideoDownloadManager.DownloadType.IsFailed) java.awt.EventQueue.invokeLater { changes.value++ }
+            val isTerminal = type == VideoDownloadManager.DownloadType.IsDone ||
+                type == VideoDownloadManager.DownloadType.IsStopped ||
+                type == VideoDownloadManager.DownloadType.IsFailed
+            if (timersActiveRef.get()) {
+                java.awt.EventQueue.invokeLater {
+                    statusVersion.value++
+                    if (isTerminal) changes.value++
+                }
+            } else {
+                if (isTerminal) pendingListRefresh.set(true)
+            }
         }
-        val deleted: (Int) -> Unit = { java.awt.EventQueue.invokeLater { changes.value++ } }
+        val deleted: (Int) -> Unit = {
+            if (timersActiveRef.get()) {
+                java.awt.EventQueue.invokeLater {
+                    statusVersion.value++
+                    changes.value++
+                }
+            } else {
+                pendingListRefresh.set(true)
+            }
+        }
         VideoDownloadManager.downloadStatusEvent += status
         VideoDownloadManager.downloadDeleteEvent += deleted
         onDispose { VideoDownloadManager.downloadStatusEvent -= status; VideoDownloadManager.downloadDeleteEvent -= deleted }
@@ -136,8 +161,29 @@ fun DownloadsScreen() {
         vm.updateHeaderList(ctx)
         folder?.let { vm.updateChildList(ctx, getFolderName(DOWNLOAD_EPISODE_CACHE, it.data.id.toString())) }
     }
-    // the sizes of what is downloading grow: the lists are read again every few seconds while one runs
-    LaunchedEffect(Unit) {
+    val states = remember(statusVersion.value) {
+        runCatching { VideoDownloadManager.downloadStatus.toMap() }.getOrDefault(emptyMap())
+    }
+    val hasActiveDownloads = remember(states) {
+        states.values.any {
+            it == VideoDownloadManager.DownloadType.IsDownloading || it == VideoDownloadManager.DownloadType.IsPending
+        }
+    }
+    // single catch-up refresh when the window becomes active again
+    val wasActive = remember { mutableStateOf(timersActive) }
+    LaunchedEffect(timersActive) {
+        val resumed = timersActive && !wasActive.value
+        wasActive.value = timersActive
+        if (resumed) {
+            pendingListRefresh.set(false)
+            statusVersion.value++
+            vm.updateHeaderList(ctx)
+            folder?.let { vm.updateChildList(ctx, getFolderName(DOWNLOAD_EPISODE_CACHE, it.data.id.toString())) }
+        }
+    }
+    // the sizes of what is downloading grow: the lists are read again every few seconds only while the window is active and a download runs
+    LaunchedEffect(timersActive, hasActiveDownloads) {
+        if (!timersActive || !hasActiveDownloads) return@LaunchedEffect
         while (true) {
             kotlinx.coroutines.delay(4000)
             // downloadStatus is a plain HashMap updated on worker threads; snapshot safely so iteration never throws ConcurrentModificationException
@@ -155,15 +201,12 @@ fun DownloadsScreen() {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (folder != null) IconButton(Icons.Back, { folder = null; vm.clearChildren() }, tooltip = "All downloads", kind = ButtonKind.Standard, size = 40.dp)
                 com.lagradost.desktop.ui.fluent.PageHeader(folder?.data?.name ?: "Downloads", Modifier.weight(1f), icon = Icons.Download, tint = androidx.compose.ui.graphics.Color(0xFF3FBF7F), subtitle = if (folder != null) null else if ((downloaded ?: 0L) <= 0L && (free ?: 0L) > 0L) "${size(free ?: 0L)} free" else null) {
-                    // every download at once: pause the ones that run, or carry on with the paused ones (looked at once a second)
-                    var tick by remember { mutableStateOf(0) }
-                    LaunchedEffect(Unit) { while (true) { kotlinx.coroutines.delay(1000); tick++ } }
-                    val states = remember(tick) { runCatching { VideoDownloadManager.downloadStatus.toMap() }.getOrDefault(emptyMap()) }
+                    // every download at once: pause the ones that run, or carry on with the paused ones (event-driven via downloadStatusEvent)
                     val running = states.filterValues { it == VideoDownloadManager.DownloadType.IsDownloading || it == VideoDownloadManager.DownloadType.IsPending }.keys
                     val paused = states.filterValues { it == VideoDownloadManager.DownloadType.IsPaused }.keys
-                    if (running.isNotEmpty()) IconButton(Icons.Pause, { running.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Pause) }; tick++ }, tooltip = "Pause all downloads", kind = ButtonKind.Standard, size = 36.dp)
-                    else if (paused.isNotEmpty()) IconButton(Icons.Play, { paused.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Resume) }; tick++ }, tooltip = "Resume all downloads", kind = ButtonKind.Standard, size = 36.dp)
-                    IconButton(Icons.Refresh, { vm.updateHeaderList(ctx) }, tooltip = "Refresh", kind = ButtonKind.Standard, size = 36.dp)
+                    if (running.isNotEmpty()) IconButton(Icons.Pause, { running.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Pause) }; statusVersion.value++ }, tooltip = "Pause all downloads", kind = ButtonKind.Standard, size = 36.dp)
+                    else if (paused.isNotEmpty()) IconButton(Icons.Play, { paused.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Resume) }; statusVersion.value++ }, tooltip = "Resume all downloads", kind = ButtonKind.Standard, size = 36.dp)
+                    IconButton(Icons.Refresh, { statusVersion.value++; vm.updateHeaderList(ctx) }, tooltip = "Refresh", kind = ButtonKind.Standard, size = 36.dp)
                 }
             }
             val total = (used ?: 0L) + (free ?: 0L)
@@ -177,7 +220,9 @@ fun DownloadsScreen() {
             }
         }
         val res = if (folder == null) headers else children
-        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val headerListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val childListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val listState = if (folder == null) headerListState else childListState
         when (res) {
             null, is Resource.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
             is Resource.Failure -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { FText(res.errorString, color = c.textSecondary) }
@@ -296,7 +341,7 @@ private fun DownloadRow(item: VisualDownloadCached, onOpenFolder: (VisualDownloa
 // ---- what the downloads are doing, live -----------------------------------------------------------------------------------------------
 
 /** What a row's episodes are doing: [running] are the ids that download or wait (paused or not), [failed] how many failed */
-private class Live(val running: List<Int>, val paused: Boolean, val fraction: Float?, val done: Long, val total: Long, val failed: Int, val speed: Float = 0f)
+internal class Live(val running: List<Int>, val paused: Boolean, val fraction: Float?, val done: Long, val total: Long, val failed: Int, val speed: Float = 0f)
 
 /** "12 min left", "1 h 5 min left": how long [bytes] take at [speed] bytes a second */
 private fun timeLeft(bytes: Long, speed: Float): String {
@@ -343,35 +388,77 @@ private fun rememberEpisodes(item: VisualDownloadCached): List<DownloadObjects.D
 
 /** The downloader's events for [episodes], as one state: the row follows them at once (pause, resume, progress, the end) */
 @Composable
-private fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>): Live {
+internal fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>): Live {
     val ids = episodes.map { it.id }
+    val idSet = remember(ids) { ids.toSet() }
+    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    val timersActiveRef = remember { java.util.concurrent.atomic.AtomicBoolean(timersActive) }
+    timersActiveRef.set(timersActive)
     val states = remember(ids) { mutableStateMapOf<Int, Ev>().also { m -> for (id in ids) m[id] = evOf(id) } }
     // how fast each one comes in: measured over a second or more of the downloader's own progress reports, smoothed
     val rates = remember(ids) { mutableStateMapOf<Int, Float>() }
     val samples = remember(ids) { java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() }
-    DisposableEffect(ids) {
-        // the downloader calls these from its worker threads (one per download, at once): the read-modify-writes of the row's state are done on the
-        // UI thread, one after the other (a state or a speed could be lost between two of them)
-        val status: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = { (id, type) ->
-            if (id in ids) java.awt.EventQueue.invokeLater {
-                states[id] = evOf(id, type, states[id])
-                // paused, ended or failed: the speed it had says nothing any more
-                if (type != VideoDownloadManager.DownloadType.IsDownloading) { rates.remove(id); samples.remove(id) }
+    val pendingStatus = remember(ids) { java.util.concurrent.ConcurrentHashMap<Int, VideoDownloadManager.DownloadType>() }
+    val pendingProgress = remember(ids) { java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() }
+
+    fun applyStatus(id: Int, type: VideoDownloadManager.DownloadType) {
+        states[id] = evOf(id, type, states[id])
+        // paused, ended or failed: the speed it had says nothing any more
+        if (type != VideoDownloadManager.DownloadType.IsDownloading) {
+            rates.remove(id)
+            samples.remove(id)
+        }
+    }
+
+    fun applyProgress(id: Int, done: Long, total: Long) {
+        if (total > 0) states[id]?.let { states[id] = it.copy(fraction = (done.toFloat() / total).coerceIn(0f, 1f), done = done, total = total) }
+        val now = System.nanoTime()
+        val last = samples[id]
+        if (last == null || done < last.second) samples[id] = now to done
+        else if (now - last.first >= 1_000_000_000L) {
+            val bps = (done - last.second) * 1e9f / (now - last.first)
+            rates[id] = rates[id]?.let { it * 0.6f + bps * 0.4f } ?: bps
+            samples[id] = now to done
+        }
+    }
+
+    LaunchedEffect(ids, timersActive) {
+        if (!timersActive) return@LaunchedEffect
+        // Flush any buffered status transitions first, then the latest buffered progress once when the window regains visibility
+        if (pendingStatus.isNotEmpty()) {
+            for ((id, type) in pendingStatus.entries.toList()) {
+                if (pendingStatus.remove(id, type)) applyStatus(id, type)
             }
         }
-        val progress: (Triple<Int, Long, Long>) -> Unit = { (id, done, total) -> if (id in ids) java.awt.EventQueue.invokeLater {
-            if (total > 0) states[id]?.let { states[id] = it.copy(fraction = (done.toFloat() / total).coerceIn(0f, 1f), done = done, total = total) }
-            run {
-                val now = System.nanoTime()
-                val last = samples[id]
-                if (last == null || done < last.second) samples[id] = now to done
-                else if (now - last.first >= 1_000_000_000L) {
-                    val bps = (done - last.second) * 1e9f / (now - last.first)
-                    rates[id] = rates[id]?.let { it * 0.6f + bps * 0.4f } ?: bps
-                    samples[id] = now to done
+        if (pendingProgress.isNotEmpty()) {
+            for ((id, pair) in pendingProgress.entries.toList()) {
+                if (pendingProgress.remove(id, pair)) applyProgress(id, pair.first, pair.second)
+            }
+        }
+    }
+
+    DisposableEffect(ids) {
+        // the downloader calls these from its worker threads (one per download, at once): the read-modify-writes of the row's state are done on the
+        // UI thread, one after the other (a state or a speed could be lost between two of them). While the window is inactive, buffer the latest
+        // state/progress per episode so worker threads do not flood EventQueue.invokeLater.
+        val status: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = { (id, type) ->
+            if (id in idSet) {
+                if (timersActiveRef.get()) {
+                    java.awt.EventQueue.invokeLater { applyStatus(id, type) }
+                } else {
+                    pendingStatus[id] = type
                 }
             }
-        } }
+        }
+        val progress: (Triple<Int, Long, Long>) -> Unit = { (id, done, total) ->
+            if (id in idSet) {
+                if (timersActiveRef.get()) {
+                    java.awt.EventQueue.invokeLater { applyProgress(id, done, total) }
+                } else {
+                    pendingProgress[id] = done to total
+                }
+            }
+        }
         VideoDownloadManager.downloadStatusEvent += status
         VideoDownloadManager.downloadProgressEvent += progress
         onDispose {

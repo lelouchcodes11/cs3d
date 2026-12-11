@@ -94,10 +94,19 @@ open class FragmentManager internal constructor(internal val parentFragment: Fra
         fun <F : Fragment> findFragment(view: android.view.View): F = throw IllegalStateException("View $view does not have a Fragment set")
     }
 
+    private data class LifecycleCallbackHolder(
+        val callback: FragmentLifecycleCallbacks,
+        val recursive: Boolean,
+    )
+
     internal var host: FragmentActivity? = null
     private val added = ArrayList<Fragment>()
     private val backStack = ArrayList<BackStackRecord>()
     private val backStackListeners = ArrayList<OnBackStackChangedListener>()
+    private val lifecycleCallbacks = java.util.concurrent.CopyOnWriteArrayList<LifecycleCallbackHolder>()
+    private val pendingLock = Any()
+    private val pendingActions = ArrayDeque<BackStackRecord>()
+    private var executingActions = false
     private val handler = Handler(Looper.getMainLooper())
     private var destroyed = false
     private var hostState = Lifecycle.State.CREATED
@@ -110,7 +119,31 @@ open class FragmentManager internal constructor(internal val parentFragment: Fra
     private fun context(): Context? = parentFragment?.getContext() ?: host
 
     open fun beginTransaction(): FragmentTransaction = BackStackRecord(this)
-    open fun executePendingTransactions(): Boolean = true
+    open fun executePendingTransactions(): Boolean {
+        if (destroyed || executingActions) return false
+        var didSomething = false
+        executingActions = true
+        try {
+            while (true) {
+                val batch = synchronized(pendingLock) {
+                    if (pendingActions.isEmpty()) null
+                    else {
+                        val list = ArrayList(pendingActions)
+                        pendingActions.clear()
+                        list
+                    }
+                } ?: break
+                for (record in batch) {
+                    if (destroyed) break
+                    execute(record)
+                    didSomething = true
+                }
+            }
+        } finally {
+            executingActions = false
+        }
+        return didSomething
+    }
     open fun getFragments(): List<Fragment> = added.toList()
     open fun findFragmentByTag(tag: String?): Fragment? = added.lastOrNull { it.mTag == tag }
     open fun findFragmentById(id: Int): Fragment? = added.lastOrNull { it.mContainerId == id }
@@ -126,8 +159,52 @@ open class FragmentManager internal constructor(internal val parentFragment: Fra
         backStackListeners.remove(listener)
     }
 
-    open fun registerFragmentLifecycleCallbacks(cb: FragmentLifecycleCallbacks, recursive: Boolean) {}
-    open fun unregisterFragmentLifecycleCallbacks(cb: FragmentLifecycleCallbacks) {}
+    open fun registerFragmentLifecycleCallbacks(cb: FragmentLifecycleCallbacks, recursive: Boolean) {
+        lifecycleCallbacks.add(LifecycleCallbackHolder(cb, recursive))
+    }
+
+    open fun unregisterFragmentLifecycleCallbacks(cb: FragmentLifecycleCallbacks) {
+        lifecycleCallbacks.removeIf { it.callback === cb }
+    }
+
+    private fun dispatchLifecycle(onlyRecursive: Boolean = false, action: (FragmentLifecycleCallbacks, FragmentManager) -> Unit) {
+        for (holder in lifecycleCallbacks) {
+            if (!onlyRecursive || holder.recursive) {
+                action(holder.callback, this)
+            }
+        }
+        parentFragment?.mFragmentManager?.dispatchLifecycle(onlyRecursive = true, action = action)
+    }
+
+    internal fun dispatchOnFragmentAttached(f: Fragment, context: Context) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentAttached(fm, f, context) }
+
+    internal fun dispatchOnFragmentCreated(f: Fragment, savedInstanceState: Bundle?) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentCreated(fm, f, savedInstanceState) }
+
+    internal fun dispatchOnFragmentViewCreated(f: Fragment, v: android.view.View, savedInstanceState: Bundle?) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentViewCreated(fm, f, v, savedInstanceState) }
+
+    internal fun dispatchOnFragmentStarted(f: Fragment) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentStarted(fm, f) }
+
+    internal fun dispatchOnFragmentResumed(f: Fragment) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentResumed(fm, f) }
+
+    internal fun dispatchOnFragmentPaused(f: Fragment) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentPaused(fm, f) }
+
+    internal fun dispatchOnFragmentStopped(f: Fragment) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentStopped(fm, f) }
+
+    internal fun dispatchOnFragmentViewDestroyed(f: Fragment) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentViewDestroyed(fm, f) }
+
+    internal fun dispatchOnFragmentDestroyed(f: Fragment) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentDestroyed(fm, f) }
+
+    internal fun dispatchOnFragmentDetached(f: Fragment) =
+        dispatchLifecycle { cb, fm -> cb.onFragmentDetached(fm, f) }
     open fun getPrimaryNavigationFragment(): Fragment? = null
     open fun putFragment(bundle: Bundle, key: String, fragment: Fragment) {}
     open fun getFragment(bundle: Bundle, key: String): Fragment? = null
@@ -157,6 +234,7 @@ open class FragmentManager internal constructor(internal val parentFragment: Fra
     }
 
     open fun popBackStackImmediate(): Boolean {
+        executePendingTransactions()
         val record = backStack.removeLastOrNull() ?: return false
         record.reverse()
         backStackListeners.toList().forEach { it.onBackStackChanged() }
@@ -164,6 +242,7 @@ open class FragmentManager internal constructor(internal val parentFragment: Fra
     }
 
     open fun popBackStackImmediate(name: String?, flags: Int): Boolean {
+        executePendingTransactions()
         if (name == null) return popBackStackImmediate()
         val idx = backStack.indexOfLast { it.mName == name }
         if (idx < 0) return false
@@ -173,7 +252,13 @@ open class FragmentManager internal constructor(internal val parentFragment: Fra
     }
 
     internal fun scheduleCommit(record: BackStackRecord) {
-        handler.post { execute(record) }
+        val shouldPost = synchronized(pendingLock) {
+            pendingActions.addLast(record)
+            pendingActions.size == 1
+        }
+        if (shouldPost) {
+            handler.post { executePendingTransactions() }
+        }
     }
 
     internal fun execute(record: BackStackRecord) {

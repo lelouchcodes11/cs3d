@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModel
@@ -138,16 +139,57 @@ private fun Route.tab(): Tab? = when (this) {
     else -> null
 }
 
-/** One page in the back stack, with the ViewModels that only live while it is in the stack */
+/** Typed in-memory UI state scoped to a single navigation [Entry] lifetime */
+class EntryStateStore {
+    private val values = HashMap<String, Any>()
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> getOrPut(key: String, defaultValue: () -> T): T {
+        val existing = values[key]
+        if (existing != null) return existing as T
+        return defaultValue().also { values[key] = it }
+    }
+
+    operator fun contains(key: String): Boolean = key in values
+
+    val size: Int get() = values.size
+
+    fun clear() = values.clear()
+}
+
+/** One page in the back stack, with the ViewModels and UI state that only live while it is in the stack */
 class Entry(val route: Route) {
     val id = nextId++
     val vms = VmScope()
+    val uiState = EntryStateStore()
 
     /** A page opened with "play / resume" starts the player once; coming back to it (Back from the player) must not start it again */
     var autoStartDone = false
 
+    /** Releases ViewModels and per-entry UI state when this entry leaves the back stack */
+    fun clear() {
+        vms.clear()
+        uiState.clear()
+    }
+
     private companion object {
         var nextId = 0L
+    }
+}
+
+/** The active navigation [Entry] provided by `PageHost` (null outside `PageHost` or during off-screen warmup) */
+val LocalNavEntry = staticCompositionLocalOf<Entry?> { null }
+
+/**
+ * Remembers UI state scoped to the active navigation [Entry] so Back navigation restores it without serialization.
+ * Falls back to plain [remember] during off-screen warmup (`LocalWarmup.current`) or when no [LocalNavEntry] is present.
+ */
+@Composable
+fun <T : Any> rememberEntryState(key: String, init: () -> T): T {
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    val entry = if (warming) null else LocalNavEntry.current
+    return remember(entry?.id, key, warming) {
+        entry?.uiState?.getOrPut(key, init) ?: init()
     }
 }
 
@@ -213,7 +255,7 @@ object Navigator {
             // a search page is reused: the new query replaces the old one
             if (route is Route.Search && top is Route.Search) {
                 val old = stack.removeAt(stack.lastIndex)
-                old.vms.clear()
+                old.clear()
             }
             // Into a video: the page first dims to the player's dark page, then the video page (which has a window of its own that no fade reaches)
             // takes over. It was a hard cut from a bright page to black.
@@ -230,7 +272,7 @@ object Navigator {
                 lastWasBack = false
                 stack.add(Entry(route))
                 // the oldest page above the first one goes: Back still ends on Home after a long chain of titles
-                while (stack.size > 40) stack.removeAt(1).vms.clear()
+                while (stack.size > 40) stack.removeAt(1).clear()
             }
             if (dimMs <= 0) push() else {
                 enteringPlayer = true
@@ -254,7 +296,7 @@ object Navigator {
                 stack.subList(root + 1, stack.size).none { val t = it.route.tab(); t != null && t != tab }
             if (inside) {
                 lastWasBack = true
-                while (stack.size > root + 1) stack.removeAt(stack.lastIndex).vms.clear()
+                while (stack.size > root + 1) stack.removeAt(stack.lastIndex).clear()
             } else go(tab.route)
         }
     }
@@ -263,7 +305,7 @@ object Navigator {
     fun reset(route: Route) {
         EventQueue.invokeLater {
             flushEntering()
-            stack.forEach { it.vms.clear() }
+            stack.forEach { it.clear() }
             stack.clear()
             lastWasBack = false
             stack.add(Entry(route))
@@ -292,7 +334,7 @@ object Navigator {
                 flushEntering()
                 if (stack.size > 1 && stack.last().route !is Route.Setup) {
                     lastWasBack = true
-                    stack.removeAt(stack.lastIndex).vms.clear()
+                    stack.removeAt(stack.lastIndex).clear()
                 }
             }
         }
@@ -329,7 +371,7 @@ object NativeUi {
                     val popAndGo = {
                         EventQueue.invokeLater {
                             if (Navigator.stack.lastOrNull()?.route is Route.Player && Navigator.stack.size > 1) {
-                                Navigator.stack.removeAt(Navigator.stack.lastIndex).vms.clear()
+                                Navigator.stack.removeAt(Navigator.stack.lastIndex).clear()
                             }
                             Navigator.go(target)
                         }

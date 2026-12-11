@@ -19,6 +19,7 @@ data class WebCookie(
     val expires: Long? = null,
     val secure: Boolean = false,
     val httpOnly: Boolean = false,
+    val sameSite: String? = null,
 ) {
     val key: String get() = "$name\u0000${domain.lowercase()}\u0000$path"
     fun expired(now: Long = System.currentTimeMillis()) = expires != null && expires <= now
@@ -32,6 +33,14 @@ data class WebCookie(
  */
 object WebCookies {
     private const val TAG = "WebCookies"
+
+    /** Normalizes a SameSite attribute to "NONE", "LAX", "STRICT", or null if unspecified/invalid. */
+    fun normalizeSameSite(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+        "none" -> "NONE"
+        "lax" -> "LAX"
+        "strict" -> "STRICT"
+        else -> null
+    }
 
     /** The browser engine that mirrors the jar while it runs */
     interface BrowserBackend {
@@ -222,9 +231,11 @@ object WebCookies {
                         val map = LinkedHashMap<String, WebCookie>()
                         for (i in 0 until array.length()) {
                             val o = array.getJSONObject(i)
+                            val sameSite = if (o.has("ss") && !o.isNull("ss")) normalizeSameSite(o.optString("ss")) else null
                             val c = WebCookie(
                                 o.getString("n"), o.optString("v"), o.getString("d"), o.optString("p", "/"),
                                 if (o.has("e")) o.getLong("e") else null, o.optBoolean("s"), o.optBoolean("h"),
+                                sameSite,
                             )
                             if (!c.expired()) map[c.key] = c
                         }
@@ -253,6 +264,7 @@ object WebCookies {
                 if (c.expires != null) o.put("e", c.expires)
                 if (c.secure) o.put("s", true)
                 if (c.httpOnly) o.put("h", true)
+                normalizeSameSite(c.sameSite)?.let { o.put("ss", it) }
                 array.put(o)
             }
             val bytes = cipher.encrypt(array.toString().toByteArray(Charsets.UTF_8))
@@ -400,6 +412,7 @@ object WebCookies {
         var path = "/"
         var secure = false
         var httpOnly = false
+        var sameSite: String? = null
         var expires: Long? = null
         var maxAge: Long? = null
         for (attr in parts.drop(1)) {
@@ -411,12 +424,13 @@ object WebCookies {
                 "path" -> path = av.ifEmpty { "/" }
                 "secure" -> secure = true
                 "httponly" -> httpOnly = true
+                "samesite" -> sameSite = normalizeSameSite(av)
                 "max-age" -> maxAge = av.toLongOrNull()
                 "expires" -> expires = parseHttpDate(av)
             }
         }
         maxAge?.let { expires = System.currentTimeMillis() + it * 1000 }
-        val cookie = WebCookie(name, v, domain, path, expires, secure, httpOnly)
+        val cookie = WebCookie(name, v, domain, path, expires, secure, httpOnly, sameSite)
         if (cookie.expired() && domain == host) {
             // "name=; Max-Age=0" for a page's address, as extensions write it to wipe a cookie (Nepu's cf_clearance): it names no domain, but a site's clearance
             // cookie is a domain cookie (".host"), a different key. Every cookie of that name the page would be sent is deleted, from the engine's jar as well,
@@ -497,14 +511,71 @@ object WebCookies {
         scheduleSave()
     }
 
+    /**
+     * Reconciles this jar against an authoritative host snapshot for [hosts]: inserts/updates all
+     * non-expired cookies in [authoritative] and removes any previously cached cookies matching
+     * [hosts] that are absent from [authoritative], without generating outbound worker tombstones.
+     */
+    fun reconcileHosts(hosts: Collection<String>, authoritative: List<WebCookie>) {
+        ensureLoaded()
+        val reconciledHosts = hosts.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toSet()
+        val now = System.currentTimeMillis()
+        val present = LinkedHashMap<String, WebCookie>()
+        for (c in authoritative) {
+            if (!c.expired(now)) {
+                present[c.key] = c.copy(sameSite = normalizeSameSite(c.sameSite))
+            }
+        }
+        val changed = synchronized(lock) {
+            var modified = false
+            if (reconciledHosts.isNotEmpty()) {
+                val toRemove = cookies.values.filter { existing ->
+                    existing.key !in present && reconciledHosts.any { h -> domainMatches(h, existing.domain) }
+                }
+                for (existing in toRemove) {
+                    cookies.remove(existing.key)
+                    backend?.let { b -> runCatching { b.delete(existing) } }
+                    modified = true
+                }
+            }
+            for ((k, c) in present) {
+                val previous = cookies[k]
+                val hadTombstone = tombstones.remove(k) != null
+                if (previous != c || hadTombstone) {
+                    cookies[k] = c
+                    val keptFromBrowser = cloudflareCookie(c.name)
+                    if (keptFromBrowser && backend != null) noteKept(c)
+                    backend?.let { b -> runCatching { if (!keptFromBrowser) b.push(c) } }
+                    modified = true
+                }
+            }
+            if (modified) revision++
+            modified
+        }
+        if (changed) scheduleSave()
+    }
+
     /** The running engine's whole jar after a page load: it becomes this jar (the engine got this jar when it started) */
     internal fun replaceAll(fromBrowser: List<WebCookie>, ticket: ReadTicket): Boolean {
         ensureLoaded()
-        val map = LinkedHashMap<String, WebCookie>()
-        for (c in fromBrowser) if (!c.expired()) map[c.key] = c
+        val incoming = LinkedHashMap<String, WebCookie>()
+        for (c in fromBrowser) if (!c.expired()) incoming[c.key] = c
         val changed = synchronized(lock) {
             if (ticket.backend !== backend || ticket.revision != revision || ticket.sequence < acceptedRead) return false
             acceptedRead = ticket.sequence
+            val map = LinkedHashMap<String, WebCookie>(incoming.size)
+            for ((k, c) in incoming) {
+                val existing = cookies[k]
+                val normalizedSameSite = normalizeSameSite(c.sameSite)
+                val merged = if (normalizedSameSite == null && existing != null && existing.value == c.value && existing.sameSite != null) {
+                    c.copy(sameSite = existing.sameSite)
+                } else if (normalizedSameSite != c.sameSite) {
+                    c.copy(sameSite = normalizedSameSite)
+                } else {
+                    c
+                }
+                map[k] = merged
+            }
             val same = map.keys == cookies.keys && map.all { (k, c) -> cookies[k] == c }
             if (!same) cookies = map
             !same

@@ -877,8 +877,9 @@ object PluginManager {
             }
             synchronized(classLoaders) { classLoaders[loader] = instance }
             synchronized(settingsOnlyLock) {
+                val previousSuppressed = BasePlugin.registrationSuppressed
                 BasePlugin.registrationSuppressed = true
-                try { instance.load(context) } finally { BasePlugin.registrationSuppressed = false }
+                try { instance.load(context) } finally { BasePlugin.registrationSuppressed = previousSuppressed }
             }
             synchronized(settingsOnly) { settingsOnly[path] = instance }
             SettingsOnlyResult.Loaded(instance)

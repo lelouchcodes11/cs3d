@@ -134,6 +134,7 @@ object CheckWindow {
                 openFor.remove(host, done)
                 done.complete(Unit)
                 page?.let { p -> withContext(NonCancellable) { runCatching { onMain { p.close() } } } }
+                CloudflareGate.clearPhase(host)
                 showing = false
                 current = null
             }
@@ -166,6 +167,7 @@ object CheckWindow {
         val name = runCatching { CloudflareGate.apisOfHost(host).firstOrNull() }.getOrNull() ?: host.removePrefix("www.")
         val shown = onMain { page.show(name) }
         if (!shown) { Log.i(TAG, "the check window of $host could not be shown"); return }
+        CloudflareGate.markWindowOpen(host)
         showing = true
         current = page
         Log.i(TAG, "the check of $host is shown to the user (for $name)")
@@ -207,9 +209,10 @@ object CheckWindow {
                     onPassed()
                     // a moment of "Done" before it goes: the user sees that the click worked
                     page.dialog?.passed = true
+                    CloudflareGate.markCompleting(host)
                     delay(700)
                     onMain { page.hide() }
-                    showing = false
+                    // Stay in COMPLETING until supervise() finishes teardown in finally, so CloudflareSolveBar does not slide back in.
                     delay(5_000)
                     return
                 }
@@ -219,7 +222,7 @@ object CheckWindow {
     }
 
     /** The app is behind other windows or minimised: its taskbar button flashes until it is brought up (a check waits for a click) */
-    private fun attention() {
+    internal fun attention() {
         if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) return
         java.awt.EventQueue.invokeLater {
             runCatching {

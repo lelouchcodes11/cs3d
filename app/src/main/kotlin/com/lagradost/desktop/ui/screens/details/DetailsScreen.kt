@@ -599,7 +599,7 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
             if (cast.isNotEmpty() || tmdbCast.isNotEmpty() || d.actorsText.str() != null) add(DetailsTab.Cast)
             if (tmdb != null) add(DetailsTab.About)
         }
-        var tab by remember(route.url) { mutableStateOf<DetailsTab?>(null) }
+        var tab by com.lagradost.desktop.core.rememberEntryState("details:tab") { mutableStateOf<DetailsTab?>(null) }
         // dev: /details?...&tab=Cast picks a tab (and scrolls down to it)
         LaunchedEffect(DetailsDev.tab, tabs) { DetailsDev.tab?.let { n -> tabs.firstOrNull { it.name.equals(n, true) }?.let { tab = it; DetailsDev.tab = null; listState.scrollToItem(1) } } }
         val shown = tab?.takeIf { it in tabs } ?: tabs.firstOrNull()

@@ -188,9 +188,11 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         mContext = context
         mFragmentManager = fm
         mParentFragment = fm.parentFragment
-        onAttach(requireContext())
+        val attachedContext = requireContext()
+        onAttach(attachedContext)
         if (host != null) onAttach(host as Activity)
         mParentFragment?.onAttachFragment(this)
+        fm.dispatchOnFragmentAttached(this, attachedContext)
     }
 
     internal fun performCreate(savedInstanceState: Bundle?) {
@@ -198,6 +200,7 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         onCreate(savedInstanceState)
         mCreated = true
         mLifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        mFragmentManager?.dispatchOnFragmentCreated(this, savedInstanceState)
     }
 
     internal open fun performCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View? {
@@ -212,6 +215,7 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         if (view != null) {
             mViewLifecycleOwner?.registry?.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
             onViewCreated(view, savedInstanceState)
+            mFragmentManager?.dispatchOnFragmentViewCreated(this, view, savedInstanceState)
             onViewStateRestored(savedInstanceState)
         } else {
             mViewLifecycleOwner = null
@@ -227,6 +231,7 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         onStart()
         mLifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         mViewLifecycleOwner?.registry?.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        mFragmentManager?.dispatchOnFragmentStarted(this)
         mChildFragmentManager?.dispatchStart()
     }
 
@@ -236,6 +241,7 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         onResume()
         mLifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         mViewLifecycleOwner?.registry?.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        mFragmentManager?.dispatchOnFragmentResumed(this)
         mChildFragmentManager?.dispatchResume()
     }
 
@@ -246,6 +252,7 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         mLifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         mResumed = false
         onPause()
+        mFragmentManager?.dispatchOnFragmentPaused(this)
     }
 
     internal open fun performStop() {
@@ -255,9 +262,11 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         mLifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         mStarted = false
         onStop()
+        mFragmentManager?.dispatchOnFragmentStopped(this)
     }
 
     internal open fun performDestroyView() {
+        val hadView = mView != null
         mChildFragmentManager?.dispatchDestroyView()
         mViewLifecycleOwner?.registry?.let {
             if (it.currentState.isAtLeast(Lifecycle.State.CREATED)) it.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
@@ -268,21 +277,26 @@ open class Fragment : LifecycleOwner, ViewModelStoreOwner, ActivityResultCaller 
         }
         mView = null
         mViewLifecycleOwner = null
+        if (hadView) mFragmentManager?.dispatchOnFragmentViewDestroyed(this)
     }
 
     internal open fun performDestroy() {
+        val wasCreated = mCreated
         mChildFragmentManager?.dispatchDestroy()
         mLifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         onDestroy()
         mViewModelStore.clear()
         mCreated = false
+        if (wasCreated) mFragmentManager?.dispatchOnFragmentDestroyed(this)
     }
 
     internal fun performDetach() {
+        val fm = mFragmentManager
         onDetach()
         mHost = null
         mContext = null
         mFragmentManager = null
+        fm?.dispatchOnFragmentDetached(this)
     }
 
     internal class FragmentViewLifecycleOwner : LifecycleOwner {

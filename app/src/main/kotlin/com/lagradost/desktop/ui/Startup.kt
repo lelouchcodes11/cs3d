@@ -5,7 +5,6 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,12 +28,15 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.unit.dp
+import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentMotion
+import com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.coroutineScope
@@ -240,25 +242,16 @@ fun StartupReveal(content: @Composable () -> Unit) {
             ) {
                 val accent = c.accent
                 val track = c.text.copy(alpha = 0.10f)
-                val motion = rememberInfiniteTransition()
-                val phase by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart))
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     // the logo sits exactly where the native splash showed it
                     if (logo != null) Image(logo, "CloudStream", Modifier.size(Startup.LOGO_DP.dp))
                     Box(Modifier.height(28.dp))
                     // one slim indeterminate line
-                    Box(
-                        Modifier.width(132.dp).height(3.dp)
-                            .graphicsLayer { alpha = lineAlpha }
-                            .drawBehind {
-                                val r = CornerRadius(size.height / 2)
-                                drawRoundRect(track, cornerRadius = r)
-                                val w = size.width * 0.32f
-                                val x = (size.width + w) * FluentMotion.standard.transform(phase) - w
-                                val left = x.coerceAtLeast(0f)
-                                val right = (x + w).coerceAtMost(size.width)
-                                if (right > left) drawRoundRect(accent, Offset(left, 0f), Size(right - left, size.height), r)
-                            },
+                    StartupProgressLine(
+                        showLine = showLine,
+                        lineAlpha = lineAlpha,
+                        track = track,
+                        accent = accent,
                     )
                     Box(Modifier.height(12.dp))
                     FText(Startup.stage, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1, modifier = Modifier.graphicsLayer { alpha = lineAlpha })
@@ -266,4 +259,45 @@ fun StartupReveal(content: @Composable () -> Unit) {
             }
         }
     }
+}
+
+@Composable
+internal fun StartupProgressLine(
+    showLine: Boolean,
+    lineAlpha: Float,
+    track: Color,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    val policy = LocalUiMotionPolicy.current
+    val animate = showLine && lineAlpha > 0f && policy.continuousAnimationsActive
+    val phaseState = if (animate) {
+        LocalSharedInfiniteTransition.current.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart),
+            label = "StartupProgressLine",
+        )
+    } else {
+        androidx.compose.runtime.rememberUpdatedState(0.5f)
+    }
+    Box(
+        modifier
+            .width(132.dp)
+            .height(3.dp)
+            .graphicsLayer { alpha = lineAlpha }
+            .drawBehind {
+                val r = CornerRadius(size.height / 2)
+                drawRoundRect(track, cornerRadius = r)
+                val w = size.width * 0.32f
+                val x = if (animate) {
+                    (size.width + w) * FluentMotion.standard.transform(phaseState.value) - w
+                } else {
+                    (size.width - w) * 0.5f
+                }
+                val left = x.coerceAtLeast(0f)
+                val right = (x + w).coerceAtMost(size.width)
+                if (right > left) drawRoundRect(accent, Offset(left, 0f), Size(right - left, size.height), r)
+            },
+    )
 }

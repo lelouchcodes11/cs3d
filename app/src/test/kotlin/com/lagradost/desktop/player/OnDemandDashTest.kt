@@ -525,4 +525,103 @@ class OnDemandDashTest {
             HlsProxy.cancel(servedUrl)
         }
     }
+
+    @Test
+    fun staticDashPreservesAllDistinctAudioLanguagesAndParsesVttAndTtmlSubtitles() {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/") { ex ->
+            val body = when (ex.requestURI.path) {
+                "/multi.mpd" -> """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1000" initialization="v_init.mp4" media="v_${'$'}Number${'$'}.m4s" duration="4000" startNumber="1"/>
+   <Representation id="v1" bandwidth="2000000" height="1080" codecs="avc1.64001f"/>
+  </AdaptationSet>
+  <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en" label="English">
+   <SegmentTemplate timescale="1000" initialization="en_init_${'$'}RepresentationID${'$'}.mp4" media="en_${'$'}RepresentationID${'$'}_${'$'}Number${'$'}.m4s" duration="4000" startNumber="1"/>
+   <Representation id="en_low" bandwidth="64000" codecs="mp4a.40.2"/>
+   <Representation id="en_high" bandwidth="192000" codecs="mp4a.40.2"/>
+  </AdaptationSet>
+  <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="es">
+   <Label>Spanish</Label>
+   <SegmentTemplate timescale="1000" initialization="es_init.mp4" media="es_${'$'}Number${'$'}.m4s" duration="4000" startNumber="1"/>
+   <Representation id="es1" bandwidth="128000" codecs="mp4a.40.2"/>
+  </AdaptationSet>
+  <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="ja" label="Japanese">
+   <SegmentTemplate timescale="1000" initialization="ja_init.mp4" media="ja_${'$'}Number${'$'}.m4s" duration="4000" startNumber="1"/>
+   <Representation id="ja1" bandwidth="96000" codecs="mp4a.40.2"/>
+  </AdaptationSet>
+  <AdaptationSet contentType="text" mimeType="text/vtt" lang="en" label="English CC">
+   <Representation id="sub_en" bandwidth="1000">
+    <BaseURL>subs/en.vtt</BaseURL>
+   </Representation>
+  </AdaptationSet>
+  <AdaptationSet contentType="text" mimeType="application/ttml+xml" lang="de">
+   <Label>German</Label>
+   <Representation id="sub_de" bandwidth="1000">
+    <BaseURL>subs/de.ttml</BaseURL>
+   </Representation>
+  </AdaptationSet>
+  <AdaptationSet contentType="text" mimeType="text/vtt" lang="xx" label="Evil">
+   <Representation id="sub_evil" bandwidth="1000">
+    <BaseURL>http://169.254.169.254/latest/meta-data/</BaseURL>
+   </Representation>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+                "/subs/en.vtt" -> "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nHello\n".toByteArray()
+                "/subs/de.ttml" -> """<?xml version="1.0" encoding="UTF-8"?><tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:00:01.000" end="00:00:03.000">Hallo</p></div></body></tt>""".toByteArray()
+                else -> "seg:${ex.requestURI.path}".toByteArray()
+            }
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        server.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        var files: OnDemandDash.Files? = null
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            files = OnDemandDash.resolve("$base/multi.mpd", emptyMap())
+            assertNotNull(files)
+            assertEquals(1080, files.height)
+            assertEquals(3, files.audioTracks.size, "Expected 3 distinct audio languages, got: ${files.audioTracks}")
+            assertEquals(listOf("en", "es", "ja"), files.audioTracks.map { it.language })
+            assertEquals(listOf("English", "Spanish", "Japanese"), files.audioTracks.map { it.label })
+            assertEquals(files.audioTracks.first().url, files.audio)
+
+            // Best bitrate rung (192k) chosen for English
+            val client = OkHttpClient()
+            val enPl = client.newCall(Request.Builder().url(files.audioTracks[0].url).build()).execute().use { it.body.string() }
+            assertTrue(enPl.contains("en_en_high"), "Expected highest bandwidth English representation: $enPl")
+
+            // Embedded WebVTT and TTML subtitles parsed; private-IP subtitle blocked
+            assertEquals(2, files.subtitles.size, "Expected 2 allowed subtitles (private IP skipped): ${files.subtitles}")
+            assertEquals("English CC", files.subtitles[0].name)
+            assertEquals("en", files.subtitles[0].language)
+            assertEquals("$base/subs/en.vtt", files.subtitles[0].url)
+            assertEquals("German", files.subtitles[1].name)
+            assertEquals("de", files.subtitles[1].language)
+            assertEquals("$base/subs/de.ttml", files.subtitles[1].url)
+
+            // Registered in HlsProxy.streamSubtitles for MpvPlayer.addStreamSubtitles
+            val registeredSubs = HlsProxy.streamSubtitles(files.video)
+            assertEquals(2, registeredSubs.size)
+            assertNotNull(HlsProxy.fetchSessionResource(files.video, "$base/subs/en.vtt", 1024 * 1024))
+            assertNotNull(HlsProxy.fetchSessionResource(files.video, "$base/subs/de.ttml", 1024 * 1024))
+
+            // cancelAll cancels video and all 3 audio proxy sessions
+            files.cancelAll()
+            for (addr in listOf(files.video) + files.audioTracks.map { it.url }) {
+                val code = client.newCall(Request.Builder().url(addr).build()).execute().use { it.code }
+                assertEquals(404, code, "Expected 404 after cancelAll() for $addr")
+            }
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            files?.cancelAll()
+            server.stop(0)
+        }
+    }
 }
