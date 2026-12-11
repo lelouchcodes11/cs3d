@@ -1,6 +1,8 @@
 package com.lagradost.desktop.ui.screens.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,11 +29,14 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.ui.CaptionStyleCompat
@@ -46,12 +51,17 @@ import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.subti
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesScreen
 import com.lagradost.desktop.player.SubtitleStyler
 import com.lagradost.desktop.ui.LegacyContent
+import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.Button
 import com.lagradost.desktop.ui.fluent.ButtonKind
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.Icons
+import com.lagradost.desktop.ui.fluent.fluentClickable
+import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.mihon.presentation.settings.Preference
+import kotlinx.collections.immutable.toPersistentList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -84,13 +94,29 @@ fun SubtitleStyleEditor(modifier: Modifier = Modifier, initial: SaveCaptionStyle
             stringResource(R.string.subs_window_color), stringResource(R.string.subtitles_remove_bloat),
         )
         val fontTitle = stringResource(R.string.subs_font)
+        val layoutTitle = stringResource(R.string.pref_category_player_layout)
         val fontRow = fontChoice(fontTitle, stringResource(R.string.normal), style)
+        val universal = Appearance.subtitleUniversal
         val prefs = SubtitlesScreen.getPreferences().mapNotNull { p ->
             when (p) {
-                is Preference.PreferenceGroup -> p.copy(
-                    preferenceItems = p.preferenceItems.filter { it.title !in hidden }
+                is Preference.PreferenceGroup -> {
+                    val items = p.preferenceItems.filter { it.title !in hidden }
                         .map { item -> if (item is Preference.PreferenceItem.ListPreference<*> && item.title == fontTitle) fontRow.copy(icon = item.icon) else item }
-                ).takeIf { it.preferenceItems.isNotEmpty() }
+                        .let { list ->
+                            if (p.title == layoutTitle && !universal) {
+                                list + Preference.PreferenceItem.CustomPreference(
+                                    title = "ASS/SSA override notice",
+                                    content = {
+                                        SubtitleAssOverrideNotice(
+                                            onSwitchToUniversal = ::enableUniversalSubtitleMode,
+                                            modifier = Modifier.padding(top = 6.dp),
+                                        )
+                                    },
+                                )
+                            } else list
+                        }
+                    p.copy(preferenceItems = items.toPersistentList()).takeIf { it.preferenceItems.isNotEmpty() }
+                }
                 is Preference.PreferenceItem.CustomPreference -> null // the Android preview, replaced by SubtitlePreview
                 else -> p
             }
@@ -124,18 +150,97 @@ fun SubtitleStyleEditor(modifier: Modifier = Modifier, initial: SaveCaptionStyle
     }
 }
 
+/** Enables Universal subtitle mode so ASS/SSA tracks follow the configured position and style, then re-applies to mpv. */
+internal fun enableUniversalSubtitleMode() {
+    Appearance.subtitleUniversal = true
+    Appearance.save()
+    val now = subtitleStyleState.value
+    com.lagradost.desktop.core.ioTask { applyStyleEvent.invoke(now) }
+}
+
+/**
+ * Compact inline warning shown near subtitle position controls when [Appearance.subtitleUniversal] is false,
+ * explaining that ASS/SSA tracks keep their own positioning in Subtitle's own mode with a quick switch to Universal.
+ */
+@Composable
+internal fun SubtitleAssOverrideNotice(
+    onSwitchToUniversal: () -> Unit,
+    darkSurface: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val c = Fluent.colors
+    val dark = darkSurface || c.dark
+    val shape = RoundedCornerShape(10.dp)
+    val amber = if (dark) Color(0xFFFFB148) else Color(0xFF9D5D00)
+    val bg = amber.copy(alpha = if (dark) 0.12f else 0.10f)
+    val borderColor = amber.copy(alpha = if (dark) 0.32f else 0.35f)
+    val bodyColor = if (dark) Color(0xFFFFD6A7) else c.text
+    val actionColor = if (dark) c.accentText else c.accent
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bg, shape)
+            .border(1.dp, borderColor, shape)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(Icons.Info, Modifier.padding(top = 2.dp), size = 14.dp, tint = amber)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FText(
+                "ASS and SSA subtitles keep their own position in Subtitle's own mode.",
+                style = Fluent.type.caption,
+                color = bodyColor,
+                maxLines = 4,
+            )
+            FText(
+                "Switch to Universal",
+                Modifier.clip(RoundedCornerShape(4.dp))
+                    .fluentClickable(source, true, RoundedCornerShape(4.dp), Role.Button, onSwitchToUniversal),
+                style = Fluent.type.caption.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    textDecoration = if (hovered) TextDecoration.Underline else TextDecoration.None,
+                ),
+                color = actionColor,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private const val MAX_PREVIEW_ELEVATION_DP = 60f
+
+/**
+ * Extra (top, bottom) vertical padding for [SubtitlePreview]: top alignments (7..9) push text downward from the top edge,
+ * bottom alignments (1..3 or Automatic) push text upward from the bottom edge, and middle alignments (4..6) stay centered.
+ */
+internal fun subtitlePreviewVerticalPadding(alignment: Int?, elevation: Int): Pair<Dp, Dp> {
+    val resolved = alignment ?: CustomDecoder.SSA_ALIGNMENT_BOTTOM_CENTER
+    val offset = (elevation.coerceIn(0, 400) / 6f).coerceAtMost(MAX_PREVIEW_ELEVATION_DP).dp
+    return when (resolved) {
+        in 7..9 -> offset to 0.dp
+        in 4..6 -> 0.dp to 0.dp
+        else -> 0.dp to offset
+    }
+}
+
 /** A sample line over a dark picture, drawn the way the style will look in the player */
 @Composable
 fun SubtitlePreview(style: SaveCaptionStyle, modifier: Modifier = Modifier) {
     val alignment = style.alignment ?: CustomDecoder.SSA_ALIGNMENT_BOTTOM_CENTER
     val vertical = when (alignment) { in 7..9 -> Alignment.Top; in 4..6 -> Alignment.CenterVertically; else -> Alignment.Bottom }
     val horizontal = when (alignment) { 1, 4, 7 -> Alignment.Start; 3, 6, 9 -> Alignment.End; else -> Alignment.CenterHorizontally }
+    val (topElevation, bottomElevation) = subtitlePreviewVerticalPadding(style.alignment, style.elevation)
     Box(
         modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(8.dp))
             .background(Brush.linearGradient(listOf(Color(0xFF2B3A55), Color(0xFF6B5B73), Color(0xFFC08A60)))),
     ) {
         Column(
-            Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp).padding(bottom = (style.elevation / 6).dp),
+            Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp).padding(top = topElevation, bottom = bottomElevation),
             verticalArrangement = when (vertical) { Alignment.Top -> Arrangement.Top; Alignment.Bottom -> Arrangement.Bottom; else -> Arrangement.Center },
             horizontalAlignment = horizontal,
         ) {

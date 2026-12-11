@@ -1910,7 +1910,20 @@ class PlayerSession(
         }
     }
 
-    private var subtitleSizeJob: kotlinx.coroutines.Job? = null
+    private var subtitleStyleJob: kotlinx.coroutines.Job? = null
+
+    private fun updateSubtitleStyle(transform: (com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle) -> com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle) {
+        val style = transform(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value)
+        com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value = style
+        subtitleStyleJob?.cancel()
+        subtitleStyleJob = scope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(100)
+            with(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion) {
+                com.lagradost.desktop.runtime.AndroidRuntime.context.saveStyle(style)
+                applyStyleEvent.invoke(style)
+            }
+        }
+    }
 
     /**
      * The subtitle size is the saved style's (the same setting as Settings > Subtitles), so it stays for every video:
@@ -1918,16 +1931,26 @@ class PlayerSession(
      * after the last change, a slider drag is many changes.
      */
     fun changeSubtitleSize(size: Float) {
-        val style = com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value.copy(fixedTextSize = Math.round(size).coerceIn(5, 60).toFloat())
-        com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.subtitleStyleState.value = style
-        subtitleSizeJob?.cancel()
-        subtitleSizeJob = scope.launch(Dispatchers.IO) {
-            kotlinx.coroutines.delay(100)
-            with(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion) {
-                com.lagradost.desktop.runtime.AndroidRuntime.context.saveStyle(style)
-                applyStyleEvent.invoke(style)
-            }
-        }
+        val clamped = Math.round(size).coerceIn(5, 60).toFloat()
+        updateSubtitleStyle { it.copy(fixedTextSize = clamped) }
+    }
+
+    /**
+     * Live SSA alignment (1..9, or null for Automatic) persisted through the saved subtitle style and applied to mpv
+     * through the same 100 ms debounced pipeline as size.
+     */
+    fun changeSubtitleAlignment(alignment: Int?) {
+        val normalized = alignment?.takeIf { it in 1..9 }
+        updateSubtitleStyle { it.copy(alignment = normalized) }
+    }
+
+    /**
+     * Live vertical margin / elevation (0..400) persisted through the saved subtitle style and applied to mpv
+     * through the same 100 ms debounced pipeline as size.
+     */
+    fun changeSubtitleElevation(elevation: Int) {
+        val clamped = elevation.coerceIn(0, 400)
+        updateSubtitleStyle { it.copy(elevation = clamped) }
     }
 
     /** Searches the subtitle providers for the title and loads the first result */
