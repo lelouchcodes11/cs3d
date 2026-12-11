@@ -3,6 +3,7 @@ package com.lagradost.desktop.runtime.web
 import android.util.Log
 import org.cef.CefClient
 import org.cef.browser.CefBrowser
+import org.cef.browser.CefBrowserHeadlessOsr
 import org.cef.browser.CefFrame
 import org.cef.callback.CefCallback
 import org.cef.handler.CefLifeSpanHandlerAdapter
@@ -94,7 +95,7 @@ internal class JcefHeadless(
                         if (b !== browser) return
                         executor.execute {
                             devTools(b, "Emulation.setDeviceMetricsOverride", JSONObject().put("width", 1280).put("height", 720).put("deviceScaleFactor", 1).put("mobile", false))
-                            if (userAgent != null) devTools(b, "Emulation.setUserAgentOverride", JSONObject().put("userAgent", userAgent))
+                            if (userAgent != null) devTools(b, "Emulation.setUserAgentOverride", JcefRuntime.userAgentOverrideParams(userAgent))
                             created.complete(b)
                         }
                     }
@@ -116,7 +117,7 @@ internal class JcefHeadless(
                     }
                 })
                 c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, onRequest))
-                val b = c.createBrowser("about:blank", true, false)
+                val b = CefBrowserHeadlessOsr(c, "about:blank")
                 browser = b
                 b.createImmediately()
             } catch (t: Throwable) {

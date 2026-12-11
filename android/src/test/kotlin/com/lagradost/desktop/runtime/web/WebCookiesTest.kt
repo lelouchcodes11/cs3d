@@ -134,4 +134,52 @@ class WebCookiesTest {
         assertTrue(plain.contains("synthetic-new"))
         assertFalse(String(bytes, Charsets.UTF_8).contains("synthetic-new"))
     }
+
+    @Test fun flushPersistsAndRestoresEncryptedJarWithOwnerOnlyPermissionsOnNonWindows() {
+        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) return
+        WebCookies.backend = browser(listOf(fresh))
+        WebCookies.flush()
+
+        val jarFile = java.io.File(AndroidRuntime.dataDir, "web/cookies.bin")
+        val keyFile = java.io.File(AndroidRuntime.dataDir, "web/cookies.key")
+        assertTrue(jarFile.isFile, "cookies.bin should be written")
+        assertTrue(keyFile.isFile, "cookies.key should be created")
+        assertEquals(32, keyFile.readBytes().size, "AES-256 key should be 32 bytes")
+
+        val bytes = jarFile.readBytes()
+        assertFalse(String(bytes, Charsets.UTF_8).contains("synthetic-new"), "cookies.bin must not store plaintext")
+        assertFalse(String(bytes, Charsets.UTF_8).contains("example.invalid"), "cookies.bin must not store plaintext domain")
+
+        val expectedPerms = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
+        assertEquals(expectedPerms, Files.getPosixFilePermissions(keyFile.toPath()), "cookies.key must be 0600")
+        assertEquals(expectedPerms, Files.getPosixFilePermissions(jarFile.toPath()), "cookies.bin must be 0600")
+
+        // Simulate app restart by clearing in-memory jar and reloading from disk
+        WebCookies.backend = null
+        WebCookies.resetLoadedForTest()
+        val restored = WebCookies.all()
+        assertEquals(listOf(fresh), restored)
+        assertEquals("session=synthetic-new", WebCookies.freshHeader(url))
+    }
+
+    @Test fun aesGcmCipherUsesRandomIvAndRejectsTampering() {
+        val dir = Files.createTempDirectory("aes-gcm-cipher-test").toFile()
+        val keyFile = java.io.File(dir, "web/cookies.key")
+        val cipher = WebCookies.AesGcmCookieCipher { keyFile }
+        val plain = """[{"n":"cf_clearance","v":"secret-token","d":".example.invalid"}]""".toByteArray(Charsets.UTF_8)
+
+        val c1 = cipher.encrypt(plain)
+        val c2 = cipher.encrypt(plain)
+        assertFalse(c1.contentEquals(c2), "Each encryption must use a fresh random IV")
+        assertEquals(String(plain, Charsets.UTF_8), String(cipher.decrypt(c1), Charsets.UTF_8))
+        assertEquals(String(plain, Charsets.UTF_8), String(cipher.decrypt(c2), Charsets.UTF_8))
+
+        val tampered = c1.copyOf()
+        tampered[tampered.lastIndex] = (tampered[tampered.lastIndex].toInt() xor 0xFF).toByte()
+        assertTrue(runCatching { cipher.decrypt(tampered) }.isFailure, "Tampered ciphertext must fail GCM authentication")
+
+        val badHeader = c1.copyOf()
+        badHeader[0] = 0
+        assertTrue(runCatching { cipher.decrypt(badHeader) }.isFailure, "Invalid header must be rejected")
+    }
 }
