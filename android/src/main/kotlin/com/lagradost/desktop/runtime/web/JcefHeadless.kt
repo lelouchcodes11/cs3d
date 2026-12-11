@@ -63,7 +63,7 @@ internal class JcefHeadless(
                         val url = req.url ?: return false
                         if (url == "about:blank") return false
                         if (isNavigation && main) {
-                            pendingHeaders.remove(url)?.let { hs ->
+                            pendingHeaders.remove(WebViewUrlKey.canonicalize(url))?.let { hs ->
                                 for ((k, v) in hs) {
                                     if (k.equals("Referer", true)) req.setReferrer(v, CefRequest.ReferrerPolicy.REFERRER_POLICY_DEFAULT)
                                     else req.setHeaderByName(k, v, true)
@@ -151,7 +151,7 @@ internal class JcefHeadless(
     }
 
     override fun load(url: String, headers: Map<String, String>) {
-        if (headers.isNotEmpty()) pendingHeaders[url] = headers
+        if (headers.isNotEmpty()) pendingHeaders[WebViewUrlKey.canonicalize(url)] = headers
         withBrowser { it.loadURL(url) }
     }
 
@@ -180,6 +180,7 @@ internal class JcefHeadless(
     override fun destroy() {
         if (destroyed) return
         destroyed = true
+        pendingHeaders.clear()
         val b = browser
         val c = client
         browser = null
