@@ -1,0 +1,269 @@
+package com.lagradost.desktop.ui.screens.extensions
+
+import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.plugins.Plugin
+import com.lagradost.cloudstream3.plugins.PluginData
+import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.ui.settings.extensions.PluginViewData
+import com.lagradost.desktop.DesktopPlatform
+import com.lagradost.desktop.isolate.Isolation
+import com.lagradost.desktop.net.ExtensionIcons
+import com.lagradost.desktop.sandbox.PluginSandbox
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+private val EXTENSION_SUFFIX_REGEX = Regex("""(\.-?\d+)?\.(cs3|jar)$""", RegexOption.IGNORE_CASE)
+
+/** Strips trailing `.cs3` / `.jar` (and optional numeric hash suffix like `.-2008229843.cs3`) from a plugin display name. */
+internal fun stripExtensionDisplayName(name: String): String =
+    name.replace(EXTENSION_SUFFIX_REGEX, "")
+
+/** Precomputed immutable presentation model for a single extension card, built on [Dispatchers.IO]. */
+internal data class PluginCardUiModel(
+    val item: PluginViewData,
+    val key: String,
+    val displayName: String,
+    val about: String,
+    val iconUrl: String?,
+    val installedData: PluginData?,
+    val installedFile: File?,
+    val isTrusted: Boolean,
+    val syncData: PluginData?,
+    val sandboxedPath: String?,
+    val hasSettings: Boolean,
+    val sandboxPlacement: Isolation.Where?,
+    val reasonInApp: String?,
+    val sourceCount: Int,
+)
+
+/** Precomputed immutable snapshot for [ExtensionsScreen], built off the Compose UI thread. */
+internal data class ExtensionsScreenSnapshot(
+    val selected: String? = null,
+    val installedCount: Int? = null,
+    val cards: List<PluginCardUiModel> = emptyList(),
+)
+
+/** Injectable collaborators for [buildExtensionsSnapshot] so unit tests can run without global runtime state. */
+internal class ExtensionsSnapshotDependencies(
+    val getPluginsOnline: () -> Array<PluginData> = { PluginManager.getPluginsOnline() },
+    val getPluginsLocal: () -> Array<PluginData> = { PluginManager.getPluginsLocal() },
+    val isTrusted: (PluginData, File?) -> Boolean = { data, file -> PluginSandbox.isTrusted(data, file) },
+    val sandboxedPathFor: (String) -> String? = { urlOrPath -> Isolation.sandboxedPathFor(urlOrPath) },
+    val hasSandboxedSettings: (String) -> Boolean = { path -> Isolation.hasSettings(path) },
+    val hasInAppSettings: (String) -> Boolean = { url ->
+        runCatching {
+            val instance = (PluginManager.urlPlugins[url] ?: PluginManager.plugins[url]) as? Plugin
+            instance?.openSettings != null
+        }.getOrDefault(false)
+    },
+    val whereIs: (String) -> Isolation.Where? = { path -> Isolation.whereIs(path) },
+    val reasonInApp: (String) -> String? = { path -> Isolation.reasonInApp(path) },
+    val isolationEnabled: () -> Boolean = { Isolation.enabledSetting() },
+    val sourceCountsByPlugin: () -> Map<String, Int> = {
+        runCatching {
+            APIHolder.allProviders.toList()
+                .mapNotNull { it.sourcePlugin }
+                .groupingBy { it }
+                .eachCount()
+        }.getOrDefault(emptyMap())
+    },
+    val isWindows: () -> Boolean = { DesktopPlatform.isWindows },
+    val iconForFile: (String) -> String? = { filePath -> ExtensionIcons.iconForFile(filePath) },
+) {
+    companion object {
+        val Default = ExtensionsSnapshotDependencies()
+    }
+}
+
+/**
+ * Builds an immutable [ExtensionsScreenSnapshot] on [dispatcher] (default [Dispatchers.IO]).
+ *
+ * Installed plugins are fetched and indexed once per snapshot build rather than once per card.
+ * Checks coroutine cancellation between cards so superseded jobs stop promptly.
+ */
+internal suspend fun buildExtensionsSnapshot(
+    items: List<PluginViewData>,
+    selected: String?,
+    local: Boolean,
+    deps: ExtensionsSnapshotDependencies = ExtensionsSnapshotDependencies.Default,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+): ExtensionsScreenSnapshot = withContext(dispatcher) {
+    currentCoroutineContext().ensureActive()
+
+    val installedPlugins = runCatching {
+        val online = deps.getPluginsOnline()
+        val localPlugins = deps.getPluginsLocal()
+        ArrayList<PluginData>(online.size + localPlugins.size).apply {
+            addAll(online)
+            addAll(localPlugins)
+        }
+    }.getOrNull()
+
+    val installedCount = installedPlugins?.mapTo(HashSet(installedPlugins.size)) { it.filePath }?.size
+
+    val installedByKey = if (installedPlugins != null) {
+        HashMap<String, PluginData>(installedPlugins.size * 2).apply {
+            for (data in installedPlugins) {
+                putIfAbsent(data.filePath, data)
+                val url = data.url
+                if (url != null) putIfAbsent(url, data)
+            }
+        }
+    } else {
+        emptyMap()
+    }
+
+    if (items.isEmpty()) {
+        return@withContext ExtensionsScreenSnapshot(
+            selected = selected,
+            installedCount = installedCount,
+            cards = emptyList(),
+        )
+    }
+
+    val isolationEnabled = deps.isolationEnabled()
+    val windows = deps.isWindows()
+    val sourceCounts = deps.sourceCountsByPlugin()
+
+    val cards = ArrayList<PluginCardUiModel>(items.size)
+    for (item in items) {
+        currentCoroutineContext().ensureActive()
+        val p = item.pluginWrapper.plugin
+        val installedData = if (item.isDownloaded) installedByKey[p.url] else null
+        val installedFile = installedData?.filePath?.let(::File)
+        val sandboxed = if (item.isDownloaded) deps.sandboxedPathFor(p.url) else null
+        val hasSettings = item.isDownloaded && (
+            deps.hasInAppSettings(p.url) ||
+                (sandboxed != null && deps.hasSandboxedSettings(sandboxed))
+            )
+        val isSyncExtension = (installedData?.internalName ?: p.internalName).equals("ultima", ignoreCase = true)
+        val isTrusted = installedData != null && deps.isTrusted(installedData, installedFile)
+        val syncData = installedData?.takeIf {
+            item.isDownloaded && isSyncExtension && !isTrusted && windows && isolationEnabled
+        }
+        val effectivePath = installedData?.filePath ?: sandboxed ?: p.url
+        val sandboxPlacement = if (item.isDownloaded) deps.whereIs(effectivePath) else null
+        val reasonInApp = if (item.isDownloaded && sandboxPlacement != Isolation.Where.Sandbox) {
+            deps.reasonInApp(effectivePath)
+        } else {
+            null
+        }
+        val about = p.description
+            ?.takeIf { it.isNotBlank() && !it.endsWith(".cs3", true) && !it.endsWith(".jar", true) }
+            ?: (p.tvTypes?.take(5)?.joinToString(" · ") ?: "")
+        val iconUrl = p.iconUrl?.replace("%size%", "128")?.replace("%exact_size%", "128")
+            ?: if (local) deps.iconForFile(p.url) else null
+
+        cards.add(
+            PluginCardUiModel(
+                item = item,
+                key = "${p.url}|${p.internalName}",
+                displayName = stripExtensionDisplayName(p.name),
+                about = about,
+                iconUrl = iconUrl,
+                installedData = installedData,
+                installedFile = installedFile,
+                isTrusted = isTrusted,
+                syncData = syncData,
+                sandboxedPath = sandboxed,
+                hasSettings = hasSettings,
+                sandboxPlacement = sandboxPlacement,
+                reasonInApp = reasonInApp,
+                sourceCount = if (item.isDownloaded) sourceCounts[p.url] ?: 0 else 0,
+            ),
+        )
+    }
+
+    ExtensionsScreenSnapshot(
+        selected = selected,
+        installedCount = installedCount,
+        cards = cards,
+    )
+}
+
+/**
+ * Coordinates async trust identity resolution and persistence on [ioDispatcher] with a per-card
+ * in-flight guard so duplicate concurrent clicks on the same card are ignored.
+ */
+internal class TrustActionController(
+    private val identityFor: (PluginData, File?) -> PluginSandbox.TrustedExtension? = { data, file ->
+        PluginSandbox.identityFor(data, file)
+    },
+    private val trust: (PluginData, File?) -> PluginSandbox.TrustedExtension? = { data, file ->
+        PluginSandbox.trust(data, file)
+    },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+) {
+    private val inFlightCards = ConcurrentHashMap.newKeySet<String>()
+
+    fun isInFlight(cardKey: String): Boolean = cardKey in inFlightCards
+
+    /**
+     * Resolves the extension's verified identity on [ioDispatcher], then invokes [onShowConfirmation]
+     * on [mainDispatcher] with the formatted source label. Returns `false` if a trust operation is
+     * already in flight for [cardKey].
+     */
+    fun requestTrust(
+        cardKey: String,
+        syncData: PluginData,
+        installedFile: File?,
+        scope: CoroutineScope,
+        onShowConfirmation: (sourceLabel: String) -> Unit,
+    ): Boolean {
+        if (!inFlightCards.add(cardKey)) return false
+        scope.launch(mainDispatcher) {
+            try {
+                val identity = withContext(ioDispatcher) {
+                    identityFor(syncData, installedFile)
+                }
+                val sourceLabel = identity?.url
+                    ?: identity?.sha256?.let { "SHA-256: ${it.take(16)}…" }
+                    ?: syncData.filePath
+                inFlightCards.remove(cardKey)
+                onShowConfirmation(sourceLabel)
+            } finally {
+                inFlightCards.remove(cardKey)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Persists trust for [syncData] on [ioDispatcher] after user confirmation, then invokes
+     * [onTrusted] or [onVerificationFailed] on [mainDispatcher]. Returns `false` if a trust
+     * operation is already in flight for [cardKey].
+     */
+    fun confirmTrust(
+        cardKey: String,
+        syncData: PluginData,
+        installedFile: File?,
+        scope: CoroutineScope,
+        onTrusted: (PluginSandbox.TrustedExtension) -> Unit,
+        onVerificationFailed: () -> Unit,
+    ): Boolean {
+        if (!inFlightCards.add(cardKey)) return false
+        scope.launch(mainDispatcher) {
+            try {
+                val entry = withContext(ioDispatcher) {
+                    trust(syncData, installedFile)
+                }
+                if (entry != null) {
+                    onTrusted(entry)
+                } else {
+                    onVerificationFailed()
+                }
+            } finally {
+                inFlightCards.remove(cardKey)
+            }
+        }
+        return true
+    }
+}
