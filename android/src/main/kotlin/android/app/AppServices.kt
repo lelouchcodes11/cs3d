@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.os.Bundle
 import com.lagradost.desktop.runtime.AndroidRuntime
+import com.lagradost.desktop.sandbox.SandboxGate
 
 open class ActivityManager {
     class MemoryInfo {
@@ -30,10 +31,12 @@ open class ActivityManager {
     }
 
     open fun getMemoryInfo(outInfo: MemoryInfo) {
-        val bean = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
-        val os = bean as? com.sun.management.OperatingSystemMXBean
-        outInfo.totalMem = os?.totalMemorySize ?: Runtime.getRuntime().maxMemory()
-        outInfo.availMem = os?.freeMemorySize ?: Runtime.getRuntime().freeMemory()
+        SandboxGate.run(Runnable {
+            val bean = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+            val os = bean as? com.sun.management.OperatingSystemMXBean
+            outInfo.totalMem = os?.totalMemorySize ?: Runtime.getRuntime().maxMemory()
+            outInfo.availMem = os?.freeMemorySize ?: Runtime.getRuntime().freeMemory()
+        })
         outInfo.threshold = outInfo.totalMem / 20
         outInfo.lowMemory = outInfo.availMem < outInfo.threshold
     }
