@@ -8,6 +8,7 @@ import android.os.Message
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import com.lagradost.desktop.runtime.web.BrowserIdentity
 import com.lagradost.desktop.runtime.web.JcefRuntime
 import org.cef.CefClient
 import org.cef.CefSettings
@@ -269,7 +270,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         val w = max(1, (pxW / scale).roundToInt())
         val h = max(1, (pxH / scale).roundToInt())
         val ua = view.jcefSettings().getUserAgentString()
-        val mobile = ua.contains("Mobile") || ua.contains("Android")
+        val mobile = BrowserIdentity.isMobileUserAgent(ua)
         devTools(b, "Emulation.setDeviceMetricsOverride", JSONObject().put("width", w).put("height", h).put("deviceScaleFactor", scale).put("mobile", mobile))
         devTools(b, "Emulation.setFocusEmulationEnabled", JSONObject().put("enabled", true))
         // A detached WebView still behaves like a laid out view for extensions
@@ -281,7 +282,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     }
 
     private fun applyUserAgentInternal(b: CefBrowser, ua: String) {
-        devTools(b, "Emulation.setUserAgentOverride", JcefRuntime.userAgentOverrideParams(ua))
+        devTools(b, "Emulation.setUserAgentOverride", BrowserIdentity.userAgentOverrideParams(ua))
     }
 
     override fun layoutChanged() {

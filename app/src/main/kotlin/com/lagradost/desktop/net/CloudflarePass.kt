@@ -107,6 +107,9 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
 
         private class InitialHost(val host: String)
 
+        internal fun tagInitialHost(builder: Request.Builder, host: String): Request.Builder =
+            builder.tag(InitialHost::class.java, InitialHost(host.lowercase(java.util.Locale.ROOT)))
+
         /**
          * The app's side of a sandbox request that Cloudflare refused: made with the app's client and the pass of the app's browser. Only for a site the browser
          * holds a pass for (a page whose check was passed), never for an address of the private network; the answer comes back whole (32 MB at most).

@@ -647,9 +647,76 @@ object IsolatedHost {
             n.set<JsonNode>("headers", mapper.valueToTree(r.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() }))
         }
 
+    internal enum class ClearanceProbeResult { ACCEPTED, CHALLENGED, ERROR }
+
+    @Volatile internal var clearancePollMs: Long = 500L
+
+    internal fun buildClearanceProbeRequest(request: Request, cookieHeader: String, userAgent: String): Request {
+        val method = when {
+            request.method.equals("GET", ignoreCase = true) -> "GET"
+            request.method.equals("HEAD", ignoreCase = true) -> "HEAD"
+            else -> "GET"
+        }
+        val downgraded = !request.method.equals(method, ignoreCase = true)
+        val builder = Request.Builder().url(request.url)
+        for (i in 0 until request.headers.size) {
+            val name = request.headers.name(i)
+            if (name.equals("Host", true) ||
+                name.equals("Content-Length", true) ||
+                name.equals("Accept-Encoding", true) ||
+                name.equals("Connection", true) ||
+                name.equals("Cookie", true) ||
+                name.equals("User-Agent", true) ||
+                (downgraded && name.equals("Content-Type", true))
+            ) {
+                continue
+            }
+            runCatching { builder.addHeader(name, request.headers.value(i)) }
+        }
+        builder.header("Cookie", com.lagradost.desktop.net.CloudflarePass.merge(request.header("Cookie"), cookieHeader))
+        if (userAgent.isNotBlank()) builder.header("User-Agent", userAgent)
+        builder.method(method, null)
+        return com.lagradost.desktop.net.CloudflarePass.tagInitialHost(builder, request.url.host).build()
+    }
+
+    internal suspend fun probeClearance(
+        request: Request,
+        cookieHeader: String,
+        userAgent: String,
+    ): ClearanceProbeResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val probeRequest = buildClearanceProbeRequest(request, cookieHeader, userAgent)
+        val call = com.lagradost.desktop.net.CloudflarePass.publicClient().newCall(probeRequest)
+        try {
+            kotlinx.coroutines.suspendCancellableCoroutine<ClearanceProbeResult> { cont ->
+                cont.invokeOnCancellation { runCatching { call.cancel() } }
+                call.enqueue(object : okhttp3.Callback {
+                    override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                        if (cont.isActive) cont.resumeWith(Result.success(ClearanceProbeResult.ERROR))
+                    }
+
+                    override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                        val result = response.use { r ->
+                            val challenged = com.lagradost.desktop.net.CloudflarePass.challenged(r) ||
+                                (probeRequest.method == "HEAD" &&
+                                    (r.code == 403 || r.code == 503) &&
+                                    r.header("Server")?.contains("cloudflare", ignoreCase = true) == true)
+                            if (challenged) ClearanceProbeResult.CHALLENGED else ClearanceProbeResult.ACCEPTED
+                        }
+                        if (cont.isActive) cont.resumeWith(Result.success(result))
+                    }
+                })
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            ClearanceProbeResult.ERROR
+        }
+    }
+
     /** A hidden browser for the sandbox: opened here, with the app's cookies, and only for http(s) pages; what it sees goes back as events */
-    private suspend fun webview(req: RpcPeer.Incoming): JsonNode {
-        val b = req.body
+    private suspend fun webview(req: RpcPeer.Incoming): JsonNode = webview(req.body) { op, body -> req.emit(op, body) }
+
+    internal suspend fun webview(b: JsonNode, emitEvent: (String, Any?) -> Unit = { _, _ -> }): JsonNode {
         val url = b.get("url")?.asText().orEmpty()
         require(url.startsWith("https://") || url.startsWith("http://")) { "not a web address" }
         // the hidden browser may not be used to reach this PC or its network (pre-resolved off the UI thread)
@@ -661,13 +728,54 @@ object IsolatedHost {
         val cloudflareSolve = intercept == ".^"
         val timeout = (b.get("timeout")?.asLong() ?: WebViewResolver.DEFAULT_TIMEOUT).coerceIn(1_000L, 90_000L).let { if (cloudflareSolve) com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 30_000 else it }
         val headers = b.get("headers")?.fields()?.asSequence()?.associate { it.key to it.value.asText() }.orEmpty()
-        val resolver = WebViewResolver(
-            Regex(intercept), additional.map { Regex(it) }, b.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }, true,
-            b.get("script")?.asText()?.takeIf { it.isNotBlank() }, { text -> req.emit("script", TextNode(text)) }, timeout,
-        )
-        resolver.urlGuard = com.lagradost.desktop.runtime.web.PrivateNetworkGuard::isAllowed
         val request = requestCreator(b.get("method")?.asText() ?: "GET", url, headers = headers)
         val host = request.url.host
+        val userAgent = runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull()
+        val resolveId = b.get("resolveId")?.asText()?.takeIf { it.isNotBlank() }
+
+        // Pre-check: if the host already holds cf_clearance for this host, validate it on the host before opening WebViewResolver.
+        if (cloudflareSolve) {
+            runCatching { WebCookies.freshHeader(url) }
+            val existingClearance = cookiesForVisitedHosts(setOf(host)).filter { it.name == "cf_clearance" }
+            if (existingClearance.isNotEmpty()) {
+                val cookieHeader = runCatching { WebCookies.header(url) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: cookiesForVisitedHosts(setOf(host)).joinToString("; ") { "${it.name}=${it.value}" }
+                val probeUa = runCatching { com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull().orEmpty()
+                when (probeClearance(request, cookieHeader, probeUa)) {
+                    ClearanceProbeResult.ACCEPTED -> {
+                        val scopedCookies = cookiesForVisitedHosts(setOf(host))
+                        val latestUserAgent = runCatching { WebViewResolver.webViewUserAgent ?: userAgent }.getOrNull()
+                        Log.i(TAG, "host already holds valid cf_clearance for $host: skipping WebViewResolver")
+                        return mapper.createObjectNode().also { n ->
+                            n.putNull("final")
+                            n.set<JsonNode>("cookies", mapper.valueToTree(scopedCookies))
+                            n.put("userAgent", latestUserAgent)
+                        }
+                    }
+                    ClearanceProbeResult.CHALLENGED -> {
+                        for (stale in existingClearance) {
+                            runCatching {
+                                WebCookies.dropCloudflareCookies(host, onlyClearance = true, onlyValue = stale.value)
+                            }
+                        }
+                    }
+                    ClearanceProbeResult.ERROR -> Unit
+                }
+            }
+        }
+
+        // the page of a Cloudflare check (the pattern the extension's CloudflareKiller uses) is opened only when the solvers are on, the user did not just cancel that site, and the
+        // extension that owns the site is the one in use: an extension that checks its site while it loads (AnimePahe) must not put a window up for someone on another one.
+        // Until then the answer is held (the extension waits, as in the app).
+        if (cloudflareSolve && !awaitCloudflareEligibility(host)) {
+            return mapper.createObjectNode().also { it.putNull("final"); it.set<JsonNode>("cookies", mapper.createArrayNode()); it.put("userAgent", userAgent) }
+        }
+        val resolver = WebViewResolver(
+            Regex(intercept), additional.map { Regex(it) }, b.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }, true,
+            b.get("script")?.asText()?.takeIf { it.isNotBlank() }, { text -> emitEvent("script", TextNode(text)) }, timeout,
+        )
+        resolver.urlGuard = com.lagradost.desktop.runtime.web.PrivateNetworkGuard::isAllowed
         val visitedHosts = LinkedHashSet<String>().apply { add(host.lowercase()) }
         resolver.onAllowedNavigation = { navUrl ->
             hostOfUrl(navUrl)?.let { h ->
@@ -676,23 +784,14 @@ object IsolatedHost {
                 }
             }
         }
-        val userAgent = runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull()
-        val resolveId = b.get("resolveId")?.asText()?.takeIf { it.isNotBlank() }
-        // the page of a Cloudflare check (the pattern the extension's CloudflareKiller uses) is opened only when the solvers are on, the user did not just cancel that site, and the
-        // extension that owns the site is the one in use: an extension that checks its site while it loads (AnimePahe) must not put a window up for someone on another one.
-        // Until then the answer is held (the extension waits, as in the app).
-        var solve: com.lagradost.desktop.runtime.web.CloudflareGate.Solve? = null
-        if (intercept == ".^") {
-            if (!awaitCloudflareEligibility(host)) {
-                return mapper.createObjectNode().also { it.putNull("final"); it.set<JsonNode>("cookies", mapper.createArrayNode()); it.put("userAgent", userAgent) }
-            }
+        val solve: com.lagradost.desktop.runtime.web.CloudflareGate.Solve? = if (cloudflareSolve) {
             // the bar with a Cancel button shows while the page works
-            solve = com.lagradost.desktop.runtime.web.CloudflareGate.beginSolve(host) { resolver.cancel() }
-        }
+            com.lagradost.desktop.runtime.web.CloudflareGate.beginSolve(host) { resolver.cancel() }
+        } else null
         if (resolveId != null) {
             activeWebviews[resolveId] = { resolver.cancel() }
         }
-        // the clearance the browser held before the page was opened: only a new one ends the check (the sandbox's copy of the jar has nothing of it until this call returns)
+        // the clearance the browser held before the page was opened: only a new validated one ends the check (the sandbox's copy of the jar has nothing of it until this call returns)
         fun currentVisitedHosts(): Set<String> = synchronized(visitedHosts) { visitedHosts.toSet() }
         fun clearanceMap(hosts: Set<String>): Map<String, String> =
             cookiesForVisitedHosts(hosts).filter { it.name == "cf_clearance" }.associate { it.key to it.value }
@@ -704,20 +803,32 @@ object IsolatedHost {
                 // re-validate and pre-resolve off the UI thread right before WebView navigation
                 require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
                 val watcher = if (!cloudflareSolve) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    val tested = HashSet<String>()
                     while (true) {
-                        kotlinx.coroutines.delay(600)
+                        kotlinx.coroutines.delay(clearancePollMs)
                         val hostsNow = currentVisitedHosts()
                         for (h in hostsNow) runCatching { WebCookies.freshHeader("https://$h/") }
                         val nowMap = runCatching { clearanceMap(hostsNow) }.getOrNull().orEmpty()
-                        val hasNewClearance = nowMap.any { (k, v) -> clearanceBefore[k] != v }
-                        if (hasNewClearance) { Log.i(TAG, "the clearance of ${hostsNow.joinToString()} came: the check is over"); resolver.cancel(); break }
+                        val candidates = nowMap.filter { (k, v) -> clearanceBefore[k] != v && v !in tested }
+                        if (candidates.isEmpty()) continue
+                        candidates.values.forEach { tested.add(it) }
+                        val cookieHeader = runCatching { WebCookies.header(url) }.getOrNull()
+                            ?.takeIf { it.isNotBlank() }
+                            ?: cookiesForVisitedHosts(hostsNow).joinToString("; ") { "${it.name}=${it.value}" }
+                        if (cookieHeader.isBlank()) continue
+                        val probeUa = runCatching { com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull().orEmpty()
+                        if (probeClearance(request, cookieHeader, probeUa) == ClearanceProbeResult.ACCEPTED) {
+                            Log.i(TAG, "the clearance of ${hostsNow.joinToString()} passed validation: the check is over")
+                            resolver.cancel()
+                            break
+                        }
                     }
                 }
                 // a check that does not pass by itself is shown to the user (a box to tick); one nobody can see ends at the unattended limit (see CheckWindow)
-                val window = if (!cloudflareSolve) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                val window = if (!cloudflareSolve || WebViewResolver.remote != null) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     com.lagradost.desktop.net.CheckWindow.supervise(url, host, userAgent = b.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }, stop = { resolver.cancel() })
                 }
-                val (final, _) = try { resolver.resolveUsingWebView(request) { r -> req.emit("request", requestNode(r)); false } } finally { watcher?.cancel(); window?.cancel() }
+                val (final, _) = try { resolver.resolveUsingWebView(request) { r -> emitEvent("request", requestNode(r)); false } } finally { watcher?.cancel(); window?.cancel() }
                 if (final != null) {
                     val finalUrl = final.url.toString()
                     val finalAllowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
