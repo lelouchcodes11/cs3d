@@ -637,4 +637,300 @@ class PlayerPositionRecompositionTest {
         compose.waitForIdle()
         assertTrue(!lastTooltip.contains("ends "), "Paused tooltip must omit end time: $lastTooltip")
     }
+
+    @Test
+    fun modernTimeLabelsRecomposeAt1HzDuring4HzPlayback() {
+        val state = FakePlaybackState(positionMs = 10_000L, durationMs = 120_000L)
+        var liveElapsedMs by mutableLongStateOf(5_000L)
+        var liveBehindMs by mutableLongStateOf(15_000L)
+        var liveLengthMs by mutableLongStateOf(60_000L)
+        var liveAtEdge by mutableStateOf(false)
+
+        var playedCompositions = 0
+        var liveElapsedCompositions = 0
+        var liveWindowCompositions = 0
+        var lastWindowTooltip = ""
+
+        compose.setContent {
+            FluentTheme {
+                Box(Modifier.fillMaxSize()) {
+                    PlayedTime(
+                        stateKey = state,
+                        positionMs = { state.positionMs },
+                        onCompose = { playedCompositions++ },
+                    )
+                    LiveElapsedTime(
+                        stateKey = state,
+                        liveElapsedMs = { liveElapsedMs },
+                        onCompose = { liveElapsedCompositions++ },
+                    )
+                    LiveWindowTime(
+                        stateKey = state,
+                        liveAtEdge = { liveAtEdge },
+                        liveBehindMs = { liveBehindMs },
+                        liveLengthMs = { liveLengthMs },
+                        onTooltip = { lastWindowTooltip = it },
+                        onCompose = { liveWindowCompositions++ },
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(1, playedCompositions)
+        assertEquals(1, liveElapsedCompositions)
+        assertEquals(1, liveWindowCompositions)
+
+        // Drive 10 seconds at 4 Hz (40 ticks)
+        repeat(40) { step ->
+            val delta = (step + 1) * 250L
+            state.positionMs = 10_000L + delta
+            liveElapsedMs = 5_000L + delta
+            liveBehindMs = 15_000L + delta
+            compose.mainClock.advanceTimeBy(250L)
+            compose.waitForIdle()
+        }
+
+        assertEquals(10, playedCompositions - 1, "PlayedTime should recompose at 1 Hz during 4 Hz playback")
+        assertEquals(10, liveElapsedCompositions - 1, "LiveElapsedTime should recompose at 1 Hz during 4 Hz playback")
+        assertEquals(10, liveWindowCompositions - 1, "LiveWindowTime should recompose at 1 Hz when behind live")
+        compose.onNodeWithText("00:20").assertIsDisplayed()
+        compose.onNodeWithText("00:15").assertIsDisplayed()
+        compose.onNodeWithText("01:00").assertIsDisplayed()
+        assertTrue(lastWindowTooltip.contains("now 25 s behind live"), "Tooltip should reflect bucketed behind time: $lastWindowTooltip")
+
+        // At live edge: 4 Hz jitter in liveBehindMs must trigger 0 recompositions
+        liveAtEdge = true
+        compose.waitForIdle()
+        val compositionsAtEdge = liveWindowCompositions
+        compose.onNodeWithText("LIVE").assertIsDisplayed()
+
+        repeat(20) { step ->
+            liveBehindMs = (step % 4) * 250L
+            compose.mainClock.advanceTimeBy(250L)
+            compose.waitForIdle()
+        }
+        assertEquals(0, liveWindowCompositions - compositionsAtEdge, "LiveWindowTime must not recompose at live edge")
+    }
+
+    @Test
+    fun modernSeekBarDoesNotRecomposeOrRunContinuousAnimationOn4HzPlayback() {
+        val state = FakePlaybackState(positionMs = 10_000L, durationMs = 120_000L)
+        var bufferedFraction by mutableFloatStateOf(0.25f)
+        var motion by mutableStateOf(Motion.Full)
+        var minimized by mutableStateOf(false)
+        var barCompositions = 0
+        var barDraws = 0
+
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.setContent {
+                FluentTheme {
+                    ModernSeekBar(
+                        live = { false },
+                        durationMs = { state.durationMs },
+                        barFraction = { (state.positionMs.toFloat() / state.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f) },
+                        barBuffered = { bufferedFraction },
+                        stampRanges = { listOf(0L to 30_000L) },
+                        motion = { motion },
+                        isMinimized = { minimized },
+                        onCompose = { barCompositions++ },
+                        onDraw = { barDraws++ },
+                    )
+                }
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            assertEquals(1, barCompositions, "ModernSeekBar should compose once initially")
+            val drawsAfterInit = barDraws
+
+            // Drive 10 ticks at 4 Hz; between ticks step multiple 16 ms frames to ensure no continuous Animatable ticks occur
+            repeat(10) { step ->
+                state.positionMs = 10_000L + (step + 1) * 250L
+                bufferedFraction = (0.25f + (step + 1) * 0.01f).coerceAtMost(1f)
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+                val drawsAfterTick = barDraws
+
+                // Step 4 display frames without changing state: no glide animation should redraw
+                repeat(4) {
+                    compose.mainClock.advanceTimeBy(16L)
+                    compose.mainClock.advanceTimeByFrame()
+                }
+                assertEquals(
+                    drawsAfterTick,
+                    barDraws,
+                    "ModernSeekBar must not trigger display-rate redraws between 4 Hz ticks",
+                )
+            }
+
+            assertEquals(0, barCompositions - 1, "ModernSeekBar must not recompose on 4 Hz position ticks")
+            assertEquals(10, barDraws - drawsAfterInit, "ModernSeekBar should redraw once per 4 Hz tick in drawBehind")
+
+            // Gating interaction animations when Motion.Off or minimized: hovering snaps without multi-frame animation
+            motion = Motion.Off
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            PlayerDev.seekHover = 0.5f
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            val drawsAfterSnapOff = barDraws
+            repeat(4) {
+                compose.mainClock.advanceTimeBy(16L)
+                compose.mainClock.advanceTimeByFrame()
+            }
+            assertEquals(drawsAfterSnapOff, barDraws, "ModernSeekBar must not animate hover when Motion.Off")
+
+            PlayerDev.seekHover = null
+            motion = Motion.Full
+            minimized = true
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            PlayerDev.seekHover = 0.5f
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            val drawsAfterSnapMinimized = barDraws
+            repeat(4) {
+                compose.mainClock.advanceTimeBy(16L)
+                compose.mainClock.advanceTimeByFrame()
+            }
+            assertEquals(drawsAfterSnapMinimized, barDraws, "ModernSeekBar must not animate hover when window is minimized")
+        } finally {
+            PlayerDev.seekHover = null
+        }
+    }
+
+    @Test
+    fun pipControlsIsolatesFooterFromHeaderAndTransport() {
+        val state = FakePlaybackState(positionMs = 10_000L, durationMs = 120_000L, showsPause = true)
+        var headerCompositions = 0
+        var transportCompositions = 0
+        var progressCompositions = 0
+        var progressDraws = 0
+        var timeCompositions = 0
+
+        compose.setContent {
+            FluentTheme {
+                PipControlsOverlay(
+                    stateKey = state,
+                    visible = true,
+                    titleText = "Sample Show · S1 E1",
+                    showsPause = state.showsPause,
+                    positionMs = { state.positionMs },
+                    durationMs = { state.durationMs },
+                    onHeaderCompose = { headerCompositions++ },
+                    onTransportCompose = { transportCompositions++ },
+                    onProgressCompose = { progressCompositions++ },
+                    onProgressDraw = { progressDraws++ },
+                    onTimeCompose = { timeCompositions++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        val initialHeader = headerCompositions
+        val initialTransport = transportCompositions
+        val initialProgress = progressCompositions
+        val initialProgressDraws = progressDraws
+        val initialTime = timeCompositions
+
+        // Drive 10 seconds at 4 Hz (40 ticks)
+        repeat(40) { step ->
+            state.positionMs = 10_000L + (step + 1) * 250L
+            compose.mainClock.advanceTimeBy(250L)
+            compose.waitForIdle()
+        }
+
+        assertEquals(0, headerCompositions - initialHeader, "PipControls header must not recompose on 4 Hz position updates")
+        assertEquals(0, transportCompositions - initialTransport, "PipControls transport buttons must not recompose on 4 Hz position updates")
+        assertEquals(0, progressCompositions - initialProgress, "PipProgressBar must not recompose on 4 Hz position updates")
+        assertTrue(progressDraws - initialProgressDraws >= 40, "PipProgressBar should redraw at 4 Hz in drawBehind (got ${progressDraws - initialProgressDraws})")
+        assertEquals(10, timeCompositions - initialTime, "PipTimeText should recompose at 1 Hz (got ${timeCompositions - initialTime})")
+        compose.onNodeWithText("00:20 / 02:00").assertIsDisplayed()
+    }
+
+    @Test
+    fun livePillGuardsInfinitePulseAndBucketsBehindLiveAt1Hz() {
+        var atLive by mutableStateOf(false)
+        var behindMs by mutableLongStateOf(15_000L)
+        var light by mutableStateOf(false)
+        var motion by mutableStateOf(Motion.Full)
+        var minimized by mutableStateOf(false)
+
+        var pillCompositions = 0
+        var lastPulseActive = false
+        var lastTooltip = ""
+
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            FluentTheme {
+                LivePill(
+                    stateKey = "live-pill-test",
+                    liveAtEdge = { atLive },
+                    liveBehindMs = { behindMs },
+                    isLight = { light },
+                    motion = { motion },
+                    isMinimized = { minimized },
+                    onTooltip = { lastTooltip = it },
+                    onCompose = { pillCompositions++ },
+                    onPulseActive = { lastPulseActive = it },
+                )
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+
+        // 1. Behind live -> pulse must be inactive
+        assertEquals(false, lastPulseActive, "LivePill must not pulse when behind live")
+
+        // 2. At live, Low-end PC mode (light = true) -> pulse must be inactive
+        atLive = true
+        light = true
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(false, lastPulseActive, "LivePill must not pulse when Appearance.light is true")
+
+        // 3. At live, Motion.Reduced -> pulse must be inactive
+        light = false
+        motion = Motion.Reduced
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(false, lastPulseActive, "LivePill must not pulse when Motion is Reduced")
+
+        // 4. At live, Motion.Off -> pulse must be inactive
+        motion = Motion.Off
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(false, lastPulseActive, "LivePill must not pulse when Motion is Off")
+
+        // 5. At live, Motion.Full, minimized = true -> pulse must be inactive
+        motion = Motion.Full
+        minimized = true
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(false, lastPulseActive, "LivePill must not pulse when window is minimized")
+
+        // 6. At live, !light, Motion.Full, !minimized -> pulse IS active
+        minimized = false
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(true, lastPulseActive, "LivePill should pulse when at live, not light, Motion.Full, and not minimized")
+
+        // 7. Behind live: 4 Hz liveBehindMs updates must bucket to 1 Hz
+        atLive = false
+        behindMs = 15_000L
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(false, lastPulseActive)
+        val compositionsBehindStart = pillCompositions
+
+        repeat(40) { step ->
+            behindMs = 15_000L + (step + 1) * 250L
+            compose.mainClock.advanceTimeBy(250L)
+            compose.mainClock.advanceTimeByFrame()
+        }
+        compose.waitForIdle()
+
+        assertEquals(10, pillCompositions - compositionsBehindStart, "LivePill should recompose at 1 Hz when behind live")
+        compose.onNodeWithText("LIVE  −25 s").assertIsDisplayed()
+        assertTrue(lastTooltip.contains("25 s behind live"), "LivePill tooltip should reflect bucketed behind time: $lastTooltip")
+    }
 }

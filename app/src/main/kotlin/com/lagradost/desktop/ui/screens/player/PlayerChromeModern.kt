@@ -44,8 +44,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -270,26 +268,83 @@ private val SeekTimeStyle: TextStyle
 
 @Composable
 private fun PlayedTime(s: PlayerSession) {
-    FText(fmt(s.positionMs), Modifier.widthIn(min = 44.dp), style = SeekTimeStyle, color = Color.White, maxLines = 1, softWrap = false)
+    PlayedTime(stateKey = s, positionMs = { s.positionMs })
+}
+
+@Composable
+internal fun PlayedTime(
+    stateKey: Any,
+    positionMs: () -> Long,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val seconds by remember(stateKey) {
+        derivedStateOf { (positionMs() / 1000L).coerceAtLeast(0L) }
+    }
+    FText(fmt(seconds * 1000L), Modifier.widthIn(min = 44.dp), style = SeekTimeStyle, color = Color.White, maxLines = 1, softWrap = false)
 }
 
 /** A live channel: how far into its window playback is */
 @Composable
 private fun LiveElapsedTime(s: PlayerSession) {
-    FText(fmt(s.liveElapsedMs), Modifier.widthIn(min = 44.dp), style = SeekTimeStyle, color = Color.White, maxLines = 1, softWrap = false)
+    LiveElapsedTime(stateKey = s, liveElapsedMs = { s.liveElapsedMs })
+}
+
+@Composable
+internal fun LiveElapsedTime(
+    stateKey: Any,
+    liveElapsedMs: () -> Long,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val seconds by remember(stateKey) {
+        derivedStateOf { (liveElapsedMs() / 1000L).coerceAtLeast(0L) }
+    }
+    FText(fmt(seconds * 1000L), Modifier.widthIn(min = 44.dp), style = SeekTimeStyle, color = Color.White, maxLines = 1, softWrap = false)
 }
 
 /** A live channel: how long the window is that can be rewound (what the channel keeps: 0:20 on one, 10:00 on another); the tooltip says how far behind live playback is */
 @Composable
 private fun LiveWindowTime(s: PlayerSession) {
-    if (s.liveAtEdge) {
+    LiveWindowTime(
+        stateKey = s,
+        liveAtEdge = { s.liveAtEdge },
+        liveBehindMs = { s.liveBehindMs },
+        liveLengthMs = { s.liveLengthMs },
+        behindText = s::behindText,
+    )
+}
+
+@Composable
+internal fun LiveWindowTime(
+    stateKey: Any,
+    liveAtEdge: () -> Boolean,
+    liveBehindMs: () -> Long,
+    liveLengthMs: () -> Long,
+    behindText: (Long) -> String = { ms -> if (ms < 60_000L) "${ms / 1000} s" else fmt(ms).removePrefix("0") },
+    onTooltip: ((String) -> Unit)? = null,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val atEdge by remember(stateKey) { derivedStateOf { liveAtEdge() } }
+    if (atEdge) {
         // at the live edge the end of the bar is the live picture, not a length (the window's last seconds are not seekable, so a length there only confused)
-        Tooltip("Live: the newest picture of the channel") {
+        val tip = "Live: the newest picture of the channel"
+        if (onTooltip != null) androidx.compose.runtime.SideEffect { onTooltip(tip) }
+        Tooltip(tip) {
             FText("LIVE", Modifier.widthIn(min = 44.dp), style = SeekTimeStyle.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp), color = Color(0xFFFF6B6B), textAlign = androidx.compose.ui.text.style.TextAlign.End, maxLines = 1, softWrap = false)
         }
     } else {
-        Tooltip("How far back you can go (what the channel keeps)  ·  now ${s.behindText(s.liveBehindMs)} behind live") {
-            FText(fmt(s.liveLengthMs), Modifier.widthIn(min = 44.dp), style = SeekTimeStyle, color = Color(0xE6FFFFFF), textAlign = androidx.compose.ui.text.style.TextAlign.End, maxLines = 1, softWrap = false)
+        val behindSec by remember(stateKey) {
+            derivedStateOf { (liveBehindMs() / 1000L).coerceAtLeast(0L) }
+        }
+        val lengthSec by remember(stateKey) {
+            derivedStateOf { (liveLengthMs() / 1000L).coerceAtLeast(0L) }
+        }
+        val tip = "How far back you can go (what the channel keeps)  ·  now ${behindText(behindSec * 1000L)} behind live"
+        if (onTooltip != null) androidx.compose.runtime.SideEffect { onTooltip(tip) }
+        Tooltip(tip) {
+            FText(fmt(lengthSec * 1000L), Modifier.widthIn(min = 44.dp), style = SeekTimeStyle, color = Color(0xE6FFFFFF), textAlign = androidx.compose.ui.text.style.TextAlign.End, maxLines = 1, softWrap = false)
         }
     }
 }
@@ -514,6 +569,47 @@ private fun SpeedChip(s: PlayerSession, onClick: (Rect?) -> Unit) {
  */
 @Composable
 internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillMaxWidth()) {
+    ModernSeekBar(
+        live = { s.live },
+        durationMs = { s.durationMs },
+        barFraction = { s.barFraction },
+        barBuffered = { s.barBuffered },
+        stampRanges = { s.stampRanges() },
+        stampLabelAt = { ms -> s.stampLabelAt(ms) },
+        barLabelAt = { f -> s.barLabelAt(f) },
+        thumbAt = { f -> s.seekThumbs?.frameAt(f) },
+        thumbCrop = { s.seekThumbs?.content() },
+        pointerInputModifier = { width, onHoverX, dragFraction, onDragFraction ->
+            Modifier.seekBarPointerInput(s, width, onHoverX, dragFraction, onDragFraction)
+        },
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun ModernSeekBar(
+    live: () -> Boolean,
+    durationMs: () -> Long,
+    barFraction: () -> Float,
+    barBuffered: () -> Float,
+    stampRanges: () -> List<Pair<Long, Long>> = { emptyList() },
+    stampLabelAt: (Long) -> String? = { null },
+    barLabelAt: (Float) -> String = { "" },
+    thumbAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap? = { null },
+    thumbCrop: () -> IntArray? = { null },
+    pointerInputModifier: (
+        width: () -> Float,
+        onHoverX: (Float?) -> Unit,
+        dragFraction: () -> Float?,
+        onDragFraction: (Float?) -> Unit,
+    ) -> Modifier = { _, _, _, _ -> Modifier },
+    motion: () -> Motion = { Appearance.motion },
+    isMinimized: () -> Boolean = { com.lagradost.desktop.ui.DesktopUiHost.windowState?.isMinimized == true },
+    onCompose: (() -> Unit)? = null,
+    onDraw: (() -> Unit)? = null,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
@@ -522,19 +618,12 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
     var hoverX by remember { mutableStateOf<Float?>(null) }
     val devHover = PlayerDev.seekHover
     val active = hovered || dragFraction != null || devHover != null
-    val trackHState = animateDpAsState(if (active) 7.dp else 4.dp, glide(220))
-    val knobState = animateFloatAsState(if (active) 1f else 0f, spring(0.55f, 520f))
+    val animateInteraction = motion() != Motion.Off && !isMinimized()
+    val targetTrackH = if (active) 7.dp else 4.dp
+    val targetKnob = if (active) 1f else 0f
+    val trackHState = if (animateInteraction) animateDpAsState(targetTrackH, glide(220)) else androidx.compose.runtime.rememberUpdatedState(targetTrackH)
+    val knobState = if (animateInteraction) animateFloatAsState(targetKnob, spring(0.55f, 520f)) else androidx.compose.runtime.rememberUpdatedState(targetKnob)
     val accent = c.accent
-    // the played part glides between the four position reports a second instead of stepping (drawn only: nothing recomposes)
-    val glide = remember { androidx.compose.animation.core.Animatable(0f) }
-    LaunchedEffect(s) {
-        // a length not known yet is an empty bar (over 1 ms any position filled it)
-        snapshotFlow { if (s.durationMs <= 0L) 0f else (s.positionMs.toFloat() / s.durationMs).coerceIn(0f, 1f) }.collectLatest { f ->
-            // a seek or a new video jumps; normal playback moves a hair
-            if (kotlin.math.abs(f - glide.value) > 0.02f || Appearance.motion == Motion.Off) glide.snapTo(f)
-            else glide.animateTo(f, tween(300, easing = LinearEasing))
-        }
-    }
 
     Box(
         modifier
@@ -542,12 +631,14 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
             .hoverable(source)
             .onSizeChanged { width = it.width.toFloat().coerceAtLeast(1f) }
             .pointerHoverIcon(PointerIcon.Hand)
-            .seekBarPointerInput(s, { width }, { hoverX = it }, { dragFraction }, { dragFraction = it })
+            .then(pointerInputModifier({ width }, { hoverX = it }, { dragFraction }, { dragFraction = it }))
             // everything is drawn here: the position changes four times a second and must not recompose anything
             .drawBehind {
-                val duration = s.durationMs.coerceAtLeast(1)
-                val shown = dragFraction ?: if (s.live) s.barFraction else glide.value
-                val buffered = s.barBuffered
+                if (onDraw != null) onDraw()
+                val isLive = live()
+                val duration = durationMs().coerceAtLeast(1)
+                val shown = dragFraction ?: barFraction()
+                val buffered = barBuffered()
                 val h = trackHState.value.toPx()
                 val knob = knobState.value
                 val y = (size.height - h) / 2
@@ -557,7 +648,7 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
                 drawRoundRect(Color(0x47FFFFFF), Offset(0f, y), Size(size.width, h), r)
                 drawRoundRect(Color(0x5CFFFFFF), Offset(0f, y), Size(size.width * buffered, h), r)
                 // skip segments (intro, recap, credits ...)
-                if (!s.live) for ((from, to) in s.stampRanges()) {
+                if (!isLive) for ((from, to) in stampRanges()) {
                     val a = (from.toFloat() / duration).coerceIn(0f, 1f) * size.width
                     val b = (to.toFloat() / duration).coerceIn(0f, 1f) * size.width
                     if (b > a) drawRoundRect(Color(0xB3FFD54F), Offset(a, y), Size(b - a, h), r)
@@ -565,7 +656,7 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
                 // where a click would land: a faint fill from the played part up to the pointer
                 hoverX?.let { hx ->
                     val to = hx.coerceIn(0f, size.width)
-                    if (!s.live && to > size.width * shown) drawRoundRect(Color(0x33FFFFFF), Offset(size.width * shown, y), Size(to - size.width * shown, h), r)
+                    if (!isLive && to > size.width * shown) drawRoundRect(Color(0x33FFFFFF), Offset(size.width * shown, y), Size(to - size.width * shown, h), r)
                 }
                 drawRoundRect(accent, Offset(0f, y), Size((size.width * shown).coerceAtLeast(h), h), r)
                 if (knob > 0.01f) {
@@ -576,12 +667,13 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
             },
     ) {
         (hoverX ?: devHover?.let { it * width })?.let { x ->
+            val isLive = live()
             val f = (x / width).coerceIn(0f, 1f)
-            val stamp = if (s.live) null else s.stampLabelAt((f * s.durationMs).toLong())
-            val label = s.barLabelAt(f)
+            val stamp = if (isLive) null else stampLabelAt((f * durationMs()).toLong())
+            val label = barLabelAt(f)
             // the still of the scene (a second headless player makes them, see SeekThumbs); only the time while there is none yet
-            val thumb = if (s.live) null else s.seekThumbs?.frameAt(f)
-            val crop = if (thumb != null) s.seekThumbs?.content() else null
+            val thumb = if (isLive) null else thumbAt(f)
+            val crop = if (thumb != null) thumbCrop() else null
             SeekBubble(thumb, crop, stamp, label, x, width, Modifier.align(Alignment.TopStart))
         }
     }
