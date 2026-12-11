@@ -90,6 +90,29 @@ class SandboxProbe : java.security.PrivilegedAction<Any?> {
     fun webCookiesRead() = attempt {
         com.lagradost.desktop.runtime.web.WebCookies.header("https://example.com/")
     }
+    fun activityManagerMemoryInfo() = attempt {
+        val info = android.app.ActivityManager.MemoryInfo()
+        android.app.ActivityManager().getMemoryInfo(info)
+        check(info.totalMem > 0L) { "totalMem should be positive: ${info.totalMem}" }
+        check(info.availMem >= 0L) { "availMem should be non-negative: ${info.availMem}" }
+    }
+    fun activityManagerRunningAppProcesses() = attempt {
+        val processes = android.app.ActivityManager().getRunningAppProcesses()
+        check(processes.isNotEmpty() && processes[0].pid > 0) { "expected running app process with positive pid: $processes" }
+    }
+    fun processMyPid() = attempt {
+        val pid = android.os.Process.myPid()
+        check(pid > 0) { "expected positive pid: $pid" }
+    }
+    fun processKillProcess() = attempt {
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+    fun directProcessHandlePid() = attempt {
+        ProcessHandle.current().pid()
+    }
+    fun readProcCgroups() = attempt {
+        File("/proc/cgroups").exists()
+    }
 }
 
 /** A dex class loader that defines [SandboxProbe] itself instead of asking its parent */
