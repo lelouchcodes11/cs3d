@@ -5,7 +5,9 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import java.util.Properties
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -890,9 +892,75 @@ tasks.withType<JavaExec>().configureEach {
     jvmArgs("--enable-native-access=ALL-UNNAMED", "-Djava.security.manager=allow")
 }
 
+// Synthetic in-repo Kotlin plugins compiled into deterministic .cs3 archives during test builds (zero checked-in binaries)
+val offlineFixturesSourceSet = sourceSets.create("offlineFixtures") {
+    compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath
+    runtimeClasspath += output + compileClasspath
+}
+
+val offlineFixturesDir = layout.buildDirectory.dir("offline-cs3-fixtures")
+
+val buildOfflineCs3Fixtures = tasks.register("buildOfflineCs3Fixtures") {
+    group = "verification"
+    description = "Compiles synthetic in-repo Kotlin test plugins into offline .cs3 fixtures"
+    dependsOn("compileOfflineFixturesKotlin")
+    val classesDirs = offlineFixturesSourceSet.output.classesDirs
+    inputs.files(classesDirs)
+    outputs.dir(offlineFixturesDir)
+    doLast {
+        val outDir = offlineFixturesDir.get().asFile.apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val specs = listOf(
+            Triple("SyntheticFullPlugin", "com/lagradost/desktop/fixtures/full/", "com.lagradost.desktop.fixtures.full.SyntheticFullPlugin"),
+            Triple("SyntheticBasePlugin", "com/lagradost/desktop/fixtures/base/", "com.lagradost.desktop.fixtures.base.SyntheticBasePlugin"),
+            Triple("SyntheticNoSettingsPlugin", "com/lagradost/desktop/fixtures/nosettings/", "com.lagradost.desktop.fixtures.nosettings.SyntheticNoSettingsPlugin"),
+        )
+        for ((name, pkgPrefix, className) in specs) {
+            val cs3 = File(outDir, "$name.cs3")
+            ZipOutputStream(cs3.outputStream().buffered()).use { zos ->
+                val manifest = """{"name":"$name","pluginClassName":"$className","requiresResources":false,"version":1}"""
+                zos.putNextEntry(ZipEntry("manifest.json"))
+                zos.write(manifest.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                for (root in classesDirs.files) {
+                    if (!root.isDirectory) continue
+                    root.walkTopDown().filter { it.isFile && it.extension == "class" }.forEach { f ->
+                        val rel = f.relativeTo(root).invariantSeparatorsPath
+                        if (rel.startsWith(pkgPrefix)) {
+                            zos.putNextEntry(ZipEntry(rel))
+                            zos.write(f.readBytes())
+                            zos.closeEntry()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // PluginSandboxTest installs the extension sandbox's SecurityManager in the test JVM (see PluginSandbox)
 tasks.withType<Test>().configureEach {
+    dependsOn(buildOfflineCs3Fixtures)
     jvmArgs("-Djava.security.manager=allow")
+    systemProperty("cloudstream.offline.fixtures.dir", offlineFixturesDir.get().asFile.absolutePath)
+}
+
+tasks.register<Test>("offlineParityTest") {
+    group = "verification"
+    description = "Runs the deterministic offline .cs3 extension parity gate (Plugin/BasePlugin, AppContainer IPC, WebView, VideoProxyRouter, headless MpvPlayer)"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    dependsOn(buildOfflineCs3Fixtures)
+    filter {
+        includeTestsMatching("com.lagradost.desktop.tools.OfflineCs3ParityTest")
+        includeTestsMatching("com.lagradost.desktop.tools.ExtensionHarnessReportingTest")
+    }
+    testLogging {
+        events("passed", "skipped", "failed")
+        showStandardStreams = true
+    }
 }
 
 /**
@@ -1103,12 +1171,13 @@ tasks.register("printRuntimeClasspath") {
     doLast { cp.get().resolve().forEach { println("CP:" + it.absolutePath) } }
 }
 
-// Headless extension test: ./gradlew :app:runHarness -Pargs="<dataDir> <repos> <load|full> [filters]"
+// Extension harness: ./gradlew :app:runHarness -Pargs="<dataDir> <repos> <load|full|audit|settings> [filters]" [-Pjvm="-Dharness.budgetSeconds=420"]
 tasks.register<JavaExec>("runHarness") {
     group = "verification"
     mainClass.set("com.lagradost.desktop.tools.ExtensionHarness")
     classpath = sourceSets.main.get().runtimeClasspath
-    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED", "-Djava.security.manager=allow", "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8")
+    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED", "-Djava.security.manager=allow", "-Dfile.encoding=UTF-8")
+    jvmArgs((project.findProperty("jvm") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList<String>())
     args = (project.findProperty("args") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList()
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
 }

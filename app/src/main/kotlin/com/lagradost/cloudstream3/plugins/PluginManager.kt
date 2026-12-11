@@ -842,17 +842,32 @@ object PluginManager {
     private val settingsOnly = HashMap<String, Plugin>()
     private val settingsOnlyLock = Any()
 
+    sealed class SettingsOnlyResult {
+        data class Loaded(val plugin: Plugin) : SettingsOnlyResult()
+        data class Skipped(val reason: String) : SettingsOnlyResult()
+        data class Failed(val error: Throwable) : SettingsOnlyResult()
+    }
+
     /**
      * A copy of an extension that runs in the sandbox, made in the app only to show its settings page (code that needs the app's window): its `load` runs with nothing registered, so
-     * its providers, extractors and actions exist only in the sandbox. Null when the file cannot be loaded.
+     * its providers, extractors and actions exist only in the sandbox. Distinguishes [BasePlugin] extensions (which cannot declare settings pages) from real load failures.
      */
-    suspend fun settingsOnlyInstance(context: Context, file: File): Plugin? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    suspend fun settingsOnlyInstanceResult(context: Context, file: File): SettingsOnlyResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val path = file.absolutePath
-        synchronized(settingsOnly) { settingsOnly[path] }?.let { return@withContext it }
-        runCatching {
+        synchronized(settingsOnly) { settingsOnly[path] }?.let { return@withContext SettingsOnlyResult.Loaded(it) }
+        try {
             val loader = PathClassLoader(path, context.classLoader)
-            val manifest = loader.getResourceAsStream("manifest.json").use { stream -> parseJson<BasePlugin.Manifest>(InputStreamReader(stream!!).readText()) }
-            val instance = loader.loadClass(manifest.pluginClassName).getDeclaredConstructor().newInstance() as? Plugin ?: return@runCatching null
+            val stream = loader.getResourceAsStream("manifest.json")
+                ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing manifest.json in $path"))
+            val manifest = stream.use { s -> parseJson<BasePlugin.Manifest>(InputStreamReader(s).readText()) }
+            val className = manifest.pluginClassName
+                ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing pluginClassName in manifest.json of $path"))
+            val raw = loader.loadClass(className).getDeclaredConstructor().newInstance()
+            if (raw is BasePlugin && raw !is Plugin) {
+                return@withContext SettingsOnlyResult.Skipped("BasePlugin does not support settings pages")
+            }
+            val instance = raw as? Plugin
+                ?: return@withContext SettingsOnlyResult.Failed(ClassCastException("${raw.javaClass.name} does not extend Plugin or BasePlugin"))
             instance.filename = path
             if (manifest.requiresResources) {
                 val assets = AssetManager::class.java.getDeclaredConstructor().newInstance()
@@ -866,9 +881,19 @@ object PluginManager {
                 try { instance.load(context) } finally { BasePlugin.registrationSuppressed = false }
             }
             synchronized(settingsOnly) { settingsOnly[path] = instance }
-            instance
-        }.onFailure { Log.e(TAG, "settings page of $path: ${Log.getStackTraceString(it)}") }.getOrNull()
+            SettingsOnlyResult.Loaded(instance)
+        } catch (t: Throwable) {
+            Log.e(TAG, "settings page of $path: ${Log.getStackTraceString(t)}")
+            SettingsOnlyResult.Failed(t)
+        }
     }
+
+    /**
+     * A copy of an extension that runs in the sandbox, made in the app only to show its settings page (code that needs the app's window): its `load` runs with nothing registered, so
+     * its providers, extractors and actions exist only in the sandbox. Null when the file cannot be loaded or is a [BasePlugin] without settings pages.
+     */
+    suspend fun settingsOnlyInstance(context: Context, file: File): Plugin? =
+        (settingsOnlyInstanceResult(context, file) as? SettingsOnlyResult.Loaded)?.plugin
 
     /** The extension was updated or removed: the next settings page is made from the new file */
     fun dropSettingsOnly(path: String) {
