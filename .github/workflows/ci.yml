@@ -122,7 +122,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Compile and run tests (Windows native checks)
-        run: .\gradlew.bat :library:jvmTest :android:test :app:test :app:assemble --no-daemon
+        run: .\gradlew.bat :library:jvmTest :android:test :app:test :app:assemble --no-daemon --continue
 
       - name: Upload test reports
         if: always()

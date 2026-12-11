@@ -101,16 +101,17 @@ class JcefParityTest {
     }
 
     @Test fun helperExecutableMatchesLinuxAndWindowsBinariesInsideInstallDirOnly() {
-        val linuxDir = File("/tmp/cloudstream/jcef")
-        assertTrue(JcefRuntime.isHelperExecutable("/tmp/cloudstream/jcef/jcef_helper", linuxDir))
-        assertTrue(JcefRuntime.isHelperExecutable("/tmp/cloudstream/jcef/bin/lib/linux64/jcef_helper", linuxDir))
-        assertTrue(JcefRuntime.isHelperExecutable("/tmp/cloudstream/jcef/jcef_helper.exe", linuxDir))
-        assertFalse(JcefRuntime.isHelperExecutable("/usr/bin/jcef_helper", linuxDir))
-        assertFalse(JcefRuntime.isHelperExecutable("/tmp/cloudstream/jcef-other/jcef_helper", linuxDir))
-        assertFalse(JcefRuntime.isHelperExecutable("/tmp/cloudstream/jcef/other_helper", linuxDir))
-        assertFalse(JcefRuntime.isHelperExecutable("/tmp/cloudstream/jcef/jcef_helper.sh", linuxDir))
+        val linuxDir = File("build/jcef-test/jcef").absoluteFile
+        val prefix = linuxDir.path.replace('\\', '/')
+        assertTrue(JcefRuntime.isHelperExecutable("$prefix/jcef_helper", linuxDir))
+        assertTrue(JcefRuntime.isHelperExecutable("$prefix/bin/lib/linux64/jcef_helper", linuxDir))
+        assertTrue(JcefRuntime.isHelperExecutable("$prefix/jcef_helper.exe", linuxDir))
+        assertFalse(JcefRuntime.isHelperExecutable("$prefix-other/jcef_helper", linuxDir))
+        assertFalse(JcefRuntime.isHelperExecutable("$prefix/../jcef_helper", linuxDir))
+        assertFalse(JcefRuntime.isHelperExecutable("$prefix/other_helper", linuxDir))
+        assertFalse(JcefRuntime.isHelperExecutable("$prefix/jcef_helper.sh", linuxDir))
 
-        val winDir = File("/tmp/cloudstream/win-jcef")
+        val winDir = File("build/jcef-test/win-jcef").absoluteFile
         val winPrefix = winDir.absoluteFile.path.replace('/', '\\')
         assertTrue(JcefRuntime.isHelperExecutable("$winPrefix\\jcef_helper.exe", winDir))
         assertTrue(JcefRuntime.isHelperExecutable("$winPrefix\\JCEF_HELPER.EXE", winDir))

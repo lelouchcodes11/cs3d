@@ -220,11 +220,11 @@ object JcefRuntime {
 
     /** Returns true when [command] is a Chromium helper binary (`jcef_helper` or `jcef_helper.exe`) inside [dir]. */
     internal fun isHelperExecutable(command: String, dir: File): Boolean {
-        val normalizedDir = dir.absoluteFile.path.replace('\\', '/').trimEnd('/').lowercase()
-        val normalizedCmd = command.replace('\\', '/').lowercase()
-        if (!normalizedCmd.startsWith("$normalizedDir/")) return false
-        val fileName = normalizedCmd.substringAfterLast('/')
-        return fileName == "jcef_helper" || fileName == "jcef_helper.exe"
+        val installDir = dir.toPath().toAbsolutePath().normalize()
+        val executable = runCatching { File(command.replace('\\', '/')).toPath().normalize() }.getOrNull() ?: return false
+        if (!executable.isAbsolute || executable == installDir || !executable.startsWith(installDir)) return false
+        val fileName = executable.fileName.toString()
+        return fileName == "jcef_helper" || fileName.equals("jcef_helper.exe", ignoreCase = true)
     }
 
     /** Chromium's helper processes (`jcef_helper` / `jcef_helper.exe`: gpu, renderer, network) that run from [dir] */
