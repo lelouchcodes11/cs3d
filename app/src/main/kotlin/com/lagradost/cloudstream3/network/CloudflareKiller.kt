@@ -126,9 +126,12 @@ class CloudflareKiller : Interceptor {
         ).await()
     }
 
+    internal var resolveChallengeForTest: (suspend (WebViewResolver, String) -> Unit)? = null
+
     private suspend fun bypassCloudflare(request: Request): Response? {
         val url = request.url.toString()
 
+        var solve: com.lagradost.desktop.runtime.web.CloudflareGate.Solve? = null
         // If no cookies then try to get them
         // Remove this if statement if cookies expire
         if (!trySolveWithSavedCookies(request)) {
@@ -146,7 +149,8 @@ class CloudflareKiller : Interceptor {
                 timeout = com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 60_000,
             )
             // the bar with a Cancel button shows while the page works (see CloudflareGate)
-            val solve = com.lagradost.desktop.runtime.web.CloudflareGate.beginSolve(request.url.host) { resolver.cancel() }
+            val activeSolve = com.lagradost.desktop.runtime.web.CloudflareGate.beginSolve(request.url.host) { resolver.cancel() }
+            solve = activeSolve
             // desktop: the page's own requests are seen on the browser's thread, where the browser's cookies can not be waited for, so the check
             // there never saw the pass: a passed check was waited on for the whole time limit and the site then counted as failed (measured: a
             // check passed after 6 s, given up at 25 s). The cookies are looked at from here instead, and a pass is tried on the request itself
@@ -177,15 +181,20 @@ class CloudflareKiller : Interceptor {
                 com.lagradost.desktop.net.CheckWindow.supervise(url, request.url.host, null, stop = { resolver.cancel() })
             }
             try {
-                resolver.resolveUsingWebView(
-                    url
-                ) {
-                    false
+                val testResolver = resolveChallengeForTest
+                if (testResolver != null) {
+                    testResolver(resolver, url)
+                } else {
+                    resolver.resolveUsingWebView(
+                        url
+                    ) {
+                        false
+                    }
                 }
             } finally {
                 watcher.cancel()
                 window?.cancel()
-                com.lagradost.desktop.runtime.web.CloudflareGate.endSolve(solve)
+                com.lagradost.desktop.runtime.web.CloudflareGate.endSolve(activeSolve)
             }
             watcher.join()
             passed?.let { return it }
@@ -195,7 +204,8 @@ class CloudflareKiller : Interceptor {
 
         val cookies = savedCookies[request.url.host] ?: run {
             if (WebViewResolver.remote == null) {
-                com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(request.url.host)
+                solve?.let { com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(it) }
+                    ?: com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(request.url.host)
             }
             return null
         }

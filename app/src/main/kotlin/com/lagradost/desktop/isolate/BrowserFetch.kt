@@ -187,18 +187,25 @@ internal object BrowserFetch {
         host: String,
         timeoutMs: Long = com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 30_000,
         headers: Map<String, String> = emptyMap(),
-    ): Page {
+    ): Page = getWithSolve(url, host, timeoutMs, headers).first
+
+    private suspend fun getWithSolve(
+        url: String,
+        host: String,
+        timeoutMs: Long = com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 30_000,
+        headers: Map<String, String> = emptyMap(),
+    ): Pair<Page, CloudflareGate.Solve?> {
         janitor
         val safeHeaders = sanitizeHeaders(headers)
-        sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders)?.let { return it } }
+        sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders)?.let { return it to null } }
         // one page per site at a time: the others wait for it and ask it (see the description)
         val gate = making.getOrPut(host) { Mutex() }
         return gate.withLock {
-            sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders)?.let { return@withLock it } }
+            sessions[host]?.let { s -> inOpenPage(s, host, url, headers = safeHeaders)?.let { return@withLock it to null } }
             val job = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
             // the bar with Cancel is for a page that has to be made, which takes seconds; a request in an open page takes none
             val solve = CloudflareGate.beginSolve(host) { job?.cancel() }
-            try { loadPage(url, host, timeoutMs, safeHeaders) } finally { CloudflareGate.endSolve(solve) }
+            try { loadPage(url, host, timeoutMs, safeHeaders) to solve } finally { CloudflareGate.endSolve(solve) }
         }
     }
 
@@ -321,8 +328,10 @@ internal object BrowserFetch {
         if (!CloudflareGate.allowsSolving(host)) return out.put("code", 0)
         val headers = sanitizeHeaders(b.get("headers"))
         val started = System.currentTimeMillis()
-        val page = get(url, host, headers = headers)
-        if (page.code == 403) CloudflareGate.markFailed(host)
+        val (page, solve) = getWithSolve(url, host, headers = headers)
+        if (page.code == 403) {
+            if (solve != null) CloudflareGate.markFailed(solve) else CloudflareGate.markFailed(host)
+        }
         Log.i(TAG, "${page.code} for $host (${page.text.length} characters, ${System.currentTimeMillis() - started} ms)")
         return out.put("code", page.code).put("type", page.type).put("text", page.text)
     }

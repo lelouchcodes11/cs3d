@@ -300,4 +300,127 @@ class HostAuthoritativeRpcStateSyncTest {
         assertFalse(script.contains("Proxy-Authorization", ignoreCase = true))
         assertFalse(script.contains("Sec-Fetch-Site", ignoreCase = true))
     }
+
+    @Test
+    fun isolatedHostWebviewCancelAndReloadDoesNotLockOutHost() = runBlocking {
+        val host = "isolated-reload-race.example.com"
+        val prevAllowed = com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts
+        val prevRemote = WebViewResolver.remote
+        val hostToWorkerIn = PipedInputStream(64 * 1024)
+        val hostToWorkerOut = PipedOutputStream(hostToWorkerIn)
+        val workerToHostIn = PipedInputStream(64 * 1024)
+        val workerToHostOut = PipedOutputStream(workerToHostIn)
+
+        com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = prevAllowed + host
+        CloudflareGate.apisOfHost = { emptySet() }
+        CloudflareGate.activeApis = { null }
+
+        WebViewResolver.remote = object : WebViewResolver.Remote {
+            override suspend fun resolve(
+                resolver: WebViewResolver,
+                request: Request,
+                requestCallBack: (Request) -> Boolean,
+            ): Pair<Request?, List<Request>> {
+                // Simulate Home Reload arriving while the Cloudflare solve is active
+                CloudflareGate.cancelSolves()
+                CloudflareGate.clearRetryCooldowns()
+                // Solve unwinds asynchronously without cf_clearance
+                return null to emptyList()
+            }
+        }
+
+        val hostPeer = RpcPeer("test-host", workerToHostIn, hostToWorkerOut) { req ->
+            when (req.op) {
+                "webview" -> IsolatedHost.webview(req)
+                else -> error("unexpected op ${req.op}")
+            }
+        }
+        val workerPeer = RpcPeer("test-worker", hostToWorkerIn, workerToHostOut) { null }
+        hostPeer.start()
+        workerPeer.start()
+        try {
+            val body = mapper.createObjectNode()
+                .put("url", "https://$host/home")
+                .put("intercept", ".^")
+                .put("method", "GET")
+            hostPeer.let {
+                workerPeer.call("webview", body, 10_000)
+            }
+            assertTrue(
+                CloudflareGate.allowsSolvingPolicy(host),
+                "Home Reload during active IsolatedHost.webview solve must not lock out host",
+            )
+        } finally {
+            hostPeer.close("done")
+            workerPeer.close("done")
+            WebViewResolver.remote = prevRemote
+            com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = prevAllowed
+        }
+    }
+
+    @Test
+    fun isolatedHostWebviewClearCooldownsAndUncancelledFailureBehavior() = runBlocking {
+        val staleHost = "isolated-epoch-race.example.com"
+        val failHost = "isolated-genuine-fail.example.com"
+        val prevAllowed = com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts
+        val prevRemote = WebViewResolver.remote
+        val hostToWorkerIn = PipedInputStream(64 * 1024)
+        val hostToWorkerOut = PipedOutputStream(hostToWorkerIn)
+        val workerToHostIn = PipedInputStream(64 * 1024)
+        val workerToHostOut = PipedOutputStream(workerToHostIn)
+
+        com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = prevAllowed + staleHost + failHost
+        CloudflareGate.apisOfHost = { emptySet() }
+        CloudflareGate.activeApis = { null }
+
+        WebViewResolver.remote = object : WebViewResolver.Remote {
+            override suspend fun resolve(
+                resolver: WebViewResolver,
+                request: Request,
+                requestCallBack: (Request) -> Boolean,
+            ): Pair<Request?, List<Request>> {
+                if (request.url.host == staleHost) {
+                    // clearRetryCooldowns() runs while solve is winding down without cancelSolves()
+                    CloudflareGate.clearRetryCooldowns()
+                }
+                return null to emptyList()
+            }
+        }
+
+        val hostPeer = RpcPeer("test-host", workerToHostIn, hostToWorkerOut) { req ->
+            when (req.op) {
+                "webview" -> IsolatedHost.webview(req)
+                else -> error("unexpected op ${req.op}")
+            }
+        }
+        val workerPeer = RpcPeer("test-worker", hostToWorkerIn, workerToHostOut) { null }
+        hostPeer.start()
+        workerPeer.start()
+        try {
+            val staleBody = mapper.createObjectNode()
+                .put("url", "https://$staleHost/home")
+                .put("intercept", ".^")
+                .put("method", "GET")
+            workerPeer.call("webview", staleBody, 10_000)
+            assertTrue(
+                CloudflareGate.allowsSolvingPolicy(staleHost),
+                "clearRetryCooldowns mid-solve must block stale markFailed in IsolatedHost.webview",
+            )
+
+            val failBody = mapper.createObjectNode()
+                .put("url", "https://$failHost/home")
+                .put("intercept", ".^")
+                .put("method", "GET")
+            workerPeer.call("webview", failBody, 10_000)
+            assertFalse(
+                CloudflareGate.allowsSolvingPolicy(failHost),
+                "Genuine uncancelled failure in IsolatedHost.webview must still record failedHosts lockout",
+            )
+        } finally {
+            hostPeer.close("done")
+            workerPeer.close("done")
+            WebViewResolver.remote = prevRemote
+            com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = prevAllowed
+        }
+    }
 }

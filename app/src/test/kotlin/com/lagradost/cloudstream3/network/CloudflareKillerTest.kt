@@ -185,4 +185,73 @@ class CloudflareKillerTest {
         assertFalse(WebCookies.hasClearance("127.0.0.1"))
         assertTrue(WebCookies.hasClearance("other.example"))
     }
+
+    @Test
+    fun bypassCloudflareCancelAndReloadDoesNotLockOutHostWhenRemoteIsNull() {
+        val http = startChallengeServer(403)
+        val port = http.address.port
+
+        WebViewResolver.remote = null
+        val killer = CloudflareKiller()
+        killer.resolveChallengeForTest = { _, _ ->
+            // Simulate Home Reload clicking cancelSolves() + clearRetryCooldowns() while solve is active
+            CloudflareGate.cancelSolves()
+            CloudflareGate.clearRetryCooldowns()
+            // Return without cf_clearance
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor(killer).build()
+        client.newCall(Request.Builder().url("http://127.0.0.1:$port/page").build()).execute().use { response ->
+            assertEquals(403, response.code)
+        }
+
+        assertTrue(
+            CloudflareGate.allowsSolvingPolicy("127.0.0.1"),
+            "Home Reload during CloudflareKiller solve must not record failedHosts lockout",
+        )
+    }
+
+    @Test
+    fun bypassCloudflareClearCooldownsMidSolveBlocksStaleMarkFailedWhenRemoteIsNull() {
+        val http = startChallengeServer(403)
+        val port = http.address.port
+
+        WebViewResolver.remote = null
+        val killer = CloudflareKiller()
+        killer.resolveChallengeForTest = { _, _ ->
+            CloudflareGate.clearRetryCooldowns()
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor(killer).build()
+        client.newCall(Request.Builder().url("http://127.0.0.1:$port/page").build()).execute().use { response ->
+            assertEquals(403, response.code)
+        }
+
+        assertTrue(
+            CloudflareGate.allowsSolvingPolicy("127.0.0.1"),
+            "clearRetryCooldowns mid-solve must block stale epoch markFailed in CloudflareKiller",
+        )
+    }
+
+    @Test
+    fun bypassCloudflareUncancelledFailureStillRecordsFailedCooldownWhenRemoteIsNull() {
+        val http = startChallengeServer(403)
+        val port = http.address.port
+
+        WebViewResolver.remote = null
+        val killer = CloudflareKiller()
+        killer.resolveChallengeForTest = { _, _ ->
+            // Genuine failure/timeout without user cancel or clearRetryCooldowns
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor(killer).build()
+        client.newCall(Request.Builder().url("http://127.0.0.1:$port/page").build()).execute().use { response ->
+            assertEquals(403, response.code)
+        }
+
+        assertFalse(
+            CloudflareGate.allowsSolvingPolicy("127.0.0.1"),
+            "Genuine uncancelled CloudflareKiller failure must still record 10-minute failedHosts lockout",
+        )
+    }
 }

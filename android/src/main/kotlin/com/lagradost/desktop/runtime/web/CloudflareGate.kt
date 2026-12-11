@@ -34,9 +34,14 @@ object CloudflareGate {
         return null
     }
 
+    /** Monotonic counter incremented on every [clearRetryCooldowns] call so stale solves from earlier epochs cannot write failure cooldowns. */
+    private val clearEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+
     /** A solve in progress that the user can stop: a hidden browser loading a page to get the clearance cookie of [host] */
-    class Solve(val host: String, internal val cancel: () -> Unit) {
+    class Solve(val host: String, internal val cancel: () -> Unit, val epoch: Long = clearEpoch.get()) {
         val startedAt = System.currentTimeMillis()
+        @Volatile var cancelled: Boolean = false
+            internal set
     }
 
     /** The solves in progress (the bar with the Cancel button follows this list) */
@@ -56,9 +61,21 @@ object CloudflareGate {
         Log.i(TAG, "no clearance came for $host: it is left alone for ${FAILED_MS / 60_000} minutes")
     }
 
-    private fun recentlyFailed(host: String): Boolean = failedHosts[host]?.let { System.currentTimeMillis() - it < FAILED_MS } == true
+    /** Records a 10-minute failure cooldown for [solve]'s host unless the solve was user-cancelled or superseded by [clearRetryCooldowns]. */
+    fun markFailed(solve: Solve) {
+        synchronized(this) {
+            val currentEpoch = clearEpoch.get()
+            if (solve.cancelled || solve.epoch < currentEpoch) {
+                Log.i(TAG, "ignoring stale failure for ${solve.host} (cancelled=${solve.cancelled}, epoch=${solve.epoch}, clearEpoch=$currentEpoch)")
+                return
+            }
+            markFailed(solve.host)
+        }
+    }
 
-    fun beginSolve(host: String, cancel: () -> Unit): Solve = Solve(host, cancel).also { solves.add(it) }
+    internal fun recentlyFailed(host: String): Boolean = failedHosts[host]?.let { System.currentTimeMillis() - it < FAILED_MS } == true
+
+    fun beginSolve(host: String, cancel: () -> Unit): Solve = Solve(host, cancel, clearEpoch.get()).also { solves.add(it) }
 
     fun endSolve(solve: Solve) {
         solves.remove(solve)
@@ -69,9 +86,10 @@ object CloudflareGate {
 
     /** Clears temporary per-host failure/cancel cooldowns and repeated-dialog pauses (e.g. when the user clicks Reload). */
     fun clearRetryCooldowns() {
-        failedHosts.clear()
-        cancelledHosts.clear()
         synchronized(this) {
+            clearEpoch.incrementAndGet()
+            failedHosts.clear()
+            cancelledHosts.clear()
             shown.clear()
             pausedUntil = 0L
         }
@@ -82,6 +100,7 @@ object CloudflareGate {
     fun cancelSolves() {
         val now = System.currentTimeMillis()
         for (s in solves.toList()) {
+            s.cancelled = true
             cancelledHosts[s.host] = now
             Log.i(TAG, "the solve for ${s.host} was cancelled by the user")
             runCatching { s.cancel() }

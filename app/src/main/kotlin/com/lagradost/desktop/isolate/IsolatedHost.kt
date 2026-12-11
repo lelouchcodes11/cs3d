@@ -851,7 +851,10 @@ object IsolatedHost {
                 val cookies = (initialCookies + redirectClearance).distinctBy { it.key }
                 if (cloudflareSolve) {
                     // no clearance at all (a clearance that was already there and is still good gives none that is new, and is no failure)
-                    if (clearanceMap(hostsFinal).isEmpty()) com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(host)
+                    if (clearanceMap(hostsFinal).isEmpty()) {
+                        solve?.let { com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(it) }
+                            ?: com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(host)
+                    }
                 }
                 val latestUserAgent = runCatching { WebViewResolver.webViewUserAgent ?: userAgent }.getOrNull()
                 mapper.createObjectNode().also { n ->
