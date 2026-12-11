@@ -10,11 +10,21 @@ import org.cef.handler.CefLifeSpanHandlerAdapter
 import org.cef.handler.CefLoadHandler
 import org.cef.handler.CefLoadHandlerAdapter
 import org.cef.handler.CefRequestHandlerAdapter
+import org.cef.handler.CefResourceHandler
+import org.cef.handler.CefResourceHandlerAdapter
 import org.cef.handler.CefResourceRequestHandler
 import org.cef.handler.CefResourceRequestHandlerAdapter
 import org.cef.misc.BoolRef
+import org.cef.misc.IntRef
+import org.cef.misc.StringRef
+import org.cef.network.CefPostData
+import org.cef.network.CefPostDataElement
 import org.cef.network.CefRequest
+import org.cef.network.CefResponse
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+import java.util.Vector
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -22,7 +32,6 @@ import java.util.concurrent.TimeUnit
 
 /**
  * HeadlessBrowser on bundled Chromium (JCEF), where WebView2 is missing.
- * Requests are observed natively (no blocking interception), so pages load at full speed.
  */
 internal class JcefHeadless(
     private val userAgent: String?,
@@ -31,7 +40,83 @@ internal class JcefHeadless(
 ) : HeadlessBrowser.Impl {
     companion object {
         private const val TAG = "HeadlessBrowser"
+        private const val MAX_REQUEST_BODY_BYTES = 1_048_576
         private val executor = Executors.newCachedThreadPool { r -> Thread(r, "headless-browser").also { it.isDaemon = true } }
+
+        internal fun buildLoadRequest(
+            url: String,
+            headers: Map<String, String>,
+            method: String,
+            postData: ByteArray?,
+            requestFactory: () -> CefRequest = { CefRequest.create() },
+            postDataFactory: () -> CefPostData = { CefPostData.create() },
+            elementFactory: () -> CefPostDataElement = { CefPostDataElement.create() },
+        ): CefRequest {
+            val effectiveMethod = method.trim().uppercase(Locale.ROOT).ifEmpty { if (postData != null) "POST" else "GET" }
+            val req = requestFactory()
+            req.url = url
+            req.method = effectiveMethod
+            for ((k, v) in headers) {
+                if (k.equals("Referer", true)) req.setReferrer(v, CefRequest.ReferrerPolicy.REFERRER_POLICY_DEFAULT)
+                else req.setHeaderByName(k, v, true)
+            }
+            if (postData != null || effectiveMethod == "POST") {
+                val bytes = postData ?: ByteArray(0)
+                val pd = postDataFactory()
+                if (bytes.isNotEmpty()) {
+                    val el = elementFactory()
+                    el.setToBytes(bytes.size, bytes)
+                    pd.addElement(el)
+                }
+                req.postData = pd
+                if (headers.keys.none { it.equals("Content-Type", true) }) {
+                    req.setHeaderByName("Content-Type", "application/x-www-form-urlencoded", true)
+                }
+            }
+            return req
+        }
+
+        private fun readPostBody(req: CefRequest): ByteArray? = runCatching {
+            val pd = req.postData ?: return@runCatching null
+            val elements = Vector<CefPostDataElement>()
+            pd.getElements(elements)
+            if (elements.isEmpty()) return@runCatching null
+            val out = ByteArrayOutputStream()
+            for (el in elements) {
+                if (el.type == CefPostDataElement.Type.PDE_TYPE_BYTES) {
+                    val count = el.bytesCount
+                    if (count > 0) {
+                        if (out.size() + count > MAX_REQUEST_BODY_BYTES) return@runCatching null
+                        val buf = ByteArray(count)
+                        val read = el.getBytes(count, buf)
+                        if (read > 0) out.write(buf, 0, read)
+                    }
+                }
+            }
+            out.toByteArray()
+        }.getOrNull()
+
+        internal fun createLoadHandler(
+            expectedBrowser: () -> CefBrowser?,
+            onStatusCode: (Int) -> Unit,
+            onPageFinished: ((String) -> Unit)?,
+        ): CefLoadHandlerAdapter = object : CefLoadHandlerAdapter() {
+            override fun onLoadEnd(b: CefBrowser, frame: CefFrame, httpStatusCode: Int) {
+                if (b === expectedBrowser() && frame.isMain) {
+                    val url = frame.url ?: return
+                    if (url != "about:blank") {
+                        if (httpStatusCode in 100..599) onStatusCode(httpStatusCode)
+                        onPageFinished?.invoke(url)
+                    }
+                }
+            }
+
+            override fun onLoadError(b: CefBrowser?, frame: CefFrame?, errorCode: CefLoadHandler.ErrorCode?, errorText: String?, failedUrl: String?) {
+                if (b === expectedBrowser() && frame?.isMain == true && errorCode != CefLoadHandler.ErrorCode.ERR_ABORTED) {
+                    Log.w(TAG, "Load error $errorCode for $failedUrl")
+                }
+            }
+        }
 
         internal fun createRequestHandler(
             expectedBrowser: () -> CefBrowser?,
@@ -45,6 +130,9 @@ internal class JcefHeadless(
                 if (b !== expectedBrowser()) return null
                 val main = frame?.isMain == true
                 return object : CefResourceRequestHandlerAdapter() {
+                    @Volatile
+                    private var injectedResponse: HeadlessBrowser.Decision.Respond? = null
+
                     override fun onBeforeResourceLoad(b: CefBrowser?, frame: CefFrame?, req: CefRequest): Boolean {
                         val url = req.url ?: return false
                         if (url == "about:blank") return false
@@ -59,13 +147,26 @@ internal class JcefHeadless(
                         val headers = HashMap<String, String>()
                         req.getHeaderMap(headers)
                         req.referrerURL?.takeIf { it.isNotEmpty() && headers.keys.none { k -> k.equals("Referer", true) } }?.let { headers["Referer"] = it }
+                        val body = readPostBody(req)
                         val decision = try {
-                            onRequest(HeadlessBrowser.Request(url, req.method ?: "GET", headers, main, isNavigation, req.resourceType?.name))
+                            onRequest(HeadlessBrowser.Request(url, req.method ?: "GET", headers, main, isNavigation, req.resourceType?.name, body))
                         } catch (t: Throwable) {
                             Log.w(TAG, "onRequest failed for ${url.take(120)}: ${t.message ?: t.javaClass.simpleName}", t)
-                            HeadlessBrowser.Decision.BLOCK
+                            HeadlessBrowser.Decision.Block
                         }
-                        return decision == HeadlessBrowser.Decision.BLOCK
+                        return when (decision) {
+                            is HeadlessBrowser.Decision.Block -> true
+                            is HeadlessBrowser.Decision.Continue -> false
+                            is HeadlessBrowser.Decision.Respond -> {
+                                injectedResponse = decision
+                                false
+                            }
+                        }
+                    }
+
+                    override fun getResourceHandler(b: CefBrowser?, frame: CefFrame?, req: CefRequest): CefResourceHandler? {
+                        val resp = injectedResponse ?: return null
+                        return InjectedResourceHandler(resp)
                     }
                 }
             }
@@ -78,10 +179,46 @@ internal class JcefHeadless(
         }
     }
 
+    private class InjectedResourceHandler(
+        private val resp: HeadlessBrowser.Decision.Respond,
+    ) : CefResourceHandlerAdapter() {
+        private var offset = 0
+
+        override fun processRequest(request: CefRequest?, callback: CefCallback): Boolean {
+            callback.Continue()
+            return true
+        }
+
+        override fun getResponseHeaders(response: CefResponse, responseLength: IntRef, redirectUrl: StringRef?) {
+            response.status = resp.status
+            response.statusText = resp.reason
+            val contentType = resp.headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
+            val mime = contentType?.substringBefore(';')?.trim()?.ifBlank { null } ?: "application/octet-stream"
+            response.mimeType = mime
+            val map = HashMap(resp.headers)
+            response.setHeaderMap(map)
+            responseLength.set(resp.body.size)
+        }
+
+        override fun readResponse(dataOut: ByteArray, bytesToRead: Int, bytesRead: IntRef, callback: CefCallback?): Boolean {
+            if (offset >= resp.body.size) {
+                bytesRead.set(0)
+                return false
+            }
+            val n = minOf(bytesToRead, resp.body.size - offset)
+            System.arraycopy(resp.body, offset, dataOut, 0, n)
+            offset += n
+            bytesRead.set(n)
+            return true
+        }
+    }
+
     @Volatile private var client: CefClient? = null
     @Volatile private var browser: CefBrowser? = null
     private val created = CompletableFuture<CefBrowser>()
     @Volatile override var destroyed = false
+        private set
+    @Volatile override var lastHttpStatusCode: Int = 0
         private set
     private val pendingHeaders = ConcurrentHashMap<String, Map<String, String>>()
 
@@ -102,20 +239,7 @@ internal class JcefHeadless(
 
                     override fun onBeforePopup(b: CefBrowser?, frame: CefFrame?, targetUrl: String?, targetFrameName: String?): Boolean = true
                 })
-                c.addLoadHandler(object : CefLoadHandlerAdapter() {
-                    override fun onLoadEnd(b: CefBrowser, frame: CefFrame, httpStatusCode: Int) {
-                        if (b === browser && frame.isMain) {
-                            val url = frame.url ?: return
-                            if (url != "about:blank") onPageFinished?.invoke(url)
-                        }
-                    }
-
-                    override fun onLoadError(b: CefBrowser?, frame: CefFrame?, errorCode: CefLoadHandler.ErrorCode?, errorText: String?, failedUrl: String?) {
-                        if (b === browser && frame?.isMain == true && errorCode != CefLoadHandler.ErrorCode.ERR_ABORTED) {
-                            Log.w(TAG, "Load error $errorCode for $failedUrl")
-                        }
-                    }
-                })
+                c.addLoadHandler(createLoadHandler({ browser }, { status -> lastHttpStatusCode = status }, onPageFinished))
                 c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, onRequest))
                 val b = CefBrowserHeadlessOsr(c, "about:blank")
                 browser = b
@@ -137,9 +261,18 @@ internal class JcefHeadless(
         created.thenAcceptAsync({ b -> if (!destroyed) block(b) }, executor)
     }
 
-    override fun load(url: String, headers: Map<String, String>) {
-        if (headers.isNotEmpty()) pendingHeaders[url] = headers
-        withBrowser { it.loadURL(url) }
+    override fun load(url: String, headers: Map<String, String>, method: String, postData: ByteArray?) {
+        lastHttpStatusCode = 0
+        val effectiveMethod = method.trim().uppercase(Locale.ROOT).ifEmpty { if (postData != null) "POST" else "GET" }
+        if (effectiveMethod == "GET" && postData == null) {
+            if (headers.isNotEmpty()) pendingHeaders[url] = headers
+            withBrowser { it.loadURL(url) }
+        } else {
+            withBrowser { b ->
+                val req = buildLoadRequest(url, headers, effectiveMethod, postData)
+                b.loadRequest(req)
+            }
+        }
     }
 
     /** Evaluate JavaScript in the page, [callback] gets the JSON encoded result */
