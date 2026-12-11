@@ -78,17 +78,43 @@ internal class Wv2Headless(
     @Volatile override var destroyed = false
         private set
     @Volatile private var url: String? = null
+    private var mobileMetricsApplied = false
 
-    override fun setup(core: Pointer) {
+    internal fun applyUserAgentNow(core: Pointer, ua: String) {
         Com.getPtr(core, 3)?.let { settings ->
-            Com.putBool(settings, 8, false)
-            if (userAgent != null && userAgent != WebView2Runtime.userAgent) {
-                Com.query(settings, IID_SETTINGS2)?.let { s2 ->
-                    Com.call(s2, 22, WString(userAgent))
-                    Com.release(s2)
-                }
+            Com.query(settings, IID_SETTINGS2)?.let { s2 ->
+                Com.call(s2, 22, WString(ua))
+                Com.release(s2)
             }
             Com.release(settings)
+        }
+        devTools(core, "Emulation.setUserAgentOverride", BrowserIdentity.userAgentOverrideParams(ua).toString())
+        syncDeviceMetrics(core, ua)
+    }
+
+    private fun syncDeviceMetrics(core: Pointer, ua: String) {
+        if (BrowserIdentity.isMobileUserAgent(ua)) {
+            val (w, h) = hiddenSize()
+            devTools(
+                core,
+                "Emulation.setDeviceMetricsOverride",
+                BrowserIdentity.deviceMetricsOverrideParams(w, h, 1.0, mobile = true).toString(),
+            )
+            mobileMetricsApplied = true
+        } else if (mobileMetricsApplied) {
+            devTools(core, "Emulation.clearDeviceMetricsOverride")
+            mobileMetricsApplied = false
+        }
+    }
+
+    override fun setup(core: Pointer) {
+        mobileMetricsApplied = false
+        Com.getPtr(core, 3)?.let { settings ->
+            Com.putBool(settings, 8, false)
+            Com.release(settings)
+        }
+        if (userAgent != null && userAgent != WebView2Runtime.userAgent) {
+            applyUserAgentNow(core, userAgent)
         }
         Com.call(core, 57, WString("*"), CONTEXT_ALL)
         on(core, 55, IID_RESOURCE_REQUESTED) { _, a ->

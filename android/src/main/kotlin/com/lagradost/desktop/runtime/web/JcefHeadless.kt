@@ -33,6 +33,20 @@ internal class JcefHeadless(
         private const val TAG = "HeadlessBrowser"
         private val executor = Executors.newCachedThreadPool { r -> Thread(r, "headless-browser").also { it.isDaemon = true } }
 
+        internal fun applyInitialEmulation(
+            userAgent: String?,
+            defaultUserAgent: String = JcefRuntime.defaultUserAgent,
+            dispatch: (method: String, params: JSONObject) -> Unit,
+        ) {
+            val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: defaultUserAgent
+            val mobile = BrowserIdentity.isMobileUserAgent(effectiveUa)
+            dispatch(
+                "Emulation.setDeviceMetricsOverride",
+                JSONObject().put("width", 1280).put("height", 720).put("deviceScaleFactor", 1).put("mobile", mobile),
+            )
+            dispatch("Emulation.setUserAgentOverride", BrowserIdentity.userAgentOverrideParams(effectiveUa))
+        }
+
         internal fun createRequestHandler(
             expectedBrowser: () -> CefBrowser?,
             pendingHeaders: ConcurrentHashMap<String, Map<String, String>>,
@@ -94,8 +108,7 @@ internal class JcefHeadless(
                     override fun onAfterCreated(b: CefBrowser) {
                         if (b !== browser) return
                         executor.execute {
-                            devTools(b, "Emulation.setDeviceMetricsOverride", JSONObject().put("width", 1280).put("height", 720).put("deviceScaleFactor", 1).put("mobile", false))
-                            if (userAgent != null) devTools(b, "Emulation.setUserAgentOverride", JcefRuntime.userAgentOverrideParams(userAgent))
+                            applyInitialEmulation(userAgent) { method, params -> devTools(b, method, params) }
                             created.complete(b)
                         }
                     }
