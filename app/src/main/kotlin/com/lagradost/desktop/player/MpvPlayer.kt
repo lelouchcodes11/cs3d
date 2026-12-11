@@ -1104,6 +1104,7 @@ open class MpvPlayer internal constructor(
         }
         if (playing != lastIsPlaying) {
             lastIsPlaying = playing
+            com.lagradost.desktop.runtime.DesktopAudio.isMusicActive = playing
             notifyListeners { it.onIsPlayingChanged(playing) }
         }
     }
@@ -2450,6 +2451,7 @@ open class MpvPlayer internal constructor(
         mainHandler.removeCallbacksAndMessages(null)
         com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent -= styleListener
         com.lagradost.desktop.runtime.DesktopAudio.removeListener(volumeListener)
+        com.lagradost.desktop.runtime.DesktopAudio.isMusicActive = false
         // the surface stays attached (the PlayerView keeps this player) and shows nothing until the next load
         surface?.clearFrame()
 

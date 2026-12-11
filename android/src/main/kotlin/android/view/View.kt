@@ -384,6 +384,7 @@ open class View : Drawable.Callback {
     private var mViewTreeObserver: ViewTreeObserver? = null
     private var mAnimator: ViewPropertyAnimator? = null
     private var mAnimation: android.view.animation.Animation? = null
+    private var mStateListAnimator: android.animation.StateListAnimator? = null
 
     // ---------------------------------------------------------------- basic properties
     fun getContext(): Context = mContext
@@ -1338,6 +1339,12 @@ open class View : Drawable.Callback {
 
     open fun animate(): ViewPropertyAnimator = mAnimator ?: ViewPropertyAnimator(this).also { mAnimator = it }
 
+    open fun getStateListAnimator(): android.animation.StateListAnimator? = mStateListAnimator
+
+    open fun setStateListAnimator(stateListAnimator: android.animation.StateListAnimator?) {
+        mStateListAnimator = stateListAnimator
+    }
+
     open fun bringToFront() {
         (mParent as? ViewGroup)?.bringChildToFront(this)
     }
@@ -1368,11 +1375,13 @@ open class View : Drawable.Callback {
             for ((action, delay) in queue) if (delay > 0) postDelayed(action, delay) else post(action)
         }
         onAttachedToWindow()
+        onWindowVisibilityChanged(VISIBLE)
         for (l in mAttachStateListeners.toList()) l.onViewAttachedToWindow(this)
     }
 
     open fun dispatchDetachedFromWindow() {
         if (!mAttached) return
+        onWindowVisibilityChanged(GONE)
         onDetachedFromWindow()
         for (l in mAttachStateListeners.toList()) l.onViewDetachedFromWindow(this)
         mAttached = false
@@ -1380,6 +1389,7 @@ open class View : Drawable.Callback {
 
     protected open fun onAttachedToWindow() {}
     protected open fun onDetachedFromWindow() {}
+    protected open fun onWindowVisibilityChanged(visibility: Int) {}
     protected open fun onFinishInflate() {}
 
     /** Called by LayoutInflater after children were added */

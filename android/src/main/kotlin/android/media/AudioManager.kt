@@ -41,6 +41,8 @@ open class AudioManager(private val context: Context? = null) {
     open fun adjustStreamVolume(streamType: Int, direction: Int, flags: Int) =
         setStreamVolume(streamType, getStreamVolume(streamType) + direction, flags)
 
+    open fun isMusicActive(): Boolean = com.lagradost.desktop.runtime.DesktopAudio.isMusicActive
+
     open fun requestAudioFocus(listener: Any?, streamType: Int, durationHint: Int): Int = AUDIOFOCUS_REQUEST_GRANTED
     open fun requestAudioFocus(request: AudioFocusRequest): Int = AUDIOFOCUS_REQUEST_GRANTED
     open fun abandonAudioFocus(listener: Any?): Int = AUDIOFOCUS_REQUEST_GRANTED
