@@ -52,6 +52,9 @@ object WindowsTouch {
     private val installed = java.util.concurrent.ConcurrentHashMap<Long, Proc>()
 
     private val timer by lazy { Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "touch-hold").also { it.isDaemon = true } } }
+    private val win32Worker by lazy {
+        Executors.newSingleThreadExecutor { r -> Thread(r, "touch-win32-worker").also { it.isDaemon = true } }
+    }
     private val lock = Any()
     private var fingerId = -1
     private var fingerX = 0
@@ -94,10 +97,26 @@ object WindowsTouch {
     }
 
     fun install(window: Window): Boolean {
+        if (api == null || !window.isDisplayable) return false
+        if (!java.awt.EventQueue.isDispatchThread()) return installNow(window)
+        return runCatching {
+            win32Worker.submit<Boolean> { installNow(window) }.get(2, TimeUnit.SECONDS)
+        }.getOrDefault(false)
+    }
+
+    /** Schedules [install] on the off-EDT Win32 worker without blocking the caller (e.g. AWT listeners on the EDT). */
+    fun installAsync(window: Window) {
+        if (api == null || !window.isDisplayable) return
+        win32Worker.execute { installNow(window) }
+    }
+
+    private fun installNow(window: Window): Boolean {
         val user = api ?: return false
         if (!window.isDisplayable) return false
         return runCatching {
-            val top = HWND(Pointer(Native.getComponentID(window)))
+            val handle = WinProbe.handleOf(window)
+            if (handle == 0L) return false
+            val top = HWND(Pointer.createConstant(handle))
             observe(user, top)
             user.EnumChildWindows(top, WinUser.WNDENUMPROC { child, _ ->
                 val buffer = CharArray(128)
@@ -105,7 +124,7 @@ object WindowsTouch {
                 if (n > 0 && String(buffer, 0, n) == "SunAwtCanvas") observe(user, child)
                 true
             }, null)
-            installed.containsKey(Pointer.nativeValue(top.pointer))
+            installed.containsKey(handle)
         }.onFailure { android.util.Log.w("WindowsTouch", "Touch source detection unavailable; use Touchscreen swipes: On if needed") }.getOrDefault(false)
     }
 
