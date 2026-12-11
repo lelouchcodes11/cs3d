@@ -1892,8 +1892,17 @@ internal fun LivePill(s: PlayerSession) {
     val atLive = s.liveAtEdge
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val pulse = androidx.compose.animation.core.rememberInfiniteTransition()
-    val a by pulse.animateFloat(0.45f, 1f, androidx.compose.animation.core.infiniteRepeatable(tween(900), androidx.compose.animation.core.RepeatMode.Reverse))
+    val pulseAlphaState = if (atLive) {
+        com.lagradost.desktop.ui.fluent.rememberPolicyInfiniteFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = androidx.compose.animation.core.infiniteRepeatable(tween(900), androidx.compose.animation.core.RepeatMode.Reverse),
+            staticValue = 1f,
+            label = "LivePillPulse",
+        )
+    } else {
+        androidx.compose.runtime.rememberUpdatedState(1f)
+    }
     val shape = RoundedCornerShape(50)
     com.lagradost.desktop.ui.fluent.Tooltip(if (atLive) "Live: the newest picture of the channel" else "${s.behindText(behindMs)} behind live. Click to go to the live picture (End)") {
         Row(
@@ -1903,7 +1912,7 @@ internal fun LivePill(s: PlayerSession) {
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(8.dp).graphicsLayer { alpha = if (atLive) a else 1f }.background(if (atLive) Color(0xFFFF4545) else Color(0xFF9E9E9E), CircleShape))
+            Box(Modifier.size(8.dp).graphicsLayer { alpha = if (atLive) pulseAlphaState.value else 1f }.background(if (atLive) Color(0xFFFF4545) else Color(0xFF9E9E9E), CircleShape))
             Box(Modifier.width(8.dp))
             FText(if (atLive) "LIVE" else "LIVE  −${s.behindText(behindMs)}", style = Fluent.type.bodyStrong, color = Color.White, maxLines = 1, softWrap = false)
         }

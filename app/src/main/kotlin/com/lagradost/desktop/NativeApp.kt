@@ -117,8 +117,16 @@ fun ApplicationScope.NativeWindow() {
         remember {
             window.addWindowFocusListener(object : java.awt.event.WindowAdapter() {
                 override fun windowGainedFocus(e: java.awt.event.WindowEvent) = com.lagradost.desktop.DesktopLifecycle.windowFocus(true)
-                override fun windowLostFocus(e: java.awt.event.WindowEvent) = com.lagradost.desktop.DesktopLifecycle.windowFocus(false)
+                override fun windowLostFocus(e: java.awt.event.WindowEvent) {
+                    val opposite = e.oppositeWindow
+                    if (opposite != null && opposite === com.lagradost.desktop.ui.screens.player.NativeVideo.overlayWindow) return
+                    com.lagradost.desktop.DesktopLifecycle.windowFocus(false)
+                }
             })
+            window.addWindowStateListener { e ->
+                val minimized = (e.newState and java.awt.Frame.ICONIFIED) != 0
+                com.lagradost.desktop.DesktopLifecycle.windowMinimized(minimized)
+            }
         }
         DesktopUiHost.windowState = state
         // a few seconds after the app is on screen: tells about a newer version on GitHub (nothing is installed by the app)

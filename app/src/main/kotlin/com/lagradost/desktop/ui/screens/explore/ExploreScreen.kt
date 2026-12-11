@@ -161,6 +161,10 @@ fun LazyListScope.discoverSections(cardWidth: Dp) {
     item(key = "discover-popular") { ExploreShelf(movies[1], cardWidth) }
 }
 
+internal var EXPLORE_HERO_MS = 8_000L
+internal const val EXPLORE_HERO_IDLE_POLL_MS = 1_000L
+internal var exploreHeroShownSince = System.currentTimeMillis()
+
 /** The first five of the first list, large, rotating: backdrop, title, score and a button to look for it */
 @Composable
 internal fun ExploreHero(first: ExploreRow) {
@@ -169,10 +173,18 @@ internal fun ExploreHero(first: ExploreRow) {
     var index by remember(items) { mutableStateOf(0) }
     val source = rememberInteraction()
     val hovering by source.collectIsHoveredAsState()
-    // it turns by itself, and waits while the pointer is on it
-    LaunchedEffect(items, hovering) {
-        if (hovering) return@LaunchedEffect
-        while (true) { delay(8000); index = (index + 1) % items.size }
+    val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+    val autoRotate = policy.timersActive && policy.continuousAnimationsActive
+    // it turns by itself, and waits while the pointer is on it, the window is inactive, reduced-motion/low-end is active, or the user is idle
+    LaunchedEffect(items, hovering, autoRotate) {
+        if (items.size <= 1 || hovering || !autoRotate) return@LaunchedEffect
+        while (true) {
+            delay(EXPLORE_HERO_MS)
+            while (policy.isUserIdle(exploreHeroShownSince)) {
+                delay(EXPLORE_HERO_IDLE_POLL_MS)
+            }
+            index = (index + 1) % items.size
+        }
     }
     val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
     Box(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 30.dp).height(340.dp).clip(shape).hoverable(source)) {

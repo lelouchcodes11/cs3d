@@ -80,10 +80,13 @@ fun Modifier.shimmer(): Modifier {
 }
 
 @Composable
-private fun shimmerPhase(): State<Float> {
-    val t = LocalSharedInfiniteTransition.current
-    return t.animateFloat(0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing)))
-}
+private fun shimmerPhase(): State<Float> = rememberPolicyInfiniteFloat(
+    initialValue = 0f,
+    targetValue = 1f,
+    animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing)),
+    staticValue = 0f,
+    label = "ShimmerPhase",
+)
 
 fun qualityLabel(q: SearchQuality?): String? = when (q) {
     null -> null

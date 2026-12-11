@@ -592,8 +592,13 @@ fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.
             Box(Modifier.fillMaxHeight().fillMaxWidth(progress.coerceIn(0f, 1f)).background(color, shape))
         }
     } else {
-        val transition = LocalSharedInfiniteTransition.current
-        val tState = transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart))
+        val tState = rememberPolicyInfiniteFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart),
+            staticValue = 0.4f,
+            label = "ProgressBarIndeterminate",
+        )
         Box(
             modifier.fillMaxWidth().height(height).clip(shape).background(c.strokeStrong.copy(alpha = 0.25f)).drawWithContent {
                 val t = tState.value
@@ -611,11 +616,19 @@ fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.
 
 @Composable
 fun ProgressRing(modifier: Modifier = Modifier, size: Dp = 32.dp, strokeWidth: Dp = 3.dp, color: Color = Fluent.colors.accent) {
-    val transition = LocalSharedInfiniteTransition.current
-    val rotationState = transition.animateFloat(0f, 360f, infiniteRepeatable(tween(1100, easing = LinearEasing)))
-    val sweepState = transition.animateFloat(
-        20f, 250f,
-        infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
+    val rotationState = rememberPolicyInfiniteFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+        staticValue = -90f,
+        label = "ProgressRingRotation",
+    )
+    val sweepState = rememberPolicyInfiniteFloat(
+        initialValue = 20f,
+        targetValue = 250f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
+        staticValue = 180f,
+        label = "ProgressRingSweep",
     )
     Box(
         modifier.size(size).drawWithContent {
