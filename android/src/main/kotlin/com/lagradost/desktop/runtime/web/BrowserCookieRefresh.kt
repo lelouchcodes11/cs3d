@@ -7,25 +7,28 @@ import java.util.concurrent.TimeUnit
 /** Coalesces synchronous Android cookie reads without accepting late or incomplete browser answers. */
 internal class BrowserCookieRefresh {
     private val lock = Any()
-    private var pending: CompletableFuture<Boolean>? = null
+    private data class Read(val browser: Any?, val future: CompletableFuture<Boolean>)
+    private var pending: Read? = null
 
     fun refresh(
         timeoutMs: Long,
         canWait: Boolean,
         request: ((List<WebCookie>?) -> Unit) -> Unit,
+        browser: Any? = null,
         apply: (List<WebCookie>) -> Boolean,
     ): Boolean {
         val future = synchronized(lock) {
-            pending ?: run {
+            pending?.takeIf { it.browser === browser }?.future ?: run {
                 val future = CompletableFuture<Boolean>()
-                pending = future
+                val read = Read(browser, future)
+                pending = read
                 val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
                 fun finish(cookies: List<WebCookie>?) {
                     synchronized(lock) {
                         if (future.isDone) return
                         val ok = cookies != null && System.nanoTime() < deadline && runCatching { apply(cookies) }.getOrDefault(false)
                         future.complete(ok)
-                        if (pending === future) pending = null
+                        if (pending === read) pending = null
                     }
                 }
                 timer.schedule({ finish(null) }, timeoutMs, TimeUnit.MILLISECONDS)

@@ -121,7 +121,7 @@ internal object BrowserFetch {
         val headersLiteral = mapper.writeValueAsString(fetchHeaders)
         val referrerPart = sameOriginReferrer?.let { ",referrer:${mapper.writeValueAsString(it)}" } ?: ""
         return "(function(){var i='f'+Math.random().toString(36).slice(2);window.__bf=window.__bf||{};window.__bf[i]=null;" +
-            "fetch($urlLiteral,{credentials:'include',headers:$headersLiteral$referrerPart}).then(function(r){return r.text().then(function(t){window.__bf[i]={s:r.status,t:r.headers.get('content-type')||'',b:t};});})" +
+            "fetch($urlLiteral,{mode:'same-origin',redirect:'error',credentials:'include',headers:$headersLiteral$referrerPart}).then(function(r){return r.text().then(function(t){window.__bf[i]={s:r.status,t:r.headers.get('content-type')||'',b:t};});})" +
             ".catch(function(){window.__bf[i]={s:0,t:'',b:''};});return i;})()"
     }
 
@@ -131,7 +131,7 @@ internal object BrowserFetch {
         if (safe.keys.none { it.equals("Accept", ignoreCase = true) }) {
             nav["Accept"] = DEFAULT_ACCEPT
         }
-        nav.putAll(safe)
+        for (name in listOf("Accept", "Accept-Language")) safe[name]?.let { nav[name] = it }
         return nav
     }
 

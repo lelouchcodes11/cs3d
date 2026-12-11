@@ -16,7 +16,8 @@ class WebViewResolverDesktopUserAgentTest {
     private var prevRemote: WebViewResolver.Remote? = null
     private lateinit var prevFactory: (
         userAgent: String?,
-        onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision
+        onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
+        onPageFinished: (String) -> Unit,
     ) -> WebViewResolver.BrowserHandle
 
     @BeforeTest

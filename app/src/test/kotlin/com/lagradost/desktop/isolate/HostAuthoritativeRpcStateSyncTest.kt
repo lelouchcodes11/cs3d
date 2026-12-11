@@ -46,7 +46,6 @@ class HostAuthoritativeRpcStateSyncTest {
         prevApisOfHost = CloudflareGate.apisOfHost
         prevUserAgent = WebViewResolver.webViewUserAgent
         CloudflareGate.clearRetryCooldowns()
-        IsolatedHost.clearSettingsSessionsForTesting()
         WebCookies.removeAll()
     }
 
@@ -56,81 +55,38 @@ class HostAuthoritativeRpcStateSyncTest {
         prevActiveApis?.let { CloudflareGate.activeApis = it }
         prevApisOfHost?.let { CloudflareGate.apisOfHost = it }
         WebViewResolver.webViewUserAgent = prevUserAgent
-        IsolatedHost.clearSettingsSessionsForTesting()
         WebCookies.removeAll()
     }
 
-    // --- Requirement 1: Domain-scoped settings login cookie sync ---
-
     @Test
-    fun settingsSnapshotSyncsOnlyScopedExtensionAndVisitedOriginCookies() {
-        val extPath = "/fake/plugins/login-ext.cs3"
-        IsolatedHost.registerSettingsSession(extPath, loader = null, extraHosts = listOf("provider.example.com"))
-        assertTrue(IsolatedHost.recordSettingsOrigin(extPath, "https://oauth.login-cdn.example.net/callback"))
-        assertFalse(IsolatedHost.recordSettingsOrigin(extPath, "http://127.0.0.1:8080/internal"), "Private/loopback origins must be rejected")
-
+    fun workerCookieRemovalsPreserveHostAndOtherPageCookies() {
+        val url = "https://app.example.com/watch"
+        val jar = RemoteBrowserHost.WorkerCookies()
+        val otherPage = RemoteBrowserHost.WorkerCookies()
         val future = System.currentTimeMillis() + 3_600_000L
-        WebCookies.put(WebCookie("auth_session", "prov-tok", ".provider.example.com", "/", future))
-        WebCookies.put(WebCookie("oauth_sid", "oauth-tok", "oauth.login-cdn.example.net", "/", future))
-        WebCookies.put(WebCookie("unrelated_secret", "do-not-leak", ".bank.example.org", "/", future))
+        WebCookies.put(WebCookie("login", "host-session", "app.example.com", "/", future))
+        jar.apply(url, mapper.readTree("""[
+            {"name":"worker_session","value":"s1","domain":"app.example.com","path":"/"},
+            {"name":"worker_persistent","value":"p1","domain":"app.example.com","path":"/","expires":$future}
+        ]"""))
+        otherPage.apply(url, mapper.readTree("""[
+            {"name":"other_page","value":"s2","domain":"app.example.com","path":"/"}
+        ]"""))
 
-        val snap = IsolatedHost.settingsSnapshot()
-        val cookies = snap.get("cookies")
-        assertNotNull(cookies)
-        assertTrue(cookies.isArray)
-        val names = cookies.map { it.get("name").asText() }.toSet()
-        assertTrue("auth_session" in names, "Provider domain cookie must be synced")
-        assertTrue("oauth_sid" in names, "Visited settings origin cookie must be synced")
-        assertFalse("unrelated_secret" in names, "Unrelated domain cookie must NEVER be synced")
-
-        // Verify worker applySettings ingests the synced cookies
-        WebCookies.removeAll()
-        assertNull(WebCookies.header("https://provider.example.com/api"))
-        ExtensionWorker.applySettings(snap)
-        assertEquals("auth_session=prov-tok", WebCookies.header("https://provider.example.com/api"))
-        assertEquals("oauth_sid=oauth-tok", WebCookies.header("https://oauth.login-cdn.example.net/me"))
-        assertNull(WebCookies.header("https://bank.example.org/account"))
-    }
-
-    // --- Requirement 2: Domain-scoped worker cookie removals ---
-
-    @Test
-    fun remoteBrowserHostAppliesDomainScopedTombstonesWithoutTouchingOtherExtensions() {
-        val future = System.currentTimeMillis() + 3_600_000L
-        WebCookies.put(WebCookie("cf_clearance", "old-cf", ".ext-a.example.com", "/", future))
-        WebCookies.put(WebCookie("sess", "s1", "app.ext-a.example.com", "/", null))
-        WebCookies.put(WebCookie("other_login", "keep-me", ".ext-b.example.com", "/", future))
-
-        // 1. Session-only clear for ext-a deletes only session cookie of ext-a
-        val sessionClear = mapper.readTree(
-            """[{"clear":"session","domain":"app.ext-a.example.com"}]""",
+        jar.apply(url, mapper.readTree("""[{"clear":"session","domain":"app.example.com"}]"""))
+        assertEquals(
+            setOf("login", "worker_persistent", "other_page"),
+            WebCookies.all().map { it.name }.toSet(),
         )
-        RemoteBrowserHost.applyIncomingCookies("https://app.ext-a.example.com/watch", sessionClear)
-        assertEquals("cf_clearance=old-cf", WebCookies.header("https://app.ext-a.example.com/watch"))
-        assertEquals("other_login=keep-me", WebCookies.header("https://ext-b.example.com/"))
 
-        // 2. Bulk clear "all" for ext-a + forged clear for ext-b (must be ignored for ext-a URL!)
-        val bulkClear = mapper.readTree(
-            """[
-                {"clear":"all","domain":"app.ext-a.example.com"},
-                {"clear":"all","domain":"ext-b.example.com"},
-                {"name":"fresh","value":"v2","domain":".ext-a.example.com","path":"/","expires":$future}
-            ]""",
-        )
-        RemoteBrowserHost.applyIncomingCookies("https://app.ext-a.example.com/watch", bulkClear)
-        assertEquals("fresh=v2", WebCookies.header("https://app.ext-a.example.com/watch"))
-        assertEquals("other_login=keep-me", WebCookies.header("https://ext-b.example.com/"), "Unrelated extension cookies must stay intact")
-
-        // 3. Specific expired tombstone deletes matching cookie for ext-a only
-        val specificExpire = mapper.readTree(
-            """[
-                {"name":"fresh","value":"","domain":".ext-a.example.com","path":"/","expires":0},
-                {"name":"other_login","value":"","domain":".ext-b.example.com","path":"/","expires":0}
-            ]""",
-        )
-        RemoteBrowserHost.applyIncomingCookies("https://app.ext-a.example.com/watch", specificExpire)
-        assertNull(WebCookies.header("https://app.ext-a.example.com/watch"))
-        assertEquals("other_login=keep-me", WebCookies.header("https://ext-b.example.com/"))
+        WebCookies.put(WebCookie("worker_persistent", "updated-by-browser", "app.example.com", "/", future))
+        jar.apply(url, mapper.readTree("""[
+            {"name":"login","domain":"app.example.com","path":"/","expires":0},
+            {"clear":"all","domain":"app.example.com"}
+        ]"""))
+        assertEquals("host-session", WebCookies.all().single { it.name == "login" }.value)
+        assertEquals("updated-by-browser", WebCookies.all().single { it.name == "worker_persistent" }.value)
+        assertEquals("s2", WebCookies.all().single { it.name == "other_page" }.value)
     }
 
     // --- Requirement 3: Redirect-host cookie & cf_clearance tracking ---

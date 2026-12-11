@@ -14,7 +14,6 @@ import java.io.PipedOutputStream
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -27,7 +26,7 @@ class RemoteExtractorApiTest {
         peers.forEach { it.close("test over") }
         peers.clear()
         extractorApis.withLock {
-            extractorApis.removeAll { it in registered || it is ExtensionWorker.HostExtractorApi }
+            extractorApis.removeAll { it in registered }
         }
         registered.clear()
     }
@@ -154,83 +153,5 @@ class RemoteExtractorApiTest {
         )
         assertEquals("raw-id-42", remotePlain.getExtractorUrl("raw-id-42"))
         assertEquals(callsBeforePlain, rpcCalls, "Non-overriding extractor must skip RPC for getExtractorUrl")
-    }
-
-    @Test
-    fun hostExtractValidatesHostRegistrationAndPrivateNetworkGuard() = runBlocking {
-        val trustedPath = "/plugins/trusted.cs3"
-        val sandboxPath = "/plugins/sandboxed.cs3"
-
-        val trusted = register(
-            trustedPath,
-            object : ExtractorApi() {
-                override val name = "TrustedHost"
-                override val mainUrl = "https://trusted.example"
-                override val requiresReferer = false
-                override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
-                    subtitleCallback(SubtitleFile("en", "https://8.8.8.8/sub.vtt"))
-                    callback(newExtractorLink(name, "1080p", url, ExtractorLinkType.M3U8))
-                }
-
-                override fun getExtractorUrl(id: String): String = "$mainUrl/e/$id"
-            },
-        )
-        // A RemoteExtractorApi in extractorApis must NOT be callable via hostExtract
-        val remoteProxy = register(
-            sandboxPath,
-            RemoteExtractorApi(RemoteExtractorApi.Meta("Sandboxed", "https://sandbox.example", false), sandboxPath),
-        )
-
-        val hostRpc = connect { req ->
-            when (req.op) {
-                "hostExtract" -> IsolatedHost.serveHostExtract(req)
-                "hostExtractorUrl" -> IsolatedHost.serveHostExtractorUrl(req.body)
-                else -> error("unexpected ${req.op}")
-            }
-        }
-        val hostCall: RemoteCall = { op, body, timeoutMs, onEvent -> hostRpc.call(op, body, timeoutMs, onEvent) }
-
-        // Mirror host extractors into worker
-        val snapshot = IsolatedHost.hostExtractorsSnapshot()
-        ExtensionWorker.syncHostExtractors(snapshot, hostCall)
-        val mirrored = extractorApis.filterIsInstance<ExtensionWorker.HostExtractorApi>()
-        assertTrue(mirrored.any { it.name == trusted.name && it.mainUrl == trusted.mainUrl })
-        assertFalse(mirrored.any { it.name == remoteProxy.name }, "RemoteExtractorApi must not be mirrored back as a host extractor")
-
-        val hostMirror = mirrored.first { it.name == trusted.name }
-
-        // Valid public IP URL succeeds
-        val gotLinks = mutableListOf<ExtractorLink>()
-        val gotSubs = mutableListOf<SubtitleFile>()
-        hostMirror.getUrl("https://8.8.8.8/video.m3u8", null, { gotSubs += it }) { gotLinks += it }
-        assertEquals(listOf("https://8.8.8.8/video.m3u8"), gotLinks.map { it.url })
-        assertEquals(listOf("https://8.8.8.8/sub.vtt"), gotSubs.map { it.url })
-        assertEquals("https://trusted.example/e/xyz", hostMirror.getExtractorUrl("xyz"))
-
-        // Private network URL fails closed
-        val privateErr = assertFailsWith<Exception> {
-            hostMirror.getUrl("http://127.0.0.1/secret.m3u8", null, {}) {}
-        }
-        assertTrue(privateErr.message.orEmpty().contains("not allowed"))
-
-        // Non-web scheme fails closed
-        val fileErr = assertFailsWith<Exception> {
-            hostMirror.getUrl("file:///etc/passwd", null, {}) {}
-        }
-        assertTrue(fileErr.message.orEmpty().contains("not a web address"))
-
-        // Unregistered or RemoteExtractorApi target fails closed
-        val unregisteredErr = assertFailsWith<Exception> {
-            hostRpc.call(
-                "hostExtract",
-                mapper.createObjectNode()
-                    .put("path", sandboxPath)
-                    .put("name", "Sandboxed")
-                    .put("mainUrl", "https://sandbox.example")
-                    .put("url", "https://8.8.8.8/test.m3u8"),
-                15_000,
-            )
-        }
-        assertTrue(unregisteredErr.message.orEmpty().contains("not host-registered"))
     }
 }

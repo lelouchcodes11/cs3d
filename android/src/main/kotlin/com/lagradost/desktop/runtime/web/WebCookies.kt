@@ -45,9 +45,6 @@ object WebCookies {
 
     @Volatile var backend: BrowserBackend? = null
 
-    /** Optional host-side hook invoked when [set] writes a cookie for a URL (e.g. during extension settings login). */
-    @Volatile var onCookieSet: ((url: String) -> Unit)? = null
-
     private const val MAX_TOMBSTONES = 256
     private const val MAX_CLEAR_HOSTS = 256
 
@@ -82,10 +79,10 @@ object WebCookies {
     }
 
     private fun refreshFromBrowser(): Boolean {
-        val browser = backend ?: return true
         val ticket = beginBrowserRead()
+        val browser = ticket.backend ?: return true
         val ui = java.awt.EventQueue.isDispatchThread()
-        return refresh.refresh(if (ui) 200 else 1500, browser.canWaitForCookies(), browser::readCookies) {
+        return refresh.refresh(if (ui) 200 else 1500, browser.canWaitForCookies(), browser::readCookies, browser) {
             replaceAll(it, ticket)
         }
     }
@@ -427,7 +424,6 @@ object WebCookies {
             all().filter { it.name == name && domainMatches(host, it.domain) && path.startsWith(it.path) }.forEach { put(it.copy(expires = 0L)) }
         }
         put(cookie)
-        runCatching { onCookieSet?.invoke(url) }
         return true
     }
 
@@ -467,6 +463,13 @@ object WebCookies {
     }
 
     /** Stores [cookie] (an expired one deletes) and gives it to the running engine */
+    /** Remove a mirrored worker cookie only while its original value is still current. */
+    fun removeIfUnchanged(cookie: WebCookie) {
+        synchronized(lock) {
+            if (cookies[cookie.key] == cookie) put(cookie.copy(expires = 0L))
+        }
+    }
+
     fun put(cookie: WebCookie) {
         ensureLoaded()
         synchronized(lock) {

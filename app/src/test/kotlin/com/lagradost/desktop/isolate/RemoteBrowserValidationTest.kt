@@ -103,18 +103,22 @@ class RemoteBrowserValidationTest {
     }
 
     @Test
-    fun validateClearStorageAllowsSameHostAndNullOriginAndRejectsCrossOriginOrPrivate() {
+    fun validateClearStorageRequiresTheCurrentPublicOrigin() {
         assertEquals(
             "https://8.8.8.8",
             RemoteBrowserHost.validateClearStorage("https://8.8.8.8", "https://8.8.8.8/watch/1"),
         )
-        assertNull(RemoteBrowserHost.validateClearStorage(null, "https://8.8.8.8/watch/1"))
+        assertEquals("https://8.8.8.8", RemoteBrowserHost.validateClearStorage(null, "https://8.8.8.8/watch/1"))
         assertNull(RemoteBrowserHost.validateClearStorage(null, null))
 
         val crossOriginErr = assertFailsWith<IllegalArgumentException> {
             RemoteBrowserHost.validateClearStorage("https://93.184.216.34", "https://8.8.8.8/watch/1")
         }
         assertEquals("origin does not match current page", crossOriginErr.message)
+
+        assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage("https://8.8.8.8:8443", "https://8.8.8.8/watch/1")
+        }
 
         val noCurrentPageErr = assertFailsWith<IllegalArgumentException> {
             RemoteBrowserHost.validateClearStorage("https://8.8.8.8", null)

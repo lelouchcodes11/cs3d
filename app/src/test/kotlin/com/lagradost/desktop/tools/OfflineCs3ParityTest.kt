@@ -21,6 +21,7 @@ import com.lagradost.desktop.player.Mpv
 import com.lagradost.desktop.player.MpvPlayer
 import com.lagradost.desktop.player.VideoProxyRouter
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
+import com.lagradost.desktop.runtime.web.WebRuntime
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
@@ -35,7 +36,9 @@ import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -192,11 +195,24 @@ class OfflineCs3ParityTest {
 
     @Test
     fun webViewConstructsWithoutHeadlessException() {
+        if (DesktopPlatform.isWindows) {
+            assertTrue(WebRuntime.usesWebView2, "Windows parity requires the native WebView2 runtime")
+        }
         val webView = WebView(DesktopBootstrap.activity)
         try {
             webView.getSettings().setJavaScriptEnabled(true)
             webView.setWebViewClient(WebViewClient())
             assertTrue(webView.getSettings().getJavaScriptEnabled(), "WebView settings should remain configurable")
+            if (DesktopPlatform.isWindows) {
+                val finished = CountDownLatch(1)
+                webView.setWebViewClient(object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        if (url?.startsWith("data:") == true) finished.countDown()
+                    }
+                })
+                webView.loadData("<title>CloudStream WebView2 parity</title>", "text/html", null)
+                assertTrue(finished.await(30, TimeUnit.SECONDS), "WebView2 must finish loading a local page")
+            }
         } finally {
             runCatching { webView.destroy() }
         }

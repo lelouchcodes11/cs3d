@@ -945,6 +945,13 @@ tasks.withType<Test>().configureEach {
     dependsOn(buildOfflineCs3Fixtures)
     jvmArgs("-Djava.security.manager=allow")
     systemProperty("cloudstream.offline.fixtures.dir", offlineFixturesDir.get().asFile.absolutePath)
+    if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+        doFirst {
+            val workerClasspath = temporaryDir.resolve("appcontainer-classpath.txt")
+            workerClasspath.writeText(classpath.asPath)
+            systemProperty("cloudstream.worker.classpathFile", workerClasspath.absolutePath)
+        }
+    }
 }
 
 tasks.register<Test>("offlineParityTest") {

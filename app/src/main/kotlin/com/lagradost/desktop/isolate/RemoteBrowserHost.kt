@@ -29,6 +29,8 @@ import com.lagradost.desktop.runtime.web.WebCookies
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Base64
@@ -67,6 +69,7 @@ object RemoteBrowserHost {
     private class Page(val id: String, val path: String) {
         lateinit var view: WebView
         val flags = Flags()
+        val workerCookies = WorkerCookies()
         @Volatile var dialog: android.app.Dialog? = null
         @Volatile var closed = false
         /** When the extension last used the page, or the page last told it something (see [sweepIdle]) */
@@ -163,7 +166,15 @@ object RemoteBrowserHost {
                 val validated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     validateClearStorage(origin, current)
                 }
-                onMain { page.view.clearStorage(validated) }
+                if (validated != null) onMain {
+                    // A worker may clear the DOM storage it can access on this page. The
+                    // host's broader storage command also clears cookies in the shared profile.
+                    val expectedOrigin = mapper.writeValueAsString(validated)
+                    page.view.evaluateJavascript(
+                        "if (location.origin === $expectedOrigin) { localStorage.clear(); sessionStorage.clear(); }",
+                        null,
+                    )
+                }
                 null
             }
             "bridge" -> { onMain { bridge(page, b) }; null }
@@ -219,17 +230,20 @@ object RemoteBrowserHost {
     }
 
     internal fun validateClearStorage(origin: String?, currentUrl: String?): String? {
-        if (origin == null) {
-            require(currentUrl == null || PrivateNetworkGuard.isAllowed(currentUrl)) { "the page is on an address that is not allowed" }
-            return null
+        if (origin != null) {
+            requireWeb(origin)
+            require(origin != "about:blank") { "not a web address" }
         }
-        requireWeb(origin)
-        require(origin != "about:blank") { "not a web address" }
-        val originHost = host(origin) ?: throw IllegalArgumentException("not a web address")
-        val currentHost = currentUrl?.let { host(it) }
-        require(currentHost != null && originHost == currentHost) { "origin does not match current page" }
-        return origin
+        val current = currentUrl?.toHttpUrlOrNull()
+        if (origin == null && current == null) return null
+        require(current != null && (origin == null || origin.toHttpUrlOrNull()?.origin() == current.origin())) {
+            "origin does not match current page"
+        }
+        require(PrivateNetworkGuard.isAllowed(current.toString())) { "the page is on an address that is not allowed" }
+        return current.origin()
     }
+
+    private fun HttpUrl.origin(): String = HttpUrl.Builder().scheme(scheme).host(host).port(port).build().toString().removeSuffix("/")
 
     private fun requireWeb(url: String) {
         require(url.length <= 8_000 && (url.startsWith("https://") || url.startsWith("http://") || url == "about:blank")) { "not a web address" }
@@ -251,61 +265,50 @@ object RemoteBrowserHost {
 
     internal fun host(url: String): String? = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull()
 
-    internal fun applyIncomingCookies(url: String, cookiesNode: JsonNode?) {
-        val site = host(url) ?: return
-        cookiesNode?.takeIf { it.isArray }?.take(200)?.forEach { c ->
-            runCatching {
-                val clearMode = c.get("clear")?.takeIf { it.isTextual }?.asText()?.lowercase()
-                if (clearMode == "all" || clearMode == "session") {
-                    val domain = c.get("domain")?.takeIf { it.isTextual }?.asText().orEmpty()
-                    val d = domain.trimStart('.').lowercase()
-                    if (d.isNotEmpty() && (site == d || site.endsWith(".$d"))) {
-                        // Never call global WebCookies.removeAll(): delete ONLY cookies matching the requested site
-                        WebCookies.all().filter { existing ->
-                            val ed = existing.domain.trimStart('.').lowercase()
-                            val domainMatch = site == ed || site.endsWith(".$ed")
-                            domainMatch && (clearMode == "all" || existing.expires == null)
-                        }.forEach { existing ->
-                            WebCookies.put(existing.copy(expires = 0L))
+    /** A page may remove only cookies it introduced into the browser's jar. */
+    internal class WorkerCookies {
+        private val written = LinkedHashMap<Pair<String, String>, WebCookie>()
+
+        fun apply(url: String, cookiesNode: JsonNode?) {
+            val site = host(url) ?: return
+            cookiesNode?.takeIf { it.isArray }?.take(200)?.forEach { node ->
+                val domain = node.get("domain")?.takeIf { it.isTextual }?.asText() ?: return@forEach
+                val bareDomain = domain.trimStart('.').lowercase()
+                if (bareDomain.isEmpty() || (site != bareDomain &&
+                        !(domain.startsWith('.') && site.endsWith(".$bareDomain")))) return@forEach
+
+                val clear = node.get("clear")?.asText()
+                if (clear == "all" || clear == "session") {
+                    if (site != bareDomain) return@forEach
+                    written.entries.removeIf { (key, cookie) ->
+                        if (key.first != site || (clear == "session" && cookie.expires != null)) false
+                        else {
+                            WebCookies.removeIfUnchanged(cookie)
+                            true
                         }
                     }
                     return@forEach
                 }
-                val domain = c.get("domain")?.takeIf { it.isTextual }?.asText() ?: return@forEach
-                val d = domain.trimStart('.').lowercase()
-                if (d.isNotEmpty() && (site == d || site.endsWith(".$d"))) {
-                    val expires = c.get("expires")?.takeIf { !it.isNull }?.asLong()
-                    val name = c.get("name")?.takeIf { it.isTextual }?.asText()?.take(256) ?: return@forEach
-                    val path = c.get("path")?.takeIf { it.isTextual }?.asText()?.ifEmpty { "/" } ?: "/"
-                    if (expires != null && expires <= 0L) {
-                        // Domain-scoped specific cookie deletion tombstone
-                        WebCookies.all().filter { existing ->
-                            val ed = existing.domain.trimStart('.').lowercase()
-                            existing.name == name && (site == ed || site.endsWith(".$ed")) &&
-                                (existing.domain.equals(domain, ignoreCase = true) || existing.domain.trimStart('.').equals(d, ignoreCase = true)) &&
-                                path.startsWith(existing.path)
-                        }.forEach { existing ->
-                            WebCookies.put(existing.copy(expires = 0L))
-                        }
-                        WebCookies.put(
-                            WebCookie(
-                                name, "", domain, path, 0L,
-                                c.get("secure")?.asBoolean() == true,
-                                c.get("httpOnly")?.asBoolean() == true,
-                            ),
-                        )
-                    } else {
-                        WebCookies.put(
-                            WebCookie(
-                                name,
-                                c.get("value")?.asText().orEmpty().take(4096),
-                                domain,
-                                path,
-                                expires,
-                                c.get("secure")?.asBoolean() == true,
-                                c.get("httpOnly")?.asBoolean() == true,
-                            ),
-                        )
+                val name = node.get("name")?.takeIf { it.isTextual }?.asText()?.take(256) ?: return@forEach
+                val cookie = WebCookie(
+                    name = name,
+                    value = node.get("value")?.asText().orEmpty().take(4096),
+                    domain = domain,
+                    path = node.get("path")?.takeIf { it.isTextual }?.asText()?.ifEmpty { "/" } ?: "/",
+                    expires = node.get("expires")?.takeIf { it.isNumber }?.asLong(),
+                    secure = node.get("secure")?.asBoolean() == true,
+                    httpOnly = node.get("httpOnly")?.asBoolean() == true,
+                )
+                val key = site to cookie.key
+                val previous = written.remove(key)
+                if (cookie.expired()) {
+                    previous?.let(WebCookies::removeIfUnchanged)
+                } else {
+                    val existing = WebCookies.all().firstOrNull { it.key == cookie.key }
+                    WebCookies.put(cookie)
+                    if (existing == null || existing == previous) {
+                        written[key] = cookie
+                        if (written.size > 256) written.remove(written.keys.first())
                     }
                 }
             }
@@ -319,7 +322,7 @@ object RemoteBrowserHost {
             return
         }
         // the cookies (and domain-scoped removal tombstones) the extension holds for this site go into the app's jar, for this site only
-        applyIncomingCookies(url, b.get("cookies"))
+        page.workerCookies.apply(url, b.get("cookies"))
         val headers = HashMap<String, String>()
         b.get("headers")?.fields()?.asSequence()?.take(40)?.forEach { (k, v) -> if (k.length <= 100 && v.asText().length <= 4_000) headers[k] = v.asText() }
         val post = b.get("post")?.asText()?.takeIf { it.isNotEmpty() }?.let { Base64.getDecoder().decode(it) }

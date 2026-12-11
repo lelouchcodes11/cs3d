@@ -46,19 +46,35 @@ permissions:
   contents: read
 
 jobs:
+  select-shards:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - id: matrix
+        env:
+          SELECTED_REPO: ${{ inputs.repo || 'all' }}
+          SELECTED_OS: ${{ inputs.os || 'both' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          repos = ["official", "phisher", "megix", "cnc", "raghav"]
+          systems = ["ubuntu-latest", "windows-latest"]
+          if os.environ["SELECTED_REPO"] != "all":
+              repos = [os.environ["SELECTED_REPO"]]
+          if os.environ["SELECTED_OS"] != "both":
+              systems = [os.environ["SELECTED_OS"]]
+          print("value=" + json.dumps({"repo": repos, "os": systems}))
+          PY
+
   parity-shard:
+    needs: select-shards
     name: Parity (${{ matrix.os }} / ${{ matrix.repo }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    if: >-
-      (github.event_name != 'workflow_dispatch') ||
-      ((inputs.repo == 'all' || inputs.repo == matrix.repo) &&
-       (inputs.os == 'both' || inputs.os == matrix.os))
+    timeout-minutes: 25
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        repo: [official, phisher, megix, cnc, raghav]
+      matrix: ${{ fromJSON(needs.select-shards.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -87,7 +103,6 @@ jobs:
           HARNESS_FILTER: ${{ inputs.plugin_filter || '' }}
           REPO_SHARD: ${{ matrix.repo }}
         run: |
-          mkdir -p build/parity-reports/${REPO_SHARD}
           ARGS="build/harness-data/${REPO_SHARD} ${REPO_SHARD} ${HARNESS_MODE}"
           if [ -n "${HARNESS_FILTER}" ]; then
             ARGS="${ARGS} ${HARNESS_FILTER}"
@@ -104,12 +119,11 @@ jobs:
           HARNESS_FILTER: ${{ inputs.plugin_filter || '' }}
           REPO_SHARD: ${{ matrix.repo }}
         run: |
-          New-Item -ItemType Directory -Force -Path "build/parity-reports/$env:REPO_SHARD" | Out-Null
           $harnessArgs = "build/harness-data/$env:REPO_SHARD $env:REPO_SHARD $env:HARNESS_MODE"
           if ($env:HARNESS_FILTER) {
             $harnessArgs = "$harnessArgs $env:HARNESS_FILTER"
           }
-          ./gradlew :app:runHarness --no-daemon `
+          .\gradlew.bat :app:runHarness --no-daemon `
             "-Pargs=$harnessArgs" `
             "-Pjvm=-Dharness.budgetSeconds=420 -Dharness.jsonOut=build/parity-reports/$env:REPO_SHARD/harness-report.json -Dharness.junitOut=build/parity-reports/$env:REPO_SHARD/harness-junit.xml"
 
@@ -120,7 +134,7 @@ jobs:
           REPO_SHARD: ${{ matrix.repo }}
           MATRIX_OS: ${{ matrix.os }}
         run: |
-          REPORT="build/parity-reports/${REPO_SHARD}/harness-report.json"
+          REPORT="app/build/parity-reports/${REPO_SHARD}/harness-report.json"
           if [ -f "${REPORT}" ]; then
             python3 - "${REPORT}" "${MATRIX_OS}" "${REPO_SHARD}" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json, sys
@@ -144,6 +158,6 @@ jobs:
         with:
           name: extension-parity-${{ matrix.os }}-${{ matrix.repo }}
           path: |
-            build/parity-reports/${{ matrix.repo }}/harness-report.json
-            build/parity-reports/${{ matrix.repo }}/harness-junit.xml
+            app/build/parity-reports/${{ matrix.repo }}/harness-report.json
+            app/build/parity-reports/${{ matrix.repo }}/harness-junit.xml
           if-no-files-found: warn

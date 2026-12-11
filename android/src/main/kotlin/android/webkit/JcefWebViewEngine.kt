@@ -478,7 +478,6 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 if (url == "about:blank" && lastUrl == null) return
                 lastUrl = url
                 progress = 10
-                view.notifyUrlVisited(url)
                 main.post {
                     view.client.onPageStarted(view, url, null)
                     view.chromeClient?.onProgressChanged(view, 10)
@@ -491,7 +490,6 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 if (url == "about:blank" && lastUrl == null) return
                 lastUrl = url
                 progress = 100
-                view.notifyUrlVisited(url)
                 // the cookies the page has just set are read before onPageFinished: logins look for their cookie there with
                 // CookieManager.getCookie (FebBox `ui` in StreamPlay / CineStream), and the UI thread only sees the last snapshot
                 com.lagradost.desktop.runtime.web.JcefRuntime.refreshCookiesThen {

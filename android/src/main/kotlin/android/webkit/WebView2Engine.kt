@@ -285,7 +285,6 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (url == "about:blank" && lastUrl == null) return
         lastUrl = url
         progress = 10
-        view.notifyUrlVisited(url)
         main.post {
             view.client.onPageStarted(view, url, null)
             view.chromeClient?.onProgressChanged(view, 10)
@@ -313,7 +312,6 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (url == "about:blank" && lastUrl == null) return
         lastUrl = url
         progress = 100
-        view.notifyUrlVisited(url)
         // the cookies the page has just set are in the jar before onPageFinished: logins look for their cookie there (FebBox `ui` in
         // StreamPlay / CineStream)
         rt.pullCookies {

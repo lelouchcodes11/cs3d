@@ -230,10 +230,6 @@ object ExtensionWorker {
                 val api = extractor(b)
                 mapper.valueToTree<JsonNode>(api.getExtractorUrl(b.get("id").asText()))
             }
-            "syncHostExtractors" -> {
-                syncHostExtractors(b)
-                null
-            }
             "hasInterceptor" -> {
                 val api = provider(b.get("path").asText(), b.get("api").asText())
                 val link = IsolationSerde.read(b.get("link"), ExtractorLink::class.java) ?: error("not a link")
@@ -264,12 +260,6 @@ object ExtensionWorker {
         merge(defaultPrefs, payload.get("default"))
         merge(ctx.getSharedPreferences("rebuild_preference", 0), payload.get("store"))
         payload.get("files")?.fields()?.forEach { (name, values) -> if (Regex("[A-Za-z0-9._-]{1,120}").matches(name)) merge(ctx.getSharedPreferences(name, 0), values) }
-        payload.get("cookies")?.takeIf { it.isArray }?.take(200)?.forEach { c ->
-            runCatching {
-                val cookie = mapper.treeToValue(c, com.lagradost.desktop.runtime.web.WebCookie::class.java)
-                if (!cookie.expired()) com.lagradost.desktop.runtime.web.WebCookies.put(cookie)
-            }
-        }
         // settings that take effect only when the HTTP client or provider config is updated (the worker started before it received the app's settings,
         // and the user can also change DNS at runtime without restarting)
         runCatching {
@@ -323,7 +313,7 @@ object ExtensionWorker {
         result.set<JsonNode>(
             "extractors",
             mapper.createArrayNode().also { a ->
-                com.lagradost.cloudstream3.utils.extractorApis.toList().filter { it.sourcePlugin == path && it !is HostExtractorApi }
+                com.lagradost.cloudstream3.utils.extractorApis.toList().filter { it.sourcePlugin == path }
                     .forEach {
                         a.add(
                             mapper.createObjectNode()
@@ -343,7 +333,7 @@ object ExtensionWorker {
         val path = b.get("path")?.asText()
         val name = b.get("name")?.asText().orEmpty()
         val mainUrl = b.get("mainUrl")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotEmpty() }
-        val all = com.lagradost.cloudstream3.utils.extractorApis.toList().filter { it !is HostExtractorApi }
+        val all = com.lagradost.cloudstream3.utils.extractorApis.toList()
         val found = if (mainUrl != null) {
             all.firstOrNull { it.sourcePlugin == path && it.name == name && it.mainUrl == mainUrl }
         } else {
@@ -354,66 +344,6 @@ object ExtensionWorker {
 
     internal fun overridesExtractorUrl(api: ExtractorApi): Boolean =
         runCatching { api.javaClass.getMethod("getExtractorUrl", String::class.java).declaringClass != ExtractorApi::class.java }.getOrDefault(false)
-
-    internal fun syncHostExtractors(b: JsonNode, rpcCall: RemoteCall = { op, body, timeoutMs, onEvent ->
-        (peer ?: error("no app peer")).call(op, body, timeoutMs, onEvent)
-    }) {
-        val list = b.get("extractors")?.takeIf { it.isArray }?.mapNotNull { node ->
-            val path = node.get("path")?.takeIf { !it.isNull }?.asText() ?: return@mapNotNull null
-            HostExtractorApi(RemoteExtractorApi.Meta.from(node), path, rpcCall)
-        }.orEmpty()
-        com.lagradost.cloudstream3.utils.extractorApis.withLock {
-            com.lagradost.cloudstream3.utils.extractorApis.removeAll { it is HostExtractorApi }
-            com.lagradost.cloudstream3.utils.extractorApis.addAll(list)
-        }
-    }
-
-    /** A trusted in-app extractor mirrored into the sandbox: calls go back to the host, which validates the extractor and URL before running it. */
-    internal class HostExtractorApi(
-        meta: RemoteExtractorApi.Meta,
-        path: String,
-        private val rpcCall: RemoteCall,
-    ) : ExtractorApi() {
-        override val name: String = meta.name
-        override val mainUrl: String = meta.mainUrl
-        override val requiresReferer: Boolean = meta.requiresReferer
-        private val hasCustomExtractorUrl: Boolean = meta.hasCustomExtractorUrl
-
-        init {
-            sourcePlugin = path
-        }
-
-        override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
-            val body = mapper.createObjectNode()
-                .put("path", sourcePlugin)
-                .put("name", name)
-                .put("mainUrl", mainUrl)
-                .put("url", url)
-                .also { if (referer != null) it.put("referer", referer) }
-            rpcCall("hostExtract", body, 120_000) { op, node ->
-                when (op) {
-                    "link" -> IsolationSerde.read(node, ExtractorLink::class.java)?.let(callback) ?: Log.w(TAG, "a host extractor link of $name could not be read")
-                    "sub" -> IsolationSerde.plain(node, SubtitleFile::class.java)?.let(subtitleCallback)
-                }
-            }
-        }
-
-        override suspend fun getUrl(url: String, referer: String?): List<ExtractorLink> {
-            val links = ArrayList<ExtractorLink>()
-            getUrl(url, referer, subtitleCallback = {}, callback = { links += it })
-            return links
-        }
-
-        override fun getExtractorUrl(id: String): String {
-            if (!hasCustomExtractorUrl) return id
-            val body = mapper.createObjectNode()
-                .put("path", sourcePlugin)
-                .put("name", name)
-                .put("mainUrl", mainUrl)
-                .put("id", id)
-            return runBlocking { rpcCall("hostExtractorUrl", body, 15_000, null) }.asText(id)
-        }
-    }
 
     internal fun overridesInterceptor(api: MainAPI): Boolean =
         runCatching { api.javaClass.getMethod("getVideoInterceptor", ExtractorLink::class.java).declaringClass != MainAPI::class.java }.getOrDefault(false)

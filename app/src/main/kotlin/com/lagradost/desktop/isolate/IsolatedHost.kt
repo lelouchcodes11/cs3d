@@ -35,22 +35,7 @@ object IsolatedHost {
     private val startLock = Mutex()
     private val loaded = LinkedHashMap<String, Spec>()
     private val browsers = Semaphore(2)
-    private val activeWebviews = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
-    private val cooldownEpoch = java.util.concurrent.atomic.AtomicLong(0L)
-    @Volatile private var sentCooldownEpoch = 0L
-
-    private class SettingsSession(
-        val path: String,
-        val loader: ClassLoader?,
-        val extraHosts: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet(),
-        val visitedOrigins: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet(),
-    )
-
-    private val settingsSessions = java.util.concurrent.ConcurrentHashMap<String, SettingsSession>()
-    private const val MAX_SETTINGS_SESSIONS = 64
-    private const val MAX_SETTINGS_ORIGINS = 32
     private const val MAX_VISITED_HOSTS = 32
-    private const val MAX_SETTINGS_COOKIES = 200
 
     init {
         if (System.getProperty("cloudstream.worker") == null) {
@@ -60,23 +45,13 @@ object IsolatedHost {
                     startScope.launch { runCatching { syncCooldowns(rpc) } }
                 }
             }
-            android.webkit.WebView.onUrlVisited = { url, loader ->
-                if (loader != null) {
-                    settingsSessions.values.firstOrNull { it.loader === loader }?.let { session ->
-                        if (recordSettingsOrigin(session.path, url)) {
-                            notifySettingsChanged()
-                        }
-                    }
-                }
-            }
-            WebCookies.onCookieSet = { url ->
-                val host = hostOfUrl(url)
-                if (host != null && settingsAllowedCookieHosts().any { h -> h == host || h.endsWith(".$host") || host.endsWith(".$h") }) {
-                    notifySettingsChanged()
-                }
-            }
         }
     }
+
+    private val activeWebviews = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
+    private val cooldownEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val cooldownSync = Mutex()
+    @Volatile private var sentCooldownEpoch = 0L
 
     internal fun hostOfUrl(url: String?): String? {
         if (url.isNullOrBlank()) return null
@@ -84,70 +59,6 @@ object IsolatedHost {
         val scheme = uri.scheme?.lowercase() ?: return null
         if (scheme != "http" && scheme != "https") return null
         return uri.host?.lowercase()?.takeIf { it.isNotBlank() }
-    }
-
-    private fun isPublicHostLiteral(host: String): Boolean {
-        val h = host.lowercase().trim('[', ']')
-        if (h.isEmpty() || h == "localhost" || h.endsWith(".local") || h.endsWith(".lan") || !h.contains('.')) return false
-        if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.") || h == "::1") return false
-        if (h.startsWith("172.")) {
-            val second = h.removePrefix("172.").substringBefore('.').toIntOrNull()
-            if (second != null && second in 16..31) return false
-        }
-        if (h.startsWith("100.")) {
-            val second = h.removePrefix("100.").substringBefore('.').toIntOrNull()
-            if (second != null && second in 64..127) return false
-        }
-        return true
-    }
-
-    internal fun registerSettingsSession(path: String, loader: ClassLoader?, extraHosts: Collection<String> = emptyList()) {
-        if (settingsSessions.size >= MAX_SETTINGS_SESSIONS && !settingsSessions.containsKey(path)) return
-        val session = settingsSessions.compute(path) { _, existing ->
-            val target = if (existing != null && (loader == null || existing.loader === loader)) existing else SettingsSession(path, loader)
-            for (h in extraHosts) {
-                val normalized = h.trim().lowercase()
-                if (normalized.isNotEmpty() && isPublicHostLiteral(normalized) && target.extraHosts.size < MAX_SETTINGS_ORIGINS) {
-                    target.extraHosts.add(normalized)
-                }
-            }
-            target
-        }
-        if (session != null) {
-            lastSettingsCheck = 0L
-            settingsHash = 0
-        }
-    }
-
-    internal fun recordSettingsOrigin(path: String, url: String): Boolean {
-        val session = settingsSessions[path] ?: return false
-        val host = hostOfUrl(url) ?: return false
-        if (!isPublicHostLiteral(host)) return false
-        if (session.visitedOrigins.size >= MAX_SETTINGS_ORIGINS && host !in session.visitedOrigins) return false
-        return session.visitedOrigins.add(host)
-    }
-
-    internal fun clearSettingsSessionsForTesting() {
-        settingsSessions.clear()
-        lastSentSettings = null
-        settingsHash = 0
-        lastSettingsCheck = 0L
-    }
-
-    internal fun settingsAllowedCookieHosts(): Set<String> {
-        if (settingsSessions.isEmpty()) return emptySet()
-        val allowed = LinkedHashSet<String>()
-        val providers = runCatching { com.lagradost.cloudstream3.APIHolder.allProviders.toList() }.getOrDefault(emptyList())
-        for ((path, session) in settingsSessions) {
-            for (p in providers) {
-                if (p.sourcePlugin == path) {
-                    hostOfUrl(p.mainUrl)?.takeIf { isPublicHostLiteral(it) }?.let { allowed.add(it) }
-                }
-            }
-            allowed.addAll(session.extraHosts)
-            allowed.addAll(session.visitedOrigins)
-        }
-        return allowed
     }
 
     internal fun cookiesForVisitedHosts(
@@ -162,9 +73,9 @@ object IsolatedHost {
         }
     }
 
-    internal suspend fun syncCooldowns(rpc: RpcPeer) {
+    internal suspend fun syncCooldowns(rpc: RpcPeer) = cooldownSync.withLock {
         val target = cooldownEpoch.get()
-        if (sentCooldownEpoch >= target) return
+        if (sentCooldownEpoch >= target) return@withLock
         rpc.call("clearCooldowns", mapper.createObjectNode(), 10_000)
         sentCooldownEpoch = target
     }
@@ -188,7 +99,6 @@ object IsolatedHost {
     // only published after ping, settings sync, and extension reload finish so concurrent callers wait on starting instead of using a half-started sandbox
     @Volatile private var ready: RpcPeer? = null
     @Volatile private var settingsHash = 0
-    @Volatile private var hostExtractorsHash = 0
     @Volatile var lastError: String? = null
         private set
 
@@ -350,13 +260,11 @@ object IsolatedHost {
         }
         peer = rpc
         settingsHash = 0
-        hostExtractorsHash = 0
         lastSentSettings = null
         sentCooldownEpoch = cooldownEpoch.get()
         try {
             rpc.call("ping", null, 60_000)
             syncSettings(rpc)
-            syncHostExtractors(rpc)
         } catch (c: kotlinx.coroutines.CancellationException) {
             runCatching { rpc.close("the start was called off") }
             runCatching { child.destroy() }
@@ -388,7 +296,10 @@ object IsolatedHost {
         val container = AppContainerLauncher.container(CONTAINER)
         // what the program may use: the Java runtime and the app's own files (read), and its own folder (write)
         val javaHome = File(System.getProperty("java.home"))
-        val classpath = (System.getProperty("java.class.path") ?: "").split(File.pathSeparator).filter { it.isNotBlank() }
+        // Gradle test workers load application classes through a separate class loader.
+        val classpathText = System.getProperty("cloudstream.worker.classpathFile")?.let { File(it).readText() }
+            ?: System.getProperty("java.class.path").orEmpty()
+        val classpath = classpathText.split(File.pathSeparator).filter { it.isNotBlank() }
         val readable = LinkedHashSet<File>()
         readable += javaHome
         classpath.forEach { readable += File(it) }
@@ -541,13 +452,6 @@ object IsolatedHost {
         }
         root.set<JsonNode>("files", files)
         root.put("userAgent", runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull())
-        val allowedHosts = settingsAllowedCookieHosts()
-        if (allowedHosts.isNotEmpty()) {
-            val scopedCookies = cookiesForVisitedHosts(allowedHosts).take(MAX_SETTINGS_COOKIES)
-            root.set<JsonNode>("cookies", mapper.valueToTree(scopedCookies))
-        } else {
-            root.set<JsonNode>("cookies", mapper.createArrayNode())
-        }
         return root
     }
 
@@ -575,10 +479,6 @@ object IsolatedHost {
         for (name in names) diff(old.get("files")?.get(name), new.get("files")?.get(name)).takeIf { it.size() > 0 }?.let { files.set<JsonNode>(name, it) }
         out.set<JsonNode>("files", files)
         new.get("userAgent")?.let { out.set<JsonNode>("userAgent", it) }
-        val newCookies = new.get("cookies")
-        if (newCookies != null && old.get("cookies") != newCookies) {
-            out.set<JsonNode>("cookies", newCookies)
-        }
         return out
     }
 
@@ -608,38 +508,6 @@ object IsolatedHost {
             rpc.call("settings", settingsDelta(lastSentSettings, snapshot), 30_000)
             lastSentSettings = snapshot
             settingsHash = hash
-        }
-    }
-
-    private val hostExtractorsLock = Mutex()
-
-    /** Snapshot of trusted in-app extractors to mirror into the sandbox (excludes built-ins and sandboxed RemoteExtractorApi proxies). */
-    internal fun hostExtractorsSnapshot(): JsonNode {
-        val array = mapper.createArrayNode()
-        com.lagradost.cloudstream3.utils.extractorApis.toList()
-            .filter { it.sourcePlugin != null && it !is RemoteExtractorApi }
-            .forEach {
-                array.add(
-                    mapper.createObjectNode()
-                        .put("path", it.sourcePlugin)
-                        .put("name", it.name)
-                        .put("mainUrl", it.mainUrl)
-                        .put("requiresReferer", it.requiresReferer)
-                        .put("hasCustomExtractorUrl", ExtensionWorker.overridesExtractorUrl(it)),
-                )
-            }
-        return mapper.createObjectNode().also { it.set<JsonNode>("extractors", array) }
-    }
-
-    /** Mirrors trusted in-app extractors into the running sandbox when the set has changed. */
-    internal suspend fun syncHostExtractors(rpc: RpcPeer? = rpcOrNull()) {
-        val target = rpc ?: return
-        hostExtractorsLock.withLock {
-            val snapshot = hostExtractorsSnapshot()
-            val hash = snapshot.toString().hashCode()
-            if (hash == hostExtractorsHash) return
-            target.call("syncHostExtractors", snapshot, 30_000)
-            hostExtractorsHash = hash
         }
     }
 
@@ -705,7 +573,6 @@ object IsolatedHost {
     suspend fun unloadPlugin(path: String) {
         synchronized(loaded) { loaded.remove(path) }
         synchronized(settingsPaths) { settingsPaths -= path }
-        settingsSessions.remove(path)
         RemoteBrowserHost.closeFor(path)
         val rpc = peer?.takeIf { !it.isClosed } ?: return
         runCatching { rpc.call("unloadPlugin", mapper.createObjectNode().put("path", path), 30_000) }
@@ -728,7 +595,6 @@ object IsolatedHost {
             try {
                 syncCooldowns(rpc)
                 syncSettings(rpc)
-                syncHostExtractors(rpc)
                 return rpc.call(op, body, timeoutMs, events)
             } catch (t: IllegalStateException) {
                 // the process ended while it was working (a crash of the Java runtime in it): it is started again, with its extensions, and the request is made once more
@@ -772,46 +638,8 @@ object IsolatedHost {
                 if (owns(path)) Isolation.moveToApp(path, b.get("reason")?.asText().orEmpty().take(80))
                 null
             }
-            "hostExtract" -> serveHostExtract(req)
-            "hostExtractorUrl" -> serveHostExtractorUrl(b)
             else -> error("unknown request ${req.op}")
         }
-    }
-
-    private fun lookupHostExtractor(b: JsonNode): com.lagradost.cloudstream3.utils.ExtractorApi {
-        val path = b.get("path")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotEmpty() }
-            ?: throw IllegalArgumentException("missing extractor plugin path")
-        val name = b.get("name")?.takeIf { !it.isNull }?.asText().orEmpty()
-        val mainUrl = b.get("mainUrl")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotEmpty() }
-        val candidates = com.lagradost.cloudstream3.utils.extractorApis.toList()
-            .filter { it.sourcePlugin != null && it !is RemoteExtractorApi }
-        val found = if (mainUrl != null) {
-            candidates.firstOrNull { it.sourcePlugin == path && it.name == name && it.mainUrl == mainUrl }
-        } else {
-            candidates.firstOrNull { it.sourcePlugin == path && it.name == name }
-        }
-        return found ?: throw IllegalArgumentException("extractor is not host-registered: $name")
-    }
-
-    internal suspend fun serveHostExtract(req: RpcPeer.Incoming): JsonNode? {
-        val b = req.body
-        val url = b.get("url")?.takeIf { !it.isNull }?.asText().orEmpty()
-        require(url.length <= 8_000 && (url.startsWith("https://") || url.startsWith("http://"))) { "not a web address" }
-        require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
-        val api = lookupHostExtractor(b)
-        val referer = b.get("referer")?.takeIf { !it.isNull }?.asText()
-        api.getUrl(
-            url,
-            referer,
-            { sub -> req.emit("sub", mapper.valueToTree<JsonNode>(sub)) },
-            { link -> req.emit("link", IsolationSerde.write(link, com.lagradost.cloudstream3.utils.ExtractorLink::class.java)) },
-        )
-        return null
-    }
-
-    internal fun serveHostExtractorUrl(b: JsonNode): JsonNode {
-        val api = lookupHostExtractor(b)
-        return mapper.valueToTree(api.getExtractorUrl(b.get("id")?.asText().orEmpty()))
     }
 
     private fun requestNode(r: Request): JsonNode =
@@ -868,7 +696,9 @@ object IsolatedHost {
         fun currentVisitedHosts(): Set<String> = synchronized(visitedHosts) { visitedHosts.toSet() }
         fun clearanceMap(hosts: Set<String>): Map<String, String> =
             cookiesForVisitedHosts(hosts).filter { it.name == "cf_clearance" }.associate { it.key to it.value }
-        val clearanceBefore = if (cloudflareSolve) clearanceMap(currentVisitedHosts()) else emptyMap()
+        val clearanceBefore = if (cloudflareSolve) {
+            WebCookies.all().filter { it.name == "cf_clearance" }.associate { it.key to it.value }
+        } else emptyMap()
         try {
             return browsers.withPermit {
                 // re-validate and pre-resolve off the UI thread right before WebView navigation
@@ -901,10 +731,16 @@ object IsolatedHost {
                 }
                 val hostsFinal = currentVisitedHosts()
                 for (h in hostsFinal) runCatching { WebCookies.freshHeader("https://$h/") }
-                val cookies = cookiesForVisitedHosts(hostsFinal)
+                val initialCookies = cookiesForVisitedHosts(setOf(host))
+                val redirectClearance = if (cloudflareSolve) {
+                    cookiesForVisitedHosts(hostsFinal).filter {
+                        it.name == "cf_clearance" && clearanceBefore[it.key] != it.value
+                    }
+                } else emptyList()
+                val cookies = (initialCookies + redirectClearance).distinctBy { it.key }
                 if (cloudflareSolve) {
                     // no clearance at all (a clearance that was already there and is still good gives none that is new, and is no failure)
-                    if (cookies.none { it.name == "cf_clearance" }) com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(host)
+                    if (clearanceMap(hostsFinal).isEmpty()) com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(host)
                 }
                 val latestUserAgent = runCatching { WebViewResolver.webViewUserAgent ?: userAgent }.getOrNull()
                 mapper.createObjectNode().also { n ->

@@ -10,6 +10,8 @@ import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import okhttp3.Cookie
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -36,25 +38,28 @@ object HlsProxy {
     private val interceptorsById = ConcurrentHashMap<String, okhttp3.Interceptor>()
     // cookies handed out by the CDN per session (host -> name -> value), modeled on DashProxy.Entry.remember
     private class SessionCookies {
-        val byDomain = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+        private data class Key(val name: String, val domain: String, val path: String)
+        private val cookies = LinkedHashMap<Key, Cookie>()
 
-        fun isNotEmpty(): Boolean = byDomain.values.any { it.isNotEmpty() }
+        @Synchronized
+        fun isNotEmpty(): Boolean = cookies.values.any { it.expiresAt > System.currentTimeMillis() }
 
-        fun remember(host: String, setCookie: String) {
-            val parts = setCookie.split(';').map { it.trim() }
-            val (name, value) = parts.firstOrNull()?.split('=', limit = 2)?.takeIf { it.size == 2 && it[0].isNotEmpty() } ?: return
-            val domain = parts.drop(1).firstOrNull { it.startsWith("domain=", true) }?.substringAfter('=')?.trim()?.trimStart('.')?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.lowercase()
-            val gone = parts.drop(1).any { it.equals("max-age=0", true) || it.startsWith("max-age=-", true) }
-            val forDomain = byDomain.getOrPut(domain) { ConcurrentHashMap() }
-            if (gone) forDomain.remove(name) else forDomain[name] = value
+        @Synchronized
+        fun remember(url: HttpUrl, setCookie: String) {
+            val cookie = Cookie.parse(url, setCookie) ?: return
+            val key = Key(cookie.name, cookie.domain, cookie.path)
+            cookies.remove(key)
+            if (cookie.expiresAt <= System.currentTimeMillis()) return
+            cookies[key] = cookie
+            if (cookies.size > 128) cookies.remove(cookies.keys.first())
         }
 
-        fun cookieFor(host: String, own: String?): String? {
-            val h = host.lowercase()
-            val mine = byDomain.entries
-                .filter { (d, _) -> h == d || h.endsWith(".$d") }
-                .flatMap { it.value.entries }
-                .joinToString("; ") { "${it.key}=${it.value}" }
+        @Synchronized
+        fun cookieFor(url: HttpUrl, own: String?): String? {
+            val now = System.currentTimeMillis()
+            val mine = cookies.values.filter { it.expiresAt > now && it.matches(url) }
+                .sortedByDescending { it.path.length }
+                .joinToString("; ") { "${it.name}=${it.value}" }
             return listOfNotNull(own?.takeIf { it.isNotBlank() }, mine.takeIf { it.isNotEmpty() })
                 .joinToString("; ")
                 .takeIf { it.isNotEmpty() }
@@ -65,9 +70,9 @@ object HlsProxy {
     private val allowedPlaylistsById = ConcurrentHashMap<String, MutableSet<String>>()
     private val allowedSegmentsById = ConcurrentHashMap<String, MutableSet<String>>()
 
-    private fun rememberCookie(id: String?, host: String, setCookie: String) {
+    private fun rememberCookie(id: String?, url: HttpUrl, setCookie: String) {
         if (id == null) return
-        cookiesById.computeIfAbsent(id) { SessionCookies() }.remember(host, setCookie)
+        cookiesById.computeIfAbsent(id) { SessionCookies() }.remember(url, setCookie)
     }
 
     private fun allowPlaylist(id: String, url: String) {
@@ -203,7 +208,7 @@ object HlsProxy {
         activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
         return try {
             call.execute().use { r ->
-                for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url.host, c)
+                for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
                 if (!r.isSuccessful) return null
                 val bytes = r.body.byteStream().use { it.readNBytes(maxBytes + 1) }
                 if (bytes.isEmpty() || bytes.size > maxBytes) null else bytes
@@ -408,7 +413,7 @@ object HlsProxy {
                     activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
                     try {
                         call.execute().use { r ->
-                            for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url.host, c)
+                            for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
                             if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES && !incoming.cancelled) {
                                 Log.w(TAG, "segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
                                 Thread.sleep(250L * attempt)
@@ -537,7 +542,7 @@ object HlsProxy {
             var headersSent = false
             try {
                 call.execute().use { r ->
-                    for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url.host, c)
+                    for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
                     if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES) {
                         Log.w(TAG, "range segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
                         Thread.sleep(250L * attempt)
@@ -938,7 +943,7 @@ object HlsProxy {
             if (k.equals("User-Agent", true)) userAgent = true
             com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
         }
-        val mergedCookie = id?.let { cookiesById[it]?.cookieFor(targetUrl.host, ownCookie) } ?: ownCookie?.takeIf { it.isNotBlank() }
+        val mergedCookie = id?.let { cookiesById[it]?.cookieFor(targetUrl, ownCookie) } ?: ownCookie?.takeIf { it.isNotBlank() }
         if (mergedCookie != null) com.lagradost.desktop.net.RawHeaders.set(builder, "Cookie", mergedCookie)
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
         return builder.build()
@@ -1004,7 +1009,7 @@ object HlsProxy {
         try {
             call.execute().use { r ->
                 if (id != null) {
-                    for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url.host, c)
+                    for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
                 }
                 return Triple(r.code, r.body.bytes(), r.request.url.toString())
             }
