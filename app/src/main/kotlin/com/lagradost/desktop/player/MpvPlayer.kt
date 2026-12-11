@@ -1117,7 +1117,7 @@ open class MpvPlayer internal constructor(
         }
     }
 
-    fun getMpvPropertyString(name: String): String? = withCoreLease { ctx ->
+    open fun getMpvPropertyString(name: String): String? = withCoreLease { ctx ->
         val ptr = mpv.mpv_get_property_string(ctx, name) ?: return@withCoreLease null
         try {
             ptr.getString(0, "UTF-8")
@@ -1126,7 +1126,7 @@ open class MpvPlayer internal constructor(
         }
     }
 
-    fun setMpvProperty(name: String, value: String) {
+    open fun setMpvProperty(name: String, value: String) {
         withCoreLease { ctx ->
             mpv.mpv_set_property_string(ctx, name, value)
         }

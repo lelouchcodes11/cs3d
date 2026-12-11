@@ -443,6 +443,8 @@ object Appearance {
     }
 
     fun reset() {
+        val wasLight = light
+        val wasHigh = highPerformance
         touchSwipes = TouchSwipes.Auto
         navPosition = NavPosition.Floating; navStyle = NavStyle.Hover; cornerRadius = 12; density = Density.Standard
         posterSize = PosterSize.Large; backdrop = Backdrop.Black; buttonStyle = ButtonStyle.White; surfaceTint = SurfaceTint.Balanced; navAccentPill = false; glass = true; motion = Motion.Full; performance = PerformanceMode.Auto; uiScale = 1f
@@ -450,6 +452,9 @@ object Appearance {
         FluentSettings.chooseAccent(null)
         FluentSettings.chooseButtonColor(null)
         save()
+        if (wasLight != light || wasHigh != highPerformance) {
+            com.lagradost.desktop.platform.HighPerformance.applyMode(light, highPerformance)
+        }
     }
 
     /** Spacing scaled by the density choice */

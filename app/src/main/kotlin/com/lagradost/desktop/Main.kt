@@ -177,8 +177,7 @@ fun main(args: Array<String>) {
     val highPc = !lightPc && com.lagradost.desktop.ui.fluent.Appearance.highPerformanceFromPrefs()
     System.setProperty("skiko.gpu.resourceCacheLimit", System.getProperty("skiko.gpu.resourceCacheLimit") ?: if (lightPc) "33554432" else if (highPc) "268435456" else "67108864")
     // the normal target too: the launcher's fixed -XX:SoftMaxHeapSize=512m left the collector no room on a PC with 32 GB or more (see HighPerformance.softMax)
-    if (highPc) com.lagradost.desktop.platform.HighPerformance.apply(true) else if (lightPc) com.lagradost.desktop.platform.HighPerformance.applyLight()
-    else com.lagradost.desktop.platform.HighPerformance.apply(false)
+    com.lagradost.desktop.platform.HighPerformance.applyMode(lightPc, highPc)
     com.lagradost.desktop.platform.StartupProfile.startSamplerIfRequested()
     com.lagradost.desktop.platform.StartupProfile.mark("application initialised")
     // upstream CloudStreamApp is the SingletonImageLoader.Factory, so the loader exists before any activity

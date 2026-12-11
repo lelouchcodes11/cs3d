@@ -18,10 +18,19 @@ import com.lagradost.desktop.ui.fluent.Button
 import com.lagradost.desktop.ui.fluent.ButtonKind
 import com.lagradost.desktop.ui.fluent.ComboBox
 
+internal fun setPerformanceMode(mode: PerformanceMode) {
+    val wasLight = Appearance.light
+    val wasHigh = Appearance.highPerformance
+    Appearance.performance = mode
+    Appearance.save()
+    if (wasLight != Appearance.light || wasHigh != Appearance.highPerformance) {
+        com.lagradost.desktop.platform.HighPerformance.applyMode(Appearance.light, Appearance.highPerformance)
+    }
+}
+
 /** Settings > General > Performance: the low-end PC mode and the renderer that draws the window. The lines of a description are translated one by one. */
 @Composable
 fun GroupBuilder.performanceItems() {
-    fun changed() = Appearance.save()
     val state = if (Appearance.light) "The light look is in use now." else "The full look is in use now."
     card(
         "Low-end PC mode",
@@ -30,10 +39,7 @@ fun GroupBuilder.performanceItems() {
         "slow lag laggy old weak low end potato ram memory cpu animations reduce light performance high performance super smooth smoothness fast speed high end gaming fps stutter",
     ) {
         ComboBox(PerformanceMode.entries.toList(), Appearance.performance, { it.label }, {
-            val was = Appearance.highPerformance
-            Appearance.performance = it
-            changed()
-            if (was != Appearance.highPerformance) com.lagradost.desktop.platform.HighPerformance.apply(Appearance.highPerformance)
+            setPerformanceMode(it)
         }, minWidth = 230.dp)
     }
     card(
