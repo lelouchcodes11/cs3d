@@ -143,8 +143,17 @@ internal class JcefHeadless(
     }
 
     /** Evaluate JavaScript in the page, [callback] gets the JSON encoded result */
-    override fun evaluate(script: String, callback: ((String) -> Unit)?) {
-        withBrowser { b ->
+    override fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) {
+        if (destroyed) {
+            if (onError != null) runCatching { onError("Headless browser destroyed") } else runCatching { callback?.invoke("null") }
+            return
+        }
+        created.whenCompleteAsync({ b, err ->
+            if (err != null || b == null || destroyed) {
+                val why = err?.message ?: "Headless browser unavailable"
+                if (onError != null) runCatching { onError(why) } else runCatching { callback?.invoke("null") }
+                return@whenCompleteAsync
+            }
             val r = devTools(
                 b, "Runtime.evaluate",
                 JSONObject().put("expression", script).put("returnByValue", true).put("allowUnsafeEvalBlockedByCSP", true).put("userGesture", true)
@@ -159,7 +168,7 @@ internal class JcefHeadless(
                 }
                 callback(value)
             }
-        }
+        }, executor)
     }
 
     override fun currentUrl(): String? = browser?.url

@@ -5,6 +5,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.widget.TextView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.preference.PreferenceManager
 import com.lagradost.desktop.runtime.AndroidRuntime
 
@@ -16,8 +19,11 @@ object CloudflareGate {
     private const val TAG = "CloudflareGate"
     const val KEY = "cloudflare_solvers_key"
 
+    @Volatile internal var solversOnOverrideForTest: Boolean? = null
+
     val solversOn: Boolean
         get() {
+            solversOnOverrideForTest?.let { return it }
             val context = AndroidRuntime.applicationContext ?: return true
             return runCatching { PreferenceManager.getDefaultSharedPreferences(context).getBoolean(KEY, true) }.getOrDefault(true)
         }
@@ -39,6 +45,115 @@ object CloudflareGate {
         val startedAt = System.currentTimeMillis()
     }
 
+    /** Unified verification handoff phase tracked per host across native and sandboxed flows. */
+    enum class Phase {
+        HIDDEN_SOLVING,
+        WINDOW_OPEN,
+        COMPLETING,
+        BLOCKED,
+        FAILED,
+    }
+
+    /** Structured reason for a user-facing Cloudflare/WebView2 recovery notice. */
+    enum class NoticeReason {
+        SOLVERS_DISABLED,
+        CANCELLED_COOLDOWN,
+        FAILED_COOLDOWN,
+        WEBVIEW2_MISSING,
+        WEBVIEW2_INIT_FAILED,
+    }
+
+    /** Active actionable notice rendered in the bottom-right status chip. */
+    data class HandoffNotice(
+        val host: String,
+        val reason: NoticeReason,
+        val detail: String? = null,
+        val createdAt: Long = System.currentTimeMillis(),
+    )
+
+    private val handoffLock = Any()
+    private val seenNotices = java.util.concurrent.ConcurrentHashMap<Pair<String, NoticeReason>, Long>()
+
+    /** Observable verification phase per normalized host. */
+    var hostPhases: Map<String, Phase> by mutableStateOf(emptyMap())
+        private set
+
+    /** Observable active recovery notice (null when dismissed or none active). */
+    var activeNotice: HandoffNotice? by mutableStateOf(null)
+        private set
+
+    /** True while any host has an open check window or is finishing its post-pass handoff. */
+    val suppressesProgressChip: Boolean
+        get() = hostPhases.values.any { it == Phase.WINDOW_OPEN || it == Phase.COMPLETING }
+
+    private fun normalizeHost(host: String): String = host.trim().lowercase()
+
+    fun phaseOf(host: String): Phase? = hostPhases[normalizeHost(host)]
+
+    fun setPhase(host: String, phase: Phase) {
+        val key = normalizeHost(host)
+        if (key.isEmpty()) return
+        synchronized(handoffLock) {
+            if (hostPhases[key] != phase) {
+                hostPhases = hostPhases + (key to phase)
+            }
+        }
+    }
+
+    fun markWindowOpen(host: String) = setPhase(host, Phase.WINDOW_OPEN)
+
+    fun markCompleting(host: String) = setPhase(host, Phase.COMPLETING)
+
+    fun clearPhase(host: String) {
+        val key = normalizeHost(host)
+        if (key.isEmpty()) return
+        synchronized(handoffLock) {
+            if (key in hostPhases) {
+                hostPhases = hostPhases - key
+            }
+        }
+    }
+
+    /**
+     * Publishes a deduplicated user-facing notice for [host] and [reason] and records the corresponding
+     * [Phase.BLOCKED] or [Phase.FAILED] phase. Repeated requests for the same host and reason are ignored
+     * until cooldowns/notices are cleared.
+     */
+    fun publishNotice(host: String, reason: NoticeReason, detail: String? = null): Boolean {
+        val key = normalizeHost(host)
+        if (key.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        val phase = when (reason) {
+            NoticeReason.WEBVIEW2_MISSING, NoticeReason.WEBVIEW2_INIT_FAILED -> Phase.FAILED
+            NoticeReason.SOLVERS_DISABLED, NoticeReason.CANCELLED_COOLDOWN, NoticeReason.FAILED_COOLDOWN -> Phase.BLOCKED
+        }
+        synchronized(handoffLock) {
+            if (hostPhases[key] != phase) {
+                hostPhases = hostPhases + (key to phase)
+            }
+            val dedupKey = key to reason
+            if (seenNotices.putIfAbsent(dedupKey, now) != null) return false
+            activeNotice = HandoffNotice(key, reason, detail, now)
+            return true
+        }
+    }
+
+    /** Dismisses the currently displayed recovery chip while keeping deduplication for the same host/reason. */
+    fun dismissNotice() {
+        synchronized(handoffLock) {
+            activeNotice = null
+        }
+    }
+
+    /** Clears all handoff phases and notices (used by tests for clean isolation). */
+    internal fun resetHandoffForTest() {
+        synchronized(handoffLock) {
+            hostPhases = emptyMap()
+            activeNotice = null
+            seenNotices.clear()
+        }
+    }
+
     /** The solves in progress (the bar with the Cancel button follows this list) */
     val solves = androidx.compose.runtime.mutableStateListOf<Solve>()
     private val cancelledHosts = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -52,16 +167,33 @@ object CloudflareGate {
     const val UNATTENDED_MS = 25_000L
 
     fun markFailed(host: String) {
-        failedHosts[host] = System.currentTimeMillis()
+        failedHosts[normalizeHost(host)] = System.currentTimeMillis()
         Log.i(TAG, "no clearance came for $host: it is left alone for ${FAILED_MS / 60_000} minutes")
     }
 
-    private fun recentlyFailed(host: String): Boolean = failedHosts[host]?.let { System.currentTimeMillis() - it < FAILED_MS } == true
+    private fun recentlyFailed(host: String): Boolean = failedHosts[normalizeHost(host)]?.let { System.currentTimeMillis() - it < FAILED_MS } == true
 
-    fun beginSolve(host: String, cancel: () -> Unit): Solve = Solve(host, cancel).also { solves.add(it) }
+    private fun recentlyCancelled(host: String): Boolean = cancelledHosts[normalizeHost(host)]?.let { System.currentTimeMillis() - it <= CANCELLED_MS } == true
+
+    fun beginSolve(host: String, cancel: () -> Unit): Solve = Solve(host, cancel).also {
+        solves.add(it)
+        val key = normalizeHost(host)
+        synchronized(handoffLock) {
+            val current = hostPhases[key]
+            if (current != Phase.WINDOW_OPEN && current != Phase.COMPLETING) {
+                hostPhases = hostPhases + (key to Phase.HIDDEN_SOLVING)
+            }
+        }
+    }
 
     fun endSolve(solve: Solve) {
         solves.remove(solve)
+        val key = normalizeHost(solve.host)
+        synchronized(handoffLock) {
+            if (hostPhases[key] == Phase.HIDDEN_SOLVING && solves.none { normalizeHost(it.host) == key }) {
+                hostPhases = hostPhases - key
+            }
+        }
     }
 
     /** Optional host-side hook invoked when [clearRetryCooldowns] is called (e.g., to propagate to the sandbox worker). */
@@ -75,6 +207,12 @@ object CloudflareGate {
             shown.clear()
             pausedUntil = 0L
         }
+        synchronized(handoffLock) {
+            seenNotices.clear()
+            activeNotice = null
+            val remaining = hostPhases.filterValues { it != Phase.BLOCKED && it != Phase.FAILED }
+            if (remaining.size != hostPhases.size) hostPhases = remaining
+        }
         runCatching { onClearRetryCooldowns?.invoke() }
     }
 
@@ -82,7 +220,7 @@ object CloudflareGate {
     fun cancelSolves() {
         val now = System.currentTimeMillis()
         for (s in solves.toList()) {
-            cancelledHosts[s.host] = now
+            cancelledHosts[normalizeHost(s.host)] = now
             Log.i(TAG, "the solve for ${s.host} was cancelled by the user")
             runCatching { s.cancel() }
         }
@@ -184,16 +322,27 @@ object CloudflareGate {
     /** Whether the extension that owns the plugin class [owner] is one the user is using */
     fun inUseOwner(owner: Class<*>?): Boolean = inUse(runCatching { apisOfLoader(owner?.classLoader) }.getOrDefault(emptySet()), owner?.name ?: "a dialog", window = true)
 
-    /** Whether policy and cooldowns allow solving for [host] (independent of whether its extension is currently active in [inUseHost]). */
-    fun allowsSolvingPolicy(host: String): Boolean {
-        if (!solversOn) return false
-        if (recentlyFailed(host)) return false
-        val at = cancelledHosts[host] ?: return true
-        return System.currentTimeMillis() - at > CANCELLED_MS
+    /** Returns the policy/cooldown block reason for [host], or null if solving is allowed by policy. */
+    internal fun blockReasonFor(host: String): NoticeReason? {
+        if (!solversOn) return NoticeReason.SOLVERS_DISABLED
+        if (recentlyCancelled(host)) return NoticeReason.CANCELLED_COOLDOWN
+        if (recentlyFailed(host)) return NoticeReason.FAILED_COOLDOWN
+        return null
     }
 
+    /** Whether policy and cooldowns allow solving for [host] (independent of whether its extension is currently active in [inUseHost]). */
+    fun allowsSolvingPolicy(host: String): Boolean = blockReasonFor(host) == null
+
     /** Whether a page may be opened to pass the check of [host]: the solvers are on, the extension is in use and the user did not just cancel that site's */
-    fun allowsSolving(host: String): Boolean = allowsSolvingPolicy(host) && inUseHost(host)
+    fun allowsSolving(host: String): Boolean {
+        val reason = blockReasonFor(host)
+        if (reason != null) {
+            // Stay silent for background inactive extensions; only notify for extensions the user is actively using.
+            if (inUseHost(host)) publishNotice(host, reason)
+            return false
+        }
+        return inUseHost(host)
+    }
 
     /**
      * Whether a hidden check of [host] that did not pass by itself may be shown to the user in a window (to tick the box): [allowsSolving], and for a site of an
@@ -203,7 +352,7 @@ object CloudflareGate {
 
     /** The user closed the check window of [host]: that site is left alone for two minutes, like a Cancel of the bar */
     fun cancelledByUser(host: String) {
-        cancelledHosts[host] = System.currentTimeMillis()
+        cancelledHosts[normalizeHost(host)] = System.currentTimeMillis()
         Log.i(TAG, "the check window of $host was closed by the user")
     }
 
