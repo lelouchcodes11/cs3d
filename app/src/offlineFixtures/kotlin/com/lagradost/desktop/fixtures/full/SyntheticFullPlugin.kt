@@ -56,22 +56,24 @@ class SyntheticMediaProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val base = data.trimEnd('/')
+        // The fixture describes a server owned by the test host, outside the AppContainer.
+        val source = "OfflinePlaybackFixture"
         callback(
-            newExtractorLink(name, "Synthetic HLS", "$base/vod.m3u8", ExtractorLinkType.M3U8) {
+            newExtractorLink(source, "Synthetic HLS", "$base/vod.m3u8", ExtractorLinkType.M3U8) {
                 referer = "$base/"
                 quality = Qualities.P720.value
                 headers = mapOf("X-Fixture-Source" to "hls")
             }
         )
         callback(
-            newExtractorLink(name, "Synthetic DASH", "$base/manifest.mpd", ExtractorLinkType.DASH) {
+            newExtractorLink(source, "Synthetic DASH", "$base/manifest.mpd", ExtractorLinkType.DASH) {
                 referer = "$base/"
                 quality = Qualities.P720.value
                 headers = mapOf("X-Fixture-Source" to "dash")
             }
         )
         callback(
-            newExtractorLink(name, "Synthetic Range", "$base/stream.wav", ExtractorLinkType.VIDEO) {
+            newExtractorLink(source, "Synthetic Range", "$base/stream.wav", ExtractorLinkType.VIDEO) {
                 referer = "$base/"
                 quality = Qualities.P720.value
                 headers = mapOf("X-Fixture-Source" to "range")
@@ -79,7 +81,7 @@ class SyntheticMediaProvider : MainAPI() {
         )
         callback(
             newDrmExtractorLink(
-                source = name,
+                source = source,
                 name = "Synthetic ClearKey",
                 url = "$base/manifest.mpd",
                 type = ExtractorLinkType.DASH,

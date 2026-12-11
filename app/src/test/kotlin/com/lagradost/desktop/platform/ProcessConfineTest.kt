@@ -361,12 +361,15 @@ class ProcessConfineTest {
         val outFile = File(outside, "o.txt")
         val inFile = File(inside, "i.txt")
         val childFile = File(inside, "child.txt")
+        val childBatch = File(root, "child.cmd").apply {
+            writeText("@echo off\r\necho child> \"${childFile.absolutePath}\"\r\n")
+        }
         val batch = File(root, "probe.cmd").apply {
             writeText(
                 "@echo off\r\n" +
                     "echo outside> \"${outFile.absolutePath}\"\r\n" +
                     "echo inside> \"${inFile.absolutePath}\"\r\n" +
-                    "cmd.exe /c echo child> \"${childFile.absolutePath}\"\r\n"
+                    "cmd.exe /d /c call \"${childBatch.absolutePath}\"\r\n"
             )
         }
 

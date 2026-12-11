@@ -220,7 +220,7 @@ object RemoteBrowserHost {
     internal fun validateLoad(url: String, hasPost: Boolean): Boolean {
         val isData = url.startsWith("data:", ignoreCase = true)
         if (isData) {
-            require(url.length <= MAX_DATA) { "too much data" }
+            require(url.length <= android.webkit.RemoteBrowsers.MAX_INLINE_DATA_CHARS) { "too much data" }
             require(!hasPost) { "post is not allowed for data URIs" }
             require(PrivateNetworkGuard.isAllowed(url)) { "that address is not allowed" }
             return true
@@ -334,7 +334,7 @@ object RemoteBrowserHost {
 
     private fun loadData(page: Page, b: JsonNode, base: String) {
         val data = b.get("data")?.asText().orEmpty()
-        require(data.length <= MAX_DATA) { "too much data" }
+        require(data.length <= android.webkit.RemoteBrowsers.MAX_INLINE_DATA_CHARS) { "too much data" }
         applySettings(page.view, b.get("settings"))
         page.view.loadDataWithBaseURL(base, data, b.get("mime")?.asText()?.take(100) ?: "text/html", b.get("encoding")?.asText()?.take(40) ?: "utf-8", null)
     }

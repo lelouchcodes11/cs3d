@@ -131,7 +131,7 @@ class RemoteBrowserTest {
         assertTrue("error:-1:" in fileWeb, "file:// rejection delivered onReceivedError: $fileWeb")
 
         val oversizedBody = mapper.createObjectNode()
-            .put("webUrl", "data:text/html," + "a".repeat(4_000_000))
+            .put("webMode", "oversizedData")
             .put("webAs", "probe-extension")
         val oversizedWeb = rpc.call("probe", oversizedBody, 150_000).get("web").asText()
         println("remote browser oversized data: rejection: $oversizedWeb")

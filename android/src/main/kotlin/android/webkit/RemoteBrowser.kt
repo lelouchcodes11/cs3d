@@ -41,6 +41,8 @@ class RemoteBridge(val methods: Map<String, Set<Int>>, val call: (method: String
 
 /** What the app tells a page's view in the sandbox: see [RemoteEngine.event] */
 object RemoteBrowsers {
+    const val MAX_INLINE_DATA_CHARS = 4_000_000
+
     @Volatile
     var factory: RemoteBrowserFactory? = null
 
@@ -154,6 +156,10 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
 
     override fun load(url: String, headers: Map<String, String>, postData: ByteArray?) {
         if (destroyed) return
+        if (url.length > RemoteBrowsers.MAX_INLINE_DATA_CHARS && url.startsWith("data:", ignoreCase = true)) {
+            rejectOversizedData("data:")
+            return
+        }
         originalUrl = url
         val o = JSONObject().put("url", url).put("headers", JSONObject(headers)).put("settings", settingsJson()).put("cookies", cookiesFor(url))
         if (postData != null) o.put("post", Base64.getEncoder().encodeToString(postData))
@@ -162,8 +168,16 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
 
     override fun loadDataAt(baseUrl: String, data: String, mime: String, encoding: String) {
         if (destroyed) return
+        if (data.length > RemoteBrowsers.MAX_INLINE_DATA_CHARS) {
+            rejectOversizedData(baseUrl)
+            return
+        }
         originalUrl = baseUrl
         sendOp("loadData", JSONObject().put("base", baseUrl).put("data", data).put("mime", mime).put("encoding", encoding).put("settings", settingsJson()))
+    }
+
+    private fun rejectOversizedData(url: String) {
+        event("error", JSONObject().put("url", url).put("main", true).put("description", "too much data"))
     }
 
     override fun reload() = sendOp("reload", JSONObject())

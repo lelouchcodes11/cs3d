@@ -101,6 +101,7 @@ internal object SandboxProbe {
             when (mode) {
                 "loadData" -> view.loadData(data, mime ?: "text/html", encoding ?: "utf-8")
                 "loadDataWithNullBase" -> view.loadDataWithBaseURL(null, data, mime ?: "text/html", encoding ?: "utf-8", null)
+                "oversizedData" -> view.loadUrl("data:text/html," + "a".repeat(android.webkit.RemoteBrowsers.MAX_INLINE_DATA_CHARS))
                 else -> view.loadUrl(url)
             }
             // an extension's challenge dialog: the page in a dialog; the app shows it in a window of its own
