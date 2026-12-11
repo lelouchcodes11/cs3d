@@ -25,7 +25,7 @@ object ExtensionKeyRegistry {
     /**
      * Strict app-reserved key prefixes and names that extension code may never register or sync into the sandbox.
      * Covers app desktop preferences, profile-scoped keys, sync account tokens/IDs, OAuth payloads and client secrets,
-     * DataStoreHelper keys (including profile PINs), backups, downloads, subtitles, seen providers, and sync provider keys.
+     * DataStoreHelper keys (including profile PINs), backups, host download/subtitle/result keys, seen providers, and sync provider keys.
      */
     private val appReservedKey = Regex(
         "^(" +
@@ -33,16 +33,31 @@ object ExtensionKeyRegistry {
             "\\d+/|" +
             "auth_tokens(?:/|$)|" +
             "auth_ids(?:/|$)|" +
-            "auth_|" +
             "oauth_payload(?:/|$)|" +
             "sign_in_clients(?:/|$)|" +
             "mal_oauth_|" +
-            "data_store_helper|" +
+            "data_store_helper(?:/|$)|" +
             "BACKUP_|" +
-            "download|" +
-            "subs_|" +
-            "seen_providers|" +
-            "result_|" +
+            "download_header_cache(?:/|$)|" +
+            "download_episode_cache(?:/|$)|" +
+            "download_resume_2(?:/|$)|" +
+            "download_info(?:/|$)|" +
+            "download_resume_queue_key(?:/|$)|" +
+            "download_queue_key(?:/|$)|" +
+            "download_path_key(?:_visual)?(?:/|$)|" +
+            "subs_auto_select(?:/|$)|" +
+            "subs_auto_download(?:/|$)|" +
+            "subs_opensubtitles(?:_|$|/)|" +
+            "subs_subdl(?:_|$|/)|" +
+            "seen_providers(?:/|$)|" +
+            "result_watch_state(?:_data)?(?:/|$)|" +
+            "result_subscribed_state_data(?:/|$)|" +
+            "result_favorites_state_data(?:/|$)|" +
+            "result_resume_watching(?:_2|_migrated)?(?:/|$)|" +
+            "result_episode(?:/|$)|" +
+            "result_season(?:/|$)|" +
+            "result_dub(?:/|$)|" +
+            "result_sort(?:/|$)|" +
             "mal_|" +
             "anilist_|" +
             "simkl_|" +
@@ -107,6 +122,27 @@ object ExtensionKeyRegistry {
 
     private fun isExtensionOnStack(): Boolean = walker.walk { frames ->
         frames.anyMatch { it.declaringClass.classLoader is BaseDexClassLoader }
+    }
+
+    /** Records validated non-reserved keys synced from the sandboxed worker without triggering an echo-back sync. */
+    internal fun recordWorkerKeys(store: String, putKeys: Set<String>, removedKeys: Set<String>) {
+        if (store !in TRACKED_STORES) return
+        val allowedPuts = putKeys.filter { !isAppReserved(it) }
+        val allowedRemovals = removedKeys.filter { !isAppReserved(it) }
+        if (allowedPuts.isEmpty() && allowedRemovals.isEmpty()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val set = keys.getOrPut(store) { LinkedHashSet() }
+            var changed = false
+            for (k in allowedRemovals) {
+                if (set.remove(k)) changed = true
+            }
+            for (k in allowedPuts) {
+                if (set.add(k)) changed = true
+            }
+            if (set.isEmpty()) keys.remove(store)
+            if (changed) saveLocked()
+        }
     }
 
     internal fun onPreferencesCommitted(store: String, putKeys: Set<String>, removedKeys: Set<String>, cleared: Boolean) {

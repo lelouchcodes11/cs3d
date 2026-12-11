@@ -140,9 +140,12 @@ class ContextImpl private constructor(
             sp.closeAndUnregister()
         }
         val dir = AndroidRuntime.sharedPrefsDir()
+        val xmlFile = File(dir, "$name.xml")
+        SharedPreferencesImpl.walFileFor(xmlFile).delete()
+        SharedPreferencesImpl.lockFileFor(xmlFile).delete()
         File(dir, "$name.xml.wal").delete()
         File(dir, "$name.lock").delete()
-        return File(dir, "$name.xml").delete()
+        return xmlFile.delete()
     }
 
     override fun openFileInput(name: String): FileInputStream = FileInputStream(File(filesDir, name))
