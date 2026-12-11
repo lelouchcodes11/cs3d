@@ -239,7 +239,8 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
             ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyDynamicRange() }
         }
         NavRow(Icons.Volume, "Sound", listOfNotNull(Appearance.equalizer.takeIf { it.name != "Off" }?.label, Appearance.dynamicRange.takeIf { it.name != "Off" }?.label).joinToString(" · ").ifEmpty { "Off" }) { onPage(MenuPage.Compressor) }
-        NavRow(Icons.Anime, "Upscaling", if (com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) Appearance.upscaler.label.substringBefore(" (").substringBefore(", ") else "Off (safe graphics)") { onPage(MenuPage.Upscaling) }
+        val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native)
+        NavRow(Icons.Anime, "Upscaling", upscalerStatus.playerMenuSummary()) { onPage(MenuPage.Upscaling) }
         NavRow(Icons.Skip, "Skip intro & credits", if (Appearance.autoSkipStamps) (if (Appearance.autoSkipDelay5s) "Auto (5s)" else "Auto") else "Manual") { onPage(MenuPage.Skip) }
         NavRow(Icons.Language, "Translate on-screen text", ScreenText.version.let { ScreenText.fromName().substringBefore(" (") + " → " + ScreenText.toName().substringBefore(" (") }) { onPage(MenuPage.ScreenText) }
     }
@@ -466,28 +467,43 @@ private fun CompressorPage() {
     }
 }
 
-/** How the picture is enlarged: mpv's own filters, FSR, or Anime4K's neural filters (modes A, B, C). A click applies at once to the playing video */
+/** How the picture is enlarged: mpv's own filters, FSR, or Anime4K's neural filters (modes A, B, C). A click applies at once on the native GPU player */
 @Composable
 private fun UpscalingPage() {
-    var pick by remember { mutableStateOf(Appearance.upscaler) }
+    val pick = Appearance.upscaler
     val gpuAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
+    val sessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native == true
+    val lowEnd = Appearance.light
     Column(Modifier.verticalScrollIfNeeded()) {
         if (!gpuAllowed) {
             Note("Safe graphics mode is active: GPU upscaling is disabled for this run. Your choice will apply after you switch back to a hardware renderer (Settings > General > Performance) and restart.")
+        } else if (!sessionNative) {
+            val pendingText = if (pick != Upscaler.Off) {
+                "This video is using the standard player. ${pick.label.substringBefore(" (").substringBefore(", ")} is saved and will start on the next video."
+            } else {
+                "This video is using the standard player. Picking a mode enables the native GPU player and starts upscaling on the next video."
+            }
+            Note(pendingText)
         }
         Upscaler.entries.forEach { mode ->
-            CheckRow(mode.label, mode == pick, detail = mode.detail) {
+            val heavy = mode.isHeavyOnLowEnd(lowEnd)
+            CheckRow(
+                mode.label,
+                mode == pick,
+                detail = mode.detail,
+                badge = if (heavy) "Heavy" else null,
+                badgeTooltip = if (heavy) "Heavy GPU load while Low-end PC mode is active; may drop frames." else null,
+            ) {
                 if (mode != pick) {
-                    pick = mode
                     Appearance.upscaler = mode
                     // the scaling filters and shaders are the GPU player's: any mode but Off needs it (the next video when this one is not)
                     if (gpuAllowed && mode != Upscaler.Off) Appearance.nativePlayer = true
                     Appearance.save()
-                    if (gpuAllowed) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
+                    if (gpuAllowed && sessionNative) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
                 }
             }
         }
-        Note("Needs the native GPU player (Settings > Appearance). Anime4K by bloc97, FSR and CAS by AMD, ported by agyild (MIT).")
+        Note("Needs the native GPU player (Settings > Player > Advanced player settings). Anime4K by bloc97, FSR and CAS by AMD, ported by agyild (MIT).")
     }
 }
 

@@ -88,6 +88,19 @@ class GraphicsTest {
         assertFalse(safeGraphicsLower.gpuVideoAllowed)
         assertFalse(safeGraphicsLower.hwdecAllowed)
 
+        for (api in listOf("SOFTWARE", "software", "SOFTWARE_COMPAT", "software_compat", " SOFTWARE_FAST ")) {
+            val policy = Graphics.evaluatePolicy(api, didFallBack = false)
+            assertFalse(policy.gpuVideoAllowed, "Expected gpuVideo blocked for $api")
+            assertFalse(policy.hwdecAllowed, "Expected hwdec blocked for $api")
+            assertTrue(policy.restricted, "Expected restricted policy for $api")
+            assertTrue(policy.summary().contains("safe graphics / software renderer"), "Unexpected summary for $api: ${policy.summary()}")
+
+            val fallbackPolicy = Graphics.evaluatePolicy(api, didFallBack = true)
+            assertFalse(fallbackPolicy.gpuVideoAllowed, "Expected gpuVideo blocked on fallback for $api")
+            assertFalse(fallbackPolicy.hwdecAllowed, "Expected hwdec blocked on fallback for $api")
+            assertTrue(fallbackPolicy.summary().contains("automatic fallback to software renderer"))
+        }
+
         val fallbackOpenGl = Graphics.evaluatePolicy("OPENGL", didFallBack = true)
         assertFalse(fallbackOpenGl.gpuVideoAllowed)
         assertFalse(fallbackOpenGl.hwdecAllowed)
@@ -98,6 +111,40 @@ class GraphicsTest {
         assertFalse(fallbackSoftware.gpuVideoAllowed)
         assertFalse(fallbackSoftware.hwdecAllowed)
         assertTrue(fallbackSoftware.summary().contains("automatic fallback"))
+    }
+
+    @Test
+    fun retryDirect3DResetsFallbackStatePersistsAutoAndFlagsRestartRequired() {
+        if (!com.lagradost.desktop.runtime.AndroidRuntime.isInitialized) {
+            val dir = java.nio.file.Files.createTempDirectory("cs3d-graphics-test").toFile()
+            dir.deleteOnExit()
+            com.lagradost.desktop.DesktopBootstrap.init(dir)
+        }
+        val prevChoice = Graphics.choice()
+        val prevState = Graphics.readState()
+        val prevRestart = Graphics.restartRequired
+        try {
+            Graphics.setChoice(RenderChoice.OpenGL)
+            Graphics.writeState(Graphics.State(level = 1, pending = 2))
+            Graphics.restartRequired = false
+
+            assertEquals(RenderChoice.OpenGL, Graphics.choice())
+            assertEquals(1, Graphics.readState().level)
+            assertEquals(2, Graphics.readState().pending)
+            assertFalse(Graphics.restartRequired)
+
+            Graphics.retryDirect3D()
+
+            assertEquals(RenderChoice.Auto, Graphics.choice())
+            val resetState = Graphics.readState()
+            assertEquals(0, resetState.level)
+            assertEquals(0, resetState.pending)
+            assertTrue(Graphics.restartRequired)
+        } finally {
+            Graphics.setChoice(prevChoice)
+            Graphics.writeState(prevState)
+            Graphics.restartRequired = prevRestart
+        }
     }
 
     @Test

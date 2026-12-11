@@ -1,9 +1,13 @@
 package com.lagradost.desktop.platform
 
 import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.preference.PreferenceManager
 import com.lagradost.desktop.runtime.AndroidRuntime
 import java.io.File
+import java.util.Locale
 import kotlin.concurrent.thread
 
 /** Which of Skia's renderers draws the window (Settings > General > Performance > Graphics renderer) */
@@ -96,8 +100,16 @@ object Graphics {
             (reason?.let { " ($it)" } ?: "")
     }
 
+    /** Whether a renderer change or Direct3D retry requires restarting the app to take effect */
+    var restartRequired by mutableStateOf(false)
+
+    private fun isSoftwareRenderApi(renderApi: String): Boolean {
+        val normalized = renderApi.trim().uppercase(Locale.ROOT)
+        return normalized == "SOFTWARE" || normalized.startsWith("SOFTWARE_")
+    }
+
     internal fun evaluatePolicy(renderApi: String, didFallBack: Boolean): CapabilityPolicy = when {
-        renderApi.equals("SOFTWARE_FAST", ignoreCase = true) -> CapabilityPolicy(
+        isSoftwareRenderApi(renderApi) -> CapabilityPolicy(
             gpuVideoAllowed = false,
             hwdecAllowed = false,
             reason = if (didFallBack) "automatic fallback to software renderer" else "safe graphics / software renderer",
@@ -122,10 +134,16 @@ object Graphics {
     /** Whether hardware video decoding (`hwdec`) is allowed in this run */
     val hwdecAllowed: Boolean get() = policy.hwdecAllowed
 
-    internal fun setRuntimeStateForTest(renderApi: String, didFallBack: Boolean, runtimeNote: String = note) {
+    internal fun setRuntimeStateForTest(
+        renderApi: String,
+        didFallBack: Boolean,
+        runtimeNote: String = note,
+        needsRestart: Boolean = restartRequired,
+    ) {
         api = renderApi
         fellBack = didFallBack
         note = runtimeNote
+        restartRequired = needsRestart
     }
 
     private fun prefs() = PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
@@ -135,7 +153,18 @@ object Graphics {
     fun setChoice(c: RenderChoice) {
         runCatching { prefs().edit().putString(PREF_KEY, c.name).apply() }
         // picking Automatic again is the way back to Direct3D after an automatic fall back
-        if (c == RenderChoice.Auto) writeState(State(0, 0))
+        if (c == RenderChoice.Auto) {
+            autoLevel = -1
+            writeState(State(0, 0))
+        }
+    }
+
+    /** Resets automatic fallback state to Direct3D (`State(0, 0)`), persists [RenderChoice.Auto], and flags [restartRequired]. */
+    fun retryDirect3D() {
+        autoLevel = -1
+        setChoice(RenderChoice.Auto)
+        writeState(State(0, 0))
+        restartRequired = true
     }
 
     class State(val level: Int, val pending: Int)
@@ -147,9 +176,9 @@ object Graphics {
 
     private fun stateFile() = File(File(AndroidRuntime.dataDir, "files").also { it.mkdirs() }, "graphics.txt")
 
-    private fun readState(): State = parseState(runCatching { stateFile().takeIf { it.isFile }?.readText() }.getOrNull())
+    internal fun readState(): State = parseState(runCatching { stateFile().takeIf { it.isFile }?.readText() }.getOrNull())
 
-    private fun writeState(s: State) {
+    internal fun writeState(s: State) {
         runCatching { stateFile().writeText("level=${s.level}\npending=${s.pending}\n") }
     }
 
