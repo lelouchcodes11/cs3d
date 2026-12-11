@@ -42,7 +42,7 @@ fun HistoryScreen() {
     LaunchedEffect(Unit) { vm.reloadStored() }
     val list by vm.resumeWatching.observeAsState()
     val all = list.orEmpty()
-    var query by remember { mutableStateOf("") }
+    var query by com.lagradost.desktop.core.rememberEntryState("history:query") { mutableStateOf("") }
     val trimmed = query.trim()
     val items = remember(all, trimmed) {
         if (trimmed.isEmpty()) all else all.filter { it.name.contains(trimmed, ignoreCase = true) || it.apiName.contains(trimmed, ignoreCase = true) }

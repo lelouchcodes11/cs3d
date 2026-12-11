@@ -97,7 +97,7 @@ fun DownloadsScreen() {
     val used by vm.usedBytes.observeAsState()
     val free by vm.availableBytes.observeAsState()
     val downloaded by vm.downloadBytes.observeAsState()
-    var folder by remember { mutableStateOf<VisualDownloadCached.Header?>(null) }
+    var folder by com.lagradost.desktop.core.rememberEntryState("downloads:folder") { mutableStateOf<VisualDownloadCached.Header?>(null) }
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
 
     if (!warming) {
@@ -177,7 +177,9 @@ fun DownloadsScreen() {
             }
         }
         val res = if (folder == null) headers else children
-        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val headerListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val childListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val listState = if (folder == null) headerListState else childListState
         when (res) {
             null, is Resource.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
             is Resource.Failure -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { FText(res.errorString, color = c.textSecondary) }

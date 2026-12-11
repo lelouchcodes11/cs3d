@@ -112,12 +112,10 @@ object SettingsNav {
     var page by androidx.compose.runtime.mutableStateOf<String?>(null)
 
     /**
-     * What each Settings page of the history shows (page, search, scroll), kept outside the composition: a change that rebuilds the page host
+     * What each Settings page of the history shows (page, search, scroll), kept in Entry UI state: a change that rebuilds the page host
      * (the navigation position, a theme) must not send the user back to General.
      */
     class View(var page: String, var query: String = "", var scroll: Int = 0)
-
-    val views = HashMap<Long, View>()
 }
 
 /** The rows of a page, in groups. Only what means something in this app is listed: the phone's gestures, TV and APK settings are not. */
@@ -141,14 +139,15 @@ private fun groupsOf(page: Page): List<SettingGroup> = when (page) {
 }
 
 @Composable
-fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
+fun SettingsScreen(route: Route.Settings) {
     val c = Fluent.colors
-    val view = remember(entryId) { entryId?.let { SettingsNav.views.getOrPut(it) { SettingsNav.View(route.page ?: Page.Overview.id) } } ?: SettingsNav.View(route.page ?: Page.Overview.id) }
-    var page by remember { mutableStateOf(Page.entries.firstOrNull { it.id == view.page } ?: Page.Overview) }
-    var query by remember { mutableStateOf(view.query) }
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    val entryId = if (warming) null else com.lagradost.desktop.core.LocalNavEntry.current?.id
+    val view = com.lagradost.desktop.core.rememberEntryState("settings:view") { SettingsNav.View(route.page ?: Page.Overview.id) }
+    var page by remember(entryId) { mutableStateOf(Page.entries.firstOrNull { it.id == view.page } ?: Page.Overview) }
+    var query by remember(entryId) { mutableStateOf(view.query) }
     val scroll = rememberScrollState(view.scroll)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
     fun show(p: Page, q: String = "") {
         page = p; query = q; view.page = p.id; view.query = q
         scope.launch { scroll.scrollTo(0) }
