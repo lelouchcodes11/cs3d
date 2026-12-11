@@ -89,8 +89,8 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val progress = remember { mutableFloatStateOf(0f) }
-    // paused while the window is not the active one (see DesktopLifecycle.windowActive)
-    val active = com.lagradost.desktop.DesktopLifecycle.windowActive
+    // paused while the window is not the active one (see DesktopLifecycle.windowActive / LocalUiMotionPolicy)
+    val active = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
     LaunchedEffect(index, hovered, items.size, active) {
         if (items.size <= 1 || hovered || !active) return@LaunchedEffect
         while (progress.floatValue < 1f) {

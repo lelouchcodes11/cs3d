@@ -598,7 +598,19 @@ fun NativeOverlayWindow(focusable: Boolean, content: @Composable () -> Unit) {
             }
             NativeVideo.overlayActive = true
             NativeVideo.overlayWindow = d
-            onDispose { NativeVideo.overlayActive = false; if (NativeVideo.overlayWindow === d) NativeVideo.overlayWindow = null }
+            val focusListener = object : java.awt.event.WindowAdapter() {
+                override fun windowGainedFocus(e: java.awt.event.WindowEvent) = com.lagradost.desktop.DesktopLifecycle.windowFocus(true)
+                override fun windowLostFocus(e: java.awt.event.WindowEvent) {
+                    if (e.oppositeWindow === com.lagradost.desktop.ui.DesktopUiHost.window) return
+                    com.lagradost.desktop.DesktopLifecycle.windowFocus(false)
+                }
+            }
+            d.addWindowFocusListener(focusListener)
+            onDispose {
+                d.removeWindowFocusListener(focusListener)
+                NativeVideo.overlayActive = false
+                if (NativeVideo.overlayWindow === d) NativeVideo.overlayWindow = null
+            }
         }
         FluentTheme {
             androidx.compose.foundation.layout.Box {

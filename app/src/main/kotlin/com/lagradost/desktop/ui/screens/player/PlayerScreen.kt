@@ -2082,11 +2082,17 @@ internal fun LivePill(
     }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shouldPulse = atLive && !isLight() && motion() == com.lagradost.desktop.ui.fluent.Motion.Full && !isMinimized()
+    val shouldPulse = atLive && !isLight() && motion() == com.lagradost.desktop.ui.fluent.Motion.Full && !isMinimized() &&
+        com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.continuousAnimationsActive
     if (onPulseActive != null) androidx.compose.runtime.SideEffect { onPulseActive(shouldPulse) }
     val pulseAlphaState = if (shouldPulse) {
-        val pulse = androidx.compose.animation.core.rememberInfiniteTransition()
-        pulse.animateFloat(0.45f, 1f, androidx.compose.animation.core.infiniteRepeatable(tween(900), androidx.compose.animation.core.RepeatMode.Reverse))
+        com.lagradost.desktop.ui.fluent.rememberPolicyInfiniteFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = androidx.compose.animation.core.infiniteRepeatable(tween(900), androidx.compose.animation.core.RepeatMode.Reverse),
+            staticValue = 1f,
+            label = "LivePillPulse",
+        )
     } else {
         null
     }
