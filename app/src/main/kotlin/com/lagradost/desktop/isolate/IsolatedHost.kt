@@ -35,6 +35,153 @@ object IsolatedHost {
     private val startLock = Mutex()
     private val loaded = LinkedHashMap<String, Spec>()
     private val browsers = Semaphore(2)
+    private val activeWebviews = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
+    private val cooldownEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var sentCooldownEpoch = 0L
+
+    private class SettingsSession(
+        val path: String,
+        val loader: ClassLoader?,
+        val extraHosts: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet(),
+        val visitedOrigins: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet(),
+    )
+
+    private val settingsSessions = java.util.concurrent.ConcurrentHashMap<String, SettingsSession>()
+    private const val MAX_SETTINGS_SESSIONS = 64
+    private const val MAX_SETTINGS_ORIGINS = 32
+    private const val MAX_VISITED_HOSTS = 32
+    private const val MAX_SETTINGS_COOKIES = 200
+
+    init {
+        if (System.getProperty("cloudstream.worker") == null) {
+            com.lagradost.desktop.runtime.web.CloudflareGate.onClearRetryCooldowns = {
+                cooldownEpoch.incrementAndGet()
+                rpcOrNull()?.let { rpc ->
+                    startScope.launch { runCatching { syncCooldowns(rpc) } }
+                }
+            }
+            android.webkit.WebView.onUrlVisited = { url, loader ->
+                if (loader != null) {
+                    settingsSessions.values.firstOrNull { it.loader === loader }?.let { session ->
+                        if (recordSettingsOrigin(session.path, url)) {
+                            notifySettingsChanged()
+                        }
+                    }
+                }
+            }
+            WebCookies.onCookieSet = { url ->
+                val host = hostOfUrl(url)
+                if (host != null && settingsAllowedCookieHosts().any { h -> h == host || h.endsWith(".$host") || host.endsWith(".$h") }) {
+                    notifySettingsChanged()
+                }
+            }
+        }
+    }
+
+    internal fun hostOfUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        return uri.host?.lowercase()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun isPublicHostLiteral(host: String): Boolean {
+        val h = host.lowercase().trim('[', ']')
+        if (h.isEmpty() || h == "localhost" || h.endsWith(".local") || h.endsWith(".lan") || !h.contains('.')) return false
+        if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.") || h == "::1") return false
+        if (h.startsWith("172.")) {
+            val second = h.removePrefix("172.").substringBefore('.').toIntOrNull()
+            if (second != null && second in 16..31) return false
+        }
+        if (h.startsWith("100.")) {
+            val second = h.removePrefix("100.").substringBefore('.').toIntOrNull()
+            if (second != null && second in 64..127) return false
+        }
+        return true
+    }
+
+    internal fun registerSettingsSession(path: String, loader: ClassLoader?, extraHosts: Collection<String> = emptyList()) {
+        if (settingsSessions.size >= MAX_SETTINGS_SESSIONS && !settingsSessions.containsKey(path)) return
+        val session = settingsSessions.compute(path) { _, existing ->
+            val target = if (existing != null && (loader == null || existing.loader === loader)) existing else SettingsSession(path, loader)
+            for (h in extraHosts) {
+                val normalized = h.trim().lowercase()
+                if (normalized.isNotEmpty() && isPublicHostLiteral(normalized) && target.extraHosts.size < MAX_SETTINGS_ORIGINS) {
+                    target.extraHosts.add(normalized)
+                }
+            }
+            target
+        }
+        if (session != null) {
+            lastSettingsCheck = 0L
+            settingsHash = 0
+        }
+    }
+
+    internal fun recordSettingsOrigin(path: String, url: String): Boolean {
+        val session = settingsSessions[path] ?: return false
+        val host = hostOfUrl(url) ?: return false
+        if (!isPublicHostLiteral(host)) return false
+        if (session.visitedOrigins.size >= MAX_SETTINGS_ORIGINS && host !in session.visitedOrigins) return false
+        return session.visitedOrigins.add(host)
+    }
+
+    internal fun clearSettingsSessionsForTesting() {
+        settingsSessions.clear()
+        lastSentSettings = null
+        settingsHash = 0
+        lastSettingsCheck = 0L
+    }
+
+    internal fun settingsAllowedCookieHosts(): Set<String> {
+        if (settingsSessions.isEmpty()) return emptySet()
+        val allowed = LinkedHashSet<String>()
+        val providers = runCatching { com.lagradost.cloudstream3.APIHolder.allProviders.toList() }.getOrDefault(emptyList())
+        for ((path, session) in settingsSessions) {
+            for (p in providers) {
+                if (p.sourcePlugin == path) {
+                    hostOfUrl(p.mainUrl)?.takeIf { isPublicHostLiteral(it) }?.let { allowed.add(it) }
+                }
+            }
+            allowed.addAll(session.extraHosts)
+            allowed.addAll(session.visitedOrigins)
+        }
+        return allowed
+    }
+
+    internal fun cookiesForVisitedHosts(
+        visitedHosts: Set<String>,
+        allCookies: List<com.lagradost.desktop.runtime.web.WebCookie> = WebCookies.all(),
+    ): List<com.lagradost.desktop.runtime.web.WebCookie> {
+        if (visitedHosts.isEmpty()) return emptyList()
+        val normalized = visitedHosts.map { it.lowercase() }
+        return allCookies.filter { c ->
+            val d = c.domain.trimStart('.').lowercase()
+            d.isNotEmpty() && normalized.any { h -> h == d || h.endsWith(".$d") }
+        }
+    }
+
+    internal suspend fun syncCooldowns(rpc: RpcPeer) {
+        val target = cooldownEpoch.get()
+        if (sentCooldownEpoch >= target) return
+        rpc.call("clearCooldowns", mapper.createObjectNode(), 10_000)
+        sentCooldownEpoch = target
+    }
+
+    internal suspend fun awaitCloudflareEligibility(
+        host: String,
+        maxWaitMs: Long = 180_000L,
+        pollMs: Long = 1_000L,
+    ): Boolean {
+        if (!com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolvingPolicy(host)) return false
+        val until = System.currentTimeMillis() + maxWaitMs
+        while (!com.lagradost.desktop.runtime.web.CloudflareGate.inUseHost(host) && System.currentTimeMillis() < until) {
+            if (!com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolvingPolicy(host)) return false
+            kotlinx.coroutines.delay(pollMs)
+        }
+        return com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolving(host)
+    }
 
     @Volatile private var process: AppContainerLauncher.Isolated? = null
     @Volatile private var peer: RpcPeer? = null
@@ -203,6 +350,7 @@ object IsolatedHost {
         peer = rpc
         settingsHash = 0
         lastSentSettings = null
+        sentCooldownEpoch = cooldownEpoch.get()
         try {
             rpc.call("ping", null, 60_000)
             syncSettings(rpc)
@@ -390,6 +538,13 @@ object IsolatedHost {
         }
         root.set<JsonNode>("files", files)
         root.put("userAgent", runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull())
+        val allowedHosts = settingsAllowedCookieHosts()
+        if (allowedHosts.isNotEmpty()) {
+            val scopedCookies = cookiesForVisitedHosts(allowedHosts).take(MAX_SETTINGS_COOKIES)
+            root.set<JsonNode>("cookies", mapper.valueToTree(scopedCookies))
+        } else {
+            root.set<JsonNode>("cookies", mapper.createArrayNode())
+        }
         return root
     }
 
@@ -417,6 +572,10 @@ object IsolatedHost {
         for (name in names) diff(old.get("files")?.get(name), new.get("files")?.get(name)).takeIf { it.size() > 0 }?.let { files.set<JsonNode>(name, it) }
         out.set<JsonNode>("files", files)
         new.get("userAgent")?.let { out.set<JsonNode>("userAgent", it) }
+        val newCookies = new.get("cookies")
+        if (newCookies != null && old.get("cookies") != newCookies) {
+            out.set<JsonNode>("cookies", newCookies)
+        }
         return out
     }
 
@@ -511,6 +670,7 @@ object IsolatedHost {
     suspend fun unloadPlugin(path: String) {
         synchronized(loaded) { loaded.remove(path) }
         synchronized(settingsPaths) { settingsPaths -= path }
+        settingsSessions.remove(path)
         RemoteBrowserHost.closeFor(path)
         val rpc = peer?.takeIf { !it.isClosed } ?: return
         runCatching { rpc.call("unloadPlugin", mapper.createObjectNode().put("path", path), 30_000) }
@@ -531,6 +691,7 @@ object IsolatedHost {
         while (true) {
             val rpc = ensureRunning() ?: throw IllegalStateException("the extension sandbox is not available")
             try {
+                syncCooldowns(rpc)
                 syncSettings(rpc)
                 return rpc.call(op, body, timeoutMs, events)
             } catch (t: IllegalStateException) {
@@ -556,6 +717,11 @@ object IsolatedHost {
                 mapper.valueToTree<JsonNode>(false)
             }
             "webview" -> webview(req)
+            "webviewStop" -> {
+                val id = b.get("resolveId")?.asText().orEmpty()
+                if (id.isNotEmpty()) activeWebviews[id]?.invoke()
+                null
+            }
             // a page of a site whose Cloudflare check was passed, fetched by the app's browser (see BrowserFetch)
             "fetch" -> BrowserFetch.serve(b)
             // a request of an extension that Cloudflare refused in the sandbox, made by the app with the pass its browser holds (see net/CloudflarePass.kt)
@@ -600,24 +766,35 @@ object IsolatedHost {
         resolver.urlGuard = com.lagradost.desktop.runtime.web.PrivateNetworkGuard::isAllowed
         val request = requestCreator(b.get("method")?.asText() ?: "GET", url, headers = headers)
         val host = request.url.host
+        val visitedHosts = LinkedHashSet<String>().apply { add(host.lowercase()) }
+        resolver.onAllowedNavigation = { navUrl ->
+            hostOfUrl(navUrl)?.let { h ->
+                synchronized(visitedHosts) {
+                    if (visitedHosts.size < MAX_VISITED_HOSTS) visitedHosts.add(h)
+                }
+            }
+        }
         val userAgent = runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull()
+        val resolveId = b.get("resolveId")?.asText()?.takeIf { it.isNotBlank() }
         // the page of a Cloudflare check (the pattern the extension's CloudflareKiller uses) is opened only when the solvers are on, the user did not just cancel that site, and the
         // extension that owns the site is the one in use: an extension that checks its site while it loads (AnimePahe) must not put a window up for someone on another one.
         // Until then the answer is held (the extension waits, as in the app).
         var solve: com.lagradost.desktop.runtime.web.CloudflareGate.Solve? = null
         if (intercept == ".^") {
-            if (!com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolving(host)) return mapper.createObjectNode().also { it.putNull("final"); it.set<JsonNode>("cookies", mapper.createArrayNode()); it.put("userAgent", userAgent) }
-            val until = System.currentTimeMillis() + 180_000
-            while (!com.lagradost.desktop.runtime.web.CloudflareGate.inUseHost(host) && System.currentTimeMillis() < until) kotlinx.coroutines.delay(1_000)
-            if (!com.lagradost.desktop.runtime.web.CloudflareGate.inUseHost(host) || !com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolving(host)) {
+            if (!awaitCloudflareEligibility(host)) {
                 return mapper.createObjectNode().also { it.putNull("final"); it.set<JsonNode>("cookies", mapper.createArrayNode()); it.put("userAgent", userAgent) }
             }
             // the bar with a Cancel button shows while the page works
             solve = com.lagradost.desktop.runtime.web.CloudflareGate.beginSolve(host) { resolver.cancel() }
         }
+        if (resolveId != null) {
+            activeWebviews[resolveId] = { resolver.cancel() }
+        }
         // the clearance the browser held before the page was opened: only a new one ends the check (the sandbox's copy of the jar has nothing of it until this call returns)
-        fun clearance(): String? = WebCookies.all().firstOrNull { c -> c.name == "cf_clearance" && host.let { h -> val d = c.domain.trimStart('.').lowercase(); h == d || h.endsWith(".$d") } }?.value
-        val clearanceBefore = if (cloudflareSolve) clearance() else null
+        fun currentVisitedHosts(): Set<String> = synchronized(visitedHosts) { visitedHosts.toSet() }
+        fun clearanceMap(hosts: Set<String>): Map<String, String> =
+            cookiesForVisitedHosts(hosts).filter { it.name == "cf_clearance" }.associate { it.key to it.value }
+        val clearanceBefore = if (cloudflareSolve) clearanceMap(currentVisitedHosts()) else emptyMap()
         try {
             return browsers.withPermit {
                 // re-validate and pre-resolve off the UI thread right before WebView navigation
@@ -625,8 +802,11 @@ object IsolatedHost {
                 val watcher = if (!cloudflareSolve) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     while (true) {
                         kotlinx.coroutines.delay(600)
-                        val now = runCatching { WebCookies.freshHeader("https://$host/"); clearance() }.getOrNull()
-                        if (now != null && now != clearanceBefore) { Log.i(TAG, "the clearance of $host came: the check is over"); resolver.cancel(); break }
+                        val hostsNow = currentVisitedHosts()
+                        for (h in hostsNow) runCatching { WebCookies.freshHeader("https://$h/") }
+                        val nowMap = runCatching { clearanceMap(hostsNow) }.getOrNull().orEmpty()
+                        val hasNewClearance = nowMap.any { (k, v) -> clearanceBefore[k] != v }
+                        if (hasNewClearance) { Log.i(TAG, "the clearance of ${hostsNow.joinToString()} came: the check is over"); resolver.cancel(); break }
                     }
                 }
                 // a check that does not pass by itself is shown to the user (a box to tick); one nobody can see ends at the unattended limit (see CheckWindow)
@@ -634,18 +814,33 @@ object IsolatedHost {
                     com.lagradost.desktop.net.CheckWindow.supervise(url, host, userAgent = b.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }, stop = { resolver.cancel() })
                 }
                 val (final, _) = try { resolver.resolveUsingWebView(request) { r -> req.emit("request", requestNode(r)); false } } finally { watcher?.cancel(); window?.cancel() }
-                val cookies = WebCookies.all().filter { c -> val d = c.domain.trimStart('.').lowercase(); host == d || host.endsWith(".$d") }
+                if (final != null) {
+                    val finalUrl = final.url.toString()
+                    val finalAllowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(finalUrl)
+                    }
+                    if (finalAllowed) {
+                        synchronized(visitedHosts) {
+                            if (visitedHosts.size < MAX_VISITED_HOSTS) visitedHosts.add(final.url.host.lowercase())
+                        }
+                    }
+                }
+                val hostsFinal = currentVisitedHosts()
+                for (h in hostsFinal) runCatching { WebCookies.freshHeader("https://$h/") }
+                val cookies = cookiesForVisitedHosts(hostsFinal)
                 if (cloudflareSolve) {
                     // no clearance at all (a clearance that was already there and is still good gives none that is new, and is no failure)
                     if (cookies.none { it.name == "cf_clearance" }) com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(host)
                 }
+                val latestUserAgent = runCatching { WebViewResolver.webViewUserAgent ?: userAgent }.getOrNull()
                 mapper.createObjectNode().also { n ->
                     n.set<JsonNode>("final", final?.let { requestNode(it) })
                     n.set<JsonNode>("cookies", mapper.valueToTree(cookies))
-                    n.put("userAgent", userAgent)
+                    n.put("userAgent", latestUserAgent)
                 }
             }
         } finally {
+            if (resolveId != null) activeWebviews.remove(resolveId)
             solve?.let { com.lagradost.desktop.runtime.web.CloudflareGate.endSolve(it) }
             // the sandbox gave up on this (a request it wanted came, or its caller was cancelled): the page is closed
             resolver.cancel()

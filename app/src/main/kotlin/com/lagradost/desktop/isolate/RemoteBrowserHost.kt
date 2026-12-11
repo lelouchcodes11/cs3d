@@ -230,25 +230,75 @@ object RemoteBrowserHost {
 
     internal fun host(url: String): String? = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull()
 
+    internal fun applyIncomingCookies(url: String, cookiesNode: JsonNode?) {
+        val site = host(url) ?: return
+        cookiesNode?.takeIf { it.isArray }?.take(200)?.forEach { c ->
+            runCatching {
+                val clearMode = c.get("clear")?.takeIf { it.isTextual }?.asText()?.lowercase()
+                if (clearMode == "all" || clearMode == "session") {
+                    val domain = c.get("domain")?.takeIf { it.isTextual }?.asText().orEmpty()
+                    val d = domain.trimStart('.').lowercase()
+                    if (d.isNotEmpty() && (site == d || site.endsWith(".$d"))) {
+                        // Never call global WebCookies.removeAll(): delete ONLY cookies matching the requested site
+                        WebCookies.all().filter { existing ->
+                            val ed = existing.domain.trimStart('.').lowercase()
+                            val domainMatch = site == ed || site.endsWith(".$ed")
+                            domainMatch && (clearMode == "all" || existing.expires == null)
+                        }.forEach { existing ->
+                            WebCookies.put(existing.copy(expires = 0L))
+                        }
+                    }
+                    return@forEach
+                }
+                val domain = c.get("domain")?.takeIf { it.isTextual }?.asText() ?: return@forEach
+                val d = domain.trimStart('.').lowercase()
+                if (d.isNotEmpty() && (site == d || site.endsWith(".$d"))) {
+                    val expires = c.get("expires")?.takeIf { !it.isNull }?.asLong()
+                    val name = c.get("name")?.takeIf { it.isTextual }?.asText()?.take(256) ?: return@forEach
+                    val path = c.get("path")?.takeIf { it.isTextual }?.asText()?.ifEmpty { "/" } ?: "/"
+                    if (expires != null && expires <= 0L) {
+                        // Domain-scoped specific cookie deletion tombstone
+                        WebCookies.all().filter { existing ->
+                            val ed = existing.domain.trimStart('.').lowercase()
+                            existing.name == name && (site == ed || site.endsWith(".$ed")) &&
+                                (existing.domain.equals(domain, ignoreCase = true) || existing.domain.trimStart('.').equals(d, ignoreCase = true)) &&
+                                path.startsWith(existing.path)
+                        }.forEach { existing ->
+                            WebCookies.put(existing.copy(expires = 0L))
+                        }
+                        WebCookies.put(
+                            WebCookie(
+                                name, "", domain, path, 0L,
+                                c.get("secure")?.asBoolean() == true,
+                                c.get("httpOnly")?.asBoolean() == true,
+                            ),
+                        )
+                    } else {
+                        WebCookies.put(
+                            WebCookie(
+                                name,
+                                c.get("value")?.asText().orEmpty().take(4096),
+                                domain,
+                                path,
+                                expires,
+                                c.get("secure")?.asBoolean() == true,
+                                c.get("httpOnly")?.asBoolean() == true,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun load(page: Page, b: JsonNode, url: String, isData: Boolean) {
         applySettings(page.view, b.get("settings"))
         if (isData) {
             page.view.loadUrl(url, emptyMap())
             return
         }
-        // the cookies the extension holds for this site go into the app's jar, for this site only
-        val site = host(url)
-        b.get("cookies")?.takeIf { it.isArray }?.take(200)?.forEach { c ->
-            runCatching {
-                val domain = c.get("domain").asText()
-                val d = domain.trimStart('.').lowercase()
-                if (site != null && (site == d || site.endsWith(".$d"))) {
-                    WebCookies.put(
-                        WebCookie(c.get("name").asText().take(256), c.get("value").asText().take(4096), domain, c.get("path")?.asText() ?: "/", c.get("expires")?.takeIf { !it.isNull }?.asLong(), c.get("secure")?.asBoolean() == true, c.get("httpOnly")?.asBoolean() == true),
-                    )
-                }
-            }
-        }
+        // the cookies (and domain-scoped removal tombstones) the extension holds for this site go into the app's jar, for this site only
+        applyIncomingCookies(url, b.get("cookies"))
         val headers = HashMap<String, String>()
         b.get("headers")?.fields()?.asSequence()?.take(40)?.forEach { (k, v) -> if (k.length <= 100 && v.asText().length <= 4_000) headers[k] = v.asText() }
         val post = b.get("post")?.asText()?.takeIf { it.isNotEmpty() }?.let { Base64.getDecoder().decode(it) }

@@ -34,6 +34,19 @@ open class WebView : AbsoluteLayout {
         @Volatile
         private var debuggingEnabled = false
 
+        /** Optional host-side hook invoked when a WebView visits an http(s) URL (used to track settings login origins). */
+        @Volatile
+        var onUrlVisited: ((url: String, ownerClassLoader: ClassLoader?) -> Unit)? = null
+
+        private fun findCallingDexClassLoader(): ClassLoader? = runCatching {
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk { frames ->
+                frames.map { it.declaringClass.classLoader }
+                    .filter { it is dalvik.system.BaseDexClassLoader }
+                    .findFirst()
+                    .orElse(null)
+            }
+        }.getOrNull()
+
         @JvmStatic
         fun setWebContentsDebuggingEnabled(enabled: Boolean) {
             debuggingEnabled = enabled
@@ -126,6 +139,15 @@ open class WebView : AbsoluteLayout {
     @Volatile
     var networkGuard: ((String) -> Boolean)? = null
 
+    @Volatile
+    internal var ownerClassLoader: ClassLoader? = findCallingDexClassLoader()
+
+    internal fun notifyUrlVisited(url: String?) {
+        if (url != null && (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))) {
+            runCatching { onUrlVisited?.invoke(url, ownerClassLoader) }
+        }
+    }
+
     internal val engine: WebViewBackend
     private val mSettings: JcefWebSettings
     @Volatile
@@ -155,6 +177,9 @@ open class WebView : AbsoluteLayout {
     open fun getSettings(): WebSettings = mSettings
     open fun setWebViewClient(client: WebViewClient?) {
         this.client = client ?: WebViewClient()
+        if (ownerClassLoader == null && client?.javaClass?.classLoader is dalvik.system.BaseDexClassLoader) {
+            ownerClassLoader = client.javaClass.classLoader
+        }
         engine.clientChanged()
     }
 
@@ -182,10 +207,14 @@ open class WebView : AbsoluteLayout {
             engine.evaluate(url.substring("javascript:".length), null)
             return
         }
+        notifyUrlVisited(url)
         engine.load(url, additionalHttpHeaders ?: emptyMap(), null)
     }
 
-    open fun postUrl(url: String, postData: ByteArray?) = engine.load(url, emptyMap(), postData ?: ByteArray(0))
+    open fun postUrl(url: String, postData: ByteArray?) {
+        notifyUrlVisited(url)
+        engine.load(url, emptyMap(), postData ?: ByteArray(0))
+    }
 
     open fun loadData(data: String, mimeType: String?, encoding: String?) {
         val mime = mimeType ?: "text/html"

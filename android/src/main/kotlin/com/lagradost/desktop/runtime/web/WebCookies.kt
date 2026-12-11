@@ -45,8 +45,19 @@ object WebCookies {
 
     @Volatile var backend: BrowserBackend? = null
 
+    /** Optional host-side hook invoked when [set] writes a cookie for a URL (e.g. during extension settings login). */
+    @Volatile var onCookieSet: ((url: String) -> Unit)? = null
+
+    private const val MAX_TOMBSTONES = 256
+    private const val MAX_CLEAR_HOSTS = 256
+
     private val lock = Any()
     private var cookies = LinkedHashMap<String, WebCookie>()
+    private val tombstones = LinkedHashMap<String, WebCookie>()
+    private var allClearGen = 0L
+    private var sessionClearGen = 0L
+    private val hostAllClearSent = LinkedHashMap<String, Long>()
+    private val hostSessionClearSent = LinkedHashMap<String, Long>()
     private var revision = 0L
     private var nextRead = 0L
     private var acceptedRead = 0L
@@ -416,6 +427,7 @@ object WebCookies {
             all().filter { it.name == name && domainMatches(host, it.domain) && path.startsWith(it.path) }.forEach { put(it.copy(expires = 0L)) }
         }
         put(cookie)
+        runCatching { onCookieSet?.invoke(url) }
         return true
     }
 
@@ -459,7 +471,18 @@ object WebCookies {
         ensureLoaded()
         synchronized(lock) {
             revision++
-            if (cookie.expired()) cookies.remove(cookie.key) else cookies[cookie.key] = cookie
+            if (cookie.expired()) {
+                cookies.remove(cookie.key)
+                tombstones.remove(cookie.key)
+                tombstones[cookie.key] = cookie.copy(value = "", expires = 0L)
+                while (tombstones.size > MAX_TOMBSTONES) {
+                    val eldest = tombstones.keys.firstOrNull() ?: break
+                    tombstones.remove(eldest)
+                }
+            } else {
+                cookies[cookie.key] = cookie
+                tombstones.remove(cookie.key)
+            }
             // Enqueue the native write before a later reader can obtain its revision ticket.
             // Cloudflare's own cookies are the browser's: only the browser gets a real clearance, and the session cookie of a request the app made itself
             // (another client to Cloudflare) or a clearance an extension saved earlier and writes back overwrote the one the check page was using, so every
@@ -491,6 +514,7 @@ object WebCookies {
         ensureLoaded()
         val removed = synchronized(lock) {
             revision++
+            sessionClearGen++
             val session = cookies.values.filter { it.expires == null }
             session.forEach { cookies.remove(it.key) }
             backend?.let { b -> session.forEach { runCatching { b.delete(it) } } }
@@ -504,6 +528,8 @@ object WebCookies {
         ensureLoaded()
         val had = synchronized(lock) {
             revision++
+            allClearGen++
+            tombstones.clear()
             val any = cookies.isNotEmpty()
             cookies = LinkedHashMap()
             backend?.let { runCatching { it.deleteAll() } }
@@ -511,6 +537,64 @@ object WebCookies {
         }
         scheduleSave()
         return had
+    }
+
+    /**
+     * Returns pending bulk-clear mode ("all" or "session") for [host] if a worker bulk clear
+     * occurred since the last sync for that host, and marks it consumed for [host].
+     */
+    internal fun takeBulkClearForHost(host: String): String? {
+        val h = host.lowercase()
+        return synchronized(lock) {
+            val sentAll = hostAllClearSent[h] ?: 0L
+            if (allClearGen > sentAll) {
+                hostAllClearSent.remove(h)
+                hostAllClearSent[h] = allClearGen
+                while (hostAllClearSent.size > MAX_CLEAR_HOSTS) {
+                    val eldest = hostAllClearSent.keys.firstOrNull() ?: break
+                    hostAllClearSent.remove(eldest)
+                }
+                hostSessionClearSent.remove(h)
+                hostSessionClearSent[h] = sessionClearGen
+                while (hostSessionClearSent.size > MAX_CLEAR_HOSTS) {
+                    val eldest = hostSessionClearSent.keys.firstOrNull() ?: break
+                    hostSessionClearSent.remove(eldest)
+                }
+                return@synchronized "all"
+            }
+            val sentSession = hostSessionClearSent[h] ?: 0L
+            if (sessionClearGen > sentSession) {
+                hostSessionClearSent.remove(h)
+                hostSessionClearSent[h] = sessionClearGen
+                while (hostSessionClearSent.size > MAX_CLEAR_HOSTS) {
+                    val eldest = hostSessionClearSent.keys.firstOrNull() ?: break
+                    hostSessionClearSent.remove(eldest)
+                }
+                return@synchronized "session"
+            }
+            null
+        }
+    }
+
+    /** Returns bounded expired-cookie tombstones matching [host]. */
+    internal fun tombstonesForHost(host: String): List<WebCookie> {
+        val h = host.lowercase()
+        return synchronized(lock) {
+            tombstones.values.filter { c ->
+                val d = c.domain.trimStart('.').lowercase()
+                h == d || h.endsWith(".$d")
+            }
+        }
+    }
+
+    internal fun resetTombstonesForTesting() {
+        synchronized(lock) {
+            tombstones.clear()
+            allClearGen = 0L
+            sessionClearGen = 0L
+            hostAllClearSent.clear()
+            hostSessionClearSent.clear()
+        }
     }
 
     private fun parseHttpDate(s: String): Long? {

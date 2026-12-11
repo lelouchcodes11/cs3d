@@ -192,7 +192,9 @@ class CloudflareKiller : Interceptor {
         }
 
         val cookies = savedCookies[request.url.host] ?: run {
-            com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(request.url.host)
+            if (WebViewResolver.remote == null) {
+                com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(request.url.host)
+            }
             return null
         }
         return proceed(request, cookies)

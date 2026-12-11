@@ -24,6 +24,7 @@ import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.UiHost
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Request
 import java.io.File
@@ -148,6 +149,10 @@ object ExtensionWorker {
             // what the tests ask: what this process can do on the PC (only when the app that started it asked for the probe)
             "probe" -> if (System.getProperty("cloudstream.workerprobe") != null) SandboxProbe.run(b) else error("unknown operation probe")
             "settings" -> { applySettings(b); null }
+            "clearCooldowns" -> {
+                com.lagradost.desktop.runtime.web.CloudflareGate.clearRetryCooldowns()
+                null
+            }
             "loadPlugin" -> loadPlugin(b)
             "unloadPlugin" -> {
                 val path = b.get("path").asText()
@@ -250,6 +255,12 @@ object ExtensionWorker {
         merge(defaultPrefs, payload.get("default"))
         merge(ctx.getSharedPreferences("rebuild_preference", 0), payload.get("store"))
         payload.get("files")?.fields()?.forEach { (name, values) -> if (Regex("[A-Za-z0-9._-]{1,120}").matches(name)) merge(ctx.getSharedPreferences(name, 0), values) }
+        payload.get("cookies")?.takeIf { it.isArray }?.take(200)?.forEach { c ->
+            runCatching {
+                val cookie = mapper.treeToValue(c, com.lagradost.desktop.runtime.web.WebCookie::class.java)
+                if (!cookie.expired()) com.lagradost.desktop.runtime.web.WebCookies.put(cookie)
+            }
+        }
         // settings that take effect only when the HTTP client or provider config is updated (the worker started before it received the app's settings,
         // and the user can also change DNS at runtime without restarting)
         runCatching {
@@ -319,12 +330,16 @@ object ExtensionWorker {
             api.javaClass.getMethod("extractorVerifierJob", String::class.java, kotlin.coroutines.Continuation::class.java).declaringClass != MainAPI::class.java
         }.getOrDefault(false)
 
+    private val resolveSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
     /** The hidden browser of an extension (a Cloudflare check, a page that shows the video address only to a browser) is the app's: the app opens it and sends what it sees */
-    private class RemoteBrowser(private val rpc: () -> RpcPeer) : WebViewResolver.Remote {
+    internal class RemoteBrowser(private val rpc: () -> RpcPeer) : WebViewResolver.Remote {
         override suspend fun resolve(
             resolver: WebViewResolver, request: Request, requestCallBack: (Request) -> Boolean,
         ): Pair<Request?, List<Request>> {
+            val resolveId = "wv-${resolveSeq.incrementAndGet()}"
             val body = mapper.createObjectNode()
+                .put("resolveId", resolveId)
                 .put("url", request.url.toString()).put("method", request.method)
                 .put("intercept", source(resolver.interceptUrl)).put("userAgent", resolver.userAgent).put("script", resolver.script)
                 .put("timeout", resolver.timeout)
@@ -335,25 +350,30 @@ object ExtensionWorker {
             // a Cloudflare check may be held until its extension is the one in use (see IsolatedHost.webview): the call waits as long
             val cloudflareSolve = source(resolver.interceptUrl) == ".^"
             val hold = if (cloudflareSolve) 190_000 else 15_000
-            // the extension says "enough" by returning true from its callback (it saw the .m3u8 it waits for): in the app that closes the page at once, here the
-            // call is cancelled (the app then closes its page) instead of the page running to its whole time limit
+            // the extension says "enough" by returning true from its callback (it saw the .m3u8 it waits for): ask the host to stop the page cooperatively
+            // so the host still emits final cookies and webViewUserAgent before closing the page instead of losing them to abrupt cancellation
             val stop = java.util.concurrent.atomic.AtomicBoolean(false)
-            var callJob: kotlinx.coroutines.Deferred<JsonNode>? = null
-            val reply: JsonNode = kotlinx.coroutines.coroutineScope {
+            val reply: JsonNode? = kotlinx.coroutines.coroutineScope {
+                val peerRef = rpc()
+                val stopBody = mapper.createObjectNode().put("resolveId", resolveId)
                 val d = async {
-                    rpc().call("webview", body, resolver.timeout + hold) { op, node ->
+                    peerRef.call("webview", body, resolver.timeout + hold) { op, node ->
                         when (op) {
                             "request" -> runCatching { toRequest(node) }.getOrNull()?.let { r ->
                                 synchronized(collected) { collected += r }
-                                if (requestCallBack(r) && !cloudflareSolve && stop.compareAndSet(false, true)) callJob?.cancel()
+                                if (requestCallBack(r) && !cloudflareSolve && stop.compareAndSet(false, true)) {
+                                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                                        runCatching { peerRef.call("webviewStop", stopBody, 5_000) }
+                                    }
+                                }
                             }
                             "script" -> resolver.scriptCallback?.invoke(node.asText())
                         }
                     }
                 }
-                callJob = d
-                try { d.await() } catch (e: kotlinx.coroutines.CancellationException) { if (stop.get()) null else throw e }
-            } ?: return null to synchronized(collected) { collected.toList() }
+                d.await()
+            }
+            if (reply == null) return null to synchronized(collected) { collected.toList() }
             // the cookies the app's browser holds for this site (the Cloudflare clearance) are this process's too from now on: its own requests carry them
             reply.get("cookies")?.forEach { c -> runCatching { com.lagradost.desktop.runtime.web.WebCookies.put(mapper.treeToValue(c, com.lagradost.desktop.runtime.web.WebCookie::class.java)) } }
             // Cloudflare ties its clearance to the user agent that passed the check: this process's requests use the browser's from now on

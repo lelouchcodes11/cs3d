@@ -63,6 +63,10 @@ actual class WebViewResolver actual constructor(
         fun destroy()
     }
 
+    /** Optional callback invoked with each [urlGuard]-approved navigation URL (used to track redirect hosts for cookie collection). */
+    @Volatile
+    var onAllowedNavigation: ((String) -> Unit)? = null
+
     actual companion object {
         /** Set only in the sandbox process; null in the app, which opens the browser itself */
         @Volatile
@@ -71,9 +75,10 @@ actual class WebViewResolver actual constructor(
         @Volatile
         internal var browserFactory: (
             userAgent: String?,
-            onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision
-        ) -> BrowserHandle = { ua, onRequest ->
-            val headless = HeadlessBrowser(ua, onRequest = onRequest)
+            onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
+            onPageFinished: (String) -> Unit,
+        ) -> BrowserHandle = { ua, onRequest, onPageFinished ->
+            val headless = HeadlessBrowser(ua, onRequest = onRequest, onPageFinished = onPageFinished)
             object : BrowserHandle {
                 override fun load(url: String, headers: Map<String, String>) = headless.load(url, headers)
                 override fun evaluate(script: String, callback: ((String) -> Unit)?) = headless.evaluate(script, callback)
@@ -173,32 +178,43 @@ actual class WebViewResolver actual constructor(
         activeCancels.add(cancelHook)
         getWebViewUserAgent()
         try {
-            browser = browserFactory(userAgent) { r ->
-                val webViewUrl = r.url
-                urlGuard?.let { guard -> if (!guard(webViewUrl)) { Log.w(TAG, "a request to an address of this PC or its network was refused: ${webViewUrl.take(120)}"); return@browserFactory HeadlessBrowser.Decision.BLOCK } }
-                Log.i(TAG, "Loading WebView URL: $webViewUrl")
-                if (script != null) {
-                    browser?.evaluate(script) { result -> scriptCallback?.invoke(result) }
-                }
-                if (interceptUrl.containsMatchIn(webViewUrl)) {
-                    fixedRequest = r.toOkHttpRequest()?.also { requestCallBack(it) }
-                    Log.i(TAG, "Web-view request finished: $webViewUrl")
-                    destroyWebView()
-                    return@browserFactory HeadlessBrowser.Decision.BLOCK
-                }
-                if (additionalUrls.any { it.containsMatchIn(webViewUrl) }) {
-                    r.toOkHttpRequest()?.also {
-                        if (requestCallBack(it)) destroyWebView()
-                    }?.let(extraRequestList::add)
-                }
-                val blocked = try {
-                    blacklistedFiles.any { Url(webViewUrl).encodedPath.decodeURLPart().contains(it) } || webViewUrl.endsWith("/favicon.ico")
-                } catch (_: Exception) {
-                    false
-                }
-                if (blocked && !webViewUrl.contains("recaptcha") && !webViewUrl.contains("/cdn-cgi/")) HeadlessBrowser.Decision.BLOCK
-                else HeadlessBrowser.Decision.CONTINUE
-            }
+            browser = browserFactory(
+                userAgent,
+                { r ->
+                    val webViewUrl = r.url
+                    urlGuard?.let { guard -> if (!guard(webViewUrl)) { Log.w(TAG, "a request to an address of this PC or its network was refused: ${webViewUrl.take(120)}"); return@browserFactory HeadlessBrowser.Decision.BLOCK } }
+                    if (r.isMainFrame || r.isNavigation) {
+                        runCatching { onAllowedNavigation?.invoke(webViewUrl) }
+                    }
+                    Log.i(TAG, "Loading WebView URL: $webViewUrl")
+                    if (script != null) {
+                        browser?.evaluate(script) { result -> scriptCallback?.invoke(result) }
+                    }
+                    if (interceptUrl.containsMatchIn(webViewUrl)) {
+                        fixedRequest = r.toOkHttpRequest()?.also { requestCallBack(it) }
+                        Log.i(TAG, "Web-view request finished: $webViewUrl")
+                        destroyWebView()
+                        return@browserFactory HeadlessBrowser.Decision.BLOCK
+                    }
+                    if (additionalUrls.any { it.containsMatchIn(webViewUrl) }) {
+                        r.toOkHttpRequest()?.also {
+                            if (requestCallBack(it)) destroyWebView()
+                        }?.let(extraRequestList::add)
+                    }
+                    val blocked = try {
+                        blacklistedFiles.any { Url(webViewUrl).encodedPath.decodeURLPart().contains(it) } || webViewUrl.endsWith("/favicon.ico")
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (blocked && !webViewUrl.contains("recaptcha") && !webViewUrl.contains("/cdn-cgi/")) HeadlessBrowser.Decision.BLOCK
+                    else HeadlessBrowser.Decision.CONTINUE
+                },
+                { finishedUrl ->
+                    if (urlGuard?.invoke(finishedUrl) != false) {
+                        runCatching { onAllowedNavigation?.invoke(finishedUrl) }
+                    }
+                },
+            )
             browser?.load(url, headers.toMap())
         } catch (e: Exception) {
             logError(e)

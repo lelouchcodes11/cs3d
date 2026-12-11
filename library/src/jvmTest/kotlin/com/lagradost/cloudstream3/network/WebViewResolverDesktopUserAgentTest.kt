@@ -44,7 +44,7 @@ class WebViewResolverDesktopUserAgentTest {
         WebViewResolver.webViewUserAgent = null
 
         val capturedUserAgents = mutableListOf<String?>()
-        WebViewResolver.browserFactory = { ua, onRequest ->
+        WebViewResolver.browserFactory = { ua, onRequest, _ ->
             capturedUserAgents.add(ua)
             object : WebViewResolver.BrowserHandle {
                 override fun load(url: String, headers: Map<String, String>) {
