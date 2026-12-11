@@ -4,6 +4,8 @@ package androidx.compose.ui.res
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
@@ -14,6 +16,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import com.lagradost.desktop.ui.AndroidResourceImages
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
 
 /*
@@ -82,23 +86,52 @@ fun colorResource(id: Int): androidx.compose.ui.graphics.Color {
     return androidx.compose.ui.graphics.Color(LocalContext.current.resources.getColor(id, null))
 }
 
+private val EmptyImageBitmap by lazy { androidx.compose.ui.graphics.ImageBitmap(1, 1) }
+
+private val EmptyImageVector by lazy {
+    ImageVector.Builder(
+        defaultWidth = androidx.compose.ui.unit.Dp(24f),
+        defaultHeight = androidx.compose.ui.unit.Dp(24f),
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).build()
+}
+
 /** Painter for an Android drawable resource: vector XML or bitmap */
 @Composable
 fun painterResource(id: Int): Painter {
     val density = LocalDensity.current
-    val image = remember(id) { AndroidResourceImages.load(id, Density(1f)) }
-    return when (image) {
-        is ImageVector -> rememberVectorPainter(image)
-        is Image -> remember(image) { BitmapPainter(image.toComposeImageBitmap()) }
-        else -> remember { BitmapPainter(androidx.compose.ui.graphics.ImageBitmap(1, 1)) }
+    val initial = remember(id) { AndroidResourceImages.getCached(id) }
+    val image by produceState<Any?>(initialValue = initial, key1 = id) {
+        if (AndroidResourceImages.isCached(id)) {
+            val cached = AndroidResourceImages.getCached(id)
+            if (value != cached) value = cached
+        } else {
+            value = withContext(Dispatchers.IO) {
+                AndroidResourceImages.load(id, Density(1f))
+            }
+        }
+    }
+    return when (val resolved = image) {
+        is ImageVector -> rememberVectorPainter(resolved)
+        is Image -> remember(resolved) { BitmapPainter(resolved.toComposeImageBitmap()) }
+        else -> remember { BitmapPainter(EmptyImageBitmap) }
     }.also { density.density }
 }
 
 /** ImageVector for an Android vector drawable resource */
 @Composable
 fun vectorResource(id: Int): ImageVector {
-    return remember(id) {
-        AndroidResourceImages.load(id, Density(1f)) as? ImageVector
-            ?: ImageVector.Builder(defaultWidth = androidx.compose.ui.unit.Dp(24f), defaultHeight = androidx.compose.ui.unit.Dp(24f), viewportWidth = 24f, viewportHeight = 24f).build()
+    val initial = remember(id) { AndroidResourceImages.getCached(id) as? ImageVector }
+    val image by produceState<ImageVector?>(initialValue = initial, key1 = id) {
+        if (AndroidResourceImages.isCached(id)) {
+            val cached = AndroidResourceImages.getCached(id) as? ImageVector
+            if (value != cached) value = cached
+        } else {
+            value = withContext(Dispatchers.IO) {
+                AndroidResourceImages.load(id, Density(1f)) as? ImageVector
+            }
+        }
     }
+    return image ?: EmptyImageVector
 }

@@ -86,15 +86,27 @@ private fun showText(r: DesktopDialogs.Request.Text) {
 private fun showTextInput(r: DesktopDialogs.Request.TextInput) {
     var text by mutableStateOf(r.value)
     var applied = false
+    fun apply() {
+        if (applied) return
+        applied = true
+        r.callback(text)
+        r.dismissCallback()
+    }
     Overlays.show(
         Overlays.Dialog(
             title = r.name, primary = label(R.string.sort_apply), close = label(R.string.sort_cancel), width = 460.dp,
-            onPrimary = { applied = true; r.callback(text); r.dismissCallback() },
+            onPrimary = { apply() },
             onClose = { if (!applied) r.dismissCallback() },
-        ) {
+        ) { dismiss ->
             val focus = remember { FocusRequester() }
             LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
-            TextBox(text, { text = it }, Modifier.fillMaxWidth(), focusRequester = focus)
+            TextBox(
+                text,
+                { text = it },
+                Modifier.fillMaxWidth(),
+                focusRequester = focus,
+                onSubmit = { try { apply() } finally { dismiss() } },
+            )
         },
     )
 }

@@ -320,13 +320,16 @@ object NativeKeys {
         com.lagradost.desktop.ui.screens.player.PlayerKeys.observe(e)
         if (e.type != KeyEventType.KeyDown) return false
         when (e.key) {
-            Key.Tab, Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> InputMode.keyboard = true
+            Key.Tab -> InputMode.keyboard = true
+            Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> {
+                if (!InputMode.textInputFocused) InputMode.keyboard = true
+            }
         }
         val modalOpen = Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty()
         return when {
-            // Esc closes the top dialog first, then home search, else leaves full screen (whatever has the keyboard focus)
+            // Esc closes the top dialog first, then search suggestions (handled by GlobalSearchField), then home search, else leaves full screen
             e.key == Key.Escape -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() ||
-                (!locked && ShellState.homeSearchOpen && run { ShellState.homeSearchOpen = false; true }) ||
+                (!locked && ShellState.homeSearchOpen && !ShellState.hasOpenSearchSuggestions && run { ShellState.homeSearchOpen = false; true }) ||
                 (!locked && run {
                     val host = com.lagradost.desktop.runtime.AndroidRuntime.host
                     if (host.isFullscreen()) { host.setFullscreen(false); true } else false
