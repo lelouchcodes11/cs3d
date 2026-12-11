@@ -1039,32 +1039,19 @@ private fun PipControls(s: PlayerSession, visible: Boolean, taps: Modifier) {
         }
     }
     Box(Modifier.fillMaxSize().then(taps).then(drag)) {
-        AnimatedVisibility(visible, Modifier.fillMaxSize(), enter = fadeIn(tween(120)), exit = fadeOut(tween(250))) {
-            Box(Modifier.fillMaxSize()) {
-                Row(
-                    Modifier.align(Alignment.TopStart).fillMaxWidth().height(bar + 10.dp)
-                        .background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))).padding(start = 12.dp, top = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FText(listOfNotNull(s.title, s.episodeLabel).joinToString(" · "), Modifier.weight(1f), style = Fluent.type.caption, color = Color(0xE6FFFFFF), maxLines = 1)
-                    IconButton(Icons.BackToWindow, { s.setPip(false) }, tooltip = "Back to the app (Esc)", size = bar, iconSize = 13.dp, tint = Color.White)
-                    IconButton(Icons.Close, { Navigator.back() }, tooltip = "Close", size = bar, iconSize = 13.dp, tint = Color.White)
-                }
-                // back 10 s, play / pause, forward 10 s
-                Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    PipSeek(back = true) { s.seekBy(-10_000) }
-                    Box(Modifier.size(52.dp).background(Color(0x99000000), CircleShape), contentAlignment = Alignment.Center) {
-                        IconButton(if (s.showsPause) Icons.Pause else Icons.Play, { s.togglePlay() }, size = 52.dp, iconSize = 22.dp, tint = Color.White)
-                    }
-                    PipSeek(back = false) { s.seekBy(10_000) }
-                }
-                Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000)))).padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    val duration = s.durationMs.coerceAtLeast(1)
-                    ProgressBar((s.positionMs.toFloat() / duration).coerceIn(0f, 1f), Modifier.fillMaxWidth(), height = 3.dp)
-                    FText("${fmt(s.positionMs)} / ${fmt(s.durationMs)}", style = Fluent.type.caption, color = Color(0xCCFFFFFF), maxLines = 1)
-                }
-            }
-        }
+        PipControlsOverlay(
+            stateKey = s,
+            visible = visible,
+            titleText = listOfNotNull(s.title, s.episodeLabel).joinToString(" · "),
+            showsPause = s.showsPause,
+            positionMs = { s.positionMs },
+            durationMs = { s.durationMs },
+            bar = bar,
+            onBackToApp = { s.setPip(false) },
+            onClose = { Navigator.back() },
+            onSeekBy = { s.seekBy(it) },
+            onTogglePlay = { s.togglePlay() },
+        )
         // the grips: the edges and corners resize the window (always there, drawn by the pointer's shape only)
         val edge = 6.dp
         val corner = 16.dp
@@ -1079,7 +1066,124 @@ private fun PipControls(s: PlayerSession, visible: Boolean, taps: Modifier) {
     }
 }
 
-/** The 10 second jump of the small window: a round dark button with the circular arrow */
+@Composable
+internal fun PipControlsOverlay(
+    stateKey: Any,
+    visible: Boolean,
+    titleText: String,
+    showsPause: Boolean,
+    positionMs: () -> Long,
+    durationMs: () -> Long,
+    bar: Dp = com.lagradost.desktop.platform.WinChrome.PIP_STRIP_DP.dp,
+    onBackToApp: () -> Unit = {},
+    onClose: () -> Unit = {},
+    onSeekBy: (Long) -> Unit = {},
+    onTogglePlay: () -> Unit = {},
+    onHeaderCompose: (() -> Unit)? = null,
+    onTransportCompose: (() -> Unit)? = null,
+    onProgressCompose: (() -> Unit)? = null,
+    onProgressDraw: (() -> Unit)? = null,
+    onTimeCompose: (() -> Unit)? = null,
+) {
+    AnimatedVisibility(visible, Modifier.fillMaxSize(), enter = fadeIn(tween(120)), exit = fadeOut(tween(250))) {
+        Box(Modifier.fillMaxSize()) {
+            PipHeaderBar(titleText, bar, onBackToApp, onClose, Modifier.align(Alignment.TopStart), onHeaderCompose)
+            PipTransportRow(showsPause, onSeekBy, onTogglePlay, Modifier.align(Alignment.Center), onTransportCompose)
+            Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000)))).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                PipProgressBar(positionMs, durationMs, Modifier.fillMaxWidth(), onProgressCompose, onProgressDraw)
+                PipTimeText(stateKey, positionMs, durationMs, onTimeCompose)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PipHeaderBar(
+    titleText: String,
+    bar: Dp,
+    onBackToApp: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    Row(
+        modifier.fillMaxWidth().height(bar + 10.dp)
+            .background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))).padding(start = 12.dp, top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FText(titleText, Modifier.weight(1f), style = Fluent.type.caption, color = Color(0xE6FFFFFF), maxLines = 1)
+        IconButton(Icons.BackToWindow, onBackToApp, tooltip = "Back to the app (Esc)", size = bar, iconSize = 13.dp, tint = Color.White)
+        IconButton(Icons.Close, onClose, tooltip = "Close", size = bar, iconSize = 13.dp, tint = Color.White)
+    }
+}
+
+@Composable
+private fun PipTransportRow(
+    showsPause: Boolean,
+    onSeekBy: (Long) -> Unit,
+    onTogglePlay: () -> Unit,
+    modifier: Modifier = Modifier,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    // back 10 s, play / pause, forward 10 s
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        PipSeek(back = true) { onSeekBy(-10_000) }
+        Box(Modifier.size(52.dp).background(Color(0x99000000), CircleShape), contentAlignment = Alignment.Center) {
+            IconButton(if (showsPause) Icons.Pause else Icons.Play, onTogglePlay, size = 52.dp, iconSize = 22.dp, tint = Color.White)
+        }
+        PipSeek(back = false) { onSeekBy(10_000) }
+    }
+}
+
+@Composable
+private fun PipProgressBar(
+    positionMs: () -> Long,
+    durationMs: () -> Long,
+    modifier: Modifier = Modifier,
+    onCompose: (() -> Unit)? = null,
+    onDraw: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val c = Fluent.colors
+    val trackColor = c.strokeStrong.copy(alpha = 0.25f)
+    val fillColor = c.accent
+    val height = 3.dp
+    val shape = RoundedCornerShape(height)
+    Box(
+        modifier.fillMaxWidth().height(height).clip(shape).drawBehind {
+            if (onDraw != null) onDraw()
+            val duration = durationMs().coerceAtLeast(1L)
+            val progress = (positionMs().toFloat() / duration).coerceIn(0f, 1f)
+            val radius = androidx.compose.ui.geometry.CornerRadius(size.height / 2f, size.height / 2f)
+            drawRoundRect(trackColor, cornerRadius = radius)
+            val fillWidth = size.width * progress
+            if (fillWidth > 0f) {
+                drawRoundRect(fillColor, size = Size(fillWidth, size.height), cornerRadius = radius)
+            }
+        },
+    )
+}
+
+@Composable
+private fun PipTimeText(
+    stateKey: Any,
+    positionMs: () -> Long,
+    durationMs: () -> Long,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val text by remember(stateKey) {
+        derivedStateOf {
+            val posSec = (positionMs() / 1000L).coerceAtLeast(0L)
+            val durSec = (durationMs() / 1000L).coerceAtLeast(0L)
+            "${fmt(posSec * 1000L)} / ${fmt(durSec * 1000L)}"
+        }
+    }
+    FText(text, style = Fluent.type.caption, color = Color(0xCCFFFFFF), maxLines = 1)
+}
+
 @Composable
 private fun PipSeek(back: Boolean, onClick: () -> Unit) {
     val source = rememberInteraction()
@@ -1888,24 +1992,59 @@ internal fun VolumeControl(s: PlayerSession) {
 /** Live: a red dot and LIVE at the live point; behind it, how far, and a click goes back to live */
 @Composable
 internal fun LivePill(s: PlayerSession) {
-    val behindMs = s.liveBehindMs
-    val atLive = s.liveAtEdge
+    LivePill(
+        stateKey = s,
+        liveAtEdge = { s.liveAtEdge },
+        liveBehindMs = { s.liveBehindMs },
+        behindText = s::behindText,
+        onGoLive = { s.goLive() },
+    )
+}
+
+@Composable
+internal fun LivePill(
+    stateKey: Any,
+    liveAtEdge: () -> Boolean,
+    liveBehindMs: () -> Long,
+    behindText: (Long) -> String = { ms -> if (ms < 60_000L) "${ms / 1000} s" else fmt(ms).removePrefix("0") },
+    onGoLive: () -> Unit = {},
+    isLight: () -> Boolean = { Appearance.light },
+    motion: () -> com.lagradost.desktop.ui.fluent.Motion = { Appearance.motion },
+    isMinimized: () -> Boolean = { com.lagradost.desktop.ui.DesktopUiHost.windowState?.isMinimized == true },
+    onTooltip: ((String) -> Unit)? = null,
+    onCompose: (() -> Unit)? = null,
+    onPulseActive: ((Boolean) -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val atLive by remember(stateKey) { derivedStateOf { liveAtEdge() } }
+    val behindSec by remember(stateKey, atLive) {
+        derivedStateOf { if (atLive) 0L else (liveBehindMs() / 1000L).coerceAtLeast(0L) }
+    }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val pulse = androidx.compose.animation.core.rememberInfiniteTransition()
-    val a by pulse.animateFloat(0.45f, 1f, androidx.compose.animation.core.infiniteRepeatable(tween(900), androidx.compose.animation.core.RepeatMode.Reverse))
+    val shouldPulse = atLive && !isLight() && motion() == com.lagradost.desktop.ui.fluent.Motion.Full && !isMinimized()
+    if (onPulseActive != null) androidx.compose.runtime.SideEffect { onPulseActive(shouldPulse) }
+    val pulseAlphaState = if (shouldPulse) {
+        val pulse = androidx.compose.animation.core.rememberInfiniteTransition()
+        pulse.animateFloat(0.45f, 1f, androidx.compose.animation.core.infiniteRepeatable(tween(900), androidx.compose.animation.core.RepeatMode.Reverse))
+    } else {
+        null
+    }
     val shape = RoundedCornerShape(50)
-    com.lagradost.desktop.ui.fluent.Tooltip(if (atLive) "Live: the newest picture of the channel" else "${s.behindText(behindMs)} behind live. Click to go to the live picture (End)") {
+    val behindLabel = if (atLive) "" else behindText(behindSec * 1000L)
+    val tip = if (atLive) "Live: the newest picture of the channel" else "$behindLabel behind live. Click to go to the live picture (End)"
+    if (onTooltip != null) androidx.compose.runtime.SideEffect { onTooltip(tip) }
+    com.lagradost.desktop.ui.fluent.Tooltip(tip) {
         Row(
             Modifier.height(28.dp).clip(shape)
                 .background(if (atLive) Color(0x33FF4040) else if (hovered) Color(0x40FFFFFF) else Color(0x26FFFFFF), shape)
-                .fluentClickable(source, !atLive, shape, Role.Button) { s.goLive() }
+                .fluentClickable(source, !atLive, shape, Role.Button, onGoLive)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(8.dp).graphicsLayer { alpha = if (atLive) a else 1f }.background(if (atLive) Color(0xFFFF4545) else Color(0xFF9E9E9E), CircleShape))
+            Box(Modifier.size(8.dp).graphicsLayer { alpha = pulseAlphaState?.value ?: 1f }.background(if (atLive) Color(0xFFFF4545) else Color(0xFF9E9E9E), CircleShape))
             Box(Modifier.width(8.dp))
-            FText(if (atLive) "LIVE" else "LIVE  −${s.behindText(behindMs)}", style = Fluent.type.bodyStrong, color = Color.White, maxLines = 1, softWrap = false)
+            FText(if (atLive) "LIVE" else "LIVE  −$behindLabel", style = Fluent.type.bodyStrong, color = Color.White, maxLines = 1, softWrap = false)
         }
     }
 }
