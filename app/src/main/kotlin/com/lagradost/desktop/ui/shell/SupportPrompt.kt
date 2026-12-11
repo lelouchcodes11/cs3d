@@ -1,47 +1,62 @@
 package com.lagradost.desktop.ui.shell
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.input.pointer.PointerIcon
-import androidx.compose.ui.input.pointer.pointerHoverIcon
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.hoverable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import com.lagradost.desktop.ui.fluent.Icon
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.shape.RoundedCornerShape
-import com.lagradost.desktop.ui.fluent.FluentShapes
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.AppInfo
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
-import com.lagradost.desktop.ui.fluent.Button
-import com.lagradost.desktop.ui.fluent.ButtonKind
+import com.lagradost.desktop.i18n.Tr
+import com.lagradost.desktop.ui.fluent.Badge
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.FluentMotion
+import com.lagradost.desktop.ui.fluent.FluentShapes
+import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Overlays
+import com.lagradost.desktop.ui.fluent.hairBorder
+import com.lagradost.desktop.ui.fluent.hoverEdge
 import kotlinx.coroutines.delay
 
 /**
@@ -102,66 +117,109 @@ object SupportPrompt {
             title = null,
             primary = "★  Star on GitHub",
             close = "Later",
-            width = 640.dp,
+            width = 560.dp,
             bodyMax = 640.dp,
             enterPresses = false,
             onPrimary = { activeDialog = null; DesktopPlatform.openExternalBrowser(AppInfo.REPO_URL) },
             onClose = { activeDialog = null },
         ) {
             val c = Fluent.colors
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                // the announcement first, on a solid accent card that can not be missed, with the address on a large white button
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(FluentShapes.card)).background(c.accent).padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(Modifier.size(40.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Globe, size = 20.dp, tint = c.onAccent)
-                        }
-                        FText("CS3D Web (experimental)", style = Fluent.type.subtitle.copy(fontWeight = FontWeight.Bold), color = c.onAccent, maxLines = 1)
+            val telegramColor = if (c.dark) Color(0xFF38B2EE) else Color(0xFF1A8EC9)
+            val discordColor = if (c.dark) Color(0xFF7B85FA) else Color(0xFF5865F2)
+            val heartColor = if (c.dark) Color(0xFFF26469) else Color(0xFFD9383E)
+            val coffeeColor = if (c.dark) Color(0xFFFFB84D) else Color(0xFFC47A00)
+            val telegramHandle = "@" + AppInfo.TELEGRAM_URL.substringAfterLast('/')
+
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                // Header: product identity, version badge and short tagline
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    brandLogo?.let {
+                        Image(it, AppInfo.productName, Modifier.size(42.dp).clip(RoundedCornerShape(10.dp)))
                     }
-                    FText(
-                        "Your CloudStream extensions in the browser: browse and search every extension at once, and play right in the page. It runs through the CS3D engine on your computer.",
-                        color = c.onAccent.copy(alpha = 0.92f),
-                    )
-                    LinkTile(
-                        Modifier.fillMaxWidth(), Color.White, Color(0xFFE8E8E8), {
-                            Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Icon(Icons.Globe, size = 18.dp, tint = Color.Black)
-                                FText(AppInfo.WEB_APP_URL.removePrefix("https://"), Modifier.weight(1f), style = Fluent.type.bodyStrong, color = Color.Black, maxLines = 1)
-                                Icon(Icons.OpenInNewWindow, size = 16.dp, tint = Color.Black)
-                            }
-                        },
-                    ) { DesktopPlatform.openExternalBrowser(AppInfo.WEB_APP_URL) }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FText(AppInfo.productName, Modifier.weight(1f, fill = false), style = Fluent.type.subtitle.copy(fontWeight = FontWeight.Bold), maxLines = 1)
+                            Badge("v${AppInfo.version}")
+                        }
+                        FText("Free, open-source, and ad-free.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 2)
+                    }
                 }
-                // the Telegram channel, where new versions and news come first: a card of its own in Telegram's colour (it was one small tile among four)
-                LinkTile(
-                    Modifier.fillMaxWidth(), Color(0xFF26A5E4), Color(0xFF3AB0EA), {
-                        Row(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Box(Modifier.size(40.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.22f)), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Notification, size = 20.dp, tint = Color.White)
+
+                // Featured: CS3D Web (experimental)
+                WebSpotlightCard { DesktopPlatform.openExternalBrowser(AppInfo.WEB_APP_URL) }
+
+                // Community & updates: grouped Fluent card for Telegram and Discord
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Community & updates")
+                    val groupShape = RoundedCornerShape(FluentShapes.card)
+                    Column(
+                        Modifier.fillMaxWidth().clip(groupShape).background(c.card).hairBorder(c.stroke, groupShape),
+                    ) {
+                        CommunityRow(
+                            title = "Telegram new updates channel",
+                            subtitle = Tr.f("New versions, news and fixes first · {0}", telegramHandle),
+                            badgeColor = telegramColor,
+                            pillText = "Join",
+                            icon = { TelegramMark(17.dp, telegramColor) },
+                            onClick = { DesktopPlatform.openExternalBrowser(AppInfo.TELEGRAM_URL) },
+                        )
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(1.dp).background(c.divider))
+                        CommunityRow(
+                            title = "Discord server",
+                            subtitle = "Chat, help and ideas",
+                            badgeColor = discordColor,
+                            pillText = "Join",
+                            icon = { DiscordMark(17.dp, discordColor, c.card) },
+                            onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DISCORD_URL) },
+                        )
+                    }
+                }
+
+                // Support the project: responsive side-by-side (stacks on narrow widths)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Support the project")
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val stacked = maxWidth < 400.dp
+                        if (stacked) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                DonateCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    title = "Donate (India)",
+                                    caption = "UPI and cards",
+                                    tint = heartColor,
+                                    icon = { Icon(Icons.FavoriteFilled, size = 16.dp, tint = heartColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_URL) },
+                                )
+                                DonateCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    title = "Buy Me a Coffee",
+                                    caption = "International",
+                                    tint = coffeeColor,
+                                    icon = { CoffeeMark(17.dp, coffeeColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_INTL_URL) },
+                                )
                             }
-                            Column(Modifier.weight(1f)) {
-                                FText("Telegram new updates channel", style = Fluent.type.subtitle.copy(fontWeight = FontWeight.Bold), color = Color.White, maxLines = 1)
-                                FText("New versions, news and fixes first · @" + AppInfo.TELEGRAM_URL.substringAfterLast('/'), color = Color.White.copy(alpha = 0.9f), maxLines = 1)
-                            }
-                            Box(Modifier.clip(RoundedCornerShape(50)).background(Color.White).padding(horizontal = 14.dp, vertical = 6.dp)) {
-                                FText("Join", style = Fluent.type.bodyStrong, color = Color(0xFF1C8ACB), maxLines = 1)
+                        } else {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                DonateCard(
+                                    modifier = Modifier.weight(1f),
+                                    title = "Donate (India)",
+                                    caption = "UPI and cards",
+                                    tint = heartColor,
+                                    icon = { Icon(Icons.FavoriteFilled, size = 16.dp, tint = heartColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_URL) },
+                                )
+                                DonateCard(
+                                    modifier = Modifier.weight(1f),
+                                    title = "Buy Me a Coffee",
+                                    caption = "International",
+                                    tint = coffeeColor,
+                                    icon = { CoffeeMark(17.dp, coffeeColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_INTL_URL) },
+                                )
                             }
                         }
-                    },
-                ) { DesktopPlatform.openExternalBrowser(AppInfo.TELEGRAM_URL) }
-                // then the ask: tiles, one per place (outside India the Razorpay page does not take the card: Buy Me a Coffee does)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    FText("Support CloudStream for Windows", style = Fluent.type.bodyStrong, maxLines = 1)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        SupportTile(Modifier.weight(1f), Icons.FavoriteFilled, Color(0xFFE5484D), "Donate (India)", "UPI and cards") { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_URL) }
-                        SupportTile(Modifier.weight(1f), Icons.FavoriteFilled, Color(0xFFF5A524), "Buy Me a Coffee", "International") { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_INTL_URL) }
                     }
-                    SupportTile(Modifier.fillMaxWidth(), Icons.Account, Color(0xFF5865F2), "Discord server", "Chat, help and ideas") { DesktopPlatform.openExternalBrowser(AppInfo.DISCORD_URL) }
                 }
             }
         }
@@ -169,36 +227,252 @@ object SupportPrompt {
         Overlays.show(d)
     }
 
-    /** A clickable surface that is lighter under the pointer */
     @Composable
-    private fun LinkTile(modifier: Modifier, fill: Color, hoverFill: Color, content: @Composable () -> Unit, onClick: () -> Unit) {
-        val source = remember { MutableInteractionSource() }
-        val hovered by source.collectIsHoveredAsState()
-        val shape = RoundedCornerShape(FluentShapes.control * 2)
-        Box(
-            modifier.clip(shape).background(if (hovered) hoverFill else fill)
-                .hoverable(source).pointerHoverIcon(PointerIcon.Hand).clickable(source, indication = null, onClick = onClick),
-        ) { content() }
+    private fun SectionLabel(text: String) {
+        FText(
+            text = text,
+            style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold),
+            color = Fluent.colors.textSecondary,
+            maxLines = 1,
+        )
     }
 
-    /** One place to support or follow the app: a coloured icon, its name and what it is */
     @Composable
-    private fun SupportTile(modifier: Modifier, icon: String, tint: Color, title: String, caption: String, onClick: () -> Unit) {
+    private fun WebSpotlightCard(onClick: () -> Unit) {
         val c = Fluent.colors
-        LinkTile(
-            modifier.border(1.dp, c.stroke, RoundedCornerShape(FluentShapes.control * 2)), c.card, c.cardHover, {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Box(Modifier.size(34.dp).clip(CircleShape).background(tint.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
-                        Icon(icon, size = 17.dp, tint = tint)
-                    }
-                    Column(Modifier.weight(1f)) {
-                        FText(title, style = Fluent.type.bodyStrong, maxLines = 1)
-                        FText(caption, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
-                    }
-                    Icon(Icons.ChevronRightSmall, size = 12.dp, tint = c.textTertiary)
-                }
-            },
-            onClick,
+        val source = remember { MutableInteractionSource() }
+        val hovered by source.collectIsHoveredAsState()
+        val shape = RoundedCornerShape(FluentShapes.card)
+        val borderColor by animateColorAsState(
+            if (hovered) c.hoverEdge else c.strokeStrong.copy(alpha = if (c.dark) 0.5f else 0.22f),
+            FluentMotion.tweenStd(FluentMotion.FAST),
         )
+        val bgColor by animateColorAsState(
+            if (hovered) c.cardHover else c.card,
+            FluentMotion.tweenStd(FluentMotion.FAST),
+        )
+        val wash = remember(c.accent, c.dark) {
+            Brush.horizontalGradient(
+                listOf(
+                    c.accent.copy(alpha = if (c.dark) 0.16f else 0.09f),
+                    c.accent.copy(alpha = if (c.dark) 0.04f else 0.02f),
+                    Color.Transparent,
+                ),
+            )
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(bgColor)
+                .background(wash)
+                .hairBorder(borderColor, shape)
+                .hoverable(source)
+                .pointerHoverIcon(PointerIcon.Hand)
+                .clickable(source, indication = null, onClick = onClick)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(
+                    Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(c.accent.copy(alpha = if (c.dark) 0.22f else 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Globe, size = 18.dp, tint = c.accentText)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    FText("CS3D Web (experimental)", style = Fluent.type.bodyStrong, maxLines = 1)
+                    FText(AppInfo.WEB_APP_URL.removePrefix("https://"), style = Fluent.type.caption, color = c.accentText, maxLines = 1)
+                }
+                Row(
+                    Modifier
+                        .clip(FluentShapes.pill)
+                        .background(if (hovered) c.controlHover else c.control)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FText("Open", style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), maxLines = 1)
+                    Icon(Icons.OpenInNewWindow, size = 11.dp, tint = c.textSecondary)
+                }
+            }
+            FText(
+                "Your CloudStream extensions in the browser: browse and search every extension at once, and play right in the page. It runs through the CS3D engine on your computer.",
+                style = Fluent.type.caption,
+                color = c.textSecondary,
+                maxLines = 3,
+            )
+        }
+    }
+
+    @Composable
+    private fun CommunityRow(
+        title: String,
+        subtitle: String,
+        badgeColor: Color,
+        pillText: String,
+        icon: @Composable () -> Unit,
+        onClick: () -> Unit,
+    ) {
+        val c = Fluent.colors
+        val source = remember { MutableInteractionSource() }
+        val hovered by source.collectIsHoveredAsState()
+        val fill by animateColorAsState(
+            if (hovered) c.cardHover else Color.Transparent,
+            FluentMotion.tweenStd(FluentMotion.FAST),
+        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(fill)
+                .hoverable(source)
+                .pointerHoverIcon(PointerIcon.Hand)
+                .clickable(source, indication = null, onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                Modifier.size(36.dp).clip(CircleShape).background(badgeColor.copy(alpha = if (c.dark) 0.18f else 0.12f)),
+                contentAlignment = Alignment.Center,
+            ) { icon() }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                FText(title, style = Fluent.type.bodyStrong, maxLines = 1)
+                FText(subtitle, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
+            }
+            Row(
+                Modifier
+                    .clip(FluentShapes.pill)
+                    .background(if (hovered) c.controlHover else c.control)
+                    .padding(horizontal = 11.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FText(pillText, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), maxLines = 1)
+                Icon(Icons.ChevronRightSmall, size = 10.dp, tint = c.textSecondary)
+            }
+        }
+    }
+
+    @Composable
+    private fun DonateCard(
+        modifier: Modifier,
+        title: String,
+        caption: String,
+        tint: Color,
+        icon: @Composable () -> Unit,
+        onClick: () -> Unit,
+    ) {
+        val c = Fluent.colors
+        val source = remember { MutableInteractionSource() }
+        val hovered by source.collectIsHoveredAsState()
+        val shape = RoundedCornerShape(FluentShapes.card)
+        val fill by animateColorAsState(if (hovered) c.cardHover else c.card, FluentMotion.tweenStd(FluentMotion.FAST))
+        val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(FluentMotion.FAST))
+        Row(
+            modifier
+                .clip(shape)
+                .background(fill)
+                .hairBorder(edge, shape)
+                .hoverable(source)
+                .pointerHoverIcon(PointerIcon.Hand)
+                .clickable(source, indication = null, onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                Modifier.size(34.dp).clip(CircleShape).background(tint.copy(alpha = if (c.dark) 0.18f else 0.12f)),
+                contentAlignment = Alignment.Center,
+            ) { icon() }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                FText(title, style = Fluent.type.bodyStrong, maxLines = 1)
+                FText(caption, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
+            }
+            Icon(Icons.OpenInNewWindow, size = 12.dp, tint = c.textTertiary)
+        }
+    }
+
+    /** Paper-plane glyph for Telegram */
+    @Composable
+    private fun TelegramMark(size: Dp, color: Color) {
+        Canvas(Modifier.size(size)) {
+            val w = this.size.width
+            val h = this.size.height
+            val plane = Path().apply {
+                moveTo(w * 0.92f, h * 0.14f)
+                lineTo(w * 0.08f, h * 0.47f)
+                lineTo(w * 0.37f, h * 0.58f)
+                lineTo(w * 0.78f, h * 0.30f)
+                lineTo(w * 0.47f, h * 0.63f)
+                lineTo(w * 0.77f, h * 0.86f)
+                close()
+            }
+            drawPath(plane, color)
+            val tail = Path().apply {
+                moveTo(w * 0.39f, h * 0.62f)
+                lineTo(w * 0.43f, h * 0.86f)
+                lineTo(w * 0.55f, h * 0.72f)
+                close()
+            }
+            drawPath(tail, color.copy(alpha = 0.75f))
+        }
+    }
+
+    /** Crisp chat-mascot silhouette for Discord */
+    @Composable
+    private fun DiscordMark(size: Dp, color: Color, cutout: Color) {
+        Canvas(Modifier.size(size)) {
+            val w = this.size.width
+            val h = this.size.height
+            val body = Path().apply {
+                moveTo(w * 0.25f, h * 0.20f)
+                quadraticTo(w * 0.50f, h * 0.14f, w * 0.75f, h * 0.20f)
+                quadraticTo(w * 0.90f, h * 0.36f, w * 0.92f, h * 0.66f)
+                quadraticTo(w * 0.82f, h * 0.80f, w * 0.68f, h * 0.82f)
+                lineTo(w * 0.62f, h * 0.72f)
+                quadraticTo(w * 0.50f, h * 0.75f, w * 0.38f, h * 0.72f)
+                lineTo(w * 0.32f, h * 0.82f)
+                quadraticTo(w * 0.18f, h * 0.80f, w * 0.08f, h * 0.66f)
+                quadraticTo(w * 0.10f, h * 0.36f, w * 0.25f, h * 0.20f)
+                close()
+            }
+            drawPath(body, color)
+            val eyeR = w * 0.085f
+            drawCircle(cutout, radius = eyeR, center = Offset(w * 0.36f, h * 0.52f))
+            drawCircle(cutout, radius = eyeR, center = Offset(w * 0.64f, h * 0.52f))
+        }
+    }
+
+    /** Minimal coffee-cup glyph for Buy Me a Coffee */
+    @Composable
+    private fun CoffeeMark(size: Dp, color: Color) {
+        Canvas(Modifier.size(size)) {
+            val w = this.size.width
+            val h = this.size.height
+            val stroke = Stroke(width = w * 0.10f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            // cup body
+            val cup = Path().apply {
+                moveTo(w * 0.18f, h * 0.36f)
+                lineTo(w * 0.72f, h * 0.36f)
+                lineTo(w * 0.66f, h * 0.76f)
+                quadraticTo(w * 0.64f, h * 0.84f, w * 0.54f, h * 0.84f)
+                lineTo(w * 0.36f, h * 0.84f)
+                quadraticTo(w * 0.26f, h * 0.84f, w * 0.24f, h * 0.76f)
+                close()
+            }
+            drawPath(cup, color)
+            // cup handle
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.68f, h * 0.44f),
+                size = Size(w * 0.20f, h * 0.24f),
+                cornerRadius = CornerRadius(w * 0.08f, w * 0.08f),
+                style = stroke,
+            )
+            // subtle steam wisps
+            drawLine(color, Offset(w * 0.36f, h * 0.24f), Offset(w * 0.36f, h * 0.14f), strokeWidth = w * 0.085f, cap = StrokeCap.Round)
+            drawLine(color, Offset(w * 0.54f, h * 0.24f), Offset(w * 0.54f, h * 0.14f), strokeWidth = w * 0.085f, cap = StrokeCap.Round)
+        }
     }
 }

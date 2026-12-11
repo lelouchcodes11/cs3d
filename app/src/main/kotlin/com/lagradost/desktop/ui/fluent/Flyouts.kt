@@ -625,7 +625,11 @@ fun DialogLayer() {
                                 .then(focusTrap)
                                 .pointerInput(Unit) { awaitPointerEventScope { while (true) { val e = awaitPointerEvent(); if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press) e.changes.forEach { it.consume() } } } },
                         ) {
-                            ContentDialogCard(shown, windowWidth, windowHeight)
+                            androidx.compose.runtime.CompositionLocalProvider(
+                                androidx.compose.ui.platform.LocalLayoutDirection provides if (com.lagradost.desktop.i18n.Tr.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
+                            ) {
+                                ContentDialogCard(shown, windowWidth, windowHeight)
+                            }
                         }
                     }
                 }

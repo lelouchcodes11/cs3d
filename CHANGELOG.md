@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.1
+
+- **Hardened network, sandbox, and media proxy security.** Enforced private-network URL validation across playback, recording, external players, subtitle loaders, and NetProxy, hardened `SandboxRules` deny-lists and sensitive host-path exclusions, and tightened origin and `Sec-Fetch-Site` checks on local media proxies while keeping active 128-bit proxy sessions working.
+- **Full extension compatibility under the active sandbox.** Fixed spurious sandbox refusals on JDK internals (`SimpleDateFormat`/`Calendar`, `HttpURLConnection`, coroutines, TLS trust store reads), isolated extension `System.getProperties()` calls so extension settings pages (such as StreamPlay) open cleanly, wrapped host cookie and preference commit hooks through `SandboxGate`, and added `ServiceWorker` and `MediaCodecList` Android stubs for extensions that reference them.
+- **Smoother live DASH/HLS playback and seek previews.** Routed absolute DASH `<SegmentTemplate>` and live `<BaseURL>` entries through `DashProxy` (fixing Jio TV+ channels that bypassed the proxy), kept live read-ahead resilient to rotating auth tokens, bumped live read-ahead to 3 segments with background manifest refreshes, and gated `SeekThumbs` so thumbnail fetches pause while buffering or on source switches.
+- **Non-seekable source labels and smoother UI.** Added `"Not seekable"` caution pills across the source picker and player menus (with self-healing remembered direct-mirror kinds) and deferred draw/layer animations and image-loading work across Home, Details, Library, and Player screens for smoother scrolling.
+- **Redesigned startup notice and RTL dialog fix.** Rebuilt the periodic support window (`CS3D Web (experimental)`, `Telegram new updates channel`, Discord, Donate (India), Buy Me a Coffee, and GitHub star) with a cleaner native Fluent layout, custom vector icons, responsive narrow-width stacking, and 10-language translations. Fixed Fluent dialogs (`DialogLayer`) to follow Arabic RTL layout direction, and updated stale Discord invite links in the installer and issue templates.
+
 ## 1.3.0
 
 - **Crop black bars out of widescreen films.** Picture size in the player has a new "Crop black bars" option for films whose black bars are part of the video (such as 2.39:1 inside 16:9). It checks the picture area across every seek preview so dark scenes are not mistaken for bars, and adjusts as more previews arrive.

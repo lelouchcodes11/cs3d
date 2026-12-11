@@ -1,5 +1,5 @@
 ; Inno Setup script: a per-user installer that does not use Windows Installer to install (msiexec is only used to REMOVE an earlier MSI copy).
-; Build: ISCC.exe /DAppVersion=1.3.0 /DPayload="<dir of the app image>" /DOutDir="<out dir>" tools\installer\cloudstream.iss
+; Build: ISCC.exe /DAppVersion=1.3.1 /DPayload="<dir of the app image>" /DOutDir="<out dir>" tools\installer\cloudstream.iss
 ; The payload is the same image the MSI is made from (app\build\installer\CloudStream after ./gradlew :app:installerMsi).
 ; Data stays in %APPDATA%\CloudStream: it is never part of the payload and never removed by the uninstaller.
 ;
@@ -14,7 +14,7 @@
 ;   /DAppIdValue=  /DAppNameValue=  /DMsiUpgradeCode=  /DAppExe=  /DShortcutName=  /DLegacyDataTarget=
 
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.3.1"
 #endif
 #ifndef Payload
   #define Payload "..\..\app\build\installer\CloudStream"
@@ -49,7 +49,7 @@ AppVersion={#AppVersion}
 AppVerName={#AppNameValue} {#AppVersion}
 AppPublisher=CloudStream for Windows
 AppPublisherURL=https://github.com/lelouchcodes11/cs3d
-AppSupportURL=https://discord.gg/u82JU5JDM
+AppSupportURL=https://discord.gg/9XJQx8eYSG
 AppUpdatesURL=https://github.com/lelouchcodes11/cs3d/releases
 VersionInfoVersion={#AppVersion}.0
 ; the folder of an MSI copy when there is one (see [Code]), else %LOCALAPPDATA%\Programs\CloudStream; a copy of this setup program is reused by
