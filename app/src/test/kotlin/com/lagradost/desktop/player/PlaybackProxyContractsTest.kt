@@ -632,4 +632,156 @@ class PlaybackProxyContractsTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun extractorLinkPlayListPlaysInMpvAndExternalPlayersAndBlocksDisallowedItems() {
+        val seenHeaders = ConcurrentHashMap<String, String?>()
+        val server = startServer { ex ->
+            seenHeaders[ex.requestURI.path] = ex.requestHeaders.getFirst("X-Pl-Auth")
+            val body = "seg:${ex.requestURI.path}".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            PrivateNetworkGuard.testAllowedHosts = emptySet()
+
+            val emptyPlaylist = com.lagradost.cloudstream3.utils.ExtractorLinkPlayList(
+                source = "test",
+                name = "Empty",
+                playlist = emptyList(),
+                referer = "",
+                quality = 720,
+                type = ExtractorLinkType.VIDEO,
+            )
+            val privateItemPlaylist = com.lagradost.cloudstream3.utils.ExtractorLinkPlayList(
+                source = "test",
+                name = "PrivateItem",
+                playlist = listOf(
+                    com.lagradost.cloudstream3.utils.PlayListItem("https://cdn.example.com/a.ts", 5_000_000L),
+                    com.lagradost.cloudstream3.utils.PlayListItem("http://127.0.0.1:${server.address.port}/b.ts", 5_000_000L),
+                ),
+                referer = "",
+                quality = 720,
+                type = ExtractorLinkType.VIDEO,
+            )
+
+            assertFalse(VideoProxyRouter.isAllowedLink(emptyPlaylist))
+            assertFalse(VideoProxyRouter.isAllowedLink(privateItemPlaylist))
+            assertFalse(ExternalPlayers.mpvCanPlay(emptyPlaylist))
+            assertFalse(ExternalPlayers.vlcCanPlay(privateItemPlaylist))
+            assertFalse(ExternalPlayers.energyCanPlay(privateItemPlaylist))
+
+            // MpvPlayer rejects empty and disallowed playlists with PlaybackException("Blocked disallowed playback URL")
+            val prevHeadless = MpvPlayer.headless
+            MpvPlayer.headless = true
+            val player = MpvPlayer()
+            val errors = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val errorLatch = java.util.concurrent.CountDownLatch(2)
+            player.initCallbacks(
+                eventHandler = { event ->
+                    if (event is com.lagradost.cloudstream3.ui.player.ErrorEvent) {
+                        errors.add(event.error.message.orEmpty())
+                        errorLatch.countDown()
+                    }
+                },
+                requestedListeningPercentages = null,
+            )
+            try {
+                val ctx = com.lagradost.desktop.runtime.ContextImpl.create()
+                player.loadPlayer(ctx, false, emptyPlaylist, null, null, emptySet(), null, false)
+                player.loadPlayer(ctx, false, privateItemPlaylist, null, null, emptySet(), null, false)
+                assertTrue(errorLatch.await(5, java.util.concurrent.TimeUnit.SECONDS), "Timed out waiting for ErrorEvent callbacks: $errors")
+                assertEquals(listOf("Blocked disallowed playback URL", "Blocked disallowed playback URL"), errors)
+
+                // Valid playlist works in MpvPlayer and ExternalPlayers
+                PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+                val validPlaylist = com.lagradost.cloudstream3.utils.ExtractorLinkPlayList(
+                    source = "test",
+                    name = "ValidPlaylist",
+                    playlist = listOf(
+                        com.lagradost.cloudstream3.utils.PlayListItem("$base/part1.ts", 5_000_000L),
+                        com.lagradost.cloudstream3.utils.PlayListItem("$base/part2.ts", 7_000_000L),
+                    ),
+                    referer = "https://site.example/",
+                    quality = 1080,
+                    headers = mapOf("X-Pl-Auth" to "secret-pl"),
+                    type = ExtractorLinkType.VIDEO,
+                )
+                assertTrue(ExternalPlayers.mpvCanPlay(validPlaylist))
+                assertTrue(ExternalPlayers.vlcCanPlay(validPlaylist))
+                assertTrue(ExternalPlayers.energyCanPlay(validPlaylist))
+
+                val mpvCmd = ExternalPlayers.mpvCommand(File("/usr/bin/mpv"), validPlaylist, "Ep 1")
+                val mpvTarget = mpvCmd.last()
+                assertTrue(mpvTarget.contains("/gen/"), "External mpv must receive /gen/ playlist: $mpvTarget")
+                val client = OkHttpClient()
+                val m3u8 = client.newCall(Request.Builder().url(mpvTarget).build()).execute().use { it.body.string() }
+                assertTrue(m3u8.contains("#EXT-X-DISCONTINUITY"), m3u8)
+                val segs = m3u8.lineSequence().filter { it.isNotBlank() && !it.startsWith("#") }.toList()
+                assertEquals(2, segs.size)
+                for (seg in segs) {
+                    client.newCall(Request.Builder().url(seg).build()).execute().use { assertEquals(200, it.code) }
+                }
+                assertEquals("secret-pl", seenHeaders["/part1.ts"])
+                assertEquals("secret-pl", seenHeaders["/part2.ts"])
+                VideoProxyRouter.cancel(mpvTarget)
+
+                // MpvPlayer wraps and cancels playlist session on release()
+                player.loadPlayer(ctx, false, validPlaylist, null, null, emptySet(), null, false)
+                val addrField = MpvPlayer::class.java.getDeclaredField("playingAddress").apply { isAccessible = true }
+                val playing = addrField.get(player) as? String
+                assertNotNull(playing)
+                assertTrue(playing.contains("/gen/"), "MpvPlayer must route ExtractorLinkPlayList through HlsProxy.serve: $playing")
+                player.release()
+                val afterReleaseCode = client.newCall(Request.Builder().url(playing).build()).execute().use { it.code }
+                assertEquals(404, afterReleaseCode, "MpvPlayer.release() must cancel synthesized playlist session")
+            } finally {
+                player.release()
+                MpvPlayer.headless = prevHeadless
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun mpvPlayerDetectsExtensionlessHlsFromRangeProxyAndForcedTypeRoutesToHlsOrDashProxy() {
+        val server = startServer { ex ->
+            val m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/octet-stream")
+            ex.responseHeaders.add("Content-Range", "bytes 0-${m3u8.lastIndex}/${m3u8.size}")
+            ex.sendResponseHeaders(206, m3u8.size.toLong())
+            ex.responseBody.use { it.write(m3u8) }
+        }
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        val prevHeadless = MpvPlayer.headless
+        MpvPlayer.headless = true
+        val player = MpvPlayer()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val link = runBlocking {
+                newExtractorLink("test", "Extensionless", "$base/stream/42", ExtractorLinkType.VIDEO)
+            }
+            val rangeUrl = RangeProxy.wrap(link.url, emptyMap())
+            OkHttpClient().newCall(Request.Builder().url(rangeUrl).head().build()).execute().use {
+                assertEquals(200, it.code)
+            }
+            assertEquals(ExtractorLinkType.M3U8, RangeProxy.detectedType(rangeUrl))
+
+            MpvPlayer::class.java.getDeclaredField("playingAddress").apply { isAccessible = true }.set(player, rangeUrl)
+            val isHlsMethod = MpvPlayer::class.java.getDeclaredMethod("isHls", com.lagradost.cloudstream3.utils.ExtractorLink::class.java).apply { isAccessible = true }
+            assertTrue(isHlsMethod.invoke(player, link) as Boolean, "MpvPlayer.isHls must return true when RangeProxy detected M3U8")
+
+            // Forced escalation routes extensionless link to HlsProxy or DashProxy
+            val hlsEscalated = VideoProxyRouter.wrap(link, forcedType = ExtractorLinkType.M3U8)
+            assertTrue(hlsEscalated.contains("/pl?"), "Escalated M3U8 must route through HlsProxy: $hlsEscalated")
+            val dashEscalated = VideoProxyRouter.wrap(link, forcedType = ExtractorLinkType.DASH)
+            assertTrue(dashEscalated.contains("/d/"), "Escalated DASH must route through DashProxy: $dashEscalated")
+        } finally {
+            player.release()
+            MpvPlayer.headless = prevHeadless
+            server.stop(0)
+        }
+    }
 }

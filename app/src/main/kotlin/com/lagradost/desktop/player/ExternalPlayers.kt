@@ -125,11 +125,15 @@ object ExternalPlayers {
     internal fun isAllowedPlaybackUrl(url: String): Boolean =
         com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(url, allowOwnTorrent = true)
 
+    /** Validates regular links and [com.lagradost.cloudstream3.utils.ExtractorLinkPlayList] items for external players. */
+    internal fun isAllowedPlaybackLink(link: ExtractorLink): Boolean =
+        VideoProxyRouter.isAllowedLink(link, allowOwnTorrent = true)
+
     /** What mpv can play: plain files, HLS and DASH (no protected streams) */
     fun mpvCanPlay(link: ExtractorLink): Boolean =
         (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8 || link.type == ExtractorLinkType.DASH) &&
             link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
-            isAllowedPlaybackUrl(link.url)
+            isAllowedPlaybackLink(link)
 
     /**
      * The command line that starts mpv on [link]: for unintercepted links the headers go to mpv itself (it sends them with every request, segments included),
@@ -146,11 +150,12 @@ object ExternalPlayers {
         extraArgs: List<String> = emptyList(),
         interceptor: okhttp3.Interceptor? = VideoProxyRouter.resolveInterceptor(link),
     ): List<String> {
-        require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
+        require(isAllowedPlaybackLink(link)) { "Unsupported external player URL" }
         val ua = resolveUserAgent(link.headers)
         val referer = resolveReferer(link.headers, link.referer)
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
-        val proxied = interceptor != null && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
+        val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
+        val proxied = isPlaylist || (interceptor != null && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded))
         val address = if (proxied) {
             VideoProxyRouter.wrap(link, interceptor = interceptor)
         } else {
@@ -183,7 +188,7 @@ object ExternalPlayers {
 
     /** Starts mpv with [link] (see [mpvCommand]); [exe] is the mpv to use when it is not the chosen or found one */
     fun openInMpv(link: ExtractorLink, title: String?, subtitles: List<SubtitleData> = emptyList(), startSeconds: Double? = null, exe: File? = mpvPath(), extraArgs: List<String> = emptyList()): Outcome {
-        if (!isAllowedPlaybackUrl(link.url)) return Outcome(false, "mpv can only open http and https links")
+        if (!isAllowedPlaybackLink(link)) return Outcome(false, "mpv can only open http and https links")
         val mpv = exe ?: return Outcome(false, "mpv is not installed")
         if (!mpvCanPlay(link)) return Outcome(false, "mpv can not play this kind of link (protected streams). Use the in-app player.")
         val command = mpvCommand(mpv, link, title, subtitleFiles(subtitles, 4), startSeconds, extraArgs)
@@ -222,7 +227,7 @@ object ExternalPlayers {
     fun vlcCanPlay(link: ExtractorLink): Boolean =
         (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8) &&
             link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
-            isAllowedPlaybackUrl(link.url)
+            isAllowedPlaybackLink(link)
 
     class Outcome(val ok: Boolean, val message: String? = null)
 
@@ -261,12 +266,13 @@ object ExternalPlayers {
         extraArgs: List<String> = emptyList(),
         interceptor: okhttp3.Interceptor? = VideoProxyRouter.resolveInterceptor(link),
     ): List<String> {
-        require(isAllowedPlaybackUrl(link.url)) { "Unsupported external player URL" }
+        require(isAllowedPlaybackLink(link)) { "Unsupported external player URL" }
         val ua = resolveUserAgent(link.headers)
         val referer = resolveReferer(link.headers, link.referer)
         val others = link.headers.filterKeys { !it.equals("User-Agent", true) && !it.equals("Referer", true) }
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
-        val address = if ((others.isNotEmpty() || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)) {
+        val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
+        val address = if (isPlaylist || ((others.isNotEmpty() || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded))) {
             VideoProxyRouter.wrap(link, interceptor = interceptor)
         } else {
             encoded
@@ -287,7 +293,7 @@ object ExternalPlayers {
         extraArgs: List<String> = emptyList(),
         exe: File? = vlcPath(),
     ): Outcome {
-        if (!isAllowedPlaybackUrl(link.url)) return Outcome(false, "VLC can only open http and https links")
+        if (!isAllowedPlaybackLink(link)) return Outcome(false, "VLC can only open http and https links")
         val vlc = exe ?: return Outcome(false, "VLC is not installed")
         if (!vlcCanPlay(link)) return Outcome(false, "VLC can not play this kind of link (DASH or protected streams). Use the in-app player.")
         val command = vlcCommand(vlc, link, title, subtitleFile(subtitles), startSeconds, extraArgs)
@@ -352,7 +358,7 @@ object ExternalPlayers {
     fun energyCanPlay(link: ExtractorLink): Boolean =
         (link.type == ExtractorLinkType.VIDEO || link.type == ExtractorLinkType.M3U8) &&
             link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
-            isAllowedPlaybackUrl(link.url)
+            isAllowedPlaybackLink(link)
 
     /** Whether the link needs headers sent with it (anything but the default user agent): Energy can not send any, so the app's proxy must */
     fun needsHeaders(link: ExtractorLink): Boolean =
@@ -388,12 +394,13 @@ object ExternalPlayers {
      * Links that need headers or a video interceptor go through the app's HLS or range server, which Energy can reach only once it is exempted from loopback isolation.
      */
     fun openInEnergy(link: ExtractorLink, title: String?): Outcome {
-        if (!isAllowedPlaybackUrl(link.url)) return Outcome(false, "Energy can only open public http and https links")
+        if (!isAllowedPlaybackLink(link)) return Outcome(false, "Energy can only open public http and https links")
         if (!energyInstalledCheck()) return Outcome(false, "Energy Media Player is not installed")
         if (!energyCanPlay(link)) return Outcome(false, "Energy can not play this kind of link (DASH or protected streams). Use the in-app player.")
         val interceptor = VideoProxyRouter.resolveInterceptor(link)
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
-        val address = if ((needsHeaders(link) || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)) {
+        val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
+        val address = if (isPlaylist || ((needsHeaders(link) || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded))) {
             if (!energyLoopbackCheck()) return Outcome(false, ENERGY_LOOPBACK)
             VideoProxyRouter.wrap(link, interceptor = interceptor)
         } else {

@@ -38,6 +38,8 @@ object RangeProxy {
         val headers: Map<String, String>,
         val name: String,
         val interceptor: okhttp3.Interceptor? = null,
+        val cookies: ProxyCookieStore = ProxyCookieStore(),
+        val allowedResources: Set<String> = emptySet(),
     ) {
         @Volatile
         var total = -1L
@@ -119,13 +121,52 @@ object RangeProxy {
         address?.substringAfter("/m/", "")?.substringBefore("/")?.let { entries[it]?.detectedType }
 
     /** Address to give the player instead of [url]; the file name (and with it the extension) is kept, players guess the format from it */
-    fun wrap(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null): String {
+    fun wrap(
+        url: String,
+        headers: Map<String, String>,
+        interceptor: okhttp3.Interceptor? = null,
+        cookies: ProxyCookieStore? = null,
+        allowedResources: Set<String> = emptySet(),
+    ): String {
         require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "video" }
-        entries[id] = Entry(url, headers, name, interceptor)
+        val validatedResources = allowedResources.mapNotNull { res ->
+            runCatching { PrivateNetworkHttp.requireAllowedHttpUrl(res).toString() }.getOrNull()
+        }.toSet()
+        entries[id] = Entry(
+            url = url,
+            headers = headers,
+            name = name,
+            interceptor = interceptor,
+            cookies = cookies?.copy() ?: ProxyCookieStore(),
+            allowedResources = validatedResources,
+        )
         return "http://127.0.0.1:${server.address.port}/m/$id/$name"
+    }
+
+    /** The session ID of a [wrap] address, or null if not recognized. */
+    fun sessionId(address: String): String? =
+        address.substringAfter("/m/", "").substringBefore("/").takeIf { it.isNotEmpty() }
+
+    /**
+     * Fetches an authorized session resource (such as an OnDemandDash subtitle) using the session's
+     * registered headers, cookies, and extension [okhttp3.Interceptor], guarded by [PrivateNetworkHttp].
+     */
+    fun fetchSessionResource(address: String, url: String, maxBytes: Int): ByteArray? {
+        val id = sessionId(address) ?: return null
+        val entry = entries[id] ?: return null
+        val normalized = runCatching { PrivateNetworkHttp.requireAllowedHttpUrl(url).toString() }.getOrNull() ?: return null
+        if (normalized !in entry.allowedResources) return null
+        return runCatching {
+            upstream(entry, range = null, fresh = false, target = normalized).use { res ->
+                val r = res.response
+                if (!r.isSuccessful) return null
+                val bytes = r.body.byteStream().use { it.readNBytes(maxBytes + 1) }
+                if (bytes.isEmpty() || bytes.size > maxBytes) null else bytes
+            }
+        }.getOrNull()
     }
 
     private class UpstreamResult(val entry: Entry, val call: okhttp3.Call, val response: okhttp3.Response) : java.io.Closeable {
@@ -150,11 +191,17 @@ object RangeProxy {
         val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(target)
         val builder = Request.Builder().url(targetUrl)
         var userAgent = false
+        var ownCookie: String? = null
         for ((k, v) in entry.headers) {
             if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) || k.equals("Accept-Encoding", true) || k.equals("Range", true)) continue
+            if (k.equals("Cookie", true)) {
+                ownCookie = v
+                continue
+            }
             if (k.equals("User-Agent", true)) userAgent = true
             com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
         }
+        entry.cookies.cookieFor(targetUrl, ownCookie)?.let { com.lagradost.desktop.net.RawHeaders.set(builder, "Cookie", it) }
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
         if (range != null) builder.header("Range", range)
         if (fresh) builder.header("Connection", "close")
@@ -173,6 +220,7 @@ object RangeProxy {
                 throw IOException("cancelled")
             }
             val response = call.execute()
+            entry.cookies.rememberFromResponse(response)
             Log.i(TAG, "upstream ${range ?: "whole file"}${if (fresh) " (new connection)" else ""}: HTTP ${response.code} after ${(System.nanoTime() - started) / 1_000_000} ms")
             return UpstreamResult(entry, call, response)
         } catch (t: Throwable) {
@@ -181,20 +229,21 @@ object RangeProxy {
         }
     }
 
-    /** Learns the size (and type) of the file with a one byte range; false when the host refused */
+    /** Learns the size (and type) of the file with a 512-byte range probe so manifests can be sniffed even on HTTP 206; returns status code */
     private fun probe(entry: Entry): Int {
         if (entry.total >= 0) return 200
         var refused = 0
         for (attempt in 1..RETRIES) {
             if (entry.cancelled) return 502
             try {
-                upstream(entry, "bytes=0-0", fresh = attempt > 1).use { res ->
+                upstream(entry, "bytes=0-511", fresh = attempt > 1).use { res ->
                     val r = res.response
                     if (r.code == 206) {
                         entry.finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
                         entry.total = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
                         entry.contentType = r.header("Content-Type")
-                        entry.detectedType = VideoProxyRouter.sniffManifestType(entry.contentType, null)
+                        val head = runCatching { r.body.byteStream().readNBytes(512) }.getOrNull()
+                        entry.detectedType = VideoProxyRouter.sniffManifestType(entry.contentType, head)
                         return if (entry.total >= 0) 206 else 502
                     }
                     if (r.code == 200) {

@@ -226,7 +226,7 @@ object DashProxy {
             if (k.equals("User-Agent", true)) userAgent = true
             com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
         }
-        entry.cookieFor(builder.build().url.host, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { builder.header("Cookie", it) }
+        entry.cookies.cookieFor(targetUrl, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { com.lagradost.desktop.net.RawHeaders.set(builder, "Cookie", it) }
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
         val call = entry.httpClient.newCall(builder.build())
         entry.activeCalls.add(call)
@@ -234,7 +234,7 @@ object DashProxy {
             call.execute().use { r ->
                 if (r.code != 200 || entry.cancelled) { if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead answered ${r.code} ${url.takeLast(30)}"); return null }
                 if (r.body.contentLength() > AHEAD_MAX_BYTES) return null
-                for (c in r.headers("Set-Cookie")) entry.remember(r.request.url.host, c)
+                entry.cookies.rememberFromResponse(r)
                 return Cached(r.header("Content-Type"), r.body.bytes())
             }
         } finally {
@@ -323,24 +323,8 @@ object DashProxy {
             return m.groupValues[1] + hex + m.groupValues[3]
         }
 
-        /** Cookies the CDN handed out with the manifest or a segment (host to name to value), sent back with the next requests like a browser does */
-        val cookies = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
-
-        fun remember(host: String, setCookie: String) {
-            val parts = setCookie.split(';').map { it.trim() }
-            val (name, value) = parts.firstOrNull()?.split('=', limit = 2)?.takeIf { it.size == 2 && it[0].isNotEmpty() } ?: return
-            val domain = parts.drop(1).firstOrNull { it.startsWith("domain=", true) }?.substringAfter('=')?.trim()?.trimStart('.')?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.lowercase()
-            val gone = parts.drop(1).any { it.equals("max-age=0", true) || it.startsWith("max-age=-", true) }
-            val forDomain = cookies.getOrPut(domain) { ConcurrentHashMap() }
-            if (gone) forDomain.remove(name) else forDomain[name] = value
-        }
-
-        /** The Cookie header for a request to [host]: the cookies of the CDN, after any the link itself carries */
-        fun cookieFor(host: String, own: String?): String? {
-            val h = host.lowercase()
-            val mine = cookies.entries.filter { (d, _) -> h == d || h.endsWith(".$d") }.flatMap { it.value.entries }.joinToString("; ") { "${it.key}=${it.value}" }
-            return listOfNotNull(own?.takeIf { it.isNotBlank() }, mine.takeIf { it.isNotEmpty() }).joinToString("; ").takeIf { it.isNotEmpty() }
-        }
+        /** Cookies the CDN handed out with the manifest or a segment, sent back with the next requests via [ProxyCookieStore] */
+        val cookies = ProxyCookieStore()
 
         /** The last segment sent completely, by stream (its address without the number) */
         val last = ConcurrentHashMap<String, String>()
@@ -510,7 +494,7 @@ object DashProxy {
     /** Where the manifest really came from (after redirects) is where its segments are, and its token and cookies go with them */
     private fun followManifest(entry: Entry, r: okhttp3.Response) {
         val finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
-        for (c in r.headers("Set-Cookie")) entry.remember(finalUrl.host, c)
+        entry.cookies.rememberFromResponse(r)
         if (finalUrl.toString().substringBefore('?') != entry.url.substringBefore('?')) {
             val base = dirOf(finalUrl.toString())
             if (entry.baseDir != base) Log.i(TAG, "manifest redirected: segments come from ${base.take(100)}")
@@ -529,7 +513,7 @@ object DashProxy {
                 val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(entry.url)
                 val builder = Request.Builder().url(targetUrl)
                 for ((k, v) in entry.headers) if (!k.equals("Host", true) && !k.equals("Range", true) && !k.equals("Accept-Encoding", true) && !k.equals("Content-Length", true) && !k.equals("Cookie", true)) com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
-                entry.cookieFor(builder.build().url.host, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { builder.header("Cookie", it) }
+                entry.cookies.cookieFor(targetUrl, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { com.lagradost.desktop.net.RawHeaders.set(builder, "Cookie", it) }
                 if (entry.headers.keys.none { it.equals("User-Agent", true) }) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
                 builder.cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
                 val call = entry.httpClient.newCall(builder.build())
@@ -710,7 +694,7 @@ object DashProxy {
             if (k.equals("User-Agent", true)) userAgent = true
             com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
         }
-        entry.cookieFor(builder.build().url.host, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { builder.header("Cookie", it) }
+        entry.cookies.cookieFor(targetUrl, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { com.lagradost.desktop.net.RawHeaders.set(builder, "Cookie", it) }
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
         ex.requestHeaders.getFirst("Range")?.let { builder.header("Range", it) }
         if (fresh) builder.header("Connection", "close")
@@ -845,7 +829,7 @@ object DashProxy {
                         ex.sendResponseHeaders(r.code, -1)
                         return
                     }
-                    for (c in r.headers("Set-Cookie")) entry.remember(r.request.url.host, c)
+                    entry.cookies.rememberFromResponse(r)
                     val body = r.body
                     if (isManifest) {
                         followManifest(entry, r)

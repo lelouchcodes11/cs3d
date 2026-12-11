@@ -25,7 +25,7 @@ object MpvRecorder {
      * saved and the length of the video. [control]: "run", "pause" or "stop", asked every half second.
      */
     fun record(link: ExtractorLink, out: File, progress: (done: Double, total: Double) -> Unit, control: () -> String): Result {
-        if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
+        if (!VideoProxyRouter.isAllowedLink(link)) {
             Log.w(TAG, "refused disallowed recording URL (${link.name}): ${link.url.take(120).replace('\n', ' ').replace('\r', ' ')}")
             return Result(false, reason = "blocked disallowed playback URL")
         }
@@ -67,10 +67,10 @@ object MpvRecorder {
             val language = com.lagradost.cloudstream3.ui.player.CS3IPlayer.preferredAudioTrackLanguage ?: runCatching {
                 androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context).getString(com.lagradost.desktop.ui.screens.player.PlayerSession.AUDIO_LANG_KEY, null)
             }.getOrNull()
-            proxied = if (com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)) {
+            proxied = if (link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList || com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)) {
                 runCatching { proxyUrlFor(link, headers, language) }.getOrNull()
             } else null
-            val target = proxied ?: if (com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
+            val target = proxied ?: if (link !is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
                 address
             } else {
                 return Result(false, reason = "blocked disallowed playback URL")

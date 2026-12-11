@@ -19,8 +19,35 @@ object OnDemandDash {
     private const val TAG = "OnDemandDash"
     internal const val MAX_SEGMENTS = 50_000
 
+    data class AudioTrack(
+        val url: String,
+        val language: String? = null,
+        val label: String? = null,
+        val bandwidth: Long = 0L,
+    )
+
+    data class SubtitleTrack(
+        val url: String,
+        val name: String,
+        val language: String? = null,
+        val mimeType: String? = null,
+    )
+
     /** [video] and [audio] (null when the video has its own sound) to play instead of the manifest: files or loopback HLS playlists */
-    data class Files(val video: String, val audio: String?, val height: Int)
+    data class Files(
+        val video: String,
+        val audio: String?,
+        val height: Int,
+        val audioTracks: List<AudioTrack> = emptyList(),
+        val subtitles: List<SubtitleTrack> = emptyList(),
+    ) {
+        fun cancelAll() {
+            VideoProxyRouter.cancel(video)
+            VideoProxyRouter.cancel(audio)
+            for (track in audioTracks) VideoProxyRouter.cancel(track.url)
+            for (sub in subtitles) VideoProxyRouter.cancel(sub.url)
+        }
+    }
 
     private val client by lazy {
         val base = com.lagradost.cloudstream3.app.baseClient
@@ -35,11 +62,36 @@ object OnDemandDash {
         java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.maxOf { it.displayMode.height }
     }.getOrDefault(1080).coerceAtLeast(1080)
 
-    private class Rep(val url: String, val bandwidth: Long, val height: Int, val hasAudio: Boolean)
+    private class Rep(
+        val url: String,
+        val bandwidth: Long,
+        val height: Int,
+        val hasAudio: Boolean,
+        val language: String? = null,
+        val label: String? = null,
+        val groupKey: String = "",
+    )
+
+    private class ParsedSubtitle(
+        val urlOrPlaylist: String,
+        val name: String,
+        val language: String?,
+        val mimeType: String?,
+        val templated: Boolean,
+    )
+
+    private fun isTextSubtitle(contentType: String, mimeType: String, codecs: String): Boolean =
+        contentType == "text" ||
+            mimeType == "text/vtt" ||
+            mimeType.startsWith("text/") ||
+            mimeType.contains("ttml") ||
+            codecs.contains("wvtt") ||
+            codecs.contains("stpp")
 
     /** What to play instead of the manifest at [url], or null when it is another kind of DASH (live, segment lists, DRM...) */
     fun resolve(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null): Files? {
         val manifestUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
+        val cookieStore = ProxyCookieStore()
         val builder = Request.Builder().url(manifestUrl)
         for ((k, v) in headers) if (!k.equals("Range", true)) com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
         val fetchClient = interceptor?.let {
@@ -50,6 +102,7 @@ object OnDemandDash {
             ).build()
         } ?: client
         val (xml, finalUrl) = fetchClient.newCall(builder.build()).execute().use { r ->
+            cookieStore.rememberFromResponse(r)
             if (!r.isSuccessful || r.body.contentLength() > (8L shl 20)) return null
             r.body.string() to r.request.url.toString()
         }
@@ -79,11 +132,57 @@ object OnDemandDash {
         }
         val videos = ArrayList<Rep>()
         val audios = ArrayList<Rep>()
-        for (set in period.children("AdaptationSet")) {
+        val parsedSubtitles = ArrayList<ParsedSubtitle>()
+        val seenSubUrls = HashSet<String>()
+        for ((setIndex, set) in period.children("AdaptationSet").withIndex()) {
             val setBase = set.baseUrl()?.let { resolveUrl(base, it) ?: return null } ?: base
-            val setType = set.getAttribute("contentType").ifEmpty { set.getAttribute("mimeType").substringBefore('/') }
-            for (rep in set.children("Representation")) {
-                val type = setType.ifEmpty { rep.getAttribute("mimeType").substringBefore('/') }
+            val setContentType = set.getAttribute("contentType").lowercase()
+            val setMimeType = set.getAttribute("mimeType").lowercase()
+            val setType = setContentType.ifEmpty { setMimeType.substringBefore('/') }
+            val setLang = set.getAttribute("lang").trim().takeIf { it.isNotEmpty() }
+            val setLabel = set.children("Label").firstOrNull()?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+                ?: set.getAttribute("label").trim().takeIf { it.isNotEmpty() }
+            val reps = set.children("Representation")
+            if (reps.isEmpty() && isTextSubtitle(setContentType, setMimeType, set.getAttribute("codecs").lowercase())) {
+                val rawSub = set.baseUrl()
+                val subUrl = rawSub?.let { resolveAllowedUrl(base, it) }
+                if (subUrl != null && seenSubUrls.add(subUrl)) {
+                    val name = setLabel ?: setLang ?: "Subtitle ${parsedSubtitles.size + 1}"
+                    parsedSubtitles.add(ParsedSubtitle(subUrl, name, setLang, setMimeType.ifEmpty { null }, templated = false))
+                }
+                continue
+            }
+            for (rep in reps) {
+                val repMime = rep.getAttribute("mimeType").lowercase().ifEmpty { setMimeType }
+                val codecs = rep.getAttribute("codecs").ifEmpty { set.getAttribute("codecs") }
+                if (isTextSubtitle(setContentType, repMime, codecs.lowercase())) {
+                    val lang = rep.getAttribute("lang").trim().takeIf { it.isNotEmpty() } ?: setLang
+                    val label = rep.children("Label").firstOrNull()?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: rep.getAttribute("label").trim().takeIf { it.isNotEmpty() }
+                        ?: setLabel
+                    val name = label ?: lang ?: "Subtitle ${parsedSubtitles.size + 1}"
+                    val repBaseUrl = rep.baseUrl()
+                    val setBaseUrl = set.baseUrl()
+                    val directUrl = when {
+                        repBaseUrl != null -> resolveAllowedUrl(setBase, repBaseUrl)
+                        setBaseUrl != null && rep.children("SegmentTemplate").isEmpty() && set.children("SegmentTemplate").isEmpty() ->
+                            resolveAllowedUrl(base, setBaseUrl)
+                        else -> null
+                    }
+                    if (directUrl != null) {
+                        if (seenSubUrls.add(directUrl)) {
+                            parsedSubtitles.add(ParsedSubtitle(directUrl, name, lang, repMime.ifEmpty { null }, templated = false))
+                        }
+                    } else if (repBaseUrl == null && (rep.children("SegmentTemplate").isNotEmpty() || set.children("SegmentTemplate").isNotEmpty())) {
+                        val repBase = setBase
+                        val playlist = hlsOf(rep, set, repBase, totalSeconds)
+                        if (playlist != null && seenSubUrls.add(playlist)) {
+                            parsedSubtitles.add(ParsedSubtitle(playlist, name, lang, repMime.ifEmpty { null }, templated = true))
+                        }
+                    }
+                    continue
+                }
+                val type = setType.ifEmpty { repMime.substringBefore('/') }
                 if (type != "video" && type != "audio") continue
                 val repBase = rep.baseUrl()?.let { resolveUrl(setBase, it) ?: return null } ?: setBase
                 val target = if (templated) {
@@ -93,10 +192,23 @@ object OnDemandDash {
                     val fileUrl = rep.baseUrl()?.let { resolveAllowedUrl(setBase, it) } ?: return null
                     fileUrl
                 }
-                val codecs = rep.getAttribute("codecs").ifEmpty { set.getAttribute("codecs") }
+                val lang = rep.getAttribute("lang").trim().takeIf { it.isNotEmpty() } ?: setLang
+                val label = rep.children("Label").firstOrNull()?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: rep.getAttribute("label").trim().takeIf { it.isNotEmpty() }
+                    ?: setLabel
+                val groupKey = if (lang == null && label == null) {
+                    "set:$setIndex"
+                } else {
+                    "${lang.orEmpty().lowercase()}|${label.orEmpty().lowercase()}"
+                }
                 val r = Rep(
-                    target, rep.getAttribute("bandwidth").toLongOrNull() ?: 0L, rep.getAttribute("height").toIntOrNull() ?: 0,
-                    codecs.contains("mp4a") || codecs.contains("opus") || codecs.contains("ac-3") || codecs.contains("ec-3"),
+                    url = target,
+                    bandwidth = rep.getAttribute("bandwidth").toLongOrNull() ?: 0L,
+                    height = rep.getAttribute("height").toIntOrNull() ?: 0,
+                    hasAudio = codecs.contains("mp4a") || codecs.contains("opus") || codecs.contains("ac-3") || codecs.contains("ec-3"),
+                    language = lang,
+                    label = label,
+                    groupKey = groupKey,
                 )
                 if (type == "video") videos.add(r) else audios.add(r)
             }
@@ -105,21 +217,77 @@ object OnDemandDash {
         val cap = heightCap()
         val video = videos.filter { it.height in 1..cap }.maxWithOrNull(compareBy({ it.height }, { it.bandwidth }))
             ?: videos.minByOrNull { it.height } ?: return null
-        val audio = if (video.hasAudio) null else audios.maxByOrNull { it.bandwidth }?.url
+        val distinctAudios = if (video.hasAudio) {
+            emptyList()
+        } else {
+            audios.groupBy { it.groupKey }
+                .values
+                .mapNotNull { group -> group.maxByOrNull { it.bandwidth } }
+                .sortedByDescending { it.bandwidth }
+        }
+        val sessionCookies = cookieStore.takeIf { it.isNotEmpty() }
+        val finalSubtitles = parsedSubtitles.map { sub ->
+            if (sub.templated) {
+                val served = HlsProxy.serve(sub.urlOrPlaylist, headers, interceptor, cookies = sessionCookies)
+                SubtitleTrack(served, sub.name, sub.language, sub.mimeType)
+            } else {
+                SubtitleTrack(sub.urlOrPlaylist, sub.name, sub.language, sub.mimeType)
+            }
+        }
+        val directStreamSubs = parsedSubtitles.filter { !it.templated }.map {
+            HlsProxy.StreamSubtitle(it.urlOrPlaylist, it.name, it.language)
+        }
+        val directSubUrls = parsedSubtitles.filter { !it.templated }.map { it.urlOrPlaylist }.toSet()
         val kind = if (templated) "segment template as HLS" else "on-demand files"
-        Log.i(TAG, "static DASH ($kind): ${video.height}p of ${videos.map { it.height }.sorted()} (cap $cap), audio ${if (audio != null) "separate" else "in the video"}")
+        Log.i(TAG, "static DASH ($kind): ${video.height}p of ${videos.map { it.height }.sorted()} (cap $cap), audio tracks=${distinctAudios.size}, subtitles=${finalSubtitles.size}")
         return when {
-            templated -> Files(
-                HlsProxy.serve(video.url, headers, interceptor),
-                audio?.let { HlsProxy.serve(it, headers, interceptor) },
-                video.height,
-            )
-            interceptor != null -> Files(
-                RangeProxy.wrap(video.url, headers, interceptor),
-                audio?.let { RangeProxy.wrap(it, headers, interceptor) },
-                video.height,
-            )
-            else -> Files(video.url, audio, video.height)
+            templated -> {
+                val videoAddr = HlsProxy.serve(
+                    playlist = video.url,
+                    headers = headers,
+                    interceptor = interceptor,
+                    cookies = sessionCookies,
+                    streamSubtitles = directStreamSubs,
+                )
+                val audioList = distinctAudios.map { a ->
+                    AudioTrack(
+                        url = HlsProxy.serve(a.url, headers, interceptor, cookies = sessionCookies),
+                        language = a.language,
+                        label = a.label,
+                        bandwidth = a.bandwidth,
+                    )
+                }
+                Files(videoAddr, audioList.firstOrNull()?.url, video.height, audioList, finalSubtitles)
+            }
+            interceptor != null || sessionCookies != null -> {
+                val videoAddr = RangeProxy.wrap(
+                    url = video.url,
+                    headers = headers,
+                    interceptor = interceptor,
+                    cookies = sessionCookies,
+                    allowedResources = directSubUrls,
+                )
+                val audioList = distinctAudios.map { a ->
+                    AudioTrack(
+                        url = RangeProxy.wrap(a.url, headers, interceptor, cookies = sessionCookies),
+                        language = a.language,
+                        label = a.label,
+                        bandwidth = a.bandwidth,
+                    )
+                }
+                Files(videoAddr, audioList.firstOrNull()?.url, video.height, audioList, finalSubtitles)
+            }
+            else -> {
+                val audioList = distinctAudios.map { a ->
+                    AudioTrack(
+                        url = a.url,
+                        language = a.language,
+                        label = a.label,
+                        bandwidth = a.bandwidth,
+                    )
+                }
+                Files(video.url, audioList.firstOrNull()?.url, video.height, audioList, finalSubtitles)
+            }
         }
     }
 
@@ -225,6 +393,7 @@ object OnDemandDash {
         val resolved = resolveUrl(base, trimmed) ?: return null
         if (resolved.any { it == '\r' || it == '\n' || it == '"' }) return null
         if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(resolved)) return null
+        if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(resolved, allowOwnTorrent = false)) return null
         return resolved
     }
 
