@@ -69,12 +69,14 @@ class CloudflareKiller : Interceptor {
                     return@runBlocking response
                 }
                 savedCookies.remove(request.url.host, cookies)
-                safe {
-                    com.lagradost.desktop.runtime.web.WebCookies.dropCloudflareCookies(
-                        request.url.host,
-                        onlyClearance = true,
-                        onlyValue = cookies["cf_clearance"],
-                    )
+                cookies["cf_clearance"]?.let { staleClearance ->
+                    safe {
+                        com.lagradost.desktop.runtime.web.WebCookies.dropCloudflareCookies(
+                            request.url.host,
+                            onlyClearance = true,
+                            onlyValue = staleClearance,
+                        )
+                    }
                 }
                 if (!com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolving(request.url.host)) {
                     return@runBlocking response

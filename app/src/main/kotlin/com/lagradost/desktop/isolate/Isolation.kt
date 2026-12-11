@@ -179,7 +179,6 @@ object Isolation {
                 }
                 // the video hosts the extension reads: the app's own lookups find them too (a trailer), the work is done in the sandbox
                 for (meta in result.extractors) com.lagradost.cloudstream3.utils.extractorApis.add(RemoteExtractorApi(meta, path))
-                runCatching { IsolatedHost.syncHostExtractors() }
                 Log.i(TAG, "${data.internalName}: in the sandbox, ${apis.size} providers, ${result.extractors.size} extractors")
                 true
             }
