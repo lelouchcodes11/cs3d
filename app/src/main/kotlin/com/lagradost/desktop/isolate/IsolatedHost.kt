@@ -41,6 +41,7 @@ object IsolatedHost {
     // only published after ping, settings sync, and extension reload finish so concurrent callers wait on starting instead of using a half-started sandbox
     @Volatile private var ready: RpcPeer? = null
     @Volatile private var settingsHash = 0
+    @Volatile private var hostExtractorsHash = 0
     @Volatile var lastError: String? = null
         private set
 
@@ -202,10 +203,12 @@ object IsolatedHost {
         }
         peer = rpc
         settingsHash = 0
+        hostExtractorsHash = 0
         lastSentSettings = null
         try {
             rpc.call("ping", null, 60_000)
             syncSettings(rpc)
+            syncHostExtractors(rpc)
         } catch (c: kotlinx.coroutines.CancellationException) {
             runCatching { rpc.close("the start was called off") }
             runCatching { child.destroy() }
@@ -449,6 +452,38 @@ object IsolatedHost {
         }
     }
 
+    private val hostExtractorsLock = Mutex()
+
+    /** Snapshot of trusted in-app extractors to mirror into the sandbox (excludes built-ins and sandboxed RemoteExtractorApi proxies). */
+    internal fun hostExtractorsSnapshot(): JsonNode {
+        val array = mapper.createArrayNode()
+        com.lagradost.cloudstream3.utils.extractorApis.toList()
+            .filter { it.sourcePlugin != null && it !is RemoteExtractorApi }
+            .forEach {
+                array.add(
+                    mapper.createObjectNode()
+                        .put("path", it.sourcePlugin)
+                        .put("name", it.name)
+                        .put("mainUrl", it.mainUrl)
+                        .put("requiresReferer", it.requiresReferer)
+                        .put("hasCustomExtractorUrl", ExtensionWorker.overridesExtractorUrl(it)),
+                )
+            }
+        return mapper.createObjectNode().also { it.set<JsonNode>("extractors", array) }
+    }
+
+    /** Mirrors trusted in-app extractors into the running sandbox when the set has changed. */
+    internal suspend fun syncHostExtractors(rpc: RpcPeer? = rpcOrNull()) {
+        val target = rpc ?: return
+        hostExtractorsLock.withLock {
+            val snapshot = hostExtractorsSnapshot()
+            val hash = snapshot.toString().hashCode()
+            if (hash == hostExtractorsHash) return
+            target.call("syncHostExtractors", snapshot, 30_000)
+            hostExtractorsHash = hash
+        }
+    }
+
     // ---- extensions --------------------------------------------------------------------------------------------------------------------------------
 
     private fun loadBody(spec: Spec) = mapper.createObjectNode().put("path", spec.path).put("internalName", spec.internalName).put("url", spec.url)
@@ -532,6 +567,7 @@ object IsolatedHost {
             val rpc = ensureRunning() ?: throw IllegalStateException("the extension sandbox is not available")
             try {
                 syncSettings(rpc)
+                syncHostExtractors(rpc)
                 return rpc.call(op, body, timeoutMs, events)
             } catch (t: IllegalStateException) {
                 // the process ended while it was working (a crash of the Java runtime in it): it is started again, with its extensions, and the request is made once more
@@ -570,8 +606,46 @@ object IsolatedHost {
                 if (owns(path)) Isolation.moveToApp(path, b.get("reason")?.asText().orEmpty().take(80))
                 null
             }
+            "hostExtract" -> serveHostExtract(req)
+            "hostExtractorUrl" -> serveHostExtractorUrl(b)
             else -> error("unknown request ${req.op}")
         }
+    }
+
+    private fun lookupHostExtractor(b: JsonNode): com.lagradost.cloudstream3.utils.ExtractorApi {
+        val path = b.get("path")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalArgumentException("missing extractor plugin path")
+        val name = b.get("name")?.takeIf { !it.isNull }?.asText().orEmpty()
+        val mainUrl = b.get("mainUrl")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotEmpty() }
+        val candidates = com.lagradost.cloudstream3.utils.extractorApis.toList()
+            .filter { it.sourcePlugin != null && it !is RemoteExtractorApi }
+        val found = if (mainUrl != null) {
+            candidates.firstOrNull { it.sourcePlugin == path && it.name == name && it.mainUrl == mainUrl }
+        } else {
+            candidates.firstOrNull { it.sourcePlugin == path && it.name == name }
+        }
+        return found ?: throw IllegalArgumentException("extractor is not host-registered: $name")
+    }
+
+    internal suspend fun serveHostExtract(req: RpcPeer.Incoming): JsonNode? {
+        val b = req.body
+        val url = b.get("url")?.takeIf { !it.isNull }?.asText().orEmpty()
+        require(url.length <= 8_000 && (url.startsWith("https://") || url.startsWith("http://"))) { "not a web address" }
+        require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
+        val api = lookupHostExtractor(b)
+        val referer = b.get("referer")?.takeIf { !it.isNull }?.asText()
+        api.getUrl(
+            url,
+            referer,
+            { sub -> req.emit("sub", mapper.valueToTree<JsonNode>(sub)) },
+            { link -> req.emit("link", IsolationSerde.write(link, com.lagradost.cloudstream3.utils.ExtractorLink::class.java)) },
+        )
+        return null
+    }
+
+    internal fun serveHostExtractorUrl(b: JsonNode): JsonNode {
+        val api = lookupHostExtractor(b)
+        return mapper.valueToTree(api.getExtractorUrl(b.get("id")?.asText().orEmpty()))
     }
 
     private fun requestNode(r: Request): JsonNode =

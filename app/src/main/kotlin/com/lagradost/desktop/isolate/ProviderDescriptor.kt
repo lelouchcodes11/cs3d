@@ -38,6 +38,7 @@ data class ProviderDescriptor(
     val quickSearchTimeoutMs: Long? = null,
     val loadTimeoutMs: Long? = null,
     val hasVerifier: Boolean = false,
+    val canBeOverridden: Boolean = true,
 ) {
     @JsonIgnoreProperties(ignoreUnknown = true)
     data class MainPageDescriptor(
@@ -75,6 +76,7 @@ data class ProviderDescriptor(
             quickSearchTimeoutMs = api.quickSearchTimeoutMs,
             loadTimeoutMs = api.loadTimeoutMs,
             hasVerifier = hasVerifier,
+            canBeOverridden = api.canBeOverridden,
         )
 
         fun fromJson(node: JsonNode): ProviderDescriptor = mapper.treeToValue(node, ProviderDescriptor::class.java)

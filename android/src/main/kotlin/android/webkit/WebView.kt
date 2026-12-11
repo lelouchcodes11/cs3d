@@ -255,6 +255,7 @@ open class WebView : AbsoluteLayout {
     open fun pauseTimers() {}
     open fun resumeTimers() {}
     open fun clearCache(includeDiskFiles: Boolean) = engine.clearCache()
+    open fun clearStorage(origin: String? = null) = engine.clearStorage(origin)
     open fun clearHistory() {}
     open fun clearFormData() {}
     open fun clearMatches() {}

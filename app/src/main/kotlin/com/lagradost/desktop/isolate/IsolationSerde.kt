@@ -11,9 +11,21 @@ import com.fasterxml.jackson.databind.deser.std.StdDeserializer
 import com.fasterxml.jackson.databind.module.SimpleModule
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.databind.ser.std.StdSerializer
+import com.lagradost.cloudstream3.AnimeLoadResponse
+import com.lagradost.cloudstream3.AnimeSearchResponse
+import com.lagradost.cloudstream3.LiveSearchResponse
+import com.lagradost.cloudstream3.LiveStreamLoadResponse
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.TorrentLoadResponse
+import com.lagradost.cloudstream3.TorrentSearchResponse
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.TvSeriesSearchResponse
+import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.mapper
+import java.lang.reflect.Modifier
 import kotlin.uuid.Uuid
 
 /**
@@ -57,14 +69,39 @@ object IsolationSerde {
      */
     private val readMapper = mapper.rebuild().addModule(uuidModule).configure(MapperFeature.USE_GETTERS_AS_SETTERS, false).build()
 
-    /** The library class that stands for [value]: its own class, or the closest library class above it, or [fallback] for a plain implementation of an interface */
-    fun libraryName(value: Any, fallback: Class<*>): String {
+    private fun concreteSearchDto(value: SearchResponse): Class<out SearchResponse> = when (value.type) {
+        TvType.Anime, TvType.AnimeMovie, TvType.OVA -> AnimeSearchResponse::class.java
+        TvType.Torrent -> TorrentSearchResponse::class.java
+        TvType.Live -> LiveSearchResponse::class.java
+        TvType.TvSeries, TvType.Cartoon, TvType.AsianDrama -> TvSeriesSearchResponse::class.java
+        else -> MovieSearchResponse::class.java
+    }
+
+    private fun concreteLoadDto(value: LoadResponse, tree: ObjectNode? = null): Class<out LoadResponse> = when (value.type) {
+        TvType.Torrent -> TorrentLoadResponse::class.java
+        TvType.Live -> LiveStreamLoadResponse::class.java
+        TvType.Anime, TvType.OVA -> if (tree?.get("episodes")?.isArray == true) TvSeriesLoadResponse::class.java else AnimeLoadResponse::class.java
+        TvType.TvSeries, TvType.Cartoon, TvType.AsianDrama -> TvSeriesLoadResponse::class.java
+        else -> MovieLoadResponse::class.java
+    }
+
+    private fun nearestLibraryClass(value: Any): Class<*>? {
         var c: Class<*>? = value.javaClass
         while (c != null && c != Any::class.java) {
-            if (c.name.startsWith(LIBRARY)) return c.name
+            if (c.name.startsWith(LIBRARY) && !c.isInterface && !Modifier.isAbstract(c.modifiers)) return c
             c = c.superclass
         }
-        return fallback.name
+        return null
+    }
+
+    /** The library class that stands for [value]: its own class, or the closest concrete library class above it, or a concrete library DTO for a plain interface implementation */
+    fun libraryName(value: Any, fallback: Class<*>): String {
+        nearestLibraryClass(value)?.let { return it.name }
+        return when (value) {
+            is SearchResponse -> concreteSearchDto(value).name
+            is LoadResponse -> concreteLoadDto(value).name
+            else -> fallback.name
+        }
     }
 
     fun write(value: Any, fallback: Class<*>): JsonNode {
@@ -73,7 +110,25 @@ object IsolationSerde {
         if (value is LoadResponse && tree is ObjectNode) {
             value.recommendations?.let { list -> tree.set<JsonNode>("recommendations", writeMapper.createArrayNode().also { a -> list.forEach { a.add(write(it, SearchResponse::class.java)) } }) }
         }
-        return writeMapper.createObjectNode().put("cls", libraryName(value, fallback)).also { it.set<JsonNode>("json", tree) }
+        val cls = nearestLibraryClass(value)?.name ?: when (value) {
+            is SearchResponse -> concreteSearchDto(value).name
+            is LoadResponse -> {
+                val target = concreteLoadDto(value, tree as? ObjectNode)
+                if (tree is ObjectNode) {
+                    when (target) {
+                        MovieLoadResponse::class.java, LiveStreamLoadResponse::class.java -> {
+                            if (!tree.hasNonNull("dataUrl")) tree.put("dataUrl", value.url)
+                        }
+                        TvSeriesLoadResponse::class.java -> {
+                            if (!tree.hasNonNull("episodes")) tree.set<JsonNode>("episodes", writeMapper.createArrayNode())
+                        }
+                    }
+                }
+                target.name
+            }
+            else -> fallback.name
+        }
+        return writeMapper.createObjectNode().put("cls", cls).also { it.set<JsonNode>("json", tree) }
     }
 
     /** The object that [write] made, as a [expected] (null when the class name is not an acceptable one) */
@@ -82,6 +137,7 @@ object IsolationSerde {
         val json = node.get("json") ?: return null
         if (!name.startsWith(LIBRARY)) return null
         val clazz = runCatching { Class.forName(name, false, IsolationSerde::class.java.classLoader) }.getOrNull() ?: return null
+        if (clazz.isInterface || Modifier.isAbstract(clazz.modifiers)) return null
         if (!expected.isAssignableFrom(clazz)) return null
         // the related titles of a page are read one by one (see [write])
         var related: List<SearchResponse>? = null

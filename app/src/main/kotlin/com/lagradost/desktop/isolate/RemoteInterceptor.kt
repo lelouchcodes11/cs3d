@@ -25,20 +25,33 @@ import java.util.Base64
 class RemoteInterceptor(private val api: RemoteMainAPI, private val link: ExtractorLink) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val description = mapper.createObjectNode().put("url", request.url.toString()).put("method", request.method).also { n ->
-            n.set<com.fasterxml.jackson.databind.JsonNode>("headers", mapper.valueToTree(request.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() }))
-            request.body?.let { b ->
-                val buffer = Buffer()
-                b.writeTo(buffer)
-                if (buffer.size <= 1_048_576) n.put("body", Base64.getEncoder().encodeToString(buffer.readByteArray()))
-            }
-        }
+        val description = serializeRequest(request)
         val reply = runBlocking { api.callHost("interceptOpen", 180_000, "link" to IsolationSerde.write(link, ExtractorLink::class.java), "request" to description) }
         val id = reply.get("id").asLong()
         val headers = Headers.Builder().also { b -> reply.get("headers").forEach { pair -> b.addUnsafeNonAscii(pair.get(0).asText(), pair.get(1).asText()) } }.build()
         val length = reply.get("contentLength")?.asLong(-1) ?: -1
         return Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(reply.get("code").asInt()).message(reply.get("message")?.asText().orEmpty())
             .headers(headers).body(RemoteSource(id).buffer().asResponseBody(headers["Content-Type"]?.toMediaTypeOrNull(), length)).build()
+    }
+
+    internal companion object {
+        fun serializeRequest(request: Request): com.fasterxml.jackson.databind.node.ObjectNode =
+            mapper.createObjectNode().put("url", request.url.toString()).put("method", request.method).also { n ->
+                n.set<com.fasterxml.jackson.databind.JsonNode>(
+                    "headers",
+                    mapper.createArrayNode().also { a ->
+                        for (i in 0 until request.headers.size) {
+                            a.add(mapper.createArrayNode().add(request.headers.name(i)).add(request.headers.value(i)))
+                        }
+                    },
+                )
+                request.body?.let { b ->
+                    b.contentType()?.toString()?.let { n.put("contentType", it) }
+                    val buffer = Buffer()
+                    b.writeTo(buffer)
+                    if (buffer.size <= 1_048_576) n.put("body", Base64.getEncoder().encodeToString(buffer.readByteArray()))
+                }
+            }
     }
 
     /**

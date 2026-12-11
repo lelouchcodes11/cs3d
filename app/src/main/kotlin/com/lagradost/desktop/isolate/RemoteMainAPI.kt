@@ -70,6 +70,7 @@ class RemoteMainAPI internal constructor(
         val quickSearchTimeoutMs: Long? = null,
         val loadTimeoutMs: Long? = null,
         val hasVerifier: Boolean = false,
+        val canBeOverridden: Boolean = true,
     ) {
         companion object {
             private inline fun <reified E : Enum<E>> enumOf(name: String?, default: E): E =
@@ -103,6 +104,7 @@ class RemoteMainAPI internal constructor(
                 quickSearchTimeoutMs = descriptor.quickSearchTimeoutMs,
                 loadTimeoutMs = descriptor.loadTimeoutMs,
                 hasVerifier = descriptor.hasVerifier,
+                canBeOverridden = descriptor.canBeOverridden,
             )
 
             fun from(path: String, n: JsonNode): Meta = from(path, ProviderDescriptor.fromJson(n))
@@ -127,7 +129,7 @@ class RemoteMainAPI internal constructor(
         mainUrl = meta.mainUrl
         lang = meta.lang
         sourcePlugin = meta.path
-        if (meta.cloneOf != null) canBeOverridden = false
+        canBeOverridden = meta.canBeOverridden && meta.cloneOf == null
     }
 
     val className: String? get() = meta.className
