@@ -57,10 +57,29 @@ actual class WebViewResolver actual constructor(
     @Volatile
     var urlGuard: ((String) -> Boolean)? = null
 
+    internal interface BrowserHandle {
+        fun load(url: String, headers: Map<String, String>)
+        fun evaluate(script: String, callback: ((String) -> Unit)?)
+        fun destroy()
+    }
+
     actual companion object {
         /** Set only in the sandbox process; null in the app, which opens the browser itself */
         @Volatile
         var remote: Remote? = null
+
+        @Volatile
+        internal var browserFactory: (
+            userAgent: String?,
+            onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision
+        ) -> BrowserHandle = { ua, onRequest ->
+            val headless = HeadlessBrowser(ua, onRequest = onRequest)
+            object : BrowserHandle {
+                override fun load(url: String, headers: Map<String, String>) = headless.load(url, headers)
+                override fun evaluate(script: String, callback: ((String) -> Unit)?) = headless.evaluate(script, callback)
+                override fun destroy() = headless.destroy()
+            }
+        }
 
         actual var webViewUserAgent: String? = null
         actual val DEFAULT_TIMEOUT = 60_000L
@@ -134,7 +153,7 @@ actual class WebViewResolver actual constructor(
         var shouldExit = false
         var fixedRequest: Request? = null
         val extraRequestList = atomicListOf<Request>()
-        var browser: HeadlessBrowser? = null
+        var browser: BrowserHandle? = null
 
         fun destroyWebView() {
             main {
@@ -152,11 +171,11 @@ actual class WebViewResolver actual constructor(
             destroyWebView()
         }
         activeCancels.add(cancelHook)
-        webViewUserAgent = userAgent ?: getWebViewUserAgent()
+        getWebViewUserAgent()
         try {
-            browser = HeadlessBrowser(userAgent, onRequest = { r ->
+            browser = browserFactory(userAgent) { r ->
                 val webViewUrl = r.url
-                urlGuard?.let { guard -> if (!guard(webViewUrl)) { Log.w(TAG, "a request to an address of this PC or its network was refused: ${webViewUrl.take(120)}"); return@HeadlessBrowser HeadlessBrowser.Decision.BLOCK } }
+                urlGuard?.let { guard -> if (!guard(webViewUrl)) { Log.w(TAG, "a request to an address of this PC or its network was refused: ${webViewUrl.take(120)}"); return@browserFactory HeadlessBrowser.Decision.BLOCK } }
                 Log.i(TAG, "Loading WebView URL: $webViewUrl")
                 if (script != null) {
                     browser?.evaluate(script) { result -> scriptCallback?.invoke(result) }
@@ -165,7 +184,7 @@ actual class WebViewResolver actual constructor(
                     fixedRequest = r.toOkHttpRequest()?.also { requestCallBack(it) }
                     Log.i(TAG, "Web-view request finished: $webViewUrl")
                     destroyWebView()
-                    return@HeadlessBrowser HeadlessBrowser.Decision.BLOCK
+                    return@browserFactory HeadlessBrowser.Decision.BLOCK
                 }
                 if (additionalUrls.any { it.containsMatchIn(webViewUrl) }) {
                     r.toOkHttpRequest()?.also {
@@ -179,7 +198,7 @@ actual class WebViewResolver actual constructor(
                 }
                 if (blocked && !webViewUrl.contains("recaptcha") && !webViewUrl.contains("/cdn-cgi/")) HeadlessBrowser.Decision.BLOCK
                 else HeadlessBrowser.Decision.CONTINUE
-            })
+            }
             browser?.load(url, headers.toMap())
         } catch (e: Exception) {
             logError(e)
