@@ -118,9 +118,11 @@ object ShellState {
 
     private val searchFocusTargets = HashSet<Any>()
     private val extensionSearchTargets = HashSet<Any>()
+    private val openSearchSuggestionPopups = HashSet<Any>()
 
     val hasMountedSearchFocus: Boolean get() = searchFocusTargets.isNotEmpty()
     val hasMountedExtensionSearch: Boolean get() = extensionSearchTargets.isNotEmpty()
+    val hasOpenSearchSuggestions: Boolean get() = openSearchSuggestionPopups.isNotEmpty()
 
     fun registerSearchFocusTarget(): () -> Unit {
         val token = Any()
@@ -132,6 +134,12 @@ object ShellState {
         val token = Any()
         extensionSearchTargets.add(token)
         return { extensionSearchTargets.remove(token) }
+    }
+
+    fun registerOpenSearchSuggestions(): () -> Unit {
+        val token = Any()
+        openSearchSuggestionPopups.add(token)
+        return { openSearchSuggestionPopups.remove(token) }
     }
 
     /** Home (floating bar look): the search of the extension shown there is open as a box instead of a button */

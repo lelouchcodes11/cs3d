@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -26,6 +28,8 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
@@ -111,9 +115,22 @@ internal fun GlobalSearchField(
 ) {
     var focused by remember { mutableStateOf(false) }
     var activeIndex by remember { mutableStateOf(-1) }
-    LaunchedEffect(text, rows) { activeIndex = -1 }
+    var popupDismissed by remember { mutableStateOf(false) }
+    var anchorWidthPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    LaunchedEffect(text, rows) {
+        activeIndex = -1
+        popupDismissed = false
+    }
+    val popupOpen = focused && !popupDismissed && rows.isNotEmpty()
+    if (popupOpen) {
+        DisposableEffect(Unit) {
+            val unregister = ShellState.registerOpenSearchSuggestions()
+            onDispose { unregister() }
+        }
+    }
 
-    Box(modifier) {
+    Box(modifier.onGloballyPositioned { anchorWidthPx = it.size.width }) {
         TextBox(
             value = text,
             onValueChange = onTextChange,
@@ -125,19 +142,31 @@ internal fun GlobalSearchField(
                 if (e.type != KeyEventType.KeyDown || !focused || rows.isEmpty()) false
                 else when (e.key) {
                     Key.DirectionDown -> {
-                        activeIndex = (activeIndex + 1).coerceAtMost(rows.lastIndex)
+                        if (popupDismissed) {
+                            popupDismissed = false
+                            activeIndex = 0
+                        } else {
+                            activeIndex = (activeIndex + 1).coerceAtMost(rows.lastIndex)
+                        }
                         true
                     }
                     Key.DirectionUp -> {
-                        activeIndex = (activeIndex - 1).coerceAtLeast(-1)
-                        true
+                        if (!popupOpen) false
+                        else {
+                            activeIndex = (activeIndex - 1).coerceAtLeast(-1)
+                            true
+                        }
                     }
                     Key.NumPadEnter -> {
                         onSubmit(rows.getOrNull(activeIndex)?.first ?: text)
                         true
                     }
                     Key.Escape -> {
-                        if (activeIndex >= 0) { activeIndex = -1; true } else false
+                        if (popupOpen) {
+                            activeIndex = -1
+                            popupDismissed = true
+                            true
+                        } else false
                     }
                     else -> false
                 }
@@ -145,16 +174,20 @@ internal fun GlobalSearchField(
             // the first report of a box that was never focused is "not focused": that is not a loss of focus
             onFocusChange = {
                 focused = it
-                if (!it) activeIndex = -1
+                if (!it) {
+                    activeIndex = -1
+                    popupDismissed = false
+                }
                 onFocusChange(it)
             },
             modifier = Modifier.fillMaxWidth(),
             pill = true,
             height = 38.dp,
         )
-        if (focused && rows.isNotEmpty()) {
+        if (popupOpen) {
+            val popupWidth = if (anchorWidthPx > 0) with(density) { anchorWidthPx.toDp() } else 480.dp
             Popup(popupPositionProvider = BelowAnchor(4), properties = PopupProperties(focusable = false)) {
-                FlyoutSurface(Modifier.width(480.dp)) {
+                FlyoutSurface(Modifier.width(popupWidth)) {
                     Column(Modifier.padding(vertical = 4.dp)) {
                         rows.forEachIndexed { index, (s, isHistory) ->
                             SuggestionRow(s, isHistory, active = index == activeIndex) { onSubmit(s) }

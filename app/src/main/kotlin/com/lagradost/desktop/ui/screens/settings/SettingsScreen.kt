@@ -120,20 +120,22 @@ object SettingsNav {
     val views = HashMap<Long, View>()
 }
 
+internal const val SETTINGS_SEARCH_DEBOUNCE_MS = 150L
+
 /** The rows of a page, in groups. Only what means something in this app is listed: the phone's gestures, TV and APK settings are not. */
 @Composable
-private fun groupsOf(page: Page): List<SettingGroup> = when (page) {
-    Page.General -> generalGroups()
-    Page.Player -> playerGroups()
-    Page.PlayerAdvanced -> playerAdvancedGroups()
+private fun groupsOf(page: Page, bundle: SettingsUpstreamBundle? = null): List<SettingGroup> = when (page) {
+    Page.General -> generalGroups(bundle)
+    Page.Player -> playerGroups(bundle)
+    Page.PlayerAdvanced -> playerAdvancedGroups(bundle)
     Page.Advanced -> advancedGroups()
     Page.Shortcuts -> shortcutGroups()
     Page.Appearance -> appearanceGroups()
     Page.Colors -> colorGroups()
-    Page.Sources -> sourcesGroups()
-    Page.Security -> securityGroups()
+    Page.Sources -> sourcesGroups(bundle)
+    Page.Security -> securityGroups(bundle)
     Page.Updates -> updateGroups()
-    Page.Backup -> backupGroups()
+    Page.Backup -> backupGroups(bundle)
     Page.Accounts -> accountGroups()
     Page.About -> aboutGroups()
     // pages of their own (not lists of rows)
@@ -146,12 +148,26 @@ fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
     val view = remember(entryId) { entryId?.let { SettingsNav.views.getOrPut(it) { SettingsNav.View(route.page ?: Page.Overview.id) } } ?: SettingsNav.View(route.page ?: Page.Overview.id) }
     var page by remember { mutableStateOf(Page.entries.firstOrNull { it.id == view.page } ?: Page.Overview) }
     var query by remember { mutableStateOf(view.query) }
+    var searchQuery by remember { mutableStateOf(view.query) }
     val scroll = rememberScrollState(view.scroll)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
     fun show(p: Page, q: String = "") {
-        page = p; query = q; view.page = p.id; view.query = q
+        page = p; query = q; searchQuery = q; view.page = p.id; view.query = q
         scope.launch { scroll.scrollTo(0) }
+    }
+    androidx.compose.runtime.LaunchedEffect(query) {
+        if (query.isBlank()) {
+            if (searchQuery.isNotEmpty()) {
+                searchQuery = ""
+                scroll.scrollTo(0)
+            }
+            return@LaunchedEffect
+        }
+        if (query == searchQuery) return@LaunchedEffect
+        kotlinx.coroutines.delay(SETTINGS_SEARCH_DEBOUNCE_MS)
+        searchQuery = query
+        scroll.scrollTo(0)
     }
     if (!warming) {
         androidx.compose.runtime.DisposableEffect(entryId) {
@@ -161,6 +177,7 @@ fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
                     when {
                         query.isNotBlank() -> {
                             query = ""
+                            searchQuery = ""
                             view.query = ""
                             scope.launch { scroll.scrollTo(0) }
                             true
@@ -191,7 +208,7 @@ fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
                 Box(Modifier.height(12.dp))
                 TextBox(
                     query,
-                    { query = it; view.query = it; scope.launch { scroll.scrollTo(0) } },
+                    { query = it; view.query = it },
                     Modifier.fillMaxWidth(),
                     placeholder = "Search settings",
                     leadingIcon = Icons.Search,
@@ -217,7 +234,7 @@ fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
                     LegacyContent {
                         // a page comes in with a short fade (the old one goes at once: composing two settings pages at the same time would be a stall of its own);
                         // typing in the search keeps the same "search" target, so the results do not fade on every key
-                        val shown: Any = if (query.isNotBlank()) "search" else page
+                        val shown: Any = if (searchQuery.isNotBlank()) "search" else page
                         androidx.compose.animation.AnimatedContent(
                             shown,
                             transitionSpec = {
@@ -226,7 +243,7 @@ fun SettingsScreen(route: Route.Settings, entryId: Long? = null) {
                             label = "settings page",
                         ) { target ->
                             Column(Modifier.fillMaxWidth()) {
-                                if (target == "search") SearchResults(query) else PageContent(target as Page)
+                                if (target == "search") SearchResults(searchQuery) else PageContent(target as Page)
                             }
                         }
                     }
@@ -295,7 +312,10 @@ private fun SectionCaption(title: String) {
 @Composable
 private fun quickItems(): List<SettingItem> {
     val wanted = listOf("App mode", "Animations", "Zoom on hover", "Poster size", "Hide spoilers in episode lists", "Autoplay next episode", "Smooth motion")
-    val all = listOf(Page.Appearance, Page.Player, Page.PlayerAdvanced).flatMap { groupsOf(it) }.flatMap { it.items }.filter { it.row }
+    val bundle = SettingsUpstreamBundle(
+        player = Upstream(com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen.getPreferences()),
+    )
+    val all = listOf(Page.Appearance, Page.Player, Page.PlayerAdvanced).flatMap { groupsOf(it, bundle) }.flatMap { it.items }.filter { it.row }
     return wanted.mapNotNull { title -> all.firstOrNull { it.title == title } }
 }
 
@@ -396,8 +416,13 @@ private fun GroupList(groups: List<SettingGroup>, firstGap: Boolean = false) {
 @Composable
 private fun SearchResults(query: String) {
     val words = com.lagradost.desktop.i18n.Tr.lower(query.trim()).split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val bundle = SettingsUpstreamBundle(
+        general = Upstream(com.lagradost.cloudstream3.ui.settings.SettingsGeneralScreen.getPreferences()),
+        player = Upstream(com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen.getPreferences()),
+        updates = Upstream(com.lagradost.cloudstream3.ui.settings.SettingsUpdatesScreen.getPreferences()),
+    )
     val pages = Page.entries.filter { !it.hidden && it != Page.Subtitles }.map { page ->
-        val hits = groupsOf(page).mapNotNull { g ->
+        val hits = groupsOf(page, bundle).mapNotNull { g ->
             val items = g.items.filter { it.matches(words, g.title, page.title) }
             if (items.isEmpty()) null else SettingGroup(g.title, items)
         }

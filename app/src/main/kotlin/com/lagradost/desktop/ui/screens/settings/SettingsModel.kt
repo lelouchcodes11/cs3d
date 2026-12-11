@@ -92,10 +92,51 @@ class Upstream(list: List<Preference>) {
     }
 }
 
+internal object SettingSearchHaystackCache {
+    private data class Key(
+        val title: String,
+        val about: String,
+        val keywords: String,
+        val groupTitle: String,
+        val pageTitle: String,
+    )
+
+    private const val MAX_ENTRIES = 2048
+
+    @Volatile
+    private var localeTag: String = java.util.Locale.getDefault().toLanguageTag()
+    private val cache = java.util.concurrent.ConcurrentHashMap<Key, String>()
+
+    fun clear() {
+        cache.clear()
+        localeTag = java.util.Locale.getDefault().toLanguageTag()
+    }
+
+    fun size(): Int = cache.size
+
+    fun get(title: String, about: String?, keywords: String, groupTitle: String, pageTitle: String): String {
+        val tr = com.lagradost.desktop.i18n.Tr
+        // subscribe composable callers to locale changes even when serving from cache
+        tr.t("")
+        val currentLocale = java.util.Locale.getDefault().toLanguageTag()
+        if (localeTag != currentLocale) {
+            cache.clear()
+            localeTag = currentLocale
+        }
+        val safeAbout = about.orEmpty()
+        val key = Key(title, safeAbout, keywords, groupTitle, pageTitle)
+        cache[key]?.let { return it }
+        // what the page shows in the language of the app is searched as well as the English text and the keywords
+        val hay = tr.lower("$title $safeAbout $keywords $groupTitle $pageTitle ${tr.t(title)} ${tr.t(safeAbout)} ${tr.t(groupTitle)} ${tr.t(pageTitle)}")
+        if (cache.size >= MAX_ENTRIES) cache.clear()
+        cache[key] = hay
+        return hay
+    }
+}
+
 /** Every word of [query] is somewhere in the item (or in its group and page names) */
 fun SettingItem.matches(words: List<String>, groupTitle: String, pageTitle: String): Boolean {
-    // what the page shows in the language of the app is searched as well as the English text and the keywords
-    val tr = com.lagradost.desktop.i18n.Tr
-    val hay = tr.lower("$title ${about.orEmpty()} $keywords $groupTitle $pageTitle ${tr.t(title)} ${tr.t(about.orEmpty())} ${tr.t(groupTitle)} ${tr.t(pageTitle)}")
+    if (words.isEmpty()) return true
+    val hay = SettingSearchHaystackCache.get(title, about, keywords, groupTitle, pageTitle)
     return words.all { it in hay }
 }

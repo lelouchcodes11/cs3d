@@ -203,11 +203,28 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
             val value by item.preference.collectAsState()
             SettingsCard(item.title, item.subtitle?.let { runCatching { it.format(value) }.getOrDefault(it) }, null, onClick = {
                 var text by mutableStateOf(value)
+                var saved = false
+                fun save() {
+                    if (saved) return
+                    saved = true
+                    prefScope.launch { if (item.onValueChanged(text)) item.preference.set(text) }
+                }
                 Overlays.show(
                     Overlays.Dialog(
                         title = item.title, primary = "Save", close = "Cancel", width = 460.dp,
-                        onPrimary = { prefScope.launch { if (item.onValueChanged(text)) item.preference.set(text) } },
-                    ) { TextBox(text, { text = it }, Modifier.fillMaxWidth(), singleLine = true) },
+                        onPrimary = { save() },
+                    ) { dismiss ->
+                        val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                        androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+                        TextBox(
+                            text,
+                            { text = it },
+                            Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            focusRequester = focus,
+                            onSubmit = { try { save() } finally { dismiss() } },
+                        )
+                    },
                 )
             }) { }
         }
