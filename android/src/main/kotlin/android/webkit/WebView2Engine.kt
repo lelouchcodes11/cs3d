@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.Message
 import android.util.Log
 import android.view.MotionEvent
+import com.lagradost.desktop.runtime.web.WebViewUrlKey
 import com.lagradost.desktop.runtime.web.wv2.Com
 import com.lagradost.desktop.runtime.web.wv2.WebView2Runtime
 import com.lagradost.desktop.runtime.web.wv2.Wv2Browser
@@ -240,6 +241,20 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     override fun pageBackground(argb: Int) = setPageBackground(argb)
 
+    internal fun recordProgrammatic(url: String) {
+        programmatic.add(WebViewUrlKey.canonicalize(url))
+    }
+
+    internal fun consumeProgrammatic(url: String): Boolean =
+        programmatic.remove(WebViewUrlKey.canonicalize(url))
+
+    internal fun recordPendingData(baseUrl: String, data: String, mime: String, encoding: String) {
+        pendingData[WebViewUrlKey.canonicalize(baseUrl)] = Triple(data, mime, encoding)
+    }
+
+    internal fun consumePendingData(url: String): Triple<String, String, String>? =
+        pendingData.remove(WebViewUrlKey.canonicalize(url))
+
     override fun load(url: String, headers: Map<String, String>, postData: ByteArray?) {
         if (destroyed) return
         if (debug) Log.i(TAG, "$id load $url (state $state)")
@@ -251,13 +266,13 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             resumeUrl = null
             if (inline != null) inlinePage = inline
             loadedUrl = target
-            programmatic.add(target)
+            recordProgrammatic(target)
             navigate(core, target, headers, postData)
         }
     }
 
     override fun loadDataAt(baseUrl: String, data: String, mime: String, encoding: String) {
-        pendingData[baseUrl] = Triple(data, mime, encoding)
+        recordPendingData(baseUrl, data, mime, encoding)
         load(baseUrl, emptyMap(), null)
     }
 
@@ -299,7 +314,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         }
         navigating = url
         val redirect = Com.getBool(a, 5)
-        if (!redirect && programmatic.remove(url)) return
+        if (!redirect && consumeProgrammatic(url)) return
         if (destroyed || !overridesOverrideUrl) return
         val req = WebResourceRequestImpl(Uri.parse(url), "GET", emptyMap(), true, redirect, Com.getBool(a, 4))
         if (onMainSync(1500, false) { view.client.shouldOverrideUrlLoading(view, req) }) Com.putBool(a, 8, true)
@@ -416,7 +431,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
                 return
             }
             if (context == CONTEXT_DOCUMENT) {
-                pendingData.remove(url)?.let { (data, mime, enc) ->
+                consumePendingData(url)?.let { (data, mime, enc) ->
                     respond(a, 200, "OK", mapOf("Content-Type" to "$mime; charset=$enc"), data.toByteArray(charset(enc)))
                     return
                 }
@@ -705,6 +720,8 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     override fun destroy() {
         if (destroyed) return
         destroyed = true
+        programmatic.clear()
+        pendingData.clear()
         screenParent = null
         visibilityResetFor = null
         // Never call SetParent synchronously on the caller's thread (can deadlock with the webview2 STA):
