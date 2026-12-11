@@ -36,11 +36,18 @@ abstract class ServiceWorkerController {
             override fun getBlockNetworkLoads(): Boolean = blockNetwork
         }
 
+        @Volatile
+        private var registeredClient: ServiceWorkerClient? = null
+
         private val instance = object : ServiceWorkerController() {
-            @Volatile var client: ServiceWorkerClient? = null
             override fun getServiceWorkerWebSettings(): ServiceWorkerWebSettings = defaultSettings
-            override fun setServiceWorkerClient(client: ServiceWorkerClient?) { this.client = client }
+            override fun setServiceWorkerClient(client: ServiceWorkerClient?) {
+                registeredClient = client
+                WebView.forEachLive { it.engine.clientChanged() }
+            }
         }
+
+        internal fun currentClient(): ServiceWorkerClient? = registeredClient
 
         @JvmStatic
         fun getInstance(): ServiceWorkerController = instance

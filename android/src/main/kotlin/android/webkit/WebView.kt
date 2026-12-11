@@ -134,6 +134,7 @@ open class WebView : AbsoluteLayout {
     internal var chromeClient: WebChromeClient? = null
     @Volatile
     internal var downloadListener: DownloadListener? = null
+    @Volatile
     private var findListener: FindListener? = null
 
     constructor(context: Context?) : this(context, null)
@@ -261,14 +262,14 @@ open class WebView : AbsoluteLayout {
     open fun clearStorage(origin: String? = null) = engine.clearStorage(origin)
     open fun clearHistory() {}
     open fun clearFormData() {}
-    open fun clearMatches() {}
+    open fun clearMatches() = engine.clearMatches()
     open fun clearSslPreferences() {}
     open fun freeMemory() {}
     open fun findAllAsync(find: String?) {
-        if (!find.isNullOrEmpty()) engine.find(find)
+        if (find.isNullOrEmpty()) engine.clearMatches() else engine.find(find)
     }
 
-    open fun findNext(forward: Boolean) {}
+    open fun findNext(forward: Boolean) = engine.findNext(forward)
     open fun setInitialScale(scaleInPercent: Int) {}
     open fun zoomIn(): Boolean = false
     open fun zoomOut(): Boolean = false

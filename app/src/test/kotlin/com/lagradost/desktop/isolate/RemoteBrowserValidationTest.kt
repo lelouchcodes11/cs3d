@@ -238,4 +238,102 @@ class RemoteBrowserValidationTest {
             view.destroy()
         }
     }
+
+    @Test
+    fun validateFindQueryEnforcesLengthBound() {
+        RemoteBrowserHost.validateFindQuery("")
+        RemoteBrowserHost.validateFindQuery("a".repeat(RemoteBrowserHost.MAX_FIND_QUERY))
+        val err = assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateFindQuery("a".repeat(RemoteBrowserHost.MAX_FIND_QUERY + 1))
+        }
+        assertEquals("find query too long", err.message)
+    }
+
+    @Test
+    fun workerBrowserForwardsFindAndServiceWorkerInterception() {
+        val findOps = java.util.concurrent.CopyOnWriteArrayList<Pair<String, JsonNode>>()
+        val swFlagSeen = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        val pageId = AtomicReference<String?>()
+        val peer = connect { incoming ->
+            val b = incoming.body
+            when (b.get("op")?.asText()) {
+                "open" -> {
+                    pageId.set(b.get("id")?.asText())
+                    mapper.createObjectNode().put("ok", true)
+                }
+                "client" -> {
+                    swFlagSeen.add(b.get("serviceWorker")?.asBoolean() == true)
+                    null
+                }
+                "find", "findNext", "clearMatches" -> {
+                    findOps.add(b.get("op").asText() to b)
+                    null
+                }
+                else -> null
+            }
+        }
+
+        val workerBrowser = WorkerBrowser(rpc = { peer }, extension = { "test-extension" })
+        RemoteBrowsers.factory = workerBrowser
+        val view = WebView(android.content.ContextWrapper(null))
+        try {
+            val id = assertNotNull(pageId.get())
+            val findLatch = CountDownLatch(1)
+            val findResult = AtomicReference<Triple<Int, Int, Boolean>?>()
+            val onMainThread = AtomicReference<Boolean?>()
+
+            view.setFindListener { active, count, done ->
+                onMainThread.set(Looper.myLooper() == Looper.getMainLooper())
+                findResult.set(Triple(active, count, done))
+                findLatch.countDown()
+            }
+
+            view.findAllAsync("stream")
+            view.findNext(true)
+            view.clearMatches()
+
+            // Deliver findResult through WorkerBrowser.event
+            workerBrowser.event(
+                mapper.createObjectNode()
+                    .put("id", id)
+                    .put("event", "findResult")
+                    .set("data", mapper.createObjectNode().put("active", 1).put("count", 3)),
+            )
+            assertTrue(findLatch.await(5, TimeUnit.SECONDS), "findResult must invoke FindListener")
+            assertEquals(true, onMainThread.get())
+            assertEquals(Triple(1, 3, true), findResult.get())
+
+            // Register ServiceWorkerClient and verify intercept round-trip via WorkerBrowser.event
+            android.webkit.ServiceWorkerController.getInstance().setServiceWorkerClient(object : android.webkit.ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                    return android.webkit.WebResourceResponse(
+                        "application/json",
+                        "utf-8",
+                        java.io.ByteArrayInputStream("""{"ok":true}""".toByteArray()),
+                    )
+                }
+            })
+            val interceptReply = workerBrowser.event(
+                mapper.createObjectNode()
+                    .put("id", id)
+                    .put("event", "intercept")
+                    .set("data", mapper.createObjectNode().put("url", "https://example.com/api").put("method", "GET")),
+            )
+            assertNotNull(interceptReply)
+            assertEquals("application/json", interceptReply.get("mime").asText())
+            assertEquals("""{"ok":true}""", String(java.util.Base64.getDecoder().decode(interceptReply.get("body").asText())))
+
+            // Wait briefly for async op queue to flush find/client ops
+            val deadline = System.currentTimeMillis() + 5_000
+            while (System.currentTimeMillis() < deadline && (findOps.size < 3 || !swFlagSeen.contains(true))) {
+                Thread.sleep(25)
+            }
+            assertEquals(listOf("find", "findNext", "clearMatches"), findOps.map { it.first })
+            assertEquals("stream", findOps[0].second.get("text").asText())
+            assertTrue(swFlagSeen.contains(true), "ServiceWorkerClient registration must send serviceWorker=true")
+        } finally {
+            android.webkit.ServiceWorkerController.getInstance().setServiceWorkerClient(null)
+            view.destroy()
+        }
+    }
 }

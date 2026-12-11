@@ -22,6 +22,8 @@ internal interface WebViewBackend {
     fun clearCache()
     fun clearStorage(origin: String?)
     fun find(text: String)
+    fun findNext(forward: Boolean)
+    fun clearMatches()
     fun evaluate(script: String, callback: ValueCallback<String>?)
     fun addJavascriptInterface(obj: Any, name: String)
     fun removeJavascriptInterface(name: String)

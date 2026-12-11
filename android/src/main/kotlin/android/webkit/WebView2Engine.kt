@@ -284,7 +284,32 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (o != null) devTools(core, "Storage.clearDataForOrigin", JSONObject().put("origin", o).put("storageTypes", "all").toString())
     }
 
-    override fun find(text: String) {}
+    override fun find(text: String) {
+        withPage { core ->
+            execute(core, WebViewFind.findScript(text)) { raw ->
+                val (active, count) = WebViewFind.parseResult(raw)
+                main.post { view.reportFind(active, count) }
+            }
+        }
+    }
+
+    override fun findNext(forward: Boolean) {
+        withPage { core ->
+            execute(core, WebViewFind.findNextScript(forward)) { raw ->
+                val (active, count) = WebViewFind.parseResult(raw)
+                main.post { view.reportFind(active, count) }
+            }
+        }
+    }
+
+    override fun clearMatches() {
+        withPage { core ->
+            execute(core, WebViewFind.clearMatchesScript()) { raw ->
+                val (active, count) = WebViewFind.parseResult(raw)
+                main.post { view.reportFind(active, count) }
+            }
+        }
+    }
 
     private fun onNavigationStarting(a: Pointer) {
         val url = Com.getString(a, 3) ?: return
@@ -422,18 +447,31 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
                 }
             }
             if (overridesLoadResource) main.post { view.client.onLoadResource(view, url) }
-            if (!overridesIntercept) return
+            val swClient = ServiceWorkerController.currentClient()
+            if (!overridesIntercept && swClient == null) return
             val req = WebResourceRequestImpl(
                 Uri.parse(url), Com.getString(request, 5) ?: "GET", requestHeaders(request), context == CONTEXT_DOCUMENT && url == navigating, false, false,
             )
             val deferral = Com.getPtr(a, 6) ?: return
             Com.addRef(a)
             interceptExecutor.execute {
-                val response = try {
-                    view.client.shouldInterceptRequest(view, req)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                val clientResponse = if (overridesIntercept) {
+                    try {
+                        view.client.shouldInterceptRequest(view, req)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                        null
+                    }
+                } else {
                     null
+                }
+                val response = clientResponse ?: swClient?.let { sw ->
+                    try {
+                        sw.shouldInterceptRequest(req)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "ServiceWorkerClient.shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                        null
+                    }
                 }
                 val body = response?.let { r -> runCatching { r.getData()?.use { it.readBytes() } }.getOrNull() }
                 rt.post {

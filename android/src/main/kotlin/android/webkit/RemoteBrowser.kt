@@ -150,7 +150,8 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
                 .put("console", chromeOverridden("onConsoleMessage", ConsoleMessage::class.java))
                 .put("alert", chromeOverridden("onJsAlert", WebView::class.java, String::class.java, String::class.java, JsResult::class.java))
                 .put("confirm", chromeOverridden("onJsConfirm", WebView::class.java, String::class.java, String::class.java, JsResult::class.java))
-                .put("prompt", chromeOverridden("onJsPrompt", WebView::class.java, String::class.java, String::class.java, String::class.java, JsPromptResult::class.java)),
+                .put("prompt", chromeOverridden("onJsPrompt", WebView::class.java, String::class.java, String::class.java, String::class.java, JsPromptResult::class.java))
+                .put("serviceWorker", ServiceWorkerController.currentClient() != null),
         )
     }
 
@@ -188,7 +189,13 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
     override fun goForward() = sendOp("forward", JSONObject())
     override fun clearCache() = sendOp("clearCache", JSONObject())
     override fun clearStorage(origin: String?) = sendOp("clearStorage", JSONObject().put("origin", origin ?: JSONObject.NULL))
-    override fun find(text: String) {}
+    override fun find(text: String) {
+        if (destroyed) return
+        sendOp("find", JSONObject().put("text", text.take(WebViewFind.MAX_QUERY_LENGTH)))
+    }
+
+    override fun findNext(forward: Boolean) = sendOp("findNext", JSONObject().put("forward", forward))
+    override fun clearMatches() = sendOp("clearMatches", JSONObject())
 
     override fun evaluate(script: String, callback: ValueCallback<String>?) {
         if (destroyed) {
@@ -314,8 +321,14 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
                 val level = runCatching { ConsoleMessage.MessageLevel.valueOf(d.optString("level", "LOG")) }.getOrDefault(ConsoleMessage.MessageLevel.LOG)
                 view.chromeClient?.onConsoleMessage(ConsoleMessage(d.optString("message"), d.optString("source"), d.optInt("line"), level))
             }
+            "findResult" -> main.post {
+                view.reportFind(d.optInt("active", 0), d.optInt("count", 0))
+            }
             "intercept" -> {
-                val response = runCatching { view.client.shouldInterceptRequest(view, request(d)) }.getOrNull() ?: return null
+                val req = request(d)
+                val response = runCatching { view.client.shouldInterceptRequest(view, req) }.getOrNull()
+                    ?: runCatching { ServiceWorkerController.currentClient()?.shouldInterceptRequest(req) }.getOrNull()
+                    ?: return null
                 val body = runCatching { response.getData()?.use { it.readNBytes(MAX_BODY) } }.getOrNull() ?: ByteArray(0)
                 val headers = JSONObject()
                 response.getResponseHeaders()?.forEach { (k, v) -> headers.put(k, v) }
