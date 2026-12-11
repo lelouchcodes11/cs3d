@@ -446,7 +446,8 @@ private fun HomeHeader(vm: HomeViewModel, apiName: String?, rowNames: List<Strin
             IconButton(Icons.Refresh, {
                 // a check window (captcha) of an extension and a hidden Cloudflare check that hold the page up are closed first, then the page loads again
                 com.lagradost.desktop.runtime.web.CloudflareGate.cancelSolves()
-                com.lagradost.desktop.isolate.RemoteBrowserHost.cancelWindows()
+                com.lagradost.desktop.runtime.web.CloudflareGate.clearRetryCooldowns()
+                com.lagradost.desktop.isolate.RemoteBrowserHost.cancelWindows(fromReload = true)
                 com.lagradost.desktop.ui.DesktopUiHost.cancelPageDialogs()
                 HomeLayout.clearMixedCache()
                 vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false)
