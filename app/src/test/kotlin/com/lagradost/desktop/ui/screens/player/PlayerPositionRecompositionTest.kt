@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -21,7 +22,9 @@ import com.lagradost.cloudstream3.ui.player.CSPlayerLoading
 import com.lagradost.desktop.player.ScreenText
 import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.FluentTheme
+import com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy
 import com.lagradost.desktop.ui.fluent.Motion
+import com.lagradost.desktop.ui.fluent.UiMotionPolicy
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -854,6 +857,7 @@ class PlayerPositionRecompositionTest {
         var light by mutableStateOf(false)
         var motion by mutableStateOf(Motion.Full)
         var minimized by mutableStateOf(false)
+        var focused by mutableStateOf(true)
 
         var pillCompositions = 0
         var lastPulseActive = false
@@ -862,17 +866,25 @@ class PlayerPositionRecompositionTest {
         compose.mainClock.autoAdvance = false
         compose.setContent {
             FluentTheme {
-                LivePill(
-                    stateKey = "live-pill-test",
-                    liveAtEdge = { atLive },
-                    liveBehindMs = { behindMs },
-                    isLight = { light },
-                    motion = { motion },
-                    isMinimized = { minimized },
-                    onTooltip = { lastTooltip = it },
-                    onCompose = { pillCompositions++ },
-                    onPulseActive = { lastPulseActive = it },
-                )
+                CompositionLocalProvider(
+                    LocalUiMotionPolicy provides UiMotionPolicy(
+                        windowActive = focused && !minimized,
+                        motion = motion,
+                        light = light,
+                    ),
+                ) {
+                    LivePill(
+                        stateKey = "live-pill-test",
+                        liveAtEdge = { atLive },
+                        liveBehindMs = { behindMs },
+                        isLight = { light },
+                        motion = { motion },
+                        isMinimized = { minimized },
+                        onTooltip = { lastTooltip = it },
+                        onCompose = { pillCompositions++ },
+                        onPulseActive = { lastPulseActive = it },
+                    )
+                }
             }
         }
         compose.mainClock.advanceTimeByFrame()
@@ -913,6 +925,16 @@ class PlayerPositionRecompositionTest {
         compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
         assertEquals(true, lastPulseActive, "LivePill should pulse when at live, not light, Motion.Full, and not minimized")
+
+        focused = false
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(false, lastPulseActive, "LivePill must stop pulsing when the window loses focus")
+
+        focused = true
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(true, lastPulseActive, "LivePill should resume pulsing when the window regains focus")
 
         // 7. Behind live: 4 Hz liveBehindMs updates must bucket to 1 Hz
         atLive = false

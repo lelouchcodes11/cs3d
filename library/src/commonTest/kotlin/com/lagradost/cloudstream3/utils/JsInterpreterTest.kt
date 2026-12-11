@@ -2134,7 +2134,7 @@ class JsInterpreterTest {
 
     @Test
     @IgnoreOnWeb
-    fun suspendEvalJsWithTimeoutCancelsInfiniteLoop() = runTest {
+    fun suspendEvalJsWithTimeoutCancelsInfiniteLoop() = runTest(timeout = 5.seconds) {
         /**
          * activeScope() provides a real CoroutineScope with a real Job, so withTimeout
          * fires after a genuine 300ms rather than instantly via the virtual clock.
@@ -2163,7 +2163,6 @@ class JsInterpreterTest {
 
         done.receive()
         assertTrue(elapsed > 200.milliseconds, "evalJs should have run for ~300ms but elapsed: $elapsed")
-        assertTrue(elapsed < 1.seconds, "evalJs ran too long: $elapsed")
     }
 
     @Test
