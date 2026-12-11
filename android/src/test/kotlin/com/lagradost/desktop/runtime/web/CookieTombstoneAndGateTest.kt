@@ -69,6 +69,77 @@ class CookieTombstoneAndGateTest {
     }
 
     @Test
+    fun cancelSolvesThenClearRetryCooldownsIgnoresSubsequentMarkFailed() {
+        val host = "reload-race.example.com"
+        val cancelCalls = AtomicInteger(0)
+        val solve = CloudflareGate.beginSolve(host) { cancelCalls.incrementAndGet() }
+        try {
+            CloudflareGate.cancelSolves()
+            assertEquals(1, cancelCalls.get(), "cancelSolves must invoke solve.cancel()")
+            assertTrue(solve.cancelled, "cancelSolves must mark solve.cancelled before invoking cancel()")
+
+            CloudflareGate.clearRetryCooldowns()
+            assertTrue(CloudflareGate.allowsSolvingPolicy(host))
+
+            // Stale solve unwinds asynchronously and reports failure
+            CloudflareGate.markFailed(solve)
+            assertFalse(CloudflareGate.recentlyFailed(host), "Cancelled solve from older epoch must not write failedHosts")
+            assertTrue(CloudflareGate.allowsSolvingPolicy(host), "Host must remain solvable after Home Reload")
+        } finally {
+            CloudflareGate.endSolve(solve)
+        }
+    }
+
+    @Test
+    fun clearRetryCooldownsBlocksStaleEpochMarkFailedWithoutCancel() {
+        val host = "epoch-race.example.com"
+        val solve = CloudflareGate.beginSolve(host) {}
+        try {
+            CloudflareGate.clearRetryCooldowns()
+            assertFalse(solve.cancelled)
+
+            CloudflareGate.markFailed(solve)
+            assertFalse(CloudflareGate.recentlyFailed(host), "Solve from older clearEpoch must not write failedHosts")
+            assertTrue(CloudflareGate.allowsSolvingPolicy(host))
+        } finally {
+            CloudflareGate.endSolve(solve)
+        }
+    }
+
+    @Test
+    fun cancelSolvesKeepsCancelCooldownWithoutEscalatingToFailedHosts() {
+        val host = "stop-chip.example.com"
+        val solve = CloudflareGate.beginSolve(host) {}
+        try {
+            CloudflareGate.cancelSolves()
+            assertTrue(solve.cancelled)
+            assertFalse(CloudflareGate.allowsSolvingPolicy(host), "2-minute cancel cooldown must block immediate retries")
+            assertFalse(CloudflareGate.recentlyFailed(host), "cancelSolves alone must not write failedHosts")
+
+            // Unwinding solve reports failure after Stop was clicked
+            CloudflareGate.markFailed(solve)
+            assertFalse(CloudflareGate.recentlyFailed(host), "Cancelled solve must not escalate to 10-minute failedHosts lockout")
+            assertFalse(CloudflareGate.allowsSolvingPolicy(host), "2-minute cancel cooldown must still remain in effect")
+        } finally {
+            CloudflareGate.endSolve(solve)
+        }
+    }
+
+    @Test
+    fun uncancelledCurrentEpochSolveStillRecordsFailedCooldown() {
+        val host = "unattended-timeout.example.com"
+        val solve = CloudflareGate.beginSolve(host) {}
+        try {
+            assertFalse(solve.cancelled)
+            CloudflareGate.markFailed(solve)
+            assertTrue(CloudflareGate.recentlyFailed(host), "Genuine failure from current epoch must record failedHosts")
+            assertFalse(CloudflareGate.allowsSolvingPolicy(host))
+        } finally {
+            CloudflareGate.endSolve(solve)
+        }
+    }
+
+    @Test
     fun expiredCookieTombstonesAreTrackedBoundedAndClearedOnNewLiveCookie() {
         val host = "auth.example.com"
         WebCookies.put(WebCookie("sid", "abc", ".example.com", "/", System.currentTimeMillis() + 60_000))

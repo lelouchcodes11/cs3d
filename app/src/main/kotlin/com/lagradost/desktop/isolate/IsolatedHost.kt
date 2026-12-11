@@ -648,7 +648,7 @@ object IsolatedHost {
         }
 
     /** A hidden browser for the sandbox: opened here, with the app's cookies, and only for http(s) pages; what it sees goes back as events */
-    private suspend fun webview(req: RpcPeer.Incoming): JsonNode {
+    internal suspend fun webview(req: RpcPeer.Incoming): JsonNode {
         val b = req.body
         val url = b.get("url")?.asText().orEmpty()
         require(url.startsWith("https://") || url.startsWith("http://")) { "not a web address" }
@@ -740,7 +740,10 @@ object IsolatedHost {
                 val cookies = (initialCookies + redirectClearance).distinctBy { it.key }
                 if (cloudflareSolve) {
                     // no clearance at all (a clearance that was already there and is still good gives none that is new, and is no failure)
-                    if (clearanceMap(hostsFinal).isEmpty()) com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(host)
+                    if (clearanceMap(hostsFinal).isEmpty()) {
+                        solve?.let { com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(it) }
+                            ?: com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(host)
+                    }
                 }
                 val latestUserAgent = runCatching { WebViewResolver.webViewUserAgent ?: userAgent }.getOrNull()
                 mapper.createObjectNode().also { n ->
