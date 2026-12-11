@@ -529,4 +529,97 @@ class ExternalMpvTest {
         val vlcFallbackCmd = ExternalPlayers.vlcCommand(vlcExe, fallbackRefererLink, "Title")
         assertTrue("--http-referrer=https://fallback.example.invalid/" in vlcFallbackCmd)
     }
+
+    @Test
+    fun findUnixVlcFindsExecutableOnPathAndFallsBackToHomeLocalBinAndStandardDirs() {
+        if (System.getProperty("os.name").startsWith("Windows")) return
+        val dir = Files.createTempDirectory("unix-vlc-test").toFile()
+        try {
+            val dirWithSubdir = File(dir, "bin1").apply { mkdirs() }
+            File(dirWithSubdir, "vlc").mkdirs()
+
+            val dirWithNonExec = File(dir, "bin2").apply { mkdirs() }
+            File(dirWithNonExec, "vlc").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(false, false)
+            }
+
+            val dirWithExec = File(dir, "bin3").apply { mkdirs() }
+            val execVlc = File(dirWithExec, "vlc").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(true)
+            }
+
+            val pathEnv = listOf(dirWithSubdir.absolutePath, dirWithNonExec.absolutePath, dirWithExec.absolutePath)
+                .joinToString(File.pathSeparator)
+            assertEquals(
+                execVlc.absolutePath,
+                ExternalPlayers.findUnixVlc(pathEnv = pathEnv, home = dir.absolutePath, standardDirs = emptyList())?.absolutePath,
+            )
+
+            val fakeHome = File(dir, "home").apply { mkdirs() }
+            val stdDir = File(dir, "usr-bin").apply { mkdirs() }
+            assertEquals(null, ExternalPlayers.findUnixVlc(pathEnv = "", home = fakeHome.absolutePath, standardDirs = listOf(stdDir.absolutePath)))
+
+            val stdVlc = File(stdDir, "vlc").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(true)
+            }
+            assertEquals(
+                stdVlc.absolutePath,
+                ExternalPlayers.findUnixVlc(pathEnv = "", home = fakeHome.absolutePath, standardDirs = listOf(stdDir.absolutePath))?.absolutePath,
+            )
+
+            val localBin = File(fakeHome, ".local/bin").apply { mkdirs() }
+            val localVlc = File(localBin, "vlc").apply {
+                writeText("#!/bin/sh\n")
+                setExecutable(true)
+            }
+            assertEquals(
+                localVlc.absolutePath,
+                ExternalPlayers.findUnixVlc(pathEnv = "", home = fakeHome.absolutePath, standardDirs = listOf(stdDir.absolutePath))?.absolutePath,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mpvCommandForwardsAllowedAudioTracksAndSkipsBlockedUrls() {
+        val plainLink = runBlocking {
+            newExtractorLink("test", "Test", "https://cdn.example.invalid/video.mp4", ExtractorLinkType.VIDEO) {
+                this.audioTracks = listOf(
+                    com.lagradost.cloudstream3.newAudioFile("https://cdn.example.invalid/audio-en.m4a"),
+                    com.lagradost.cloudstream3.newAudioFile("http://127.0.0.1:8080/private.m4a"),
+                    com.lagradost.cloudstream3.newAudioFile("file:///etc/passwd"),
+                    com.lagradost.cloudstream3.newAudioFile("--script=/tmp/evil.lua"),
+                )
+            }
+        }
+        val plainCmd = ExternalPlayers.mpvCommand(exe, plainLink, "Show")
+        val sep = plainCmd.indexOf("--")
+        val audioArgs = plainCmd.filter { it.startsWith("--audio-file=") }
+        assertEquals(listOf("--audio-file=https://cdn.example.invalid/audio-en.m4a"), audioArgs)
+        assertTrue(plainCmd.indexOf(audioArgs.first()) in 1 until sep)
+
+        val interceptedLink = runBlocking {
+            newExtractorLink("test", "Test", "https://cdn.example.invalid/video.mp4", ExtractorLinkType.VIDEO) {
+                this.headers = mapOf("Authorization" to "Bearer secret")
+                this.audioTracks = listOf(
+                    com.lagradost.cloudstream3.newAudioFile("https://cdn.example.invalid/audio-ja.m4a") {
+                        this.headers = mapOf("X-Track-Token" to "abc")
+                    }
+                )
+            }
+        }
+        val dummyInterceptor = okhttp3.Interceptor { chain -> chain.proceed(chain.request()) }
+        val wrappedCmd = ExternalPlayers.mpvCommand(exe, interceptedLink, "Show", interceptor = dummyInterceptor)
+        val wrappedAudio = wrappedCmd.firstOrNull { it.startsWith("--audio-file=") }?.removePrefix("--audio-file=")
+        try {
+            assertTrue(wrappedAudio != null && wrappedAudio.startsWith("http://127.0.0.1:"), "Intercepted audio track should be wrapped via loopback proxy: $wrappedAudio")
+        } finally {
+            VideoProxyRouter.cancel(wrappedCmd.last())
+            VideoProxyRouter.cancel(wrappedAudio)
+        }
+    }
 }

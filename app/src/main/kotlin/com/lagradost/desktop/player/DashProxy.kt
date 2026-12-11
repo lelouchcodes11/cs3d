@@ -131,7 +131,7 @@ object DashProxy {
         val hasAbsoluteTemplate = TEMPLATE_URL_ATTR.findAll(transformed).any { t ->
             splitAbsoluteTemplateUrl(t.groupValues[3], entry.baseDir) != null
         }
-        if (m == null && entry.interceptor == null && !isLive && !hasAbsoluteBase && !hasAbsoluteTemplate) {
+        if (m == null && entry.interceptor == null && !isLive && !hasAbsoluteBase && !hasAbsoluteTemplate && entry.clearKeys.isEmpty()) {
             return if (text === raw) bytes else text.toByteArray(Charsets.UTF_8)
         }
         // Route absolute <BaseURL> and absolute <SegmentTemplate initialization/media> URLs through this proxy so live manifests
@@ -159,7 +159,104 @@ object DashProxy {
             val escapedSuffix = suffix.replace("&", "&amp;")
             "${t.groupValues[1]}${t.groupValues[2]}$prefix$escapedSuffix${t.groupValues[2]}"
         }
+        if (entry.clearKeys.isNotEmpty()) {
+            entry.trackPatterns = parseTrackPatterns(withTemplates)
+        }
         return withTemplates.toByteArray(Charsets.UTF_8)
+    }
+
+    private data class TrackPattern(val key: String, val initSuffix: String?, val mediaRegex: Regex?)
+
+    private val ADAPTATION_SET_RE = Regex("""<AdaptationSet\b[^>]*>([\s\S]*?)</AdaptationSet>""", RegexOption.IGNORE_CASE)
+    private val REPRESENTATION_ID_RE = Regex("""<Representation\b[^>]*\bid\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val INIT_ATTR_RE = Regex("""\binitialization\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val MEDIA_ATTR_RE = Regex("""\bmedia\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+    private fun templateToRegex(template: String): Regex {
+        val clean = template.replace("&amp;", "&").substringBefore('?').trimStart('/')
+        val sb = StringBuilder()
+        var i = 0
+        while (i < clean.length) {
+            if (clean[i] == '$') {
+                val end = clean.indexOf('$', i + 1)
+                if (end > i) {
+                    val token = clean.substring(i + 1, end)
+                    when {
+                        token.startsWith("Number") || token.startsWith("Time") -> sb.append("""[0-9a-fA-F]+""")
+                        else -> sb.append("""[^/?]+""")
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            sb.append(Regex.escape(clean[i].toString()))
+            i++
+        }
+        return Regex("""(?:^|/)""" + sb.toString() + "$")
+    }
+
+    private fun parseTrackPatterns(xml: String): List<TrackPattern> {
+        val out = ArrayList<TrackPattern>()
+        var setIndex = 0
+        for (asMatch in ADAPTATION_SET_RE.findAll(xml)) {
+            val block = asMatch.groupValues[1]
+            val initTpl = INIT_ATTR_RE.find(block)?.groupValues?.get(1)?.replace("&amp;", "&")?.substringBefore('?')
+            val mediaTpl = MEDIA_ATTR_RE.find(block)?.groupValues?.get(1)?.replace("&amp;", "&")?.substringBefore('?')
+            if (initTpl == null && mediaTpl == null) {
+                setIndex++
+                continue
+            }
+            val repIds = REPRESENTATION_ID_RE.findAll(block).map { it.groupValues[1] }.toList().ifEmpty { listOf("set$setIndex") }
+            for (repId in repIds) {
+                val resolvedInit = initTpl?.replace("\$RepresentationID\$", repId)?.trimStart('/')?.removePrefix("d/")
+                val resolvedMedia = mediaTpl?.replace("\$RepresentationID\$", repId)
+                out.add(
+                    TrackPattern(
+                        key = "as$setIndex:$repId",
+                        initSuffix = resolvedInit?.substringAfterLast("/d/", resolvedInit)?.let {
+                            if (resolvedInit.contains("/d/")) it.substringAfter('/') else resolvedInit
+                        },
+                        mediaRegex = resolvedMedia?.let(::templateToRegex),
+                    ),
+                )
+            }
+            setIndex++
+        }
+        return out
+    }
+
+    private fun streamKeyFor(entry: Entry, askedPath: String): String? {
+        val clean = askedPath.substringBefore('?').trimStart('/')
+        for (p in entry.trackPatterns) {
+            val init = p.initSuffix
+            if (init != null && (clean == init || clean.endsWith("/$init"))) return p.key
+            if (p.mediaRegex != null && p.mediaRegex.containsMatchIn(clean)) return p.key
+        }
+        return null
+    }
+
+    private fun decryptSegment(entry: Entry, askedPath: String, bytes: ByteArray): ByteArray {
+        if (entry.clearKeys.isEmpty()) return bytes
+        val streamKey = streamKeyFor(entry, askedPath)
+        return runCatching {
+            CencDecryptor.processSegment(
+                data = bytes,
+                keysByKid = entry.clearKeys,
+                lookupTrack = { tid ->
+                    streamKey?.let { entry.trackInfoByStream[it] } ?: entry.trackInfoByTrackId[tid]
+                },
+                onTracksParsed = { tracks ->
+                    for ((tid, info) in tracks) {
+                        entry.trackInfoByTrackId[tid] = info
+                    }
+                    if (streamKey != null && tracks.size == 1) {
+                        entry.trackInfoByStream[streamKey] = tracks.values.first()
+                    }
+                },
+            )
+        }.onFailure {
+            Log.w(TAG, "CENC decrypt failed for ${askedPath.takeLast(60)}: ${it.message}")
+        }.getOrDefault(bytes)
     }
 
     private val BASE_URL = Regex("""(<BaseURL[^>]*>)([^<]*)</BaseURL>""")
@@ -209,14 +306,14 @@ object DashProxy {
             val cacheKey = aheadKey(track, url)
             if (entry.ahead.containsKey(cacheKey)) continue
             if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead scheduled ${nextRest.takeLast(30)}")
-            entry.ahead[cacheKey] = java.util.concurrent.CompletableFuture.supplyAsync({ runCatching { fetchWhole(entry, url) }.onFailure { Log.w(TAG, "ahead failed: ${it.message}") }.getOrNull() }, aheadPool)
+            entry.ahead[cacheKey] = java.util.concurrent.CompletableFuture.supplyAsync({ runCatching { fetchWhole(entry, url, nextRest) }.onFailure { Log.w(TAG, "ahead failed: ${it.message}") }.getOrNull() }, aheadPool)
             entry.aheadOrder.add(cacheKey)
             while (entry.aheadOrder.size > AHEAD_LIMIT) entry.aheadOrder.poll()?.let { entry.ahead.remove(it) }
         }
     }
 
     /** The whole segment at [url] (no Range), or null when the CDN does not answer with it at once (then the player's own request takes the usual way) */
-    private fun fetchWhole(entry: Entry, url: String): Cached? {
+    private fun fetchWhole(entry: Entry, url: String, askedPath: String = ""): Cached? {
         if (entry.cancelled) return null
         val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
         val builder = Request.Builder().url(targetUrl)
@@ -235,7 +332,9 @@ object DashProxy {
                 if (r.code != 200 || entry.cancelled) { if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead answered ${r.code} ${url.takeLast(30)}"); return null }
                 if (r.body.contentLength() > AHEAD_MAX_BYTES) return null
                 for (c in r.headers("Set-Cookie")) entry.remember(r.request.url.host, c)
-                return Cached(r.header("Content-Type"), r.body.bytes())
+                val raw = r.body.bytes()
+                val body = if (entry.clearKeys.isNotEmpty()) decryptSegment(entry, askedPath, raw) else raw
+                return Cached(r.header("Content-Type"), body)
             }
         } finally {
             entry.activeCalls.remove(call)
@@ -275,7 +374,12 @@ object DashProxy {
         val headers: Map<String, String>,
         val name: String,
         val interceptor: okhttp3.Interceptor? = null,
+        val clearKeys: Map<String, ByteArray> = emptyMap(),
     ) {
+        val trackInfoByTrackId = ConcurrentHashMap<Int, CencDecryptor.TrackEncryptionInfo>()
+        val trackInfoByStream = ConcurrentHashMap<String, CencDecryptor.TrackEncryptionInfo>()
+        @Volatile
+        var trackPatterns: List<TrackPattern> = emptyList()
         val httpClient: okhttp3.OkHttpClient by lazy {
             interceptor?.let {
                 PrivateNetworkHttp.guard(
@@ -686,12 +790,20 @@ object DashProxy {
         startBehindSeconds: Double = 0.0,
         exactBandwidth: Long = 0L,
         interceptor: okhttp3.Interceptor? = null,
+        clearKeys: Map<String, String> = emptyMap(),
     ): String {
         require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "manifest.mpd" }
-        entries[id] = Entry(id, url, headers, name, interceptor).also {
+        val keyMap = buildMap<String, ByteArray> {
+            for ((kid, keyHex) in clearKeys) {
+                val keyBytes = CencDecryptor.hexToBytes(keyHex) ?: continue
+                val normKid = if (kid.isBlank()) "" else kid.trim().replace("-", "").lowercase()
+                put(normKid, keyBytes)
+            }
+        }
+        entries[id] = Entry(id, url, headers, name, interceptor, keyMap).also {
             it.maxBandwidth = maxBandwidth
             it.exactBandwidth = exactBandwidth
             // a live channel opened at a given distance behind its live edge (the player's seek past its memory, or another source): 0 is the default, 30 s
@@ -700,7 +812,7 @@ object DashProxy {
         return "http://127.0.0.1:${server.address.port}/d/$id/$name"
     }
 
-    private inline fun <T> upstream(entry: Entry, url: String, ex: HttpExchange, fresh: Boolean, block: (okhttp3.Response) -> T): T {
+    private inline fun <T> upstream(entry: Entry, url: String, ex: HttpExchange, fresh: Boolean, forwardRange: Boolean = true, block: (okhttp3.Response) -> T): T {
         if (entry.cancelled) throw IOException("cancelled")
         val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
         val builder = Request.Builder().url(targetUrl)
@@ -712,7 +824,7 @@ object DashProxy {
         }
         entry.cookieFor(builder.build().url.host, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { builder.header("Cookie", it) }
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
-        ex.requestHeaders.getFirst("Range")?.let { builder.header("Range", it) }
+        if (forwardRange) ex.requestHeaders.getFirst("Range")?.let { builder.header("Range", it) }
         if (fresh) builder.header("Connection", "close")
         if (ex.requestMethod.equals("HEAD", true)) builder.head()
         val call = (if (fresh) entry.freshHttpClient else entry.httpClient).newCall(builder.build())
@@ -825,7 +937,8 @@ object DashProxy {
         while (!entry.cancelled && attempt < RETRIES) {
             attempt++
             try {
-                upstream(entry, url, ex, fresh = attempt > 1) { r ->
+                val decryptWhole = !isManifest && entry.clearKeys.isNotEmpty() && !ex.requestMethod.equals("HEAD", true)
+                upstream(entry, url, ex, fresh = attempt > 1, forwardRange = !decryptWhole) { r ->
                     if (entry.cancelled) return@upstream
                     if (r.code == 404 && key != null && System.currentTimeMillis() < waitUntil) {
                         // ffmpeg's answer to a 404 at the live edge is to skip to the next number and later come back to
@@ -871,6 +984,18 @@ object DashProxy {
                     if (ex.requestMethod.equals("HEAD", true)) {
                         ex.responseHeaders.add("Content-Length", maxOf(length, 0).toString())
                         ex.sendResponseHeaders(r.code, -1)
+                        return
+                    }
+                    if (decryptWhole) {
+                        val rawBytes = body.bytes()
+                        val decrypted = decryptSegment(entry, asked, rawBytes)
+                        started = true
+                        if (!serveCached(ex, Cached(r.header("Content-Type"), decrypted))) {
+                            ex.responseHeaders.add("Content-Type", r.header("Content-Type") ?: "application/octet-stream")
+                            ex.sendResponseHeaders(200, decrypted.size.toLong())
+                            ex.responseBody.write(decrypted)
+                        }
+                        if (key != null) { if (entry.last[key] != rest) entry.sentCount.merge(key, 1, Int::plus); entry.last[key] = rest }
                         return
                     }
                     started = true

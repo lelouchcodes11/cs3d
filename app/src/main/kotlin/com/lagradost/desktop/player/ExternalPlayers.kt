@@ -173,6 +173,11 @@ object ExternalPlayers {
             }
         }
         title?.replace("\"", "'")?.takeIf { it.isNotBlank() }?.let { command += "--force-media-title=$it" }
+        for (track in link.audioTracks) {
+            if (!isAllowedPlaybackUrl(track.url)) continue
+            val audioAddress = VideoProxyRouter.wrapAudioTrack(link, track, interceptor = interceptor)
+            command += "--audio-file=$audioAddress"
+        }
         for (file in subtitleFiles) command += "--sub-file=${file.absolutePath}"
         if (startSeconds != null && startSeconds > 5) command += "--start=${startSeconds.toInt()}"
         command += extraArgs
@@ -198,8 +203,9 @@ object ExternalPlayers {
     }
 
 
-    /** The full path of vlc.exe, or null when VLC is not installed */
+    /** The full path of vlc (vlc.exe on Windows, executable vlc on Unix), or null when VLC is not installed */
     fun vlcPath(): File? {
+        if (!DesktopPlatform.isWindows) return findUnixVlc()
         val candidates = ArrayList<File>()
         runCatching {
             val hives = listOf(com.sun.jna.platform.win32.WinReg.HKEY_LOCAL_MACHINE, com.sun.jna.platform.win32.WinReg.HKEY_CURRENT_USER)
@@ -216,6 +222,24 @@ object ExternalPlayers {
         }
         System.getenv("PATH")?.split(File.pathSeparator)?.forEach { candidates += File(it, "vlc.exe") }
         return candidates.firstOrNull { it.isFile }
+    }
+
+    /** Searches [pathEnv], ~/.local/bin, and [standardDirs] for an executable `vlc` binary on non-Windows hosts */
+    internal fun findUnixVlc(
+        pathEnv: String? = System.getenv("PATH"),
+        home: String? = System.getProperty("user.home"),
+        standardDirs: List<String> = UNIX_MPV_DIRS,
+    ): File? {
+        val candidates = ArrayList<File>()
+        pathEnv?.split(File.pathSeparator)?.forEach { raw ->
+            val dir = raw.trim().trim('"')
+            if (dir.isNotBlank()) candidates += File(dir, "vlc")
+        }
+        home?.takeIf { it.isNotBlank() }?.let { candidates += File(File(it, ".local/bin"), "vlc") }
+        for (dir in standardDirs) {
+            if (dir.isNotBlank()) candidates += File(dir, "vlc")
+        }
+        return candidates.firstOrNull { it.isFile && it.canExecute() }
     }
 
     /** What VLC can play: plain files and HLS (no DASH, no DRM) */
@@ -497,14 +521,9 @@ object ExternalPlayers {
                     if (!response.isSuccessful) return@runCatching null
                     val bytes = response.body.byteStream().use { it.readNBytes(MpvPlayer.SUBTITLE_DOWNLOAD_LIMIT + 1) }
                     if (bytes.isEmpty() || bytes.size > MpvPlayer.SUBTITLE_DOWNLOAD_LIMIT) return@runCatching null
-                    val head = String(bytes, 0, minOf(bytes.size, 200), Charsets.UTF_8).trimStart()
-                    if (head.startsWith("<")) return@runCatching null
-                    val ext = when {
-                        sub.mimeType.contains("vtt") -> ".vtt"
-                        sub.mimeType.contains("ass") || sub.mimeType.contains("ssa") -> ".ass"
-                        else -> ".srt"
-                    }
-                    File.createTempFile("subtitle-", ext).apply { deleteOnExit(); writeBytes(bytes) }
+                    val clean = SubtitleFiles.normalize(bytes, sub.languageCode?.takeIf { it.isNotBlank() } ?: sub.originalName)
+                        ?: return@runCatching null
+                    File.createTempFile("subtitle-", clean.extension).apply { deleteOnExit(); writeBytes(clean.bytes) }
                 }
             }.onFailure { err ->
                 if (err is com.lagradost.desktop.net.PrivateNetworkBlockedException) {

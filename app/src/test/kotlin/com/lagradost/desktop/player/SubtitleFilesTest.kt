@@ -184,4 +184,42 @@ class SubtitleFilesTest {
             SubtitleEncoding.set("")
         }
     }
+
+    @Test
+    fun ttmlIsConvertedToWebVttWithEndDurBrAndEntities() {
+        val ttml = """<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tt="http://www.w3.org/ns/ttml">
+  <body>
+    <div>
+      <p begin="00:00:01.500" end="00:00:04.250">Hello &amp; welcome<br/>to &quot;CloudStream&quot; &lt;3&gt;</p>
+      <tt:p begin="00:01:00.000" dur="00:00:05.500"><span>It&apos;s working&#33;</span></tt:p>
+    </div>
+  </body>
+</tt>"""
+        val clean = SubtitleFiles.normalize(ttml.toByteArray(Charsets.UTF_8))
+        assertNotNull(clean)
+        assertEquals(".vtt", clean.extension)
+        assertEquals(2, clean.cues)
+        assertEquals(1_500L, clean.firstCueMs)
+        assertEquals(65_500L, clean.lastCueMs)
+        assertEquals(2, clean.profile.sum())
+        val vtt = String(clean.bytes, Charsets.UTF_8)
+        assertTrue(vtt.startsWith("WEBVTT\n\n"), vtt)
+        assertTrue(vtt.contains("00:00:01.500 --> 00:00:04.250\nHello & welcome\nto \"CloudStream\" <3>"), vtt)
+        assertTrue(vtt.contains("00:01:00.000 --> 00:01:05.500\nIt's working!"), vtt)
+    }
+
+    @Test
+    fun malformedTtmlIsHandledSafelyWithoutCrashing() {
+        val malformedNoCues = """<tt><body><p begin="bad" end="worse">broken & unclosed"""
+        assertNull(SubtitleFiles.normalize(malformedNoCues.toByteArray(Charsets.UTF_8)))
+
+        val malformedPartial = """<tt><body><p begin="00:00:02.000" dur="3s">Unescaped & text</p><p begin="oops">"""
+        val clean = SubtitleFiles.normalize(malformedPartial.toByteArray(Charsets.UTF_8))
+        assertNotNull(clean)
+        assertEquals(".vtt", clean.extension)
+        assertEquals(1, clean.cues)
+        assertEquals(2_000L, clean.firstCueMs)
+        assertEquals(5_000L, clean.lastCueMs)
+    }
 }

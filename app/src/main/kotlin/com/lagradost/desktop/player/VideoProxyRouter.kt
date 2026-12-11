@@ -129,6 +129,7 @@ object VideoProxyRouter {
         dashExactBandwidth: Long = 0L,
         startBehindSeconds: Double = 0.0,
         audioLanguage: String? = null,
+        clearKeys: Map<String, String> = emptyMap(),
     ): String {
         val address = UrlFix.encode(link.url)
         return when {
@@ -139,6 +140,7 @@ object VideoProxyRouter {
                 startBehindSeconds = startBehindSeconds,
                 exactBandwidth = dashExactBandwidth,
                 interceptor = interceptor,
+                clearKeys = clearKeys,
             )
             isHls(link) -> HlsProxy.wrap(
                 url = address,

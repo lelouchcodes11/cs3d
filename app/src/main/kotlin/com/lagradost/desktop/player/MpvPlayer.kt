@@ -48,24 +48,27 @@ open class MpvPlayer internal constructor(
         internal const val SUBTITLE_DOWNLOAD_LIMIT = 24 * 1024 * 1024
 
         /** Guarded OkHttpClient for host-side subtitle downloads (blocks loopback/private IPs, DNS rebinding, and private redirects). */
-        internal fun subtitleHttpClient(timeoutSeconds: Long): okhttp3.OkHttpClient {
+        internal fun subtitleHttpClient(
+            timeoutSeconds: Long,
+            interceptor: okhttp3.Interceptor? = null,
+        ): okhttp3.OkHttpClient {
             val base = com.lagradost.cloudstream3.app.baseClient
-            return com.lagradost.desktop.net.PrivateNetworkHttp.guard(
-                base.newBuilder()
-                    .callTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
-                    .connectTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
-                    .readTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS),
-                base.dns,
-            ).build()
+            val builder = base.newBuilder()
+                .callTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+                .connectTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+            if (interceptor != null) builder.addInterceptor(interceptor)
+            return com.lagradost.desktop.net.PrivateNetworkHttp.guard(builder, base.dns).build()
         }
 
-        /** Builds a subtitle HTTP GET request preserving [headers] and falling back to the app default User-Agent. */
+        /** Builds a subtitle HTTP GET request skipping hop-by-hop headers, preserving non-ASCII values via [com.lagradost.desktop.net.RawHeaders.set], and falling back to the app default User-Agent. */
         internal fun buildSubtitleRequest(httpUrl: okhttp3.HttpUrl, headers: Map<String, String> = emptyMap()): okhttp3.Request {
             val builder = okhttp3.Request.Builder().url(httpUrl).get()
             var hasUserAgent = false
             for ((k, v) in headers) {
+                if (HOP_HEADERS.any { k.equals(it, ignoreCase = true) }) continue
                 if (k.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
-                runCatching { builder.header(k, v) }
+                com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
             }
             if (!hasUserAgent) {
                 builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
@@ -120,7 +123,73 @@ open class MpvPlayer internal constructor(
             decoder: com.lagradost.desktop.ui.fluent.VideoDecoder,
             useNative: Boolean,
             hwdecAllowed: Boolean = com.lagradost.desktop.platform.Graphics.hwdecAllowed,
-        ): String = if (!hwdecAllowed) "no" else if (useNative) decoder.native else decoder.copy
+            isWindows: Boolean = com.lagradost.desktop.DesktopPlatform.isWindows,
+        ): String {
+            if (!hwdecAllowed) return "no"
+            if (decoder == com.lagradost.desktop.ui.fluent.VideoDecoder.Compatible) {
+                return if (isWindows) "dxva2-copy" else "vaapi-copy"
+            }
+            return if (useNative) decoder.native else decoder.copy
+        }
+
+        /** Whether a ClearKey link has no inline key (null, empty, or blank) and should query its [com.lagradost.cloudstream3.utils.DrmExtractorLink.licenseUrl]. */
+        internal fun shouldFetchClearKeyLicense(drm: com.lagradost.cloudstream3.utils.DrmExtractorLink?): Boolean =
+            drm != null && drm.key.isNullOrBlank() && !drm.licenseUrl.isNullOrBlank()
+
+        internal data class ResolvedClearKey(
+            val keySet: List<Pair<String, String>>,
+            val keyHex: String?,
+            val kidHex: String?,
+            val byKid: List<Pair<String, String>>,
+        ) {
+            fun clearKeysMap(): Map<String, String> = buildMap {
+                for ((k, v) in byKid) put(k, v)
+                if (keyHex != null) put("", keyHex)
+            }
+        }
+
+        internal fun resolveClearKey(
+            drm: com.lagradost.cloudstream3.utils.DrmExtractorLink?,
+            licensed: List<Pair<String, String>>?,
+        ): ResolvedClearKey {
+            val keySet = drm?.key?.let { clearKeyPairs(it, drm.kid, drm.kty) }.orEmpty()
+            val linkKid = drm?.kid?.let { clearKeyHex(it) }
+            val keyHex = drm?.key?.let { clearKeyHex(it) }
+                ?: keySet.firstOrNull { it.first == linkKid }?.second
+                ?: keySet.firstOrNull()?.second
+                ?: licensed?.firstOrNull()?.second
+            val kidHex = linkKid ?: licensed?.firstOrNull()?.first?.takeIf { it.isNotEmpty() }
+            val byKid = if (keyHex != null) {
+                keySet.ifEmpty { licensed.orEmpty().filter { it.first.isNotEmpty() } }
+                    .ifEmpty { listOfNotNull(kidHex?.let { it to keyHex }) }
+            } else emptyList()
+            return ResolvedClearKey(keySet, keyHex, kidHex, byKid)
+        }
+
+        /**
+         * Builds `demuxer-lavf-o` options for mpv. On Windows, native `decryption_keys` / `cenc_decryption_keys` are passed
+         * to bundled FFmpeg. On Linux, plural `decryption_keys` are unsupported by system `libmpv` so multi-KID DASH streams
+         * decrypt in [DashProxy] (`proxyDecrypt = true`, omitting FFmpeg decryption options), while single-key non-DASH streams
+         * pass only singular `decryption_key` / `cenc_decryption_key`.
+         */
+        internal fun buildDemuxerLavfOptions(
+            keyHex: String?,
+            byKid: List<Pair<String, String>>,
+            isWindows: Boolean = com.lagradost.desktop.DesktopPlatform.isWindows,
+            proxyDecrypt: Boolean = false,
+        ): String = buildString {
+            append(HTTP_RECONNECT_OPTS)
+            if (keyHex != null && !proxyDecrypt) {
+                append(",decryption_key=").append(keyHex)
+                append(",cenc_decryption_key=").append(keyHex)
+                if (isWindows && byKid.isNotEmpty()) {
+                    byKid.joinToString(":") { (k, v) -> "$k=$v" }.let { dict ->
+                        append(",decryption_keys=%").append(dict.length).append('%').append(dict)
+                        append(",cenc_decryption_keys=%").append(dict.length).append('%').append(dict)
+                    }
+                }
+            }
+        }
 
         // (in the companion so that the tests can call them: an MpvPlayer loads the native player)
         /** The (KID, key) pairs of a JSON key set, in hex: every object with a "kid" and a "k" (base64url or hex); empty for anything else */
@@ -1661,7 +1730,7 @@ open class MpvPlayer internal constructor(
         // (off this thread, then the load starts again with the key in hand, see ClearKeyLicense)
         var licensed: List<Pair<String, String>>? = null
         val licenseUrl = drm?.licenseUrl
-        if (drm != null && link != null && drm.key == null && !licenseUrl.isNullOrBlank()) {
+        if (drm != null && shouldFetchClearKeyLicense(drm) && !licenseUrl.isNullOrBlank()) {
             licensed = ClearKeyLicense.cached(licenseUrl)
             if (licensed == null) {
                 val manifestHeaders = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
@@ -1681,6 +1750,7 @@ open class MpvPlayer internal constructor(
                             manifestHeaders = manifestHeaders,
                             licenseHeaders = licenseHeaders,
                             interceptor = interceptor,
+                            explicitKid = drm.kid,
                         )
                     }.onFailure { Log.w(TAG, "license server not asked: ${it.message}") }.getOrDefault(emptyList())
                     Log.i(TAG, "license server ${licenseUrl.substringBefore('?').takeLast(40)}: ${keys.size} key(s)")
@@ -1696,10 +1766,10 @@ open class MpvPlayer internal constructor(
             }
         }
         // a set of keys by KID, as JSON (JIO TV: {"kid":..,"k":..} for each track, base64url): each one goes to the player by its KID
-        val keySet = drm?.key?.let { clearKeyPairs(it, drm.kid, drm.kty) }.orEmpty()
-        val linkKid = drm?.kid?.let { clearKeyHex(it) }
-        // the default key (for a track whose KID is in no list) is the link's own one
-        val keyHex = drm?.key?.let { clearKeyHex(it) } ?: keySet.firstOrNull { it.first == linkKid }?.second ?: keySet.firstOrNull()?.second ?: licensed?.firstOrNull()?.second
+        val resolvedClearKey = resolveClearKey(drm, licensed)
+        val keySet = resolvedClearKey.keySet
+        val keyHex = resolvedClearKey.keyHex
+        val byKid = resolvedClearKey.byKid
         if (keySet.isNotEmpty()) Log.i(TAG, "ClearKey: ${keySet.size} keys by KID (${keySet.joinToString { it.first.take(6) }}), link KID ${drm?.kid?.take(8)}")
         if (drm != null && keyHex == null) {
             // the shape only, never the key: what an extension sent that could not be read
@@ -1707,31 +1777,23 @@ open class MpvPlayer internal constructor(
             postEvent(ErrorEvent(androidx.media3.common.PlaybackException("ClearKey link without a key", null, androidx.media3.common.PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED)))
             return
         }
-        val kidHex = drm?.kid?.let { clearKeyHex(it) } ?: licensed?.firstOrNull()?.first?.takeIf { it.isNotEmpty() }
+        val proxyDecrypt = !com.lagradost.desktop.DesktopPlatform.isWindows &&
+            drm != null &&
+            keyHex != null &&
+            isDash(link) &&
+            useProxy &&
+            com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url))
+        val dashClearKeys = if (proxyDecrypt) resolvedClearKey.clearKeysMap() else emptyMap()
         // Direct HTTP/HTTPS files use stream_lavf (stream-lavf-o); HLS/DASH segments and ClearKey use demuxer_lavf (demuxer-lavf-o).
         setMpvPropertyAsync("stream-lavf-o", HTTP_RECONNECT_OPTS)
         setMpvPropertyAsync(
             "demuxer-lavf-o",
-            buildString {
-                // dropped connections (also of HLS segments) and transient CDN/network errors are retried
-                append(HTTP_RECONNECT_OPTS)
-                if (keyHex != null) {
-                    append(",decryption_key=").append(keyHex)
-                    append(",cenc_decryption_key=").append(keyHex)
-                    // FFmpeg's keys by KID are a dictionary, "kid=key:kid2=key2" ("kid:key" was not one: it was never read)
-                    // (every key a license server gave, by its KID: with only the first one listed, FFmpeg found no key for the other tracks' KIDs
-                    // and refused to decrypt them)
-                    val byKid = keySet.ifEmpty { licensed.orEmpty().filter { it.first.isNotEmpty() } }.ifEmpty { listOfNotNull(kidHex?.let { it to keyHex }) }
-                    // (as %length%text: the "=" inside would otherwise end the option for mpv's list)
-                    // under both names: "decryption_keys" is the MP4 reader's own option, and FFmpeg's DASH reader only hands on its "cenc_decryption_keys"
-                    // to the MP4 reader of each track. With the first name alone a DASH channel (JIO TV: video and audio under different KIDs) got the
-                    // first key for every track: garbled audio ("Error decoding audio"), then the next source after ~8 s.
-                    if (byKid.isNotEmpty()) byKid.joinToString(":") { (k, v) -> "$k=$v" }.let { dict ->
-                        append(",decryption_keys=%").append(dict.length).append('%').append(dict)
-                        append(",cenc_decryption_keys=%").append(dict.length).append('%').append(dict)
-                    }
-                }
-            }
+            buildDemuxerLavfOptions(
+                keyHex = keyHex,
+                byKid = byKid,
+                isWindows = com.lagradost.desktop.DesktopPlatform.isWindows,
+                proxyDecrypt = proxyDecrypt,
+            ),
         )
 
         // http-header-fields is a string list: one entry per header (commas in values stay intact with append)
@@ -1776,6 +1838,7 @@ open class MpvPlayer internal constructor(
                         dashExactBandwidth = dashExact[link.url] ?: 0L,
                         startBehindSeconds = liveStartBehindS.also { liveStartBehindS = 0.0 },
                         audioLanguage = hlsAudioLanguage,
+                        clearKeys = dashClearKeys,
                     )
                     if (!isDash(link)) hlsAddress = wrapped
                     wrapped
@@ -2198,11 +2261,11 @@ open class MpvPlayer internal constructor(
 
     internal fun downloadSubtitle(sub: SubtitleData, url: String): DownloadedSubtitle = try {
         val httpUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
-        val client = subtitleHttpClient(timeoutSeconds = 15)
+        val link = currentLink
+        val client = subtitleHttpClient(timeoutSeconds = 15, interceptor = link?.let { videoInterceptor(it) })
         var response = client.newCall(buildSubtitleRequest(httpUrl, sub.headers)).execute()
         try {
             // a subtitle on the video's own site that is refused (Movy: 403) is asked for again the way the video is (its headers, referer)
-            val link = currentLink
             fun site(u: String?) = runCatching { java.net.URI(u!!.trim()).host?.lowercase()?.split('.')?.takeLast(2)?.joinToString(".") }.getOrNull()
             if (!response.isSuccessful && link != null && site(url) != null && site(url) == site(link.url)) {
                 val sent = buildMap { putAll(link.headers); if (link.referer.isNotBlank() && link.headers.keys.none { it.equals("Referer", true) }) put("Referer", link.referer); putAll(sub.headers) }

@@ -135,6 +135,7 @@ object ClearKeyLicense {
         licenseHeaders: Map<String, String>,
         interceptor: Interceptor? = null,
         client: OkHttpClient = com.lagradost.cloudstream3.app.baseClient,
+        explicitKid: String? = null,
     ): List<Pair<String, String>> {
         val builder = client.newBuilder().callTimeout(if (interceptor != null) 30 else 12, TimeUnit.SECONDS)
         if (interceptor != null) builder.addInterceptor(interceptor)
@@ -151,7 +152,12 @@ object ClearKeyLicense {
             if (body != null) b.post(body.toRequestBody("application/json".toMediaType()))
             http.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
         }.getOrNull()
-        val kids = manifestUrl?.let { request(it, manifestHeaders, null) }?.let { manifestKids(it) }.orEmpty()
+        val manifestKidsList = manifestUrl?.let { request(it, manifestHeaders, null) }?.let { manifestKids(it) }.orEmpty()
+        val explicitKidHex = explicitKid?.let { hexOf(it) }
+        val kids = buildList {
+            addAll(manifestKidsList)
+            if (explicitKidHex != null && explicitKidHex !in this) add(explicitKidHex)
+        }
         // the way the phone asks first (a POST naming the key ids), then the plain address: the simple servers answer the same to both
         val tries: List<String?> = if (kids.isNotEmpty()) listOf(requestBody(kids), null) else listOf(null, requestBody(emptyList()))
         for (body in tries) {
@@ -170,6 +176,7 @@ object ClearKeyLicense {
         manifestUrl: String?,
         headers: Map<String, String>,
         client: OkHttpClient = com.lagradost.cloudstream3.app.baseClient,
+        explicitKid: String? = null,
     ): List<Pair<String, String>> = fetch(
         licenseUrl = licenseUrl,
         manifestUrl = manifestUrl,
@@ -177,5 +184,6 @@ object ClearKeyLicense {
         licenseHeaders = headers,
         interceptor = null,
         client = client,
+        explicitKid = explicitKid,
     )
 }

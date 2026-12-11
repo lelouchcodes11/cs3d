@@ -213,9 +213,13 @@ fun GroupBuilder.windowItems() {
 @Composable
 fun GroupBuilder.videoItems() {
     fun changed() = Appearance.save()
-    val gpuNote = if (!com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) {
-        "\nOverridden by safe graphics mode for this run (switch Graphics renderer in Settings > General > Performance and restart to use it)."
-    } else ""
+    val gpuNote = when {
+        !com.lagradost.desktop.DesktopPlatform.isWindows ->
+            "\nOnly available on Windows."
+        !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed ->
+            "\nOverridden by safe graphics mode for this run (switch Graphics renderer in Settings > General > Performance and restart to use it)."
+        else -> ""
+    }
     val hwdecNote = if (!com.lagradost.desktop.platform.Graphics.hwdecAllowed) {
         "\nOverridden by safe graphics mode for this run: software decoding (hwdec=no) is used until you switch back to a hardware renderer and restart."
     } else ""
