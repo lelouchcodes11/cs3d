@@ -56,6 +56,17 @@ object ExtensionWorker {
     @Volatile internal var pluginContext: android.content.Context? = null
     @Volatile private var appliedDns: Int = -1
 
+    private val applyingHostSettings = ThreadLocal.withInitial { false }
+    private val prefSyncLock = Any()
+    private val pendingPrefDeltas = LinkedHashMap<String, LinkedHashMap<String, JsonNode>>()
+    private val pendingClearedFiles = LinkedHashSet<String>()
+    private val extensionPrefFileName = Regex("[A-Za-z0-9._-]{1,120}")
+    private val prefSyncScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "worker-pref-sync").also { it.isDaemon = true }
+    }
+    private var pendingPrefFlush: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile private var prefDeltaSender: (suspend (JsonNode) -> Unit)? = null
+
     @JvmStatic
     fun main(args: Array<String>) {
         // the protocol owns standard output; whatever an extension prints goes to standard error (the app logs it)
@@ -70,6 +81,7 @@ object ExtensionWorker {
         appliedDns = runCatching { androidx.preference.PreferenceManager.getDefaultSharedPreferences(activity).getInt(activity.getString(R.string.dns_key), 0) }.getOrDefault(0)
         val rpc = RpcPeer("worker", System.`in`, protocolOut) { handle(it) }
         peer = rpc
+        installPrefSyncHook()
         rpc.onClosed = { reason -> System.err.println("worker: $reason"); exitProcess(0) }
         WebViewResolver.remote = RemoteBrowser { rpc }
         // an extension that builds a browser view of its own gets a page in the app's browser (see WorkerBrowser); it can also show it to the user in a window of the app
@@ -249,29 +261,125 @@ object ExtensionWorker {
         mapper.createArrayNode().also { a -> items.forEach { a.add(IsolationSerde.write(it, com.lagradost.cloudstream3.SearchResponse::class.java)) } }
 
     /**
+     * Installs the worker-side SharedPreferences commit hook that batches non-reserved preference deltas
+     * and pushes them back to the host process via `"prefsDelta"`. Local reads remain purely in-memory.
+     */
+    internal fun installPrefSyncHook(sender: (suspend (JsonNode) -> Unit)? = null) {
+        prefDeltaSender = sender ?: { payload -> peer?.call("prefsDelta", payload, 10_000) }
+        com.lagradost.desktop.runtime.SharedPreferencesImpl.onCommitted = ::onWorkerPreferencesCommitted
+    }
+
+    private fun encodeTypedValue(value: Any?): JsonNode? = when (value) {
+        is String -> mapper.createObjectNode().put("t", "s").put("v", value)
+        is Int -> mapper.createObjectNode().put("t", "i").put("v", value)
+        is Long -> mapper.createObjectNode().put("t", "l").put("v", value)
+        is Float -> mapper.createObjectNode().put("t", "f").put("v", value)
+        is Boolean -> mapper.createObjectNode().put("t", "b").put("v", value)
+        is Set<*> -> mapper.createObjectNode().put("t", "set").also { it.set<JsonNode>("v", mapper.valueToTree(value.map { s -> s.toString() })) }
+        else -> null
+    }
+
+    internal fun onWorkerPreferencesCommitted(store: String, putKeys: Set<String>, removedKeys: Set<String>, cleared: Boolean) {
+        if (applyingHostSettings.get() == true) return
+        val isDefault = store == ExtensionKeyRegistry.DEFAULT_STORE
+        val isDataStore = store == ExtensionKeyRegistry.DATA_STORE
+        val isExtFile = !isDefault && !isDataStore && extensionPrefFileName.matches(store) && !store.contains("..")
+        if (!isDefault && !isDataStore && !isExtFile) return
+
+        val allowedPuts = if (isExtFile) putKeys else putKeys.filter { !ExtensionKeyRegistry.isAppReserved(it) }
+        val allowedRemovals = if (isExtFile) removedKeys else removedKeys.filter { !ExtensionKeyRegistry.isAppReserved(it) }
+        val forwardClear = isExtFile && cleared
+        if (!forwardClear && allowedPuts.isEmpty() && allowedRemovals.isEmpty()) return
+
+        // Read updated values directly from in-memory SharedPreferences (zero IPC on read)
+        val snapshot: Map<String, Any?> = if (allowedPuts.isNotEmpty()) com.lagradost.desktop.runtime.ContextImpl.sharedPreferences(store).all else emptyMap()
+        val encodedPuts = LinkedHashMap<String, JsonNode>()
+        for (k in allowedPuts) {
+            encodeTypedValue(snapshot[k])?.let { encodedPuts[k] = it }
+        }
+        if (!forwardClear && encodedPuts.isEmpty() && allowedRemovals.isEmpty()) return
+
+        synchronized(prefSyncLock) {
+            if (forwardClear) {
+                pendingClearedFiles += store
+                pendingPrefDeltas.remove(store)
+            }
+            if (encodedPuts.isNotEmpty() || allowedRemovals.isNotEmpty()) {
+                val map = pendingPrefDeltas.getOrPut(store) { LinkedHashMap() }
+                for (k in allowedRemovals) map[k] = mapper.createObjectNode().put("t", "rm")
+                map.putAll(encodedPuts)
+            }
+            pendingPrefFlush?.cancel(false)
+            pendingPrefFlush = prefSyncScheduler.schedule({ flushPendingPrefs() }, 50, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** Drains any batched worker preference deltas and sends them to the host process. */
+    internal fun flushPendingPrefs() {
+        val drainedDeltas: Map<String, Map<String, JsonNode>>
+        val drainedClears: Set<String>
+        synchronized(prefSyncLock) {
+            pendingPrefFlush?.cancel(false)
+            pendingPrefFlush = null
+            if (pendingPrefDeltas.isEmpty() && pendingClearedFiles.isEmpty()) return
+            drainedDeltas = pendingPrefDeltas.mapValues { LinkedHashMap(it.value) }
+            drainedClears = LinkedHashSet(pendingClearedFiles)
+            pendingPrefDeltas.clear()
+            pendingClearedFiles.clear()
+        }
+        val payload = mapper.createObjectNode()
+        val filesNode = mapper.createObjectNode()
+        for ((store, entries) in drainedDeltas) {
+            if (entries.isEmpty()) continue
+            val obj = mapper.createObjectNode()
+            entries.forEach { (k, spec) -> obj.set<JsonNode>(k, spec) }
+            when (store) {
+                ExtensionKeyRegistry.DEFAULT_STORE -> payload.set<JsonNode>("default", obj)
+                ExtensionKeyRegistry.DATA_STORE -> payload.set<JsonNode>("store", obj)
+                else -> filesNode.set<JsonNode>(store, obj)
+            }
+        }
+        if (filesNode.size() > 0) payload.set<JsonNode>("files", filesNode)
+        if (drainedClears.isNotEmpty()) {
+            val arr = mapper.createArrayNode()
+            drainedClears.forEach { arr.add(it) }
+            payload.set<JsonNode>("clearedFiles", arr)
+        }
+        if (payload.size() == 0) return
+        val sender = prefDeltaSender ?: return
+        runCatching { runBlocking { sender(payload) } }
+            .onFailure { Log.w(TAG, "failed to sync worker preference delta to host: ${it.message}") }
+    }
+
+    /**
      * What the app tells this process (see IsolatedHost.settingsSnapshot): its settings that extensions read, the data store keys that are an extension's, the
      * extensions' own preference files (what the user changes on an extension's settings page) and the browser's user agent. Merged into this process's preferences:
      * what an extension saved here itself (a token it refreshed) is not taken away.
      */
     internal fun applySettings(payload: JsonNode) {
         val ctx = AndroidRuntime.context
-        payload.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }?.let { Log.i(TAG, "the app's user agent: $it"); WebViewResolver.webViewUserAgent = it; com.lagradost.desktop.runtime.web.WebRuntime.reportedUserAgent = it }
-        val defaultPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
-        merge(defaultPrefs, payload.get("default"))
-        merge(ctx.getSharedPreferences("rebuild_preference", 0), payload.get("store"))
-        payload.get("files")?.fields()?.forEach { (name, values) -> if (Regex("[A-Za-z0-9._-]{1,120}").matches(name)) merge(ctx.getSharedPreferences(name, 0), values) }
-        // settings that take effect only when the HTTP client or provider config is updated (the worker started before it received the app's settings,
-        // and the user can also change DNS at runtime without restarting)
-        runCatching {
-            val dns = defaultPrefs.getInt(ctx.getString(R.string.dns_key), 0)
-            if (dns != appliedDns) {
-                appliedDns = dns
-                app.initClient(ctx, ignoreSSL = false)
-                @OptIn(UnsafeSSL::class)
-                insecureApp.initClient(ctx, ignoreSSL = true)
-                Log.i(TAG, "applied DNS setting $dns in the sandbox")
+        applyingHostSettings.set(true)
+        try {
+            payload.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }?.let { Log.i(TAG, "the app's user agent: $it"); WebViewResolver.webViewUserAgent = it; com.lagradost.desktop.runtime.web.WebRuntime.reportedUserAgent = it }
+            val defaultPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+            merge(defaultPrefs, payload.get("default"))
+            merge(ctx.getSharedPreferences("rebuild_preference", 0), payload.get("store"))
+            payload.get("files")?.fields()?.forEach { (name, values) -> if (Regex("[A-Za-z0-9._-]{1,120}").matches(name)) merge(ctx.getSharedPreferences(name, 0), values) }
+            // settings that take effect only when the HTTP client or provider config is updated (the worker started before it received the app's settings,
+            // and the user can also change DNS at runtime without restarting)
+            runCatching {
+                val dns = defaultPrefs.getInt(ctx.getString(R.string.dns_key), 0)
+                if (dns != appliedDns) {
+                    appliedDns = dns
+                    app.initClient(ctx, ignoreSSL = false)
+                    @OptIn(UnsafeSSL::class)
+                    insecureApp.initClient(ctx, ignoreSSL = true)
+                    Log.i(TAG, "applied DNS setting $dns in the sandbox")
+                }
+                MainAPI.settingsForProvider.enableAdult = defaultPrefs.getBoolean(ctx.getString(R.string.enable_nsfw_on_providers_key), false)
             }
-            MainAPI.settingsForProvider.enableAdult = defaultPrefs.getBoolean(ctx.getString(R.string.enable_nsfw_on_providers_key), false)
+        } finally {
+            applyingHostSettings.set(false)
         }
     }
 

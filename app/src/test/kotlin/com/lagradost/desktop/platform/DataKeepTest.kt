@@ -82,9 +82,10 @@ class DataKeepTest {
                 .putString("PLUGINS_KEY", "[{\"name\":\"demo\"}]")
                 .putString("REPOSITORIES_KEY", "[{\"url\":\"https://example.test\"}]")
                 .commit()
-            // Subsequent single-key commit lands in rebuild_preference.xml.wal only
+            // Subsequent single-key commit lands in rebuild_preference.xml.wal (in shared_prefs_runtime/) only
             prefs.edit().putLong("0/VIDEO_POS_DUR/42", 98765L).commit()
-            val wal = File(data, "shared_prefs/rebuild_preference.xml.wal")
+            val wal = com.lagradost.desktop.runtime.SharedPreferencesImpl.walFileFor(prefsFile)
+            assertFalse(File(data, "shared_prefs/rebuild_preference.xml.wal").exists(), "WAL must not live in shared_prefs/")
             assertTrue(wal.isFile && wal.length() > 0L, "Expected latest commit to be in WAL before backup")
 
             PrefsBackup.snapshotNow("wal-backup-test")

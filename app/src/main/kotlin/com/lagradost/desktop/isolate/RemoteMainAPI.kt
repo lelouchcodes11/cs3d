@@ -133,6 +133,7 @@ class RemoteMainAPI internal constructor(
     }
 
     val className: String? get() = meta.className
+    override val overrideClassName: String? get() = meta.className ?: super.overrideClassName
     val isClone: Boolean get() = meta.cloneOf != null
 
     /** This provider under another name and address (Settings > General > Clone site) */

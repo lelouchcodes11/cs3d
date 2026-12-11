@@ -78,9 +78,12 @@ object ResetApp {
 
     private fun resetSettings(dir: File): Int {
         var left = 0
+        val settingsXml = File(dir, "shared_prefs/$SETTINGS_FILE")
         val settingsLock = SETTINGS_FILE.removeSuffix(".xml") + ".lock"
         for (f in listOf(
-            File(dir, "shared_prefs/$SETTINGS_FILE"),
+            settingsXml,
+            SharedPreferencesImpl.walFileFor(settingsXml),
+            SharedPreferencesImpl.lockFileFor(settingsXml),
             File(dir, "shared_prefs/$SETTINGS_FILE.wal"),
             File(dir, "shared_prefs/$settingsLock"),
             File(dir, "window.properties"),

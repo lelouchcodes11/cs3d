@@ -167,6 +167,8 @@ internal object SandboxRules {
         val fileName = if (lastSep >= 0) path.substring(lastSep + 1) else path
         if ((fileName.startsWith("ipc-") || fileName.startsWith("devserver-")) && fileName.endsWith(".token")) return true
         if (path.endsWith("\\backups") || path.contains("\\backups\\")) return true
+        val sidecarDir = "\\${com.lagradost.desktop.runtime.SharedPreferencesImpl.SIDECAR_DIR_NAME}"
+        if (path.endsWith(sidecarDir) || path.contains("$sidecarDir\\")) return true
         val prefIdx = path.lastIndexOf("\\shared_prefs\\")
         if (prefIdx >= 0) {
             val prefName = path.substring(prefIdx + "\\shared_prefs\\".length)

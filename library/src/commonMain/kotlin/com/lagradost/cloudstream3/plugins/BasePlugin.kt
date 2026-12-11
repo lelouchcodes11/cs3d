@@ -64,9 +64,10 @@ abstract class BasePlugin {
     var filename: String? = null
 
     companion object {
-        /** True while the app makes a copy of an extension only to show its settings page (the extension itself runs in the sandbox): nothing it registers counts */
-        @kotlin.concurrent.Volatile
-        var registrationSuppressed: Boolean = false
+        /** True on the current thread while the app makes a copy of an extension only to show its settings page (the extension itself runs in the sandbox): nothing it registers counts */
+        var registrationSuppressed: Boolean
+            get() = isRegistrationSuppressedForCurrentThread()
+            set(value) = setRegistrationSuppressedForCurrentThread(value)
     }
 
     @Serializable

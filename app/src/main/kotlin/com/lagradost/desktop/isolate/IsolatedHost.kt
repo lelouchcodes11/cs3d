@@ -408,8 +408,16 @@ object IsolatedHost {
 
     private val sensitive = Regex("token|secret|password|passwd|credential|cookie|session|pin\\b|auth", RegexOption.IGNORE_CASE)
 
-    /** What of the app's data store (the profiles' library, history and accounts, sign-ins) is not an extension's setting: stays in the app */
-    private val appStoreKey = Regex("^(\\d+/|data_store_helper|BACKUP_|download|auth_|subs_|seen_providers|result_|mal_|anilist_|simkl_|kitsu_|oauth)|token|secret|password|passwd|credential|cookie|session|account|\\bpin\\b", RegexOption.IGNORE_CASE)
+    /** Sensitive unregistered key heuristic for the app's data store; host-owned namespaces are enforced by [ExtensionKeyRegistry.isAppReserved]. */
+    private val appStoreKey = Regex("token|secret|password|passwd|credential|cookie|session|account|\\bpin\\b", RegexOption.IGNORE_CASE)
+
+    private val extensionPrefFileName = Regex("[A-Za-z0-9._-]{1,120}")
+    private val hostPrefFiles = setOf("com.lagradost.cloudstream3_preferences", "rebuild_preference")
+
+    private fun isValidExtensionPrefFile(name: String): Boolean =
+        extensionPrefFileName.matches(name) &&
+            !name.contains("..") &&
+            name.lowercase() !in hostPrefFiles
 
     private fun typed(values: Map<String, *>, keep: (String) -> Boolean): JsonNode {
         val node = mapper.createObjectNode()
@@ -508,6 +516,169 @@ object IsolatedHost {
             rpc.call("settings", settingsDelta(lastSentSettings, snapshot), 30_000)
             lastSentSettings = snapshot
             settingsHash = hash
+        }
+    }
+
+    internal fun lastSentSettingsForTest(): JsonNode? = lastSentSettings
+
+    internal fun setLastSentSettingsForTest(snapshot: JsonNode?) {
+        lastSentSettings = snapshot
+        settingsHash = snapshot?.toString()?.hashCode() ?: 0
+        lastSettingsCheck = if (snapshot != null) System.currentTimeMillis() else 0L
+    }
+
+    private fun isTypedSpecValid(spec: JsonNode): Boolean {
+        val type = spec.get("t")?.asText() ?: return false
+        if (type == "rm") return true
+        val v = spec.get("v") ?: return false
+        if (v.isNull) return false
+        return when (type) {
+            "s", "i", "l", "f", "b" -> true
+            "set" -> v.isArray
+            else -> false
+        }
+    }
+
+    /**
+     * Applies a guarded preference delta pushed from the sandboxed worker to host SharedPreferences.
+     * Rejects app-reserved keys and pre-existing unregistered host secrets, records allowed keys in
+     * [ExtensionKeyRegistry], persists changes, and patches [lastSentSettings] atomically under [settingsLock]
+     * so [syncSettings] does not echo worker changes back.
+     */
+    internal suspend fun applyWorkerPrefsDelta(payload: JsonNode) {
+        if (!payload.isObject) return
+        settingsLock.withLock {
+            val ctx = AndroidRuntime.context
+            val defaultStore = androidx.preference.PreferenceManager.getDefaultSharedPreferencesName(ctx)
+            val defaultPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+            val storePrefs = ctx.getSharedPreferences(ExtensionKeyRegistry.DATA_STORE, 0)
+
+            fun applySection(
+                prefs: android.content.SharedPreferences,
+                trackedStore: String?,
+                section: JsonNode?,
+                clearFirst: Boolean,
+                allowKey: (String) -> Boolean,
+            ): Map<String, JsonNode> {
+                val accepted = LinkedHashMap<String, JsonNode>()
+                val putKeys = LinkedHashSet<String>()
+                val removedKeys = LinkedHashSet<String>()
+                val edit = prefs.edit()
+                var dirty = false
+                if (clearFirst) {
+                    edit.clear()
+                    dirty = true
+                }
+                if (section != null && section.isObject) {
+                    section.fields().forEach { (key, spec) ->
+                        if (!allowKey(key)) {
+                            Log.w(TAG, "rejected worker preference write to protected key '$key' in ${trackedStore ?: "extension file"}")
+                            return@forEach
+                        }
+                        if (!isTypedSpecValid(spec)) return@forEach
+                        val type = spec.get("t").asText()
+                        val v = spec.get("v")
+                        when (type) {
+                            "s" -> { edit.putString(key, v.asText()); putKeys += key }
+                            "i" -> { edit.putInt(key, v.asInt()); putKeys += key }
+                            "l" -> { edit.putLong(key, v.asLong()); putKeys += key }
+                            "f" -> { edit.putFloat(key, v.floatValue()); putKeys += key }
+                            "b" -> { edit.putBoolean(key, v.asBoolean()); putKeys += key }
+                            "set" -> { edit.putStringSet(key, v.map { it.asText() }.toSet()); putKeys += key }
+                            "rm" -> { edit.remove(key); removedKeys += key }
+                            else -> return@forEach
+                        }
+                        accepted[key] = spec.deepCopy()
+                        dirty = true
+                    }
+                }
+                if (dirty) edit.commit()
+                if (trackedStore != null && (putKeys.isNotEmpty() || removedKeys.isNotEmpty())) {
+                    ExtensionKeyRegistry.recordWorkerKeys(trackedStore, putKeys, removedKeys)
+                }
+                return accepted
+            }
+
+            val acceptedDefault = applySection(
+                prefs = defaultPrefs,
+                trackedStore = defaultStore,
+                section = payload.get("default"),
+                clearFirst = false,
+            ) { k ->
+                !ExtensionKeyRegistry.isAppReserved(k) &&
+                    !(sensitive.containsMatchIn(k) && defaultPrefs.contains(k) && !ExtensionKeyRegistry.isAllowed(defaultStore, k))
+            }
+
+            val acceptedStore = applySection(
+                prefs = storePrefs,
+                trackedStore = ExtensionKeyRegistry.DATA_STORE,
+                section = payload.get("store"),
+                clearFirst = false,
+            ) { k ->
+                !ExtensionKeyRegistry.isAppReserved(k) &&
+                    !(appStoreKey.containsMatchIn(k) && storePrefs.contains(k) && !ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DATA_STORE, k))
+            }
+
+            val clearedFiles = LinkedHashSet<String>()
+            payload.get("clearedFiles")?.takeIf { it.isArray }?.forEach { node ->
+                val name = node.asText()
+                if (isValidExtensionPrefFile(name)) clearedFiles += name
+                else Log.w(TAG, "rejected worker preference clear for invalid/protected file '$name'")
+            }
+
+            val acceptedFiles = LinkedHashMap<String, Map<String, JsonNode>>()
+            val fileNodes = payload.get("files")?.takeIf { it.isObject }
+            val allFileNames = LinkedHashSet<String>().apply {
+                addAll(clearedFiles)
+                fileNodes?.fieldNames()?.forEach { name ->
+                    if (isValidExtensionPrefFile(name)) add(name)
+                    else Log.w(TAG, "rejected worker preference write for invalid/protected file '$name'")
+                }
+            }
+            for (name in allFileNames) {
+                val applied = applySection(
+                    prefs = ctx.getSharedPreferences(name, 0),
+                    trackedStore = null,
+                    section = fileNodes?.get(name),
+                    clearFirst = name in clearedFiles,
+                ) { true }
+                acceptedFiles[name] = applied
+            }
+
+            // Patch lastSentSettings atomically so the next syncSettings call does not echo worker changes back
+            val previous = lastSentSettings
+            if (previous is com.fasterxml.jackson.databind.node.ObjectNode) {
+                val patched = previous.deepCopy()
+                fun patchObject(parent: com.fasterxml.jackson.databind.node.ObjectNode, field: String, updates: Map<String, JsonNode>, clearFirst: Boolean = false) {
+                    val obj = (parent.get(field) as? com.fasterxml.jackson.databind.node.ObjectNode)
+                        ?: mapper.createObjectNode().also { parent.set<JsonNode>(field, it) }
+                    if (clearFirst) obj.removeAll()
+                    for ((k, spec) in updates) {
+                        if (spec.get("t")?.asText() == "rm") obj.remove(k)
+                        else obj.set<JsonNode>(k, spec)
+                    }
+                }
+                if (acceptedDefault.isNotEmpty()) patchObject(patched, "default", acceptedDefault)
+                if (acceptedStore.isNotEmpty()) patchObject(patched, "store", acceptedStore)
+                if (allFileNames.isNotEmpty()) {
+                    val filesObj = (patched.get("files") as? com.fasterxml.jackson.databind.node.ObjectNode)
+                        ?: mapper.createObjectNode().also { patched.set<JsonNode>("files", it) }
+                    for (name in allFileNames) {
+                        patchObject(filesObj, name, acceptedFiles[name].orEmpty(), clearFirst = name in clearedFiles)
+                    }
+                }
+                lastSentSettings = patched
+                val current = settingsSnapshot()
+                val remaining = settingsDelta(patched, current)
+                val noPendingHostDelta =
+                    (remaining.get("default")?.size() ?: 0) == 0 &&
+                        (remaining.get("store")?.size() ?: 0) == 0 &&
+                        (remaining.get("files")?.size() ?: 0) == 0
+                if (noPendingHostDelta) {
+                    settingsHash = current.toString().hashCode()
+                    lastSettingsCheck = System.currentTimeMillis()
+                }
+            }
         }
     }
 
@@ -636,6 +807,10 @@ object IsolatedHost {
                 // only an extension that is in the sandbox can be moved out of it
                 val path = b.get("path")?.asText().orEmpty()
                 if (owns(path)) Isolation.moveToApp(path, b.get("reason")?.asText().orEmpty().take(80))
+                null
+            }
+            "prefsDelta" -> {
+                applyWorkerPrefsDelta(b)
                 null
             }
             else -> error("unknown request ${req.op}")

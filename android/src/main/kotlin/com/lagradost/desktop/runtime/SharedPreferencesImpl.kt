@@ -37,7 +37,7 @@ import kotlin.concurrent.write
  * which keys changed). What one window saves is therefore seen by the others and nobody's changes are wiped.
  */
 class SharedPreferencesImpl(private val file: File) : SharedPreferences {
-    private val walFile: File = File(file.path + ".wal")
+    private val walFile: File = walFileFor(file)
 
     private val lock = ReentrantReadWriteLock()
     private var map: MutableMap<String, Any?> = HashMap()
@@ -100,6 +100,8 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         private const val TYPE_FLOAT: Byte = 5
         private const val TYPE_STRING_SET: Byte = 6
 
+        const val SIDECAR_DIR_NAME = "shared_prefs_runtime"
+
         internal const val COMPACT_MAX_BYTES = 64L * 1024L
         internal const val COMPACT_MAX_RECORDS = 200
 
@@ -141,9 +143,72 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
 
         private fun fileLockFor(key: String): ReentrantLock = fileLocks.computeIfAbsent(key) { ReentrantLock() }
 
-        private fun lockFileFor(file: File): File =
-            file.parentFile?.let { File(it, "${file.nameWithoutExtension}.lock") }
-                ?: File("${file.nameWithoutExtension}.lock")
+        /** Dedicated internal runtime directory for `.wal` and `.lock` sidecars, keeping `shared_prefs/` restricted to XML files */
+        @JvmStatic
+        fun sidecarDirFor(file: File): File {
+            val parent = file.parentFile
+            return when {
+                parent != null && parent.name.equals("shared_prefs", ignoreCase = true) && parent.parentFile != null ->
+                    File(parent.parentFile, SIDECAR_DIR_NAME)
+                parent != null -> File(parent, SIDECAR_DIR_NAME)
+                else -> File(SIDECAR_DIR_NAME)
+            }
+        }
+
+        @JvmStatic
+        fun walFileFor(file: File): File = File(sidecarDirFor(file), "${file.name}.wal")
+
+        @JvmStatic
+        fun lockFileFor(file: File): File = File(sidecarDirFor(file), "${file.nameWithoutExtension}.lock")
+
+        /**
+         * Migrates or cleans up any legacy `.xml.wal` and `.lock` sidecars left inside [sharedPrefsDir] by older versions.
+         * Non-empty legacy WALs are moved into the internal runtime sidecar directory when no newer WAL exists there yet.
+         */
+        @JvmStatic
+        fun migrateLegacySidecars(sharedPrefsDir: File) {
+            if (!sharedPrefsDir.isDirectory) return
+            com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+                val entries = sharedPrefsDir.listFiles() ?: return@Supplier
+                for (entry in entries) {
+                    if (!entry.isFile) continue
+                    val name = entry.name
+                    if (name.endsWith(".xml.wal", ignoreCase = true)) {
+                        val xmlFile = File(sharedPrefsDir, name.dropLast(".wal".length))
+                        withFileLock(xmlFile) {
+                            migrateLegacyWalExclusive(xmlFile, entry)
+                        }
+                    } else if (name.endsWith(".lock", ignoreCase = true)) {
+                        runCatching { entry.delete() }
+                    }
+                }
+            })
+        }
+
+        private fun migrateLegacyWalExclusive(xmlFile: File, legacyWal: File) {
+            if (!legacyWal.isFile) return
+            val targetWal = walFileFor(xmlFile)
+            val legacyLen = legacyWal.length()
+            if (legacyLen > 0L && (!targetWal.isFile || targetWal.length() == 0L)) {
+                targetWal.parentFile?.mkdirs()
+                val moved = try {
+                    java.nio.file.Files.move(
+                        legacyWal.toPath(),
+                        targetWal.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    true
+                } catch (_: Throwable) {
+                    runCatching {
+                        legacyWal.copyTo(targetWal, overwrite = true)
+                        legacyWal.delete()
+                        true
+                    }.getOrDefault(false)
+                }
+                if (moved) return
+            }
+            runCatching { legacyWal.delete() }
+        }
 
         private fun lockKeyFor(file: File): String =
             runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
@@ -156,8 +221,9 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             var held: java.nio.channels.FileLock? = null
             try {
                 try {
-                    file.parentFile?.mkdirs()
-                    channel = FileChannel.open(lockFileFor(file).toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                    val lockFile = lockFileFor(file)
+                    lockFile.parentFile?.mkdirs()
+                    channel = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
                     held = channel.lock()
                 } catch (_: Throwable) {
                 }
@@ -225,6 +291,14 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             val records: Int,
         )
         val state = exclusive {
+            val legacyWal = File(file.path + ".wal")
+            if (legacyWal.isFile && legacyWal != walFile) {
+                migrateLegacyWalExclusive(file, legacyWal)
+            }
+            val legacyLock = file.parentFile?.let { File(it, "${file.nameWithoutExtension}.lock") }
+            if (legacyLock != null && legacyLock.isFile && legacyLock != lockFileFor(file)) {
+                runCatching { legacyLock.delete() }
+            }
             val loadedMap = load()
             val xmlStamp = stampOf(file)
             val walStamp = stampOf(walFile)
@@ -564,7 +638,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     }
 
     private fun appendWalRecord(record: ByteArray, atOffset: Long, baseXml: FileStamp): Long {
-        file.parentFile?.mkdirs()
+        walFile.parentFile?.mkdirs()
         var writtenEnd = atOffset
         FileChannel.open(walFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { ch ->
             if (ch.size() > atOffset) ch.truncate(atOffset)

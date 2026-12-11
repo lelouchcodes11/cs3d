@@ -188,6 +188,43 @@ class RemoteMainApiContractTest {
     }
 
     @Test
+    fun remoteMainApiInitAppliesOverrideDataByMetaClassName() {
+        val previousOverrideData = MainAPI.overrideData
+        try {
+            val descriptor = ProviderDescriptor(
+                name = "OriginalName",
+                mainUrl = "https://old.example",
+                lang = "en",
+                className = "RealProviderClass",
+                canBeOverridden = true,
+            )
+            val remote = RemoteMainAPI(RemoteMainAPI.Meta.from("/plugins/test.cs3", descriptor))
+            val clone = remote.cloned("ClonedName", "https://clone.example", "en")
+
+            MainAPI.overrideData = hashMapOf(
+                "RealProviderClass" to com.lagradost.cloudstream3.ProvidersInfoJson(
+                    name = "OverriddenName",
+                    url = "https://new.example",
+                    credentials = "cred-123",
+                    status = 1,
+                ),
+            )
+
+            remote.init()
+            assertEquals("OverriddenName", remote.name)
+            assertEquals("https://new.example", remote.mainUrl)
+            assertEquals("cred-123", remote.storedCredentials)
+
+            // Clones have canBeOverridden = false and must not be modified by init()
+            clone.init()
+            assertEquals("ClonedName", clone.name)
+            assertEquals("https://clone.example", clone.mainUrl)
+        } finally {
+            MainAPI.overrideData = previousOverrideData
+        }
+    }
+
+    @Test
     fun rpcTimeoutsAreClampedToApiRepositoryBounds() = runBlocking {
         val headroom = RemoteMainAPI.IPC_TIMEOUT_HEADROOM_MS
         assertEquals(5_000L + headroom, RemoteMainAPI.rpcTimeoutMs(100L, 90_000L))

@@ -242,9 +242,17 @@ object RepositoryManager {
     }
 
     /**
+     * Gets all plugins from repositories and pairs them with the repository url.
+     * Kept as an explicit 1-parameter Kotlin overload (`(RepositoryData, Continuation)` in JVM bytecode)
+     * so compiled Android extensions (e.g. Ultima) resolve the legacy descriptor without NoSuchMethodError.
+     */
+    suspend fun getRepoPlugins(repositoryData: RepositoryData): List<PluginWrapper>? =
+        getRepoPlugins(repositoryData, bypassCache = false)
+
+    /**
      * Gets all plugins from repositories and pairs them with the repository url
      */
-    suspend fun getRepoPlugins(repositoryData: RepositoryData, bypassCache: Boolean = false): List<PluginWrapper>? {
+    suspend fun getRepoPlugins(repositoryData: RepositoryData, bypassCache: Boolean): List<PluginWrapper>? {
         val repo = parseRepository(repositoryData.url, bypassCache = bypassCache) ?: return null
         val list = repo.pluginLists.amap { url ->
             parsePlugins(url, bypassCache = bypassCache).map {

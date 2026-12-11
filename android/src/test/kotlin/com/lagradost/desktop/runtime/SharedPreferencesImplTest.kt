@@ -63,7 +63,7 @@ class SharedPreferencesImplTest {
     fun crashTruncatedWalTailIsIgnoredAndSubsequentAppendsRecover() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "store.xml")
-        val wal = File(dir, "store.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val writer = SharedPreferencesImpl(file)
         writer.edit().putString("base", "v0").commit()
         writer.edit().putString("k1", "v1").commit()
@@ -90,7 +90,7 @@ class SharedPreferencesImplTest {
     fun corruptedCrcTailIsIgnored() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "store.xml")
-        val wal = File(dir, "store.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val writer = SharedPreferencesImpl(file)
         writer.edit().putString("base", "ok").commit()
         writer.edit().putString("good", "yes").commit()
@@ -142,7 +142,7 @@ class SharedPreferencesImplTest {
     fun automaticCompactionTriggersAtSizeThreshold() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "compact_size.xml")
-        val wal = File(dir, "compact_size.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val prefs = SharedPreferencesImpl(file)
         prefs.edit().putString("init", "0").commit()
 
@@ -163,7 +163,7 @@ class SharedPreferencesImplTest {
     fun automaticCompactionTriggersAtRecordThreshold() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "compact_records.xml")
-        val wal = File(dir, "compact_records.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val prefs = SharedPreferencesImpl(file)
         prefs.edit().putInt("init", 0).commit()
 
@@ -182,7 +182,7 @@ class SharedPreferencesImplTest {
     fun flushAllMaterializesWalIntoXmlAndTruncatesWal() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "flush_test.xml")
-        val wal = File(dir, "flush_test.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val prefs = SharedPreferencesImpl(file)
         prefs.edit().putString("initial", "a").commit()
         prefs.edit().putString("latest", "from-wal").putLong("pos", 123456L).commit()
@@ -201,7 +201,7 @@ class SharedPreferencesImplTest {
     fun tenSingleKeyCommitsOnTwoThousandKeyStoreWriteUnder16KbAndDoNotRewriteXml() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "rebuild_preference.xml")
-        val wal = File(dir, "rebuild_preference.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val prefs = SharedPreferencesImpl(file)
 
         // Seed a 2,000-key store (~348 KB XML)
@@ -268,7 +268,7 @@ class SharedPreferencesImplTest {
     fun manualExternalXmlEditWithUtf8BomIsDetected() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "manual.xml")
-        val wal = File(dir, "manual.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val prefs = SharedPreferencesImpl(file)
         prefs.edit().putString("k", "from-app").commit()
         prefs.edit().putString("k", "from-wal").commit()
@@ -298,17 +298,62 @@ class SharedPreferencesImplTest {
             p2.edit().putString("b", "1").commit()
 
             val prefsDir = AndroidRuntime.sharedPrefsDir()
-            assertTrue(File(prefsDir, "alpha.lock").exists(), "Per-file lock should exist for alpha")
-            assertTrue(File(prefsDir, "beta.lock").exists(), "Per-file lock should exist for beta")
+            val runtimeDir = AndroidRuntime.sharedPrefsRuntimeDir()
+            assertTrue(File(runtimeDir, "alpha.lock").exists(), "Per-file lock should exist in shared_prefs_runtime for alpha")
+            assertTrue(File(runtimeDir, "beta.lock").exists(), "Per-file lock should exist in shared_prefs_runtime for beta")
+            assertFalse(File(prefsDir, "alpha.lock").exists(), "No .lock sidecar may be created inside shared_prefs/")
+            assertFalse(File(prefsDir, "beta.lock").exists(), "No .lock sidecar may be created inside shared_prefs/")
+            assertFalse(File(prefsDir, "alpha.xml.wal").exists(), "No .wal sidecar may be created inside shared_prefs/")
             assertFalse(File(root, ".prefs.lock").exists(), "Legacy global .prefs.lock must not be created")
-            assertTrue(File(prefsDir, "alpha.xml.wal").exists())
+            assertTrue(File(runtimeDir, "alpha.xml.wal").exists(), "WAL should exist in shared_prefs_runtime for alpha")
 
             assertTrue(ctx.deleteSharedPreferences("alpha"))
             assertFalse(File(prefsDir, "alpha.xml").exists())
-            assertFalse(File(prefsDir, "alpha.xml.wal").exists())
-            assertFalse(File(prefsDir, "alpha.lock").exists())
+            assertFalse(File(runtimeDir, "alpha.xml.wal").exists())
+            assertFalse(File(runtimeDir, "alpha.lock").exists())
             // beta must remain untouched
             assertTrue(File(prefsDir, "beta.xml").exists())
+        } finally {
+            prevDataDir?.let { AndroidRuntime.init(it) }
+        }
+    }
+
+    @Test
+    fun legacySidecarsInSharedPrefsAreMigratedAndCleanedOnStartup() {
+        val prevDataDir = if (AndroidRuntime.isInitialized) AndroidRuntime.dataDir else null
+        val root = folder()
+        try {
+            val prefsDir = File(root, "shared_prefs").also { it.mkdirs() }
+            val xmlFile = File(prefsDir, "legacy.xml")
+            val writer = SharedPreferencesImpl(xmlFile)
+            writer.edit().putString("base", "v0").commit()
+            writer.edit().putString("from_wal", "migrated").commit()
+            writer.closeAndUnregister()
+
+            // Move WAL and lock back into legacy shared_prefs/ location to simulate pre-upgrade state
+            val newWal = SharedPreferencesImpl.walFileFor(xmlFile)
+            val newLock = SharedPreferencesImpl.lockFileFor(xmlFile)
+            val legacyWal = File(prefsDir, "legacy.xml.wal")
+            val legacyLock = File(prefsDir, "legacy.lock")
+            assertTrue(newWal.isFile && newWal.length() > 0L)
+            newWal.copyTo(legacyWal, overwrite = true)
+            assertTrue(newWal.delete())
+            if (newLock.exists()) newLock.delete()
+            legacyLock.writeText("")
+
+            AndroidRuntime.init(root)
+
+            assertFalse(legacyWal.exists(), "Legacy .wal in shared_prefs/ must be migrated away on startup")
+            assertFalse(legacyLock.exists(), "Legacy .lock in shared_prefs/ must be cleaned up on startup")
+            assertTrue(newWal.isFile && newWal.length() > 0L, "Migrated WAL must exist in shared_prefs_runtime/")
+
+            val reader = SharedPreferencesImpl(xmlFile)
+            try {
+                assertEquals("v0", reader.getString("base", null))
+                assertEquals("migrated", reader.getString("from_wal", null))
+            } finally {
+                reader.closeAndUnregister()
+            }
         } finally {
             prevDataDir?.let { AndroidRuntime.init(it) }
         }
@@ -327,7 +372,7 @@ class SharedPreferencesImplTest {
     fun corruptBaseXmlDuringFullReloadWithNonEmptyWalAbortsWithoutWipingAndRecovers() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "corrupt_reload.xml")
-        val wal = File(dir, "corrupt_reload.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val prefs = SharedPreferencesImpl(file)
         try {
             prefs.edit()
@@ -394,7 +439,7 @@ class SharedPreferencesImplTest {
     fun missingBaseXmlWithNonEmptyWalAbortsFullReloadWithoutWiping() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "missing_reload.xml")
-        val wal = File(dir, "missing_reload.xml.wal")
+        val wal = SharedPreferencesImpl.walFileFor(file)
         val prefs = SharedPreferencesImpl(file)
         try {
             prefs.edit()
