@@ -66,6 +66,9 @@ open class WebView : AbsoluteLayout {
         @JvmStatic
         fun getSafeBrowsingPrivacyPolicyUrl(): android.net.Uri = android.net.Uri.parse("https://www.google.com/chrome/privacy/")
 
+        @JvmStatic
+        fun getWebViewClassLoader(): ClassLoader = WebView::class.java.classLoader
+
         internal fun forEachLive(block: (WebView) -> Unit) {
             for (ref in live) {
                 val v = ref.get()

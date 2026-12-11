@@ -1,3 +1,5 @@
+@file:JvmName("AndroidView_androidKt")
+
 package androidx.compose.ui.viewinterop
 
 import android.content.Context

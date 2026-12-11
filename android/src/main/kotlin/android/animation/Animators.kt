@@ -259,6 +259,11 @@ open class ObjectAnimator : ValueAnimator() {
             ObjectAnimator().also { it.target = target; it.propertyName = propertyName; it.setIntValues(*values); it.argb = true }
     }
 
+    override fun setDuration(duration: Long): ObjectAnimator {
+        super.setDuration(duration)
+        return this
+    }
+
     override fun setTarget(target: Any?) {
         this.target = target
     }
@@ -342,4 +347,22 @@ open class AnimatorSet : Animator() {
         get() = null
         set(value) { items.forEach { it?.interpolator = value } }
     override fun isRunning(): Boolean = items.any { it.isRunning() }
+}
+
+open class StateListAnimator : Cloneable {
+    private val tuples = ArrayList<Pair<IntArray, Animator>>()
+
+    open fun addState(specs: IntArray, animator: Animator) {
+        tuples.add(specs.copyOf() to animator)
+    }
+
+    open fun jumpToCurrentState() {}
+
+    public override fun clone(): StateListAnimator {
+        val copy = StateListAnimator()
+        for ((specs, animator) in tuples) {
+            copy.addState(specs, animator.clone())
+        }
+        return copy
+    }
 }
