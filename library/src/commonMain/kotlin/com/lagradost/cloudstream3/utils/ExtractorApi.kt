@@ -450,10 +450,10 @@ private fun inferTypeFromUrl(url: String): ExtractorLinkType {
         null
     }
     return when {
-        path?.endsWith(".m3u8") == true -> ExtractorLinkType.M3U8
-        path?.endsWith(".mpd") == true -> ExtractorLinkType.DASH
-        path?.endsWith(".torrent") == true -> ExtractorLinkType.TORRENT
-        url.startsWith("magnet:") -> ExtractorLinkType.MAGNET
+        path?.endsWith(".m3u8", ignoreCase = true) == true -> ExtractorLinkType.M3U8
+        path?.endsWith(".mpd", ignoreCase = true) == true -> ExtractorLinkType.DASH
+        path?.endsWith(".torrent", ignoreCase = true) == true -> ExtractorLinkType.TORRENT
+        url.startsWith("magnet:", ignoreCase = true) -> ExtractorLinkType.MAGNET
         else -> ExtractorLinkType.VIDEO
     }
 }

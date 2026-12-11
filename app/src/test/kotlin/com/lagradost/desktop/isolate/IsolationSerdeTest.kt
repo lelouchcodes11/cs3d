@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.mapper
 import com.lagradost.cloudstream3.newAudioFile
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newMovieSearchResponse
@@ -248,5 +249,92 @@ class IsolationSerdeTest {
         val nonString = IsolationSerde.write(link, ExtractorLink::class.java) as ObjectNode
         (nonString.get("json") as ObjectNode).put("uuid", 12345)
         assertNull(IsolationSerde.read(nonString, ExtractorLink::class.java), "non-string uuid must be rejected")
+    }
+
+    private class CustomSearchItem(
+        override val name: String,
+        override val url: String,
+        override val apiName: String,
+        override var type: TvType?,
+        override var posterUrl: String? = null,
+        override var posterHeaders: Map<String, String>? = null,
+        override var id: Int? = null,
+        override var quality: com.lagradost.cloudstream3.SearchQuality? = null,
+        override var score: com.lagradost.cloudstream3.Score? = null,
+        val extraPluginField: String = "ignored",
+    ) : SearchResponse
+
+    private class CustomLoadItem(
+        override var name: String,
+        override var url: String,
+        override var apiName: String,
+        override var type: TvType,
+        override var posterUrl: String? = null,
+        override var year: Int? = null,
+        override var plot: String? = null,
+        override var score: com.lagradost.cloudstream3.Score? = null,
+        override var tags: List<String>? = null,
+        override var duration: Int? = null,
+        override var trailers: MutableList<com.lagradost.cloudstream3.TrailerData> = mutableListOf(),
+        override var recommendations: List<SearchResponse>? = null,
+        override var actors: List<com.lagradost.cloudstream3.ActorData>? = null,
+        override var comingSoon: Boolean = false,
+        override var syncData: MutableMap<String, String> = mutableMapOf(),
+        override var posterHeaders: Map<String, String>? = null,
+        override var backgroundPosterUrl: String? = null,
+        override var logoUrl: String? = null,
+        override var contentRating: String? = null,
+        override var uniqueUrl: String = url,
+        val extraPluginField: String = "ignored",
+    ) : LoadResponse
+
+    @Test
+    fun customSearchResponseAndLoadResponseMapToConcreteLibraryDtos() {
+        val customMovieSearch = CustomSearchItem("Film", "https://example.test/film", "Example", TvType.Movie, posterUrl = "https://example.test/p.jpg")
+        assertEquals(com.lagradost.cloudstream3.MovieSearchResponse::class.java.name, IsolationSerde.libraryName(customMovieSearch, SearchResponse::class.java))
+        val backMovieSearch = IsolationSerde.read(IsolationSerde.write(customMovieSearch, SearchResponse::class.java), SearchResponse::class.java)
+        assertNotNull(backMovieSearch)
+        assertTrue(backMovieSearch is com.lagradost.cloudstream3.MovieSearchResponse)
+        assertEquals("Film", backMovieSearch.name)
+
+        val customAnimeSearch = CustomSearchItem("Anime", "https://example.test/anime", "Example", TvType.Anime)
+        val backAnimeSearch = IsolationSerde.read(IsolationSerde.write(customAnimeSearch, SearchResponse::class.java), SearchResponse::class.java)
+        assertNotNull(backAnimeSearch)
+        assertTrue(backAnimeSearch is com.lagradost.cloudstream3.AnimeSearchResponse)
+
+        val customMovieLoad = CustomLoadItem(
+            name = "Custom Movie",
+            url = "https://example.test/m",
+            apiName = "Example",
+            type = TvType.Movie,
+            plot = "A custom plot",
+            recommendations = listOf(customMovieSearch),
+        )
+        assertEquals(com.lagradost.cloudstream3.MovieLoadResponse::class.java.name, IsolationSerde.libraryName(customMovieLoad, LoadResponse::class.java))
+        val backMovieLoad = IsolationSerde.read(IsolationSerde.write(customMovieLoad, LoadResponse::class.java), LoadResponse::class.java)
+        assertNotNull(backMovieLoad)
+        assertTrue(backMovieLoad is com.lagradost.cloudstream3.MovieLoadResponse)
+        assertEquals("Custom Movie", backMovieLoad.name)
+        assertEquals("https://example.test/m", backMovieLoad.dataUrl)
+        assertEquals(1, backMovieLoad.recommendations?.size)
+
+        val customSeriesLoad = CustomLoadItem("Custom Show", "https://example.test/s", "Example", TvType.TvSeries)
+        val backSeriesLoad = IsolationSerde.read(IsolationSerde.write(customSeriesLoad, LoadResponse::class.java), LoadResponse::class.java)
+        assertNotNull(backSeriesLoad)
+        assertTrue(backSeriesLoad is TvSeriesLoadResponse)
+        assertEquals("Custom Show", backSeriesLoad.name)
+    }
+
+    @Test
+    fun readRejectsInterfaceAndAbstractClassNames() {
+        val interfaceNode = mapper.createObjectNode().put("cls", SearchResponse::class.java.name).also {
+            it.set<ObjectNode>("json", mapper.createObjectNode().put("name", "x").put("url", "https://example.test").put("apiName", "Ex"))
+        }
+        assertNull(IsolationSerde.read(interfaceNode, SearchResponse::class.java), "interface class name must be rejected")
+
+        val abstractNode = mapper.createObjectNode().put("cls", com.lagradost.cloudstream3.utils.ExtractorApi::class.java.name).also {
+            it.set<ObjectNode>("json", mapper.createObjectNode())
+        }
+        assertNull(IsolationSerde.read(abstractNode, com.lagradost.cloudstream3.utils.ExtractorApi::class.java), "abstract class name must be rejected")
     }
 }

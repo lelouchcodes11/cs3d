@@ -7,28 +7,44 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.RepositoryManager
+import com.lagradost.cloudstream3.ui.player.CSPlayerLoading
+import com.lagradost.cloudstream3.ui.player.ErrorEvent
+import com.lagradost.cloudstream3.ui.player.StatusEvent
 import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.DesktopPlatform
+import com.lagradost.desktop.player.Mpv
+import com.lagradost.desktop.player.MpvPlayer
+import com.lagradost.desktop.player.VideoProxyRouter
 import com.lagradost.desktop.runtime.LogBuffer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Request
+import java.awt.GraphicsEnvironment
 import java.io.File
+import java.net.URI
+import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Headless end to end test of the extension system: downloads real plugins from repositories through
- * the ported RepositoryManager/PluginManager and exercises their providers.
+ * End-to-end test harness of the extension system: downloads real plugins from repositories through
+ * the ported RepositoryManager/PluginManager and exercises their providers, settings pages,
+ * loopback proxies, and bounded headless playback.
  *
- * Usage: ExtensionHarness <dataDir> <repos: official,phisher,megix,cnc|all> [load|full] [pluginFilter...]
+ * Usage: ExtensionHarness <dataDir> <repos: official,phisher,megix,cnc,raghav|local|all> [load|full|audit|settings|live|episodes] [pluginFilter...]
  */
 object ExtensionHarness {
     val REPOS = linkedMapOf(
@@ -46,32 +62,58 @@ object ExtensionHarness {
         var load: String = "-",
         var links: String = "-",
         var play: String = "-",
+        var mpv: String = "-",
     )
+
+    private val mpvProbeSemaphore = Semaphore(2)
 
     @JvmStatic
     fun main(args: Array<String>): Unit = runBlocking {
-        System.setProperty("java.awt.headless", "true")
+        val runStartMs = System.currentTimeMillis()
+        MpvPlayer.headless = true
         val dataDir = File(args.getOrNull(0) ?: "build/harness-data")
         val repoKeys = (args.getOrNull(1) ?: "all").let { if (it == "all") REPOS.keys.toList() else it.split(",") }
         val mode = args.getOrNull(2) ?: "load"
         val filters = args.drop(3).map { it.lowercase() }
+        val budgetSeconds = System.getProperty("harness.budgetSeconds")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val deadlineMs = if (budgetSeconds > 0L) runStartMs + budgetSeconds * 1000L else Long.MAX_VALUE
+        val timedOut = AtomicBoolean(false)
 
         val activity = DesktopBootstrap.init(dataDir)
         DesktopBootstrap.onCreate(activity, loadPlugins = false, activityLifecycle = false)
-        println("== Runtime: PluginSandbox=${com.lagradost.desktop.sandbox.PluginSandbox.state}, Isolation=${com.lagradost.desktop.isolate.Isolation.enabledSetting()}, AppContainer=${com.lagradost.desktop.isolate.AppContainerLauncher.available}")
 
-        val pluginResults = installPlugins(activity, repoKeys, filters)
+        val runtime = HarnessRuntimeSnapshot(
+            os = System.getProperty("os.name") ?: "unknown",
+            isWindows = DesktopPlatform.isWindows,
+            pluginSandboxState = com.lagradost.desktop.sandbox.PluginSandbox.state.toString(),
+            isolationEnabled = com.lagradost.desktop.isolate.Isolation.enabledSetting(),
+            fallbackAllowed = com.lagradost.desktop.isolate.Isolation.fallbackAllowed(),
+            appContainerAvailable = com.lagradost.desktop.isolate.AppContainerLauncher.available,
+            awtHeadless = GraphicsEnvironment.isHeadless(),
+            mpvAvailable = Mpv.unavailableReason == null,
+        )
+        println(
+            "== Runtime: PluginSandbox=${runtime.pluginSandboxState}, Isolation=${runtime.isolationEnabled}, " +
+                "FallbackAllowed=${runtime.fallbackAllowed}, AppContainer=${runtime.appContainerAvailable}, " +
+                "AwtHeadless=${runtime.awtHeadless}, MpvAvailable=${runtime.mpvAvailable}"
+        )
+
+        val pluginChecks = installPluginsDetailed(activity, repoKeys, filters)
         println()
         println("== Plugin load results")
-        pluginResults.toSortedMap().forEach { (k, v) -> println("   $k: $v") }
-        val failed = pluginResults.count { !it.value.startsWith("OK") }
-        println("   loaded ${pluginResults.size - failed}/${pluginResults.size}, providers: ${APIHolder.apis.size}, extractors: ${com.lagradost.cloudstream3.utils.extractorApis.size}")
+        pluginChecks.sortedBy { it.key }.forEach { println("   ${it.key}: ${it.status} (${it.detail})") }
+        val failed = pluginChecks.count { it.status != "OK" }
+        println("   loaded ${pluginChecks.size - failed}/${pluginChecks.size}, providers: ${APIHolder.apis.size}, extractors: ${com.lagradost.cloudstream3.utils.extractorApis.size}")
 
-        if (mode == "audit" || mode == "settings") {
-            testSettingsPages(activity, dataDir)
+        val settingsChecks = if (mode == "audit" || mode == "settings") {
+            testSettingsPages(activity, dataDir, deadlineMs, timedOut)
+        } else {
+            emptyList()
         }
-        if (mode == "full" || mode == "audit") {
-            testProviders(APIHolder.apis.toList())
+        val providerChecks = if (mode == "full" || mode == "audit") {
+            testProviders(APIHolder.apis.toList(), deadlineMs, timedOut)
+        } else {
+            emptyList()
         }
         if (mode == "live") liveScan(APIHolder.apis.toList())
         if (mode == "episodes") episodeDump(APIHolder.apis.toList())
@@ -83,62 +125,145 @@ object ExtensionHarness {
             println("   [${if (ev.blocked) "BLOCKED" else "AUDIT"}] ${ev.plugin}: ${ev.what}")
         }
 
-        File(dataDir, "harness-log.txt").writeText(LogBuffer.snapshot().joinToString("\n"))
+        val logs = LogBuffer.snapshot()
+        File(dataDir, "harness-log.txt").writeText(logs.joinToString("\n"))
         println("Log written to ${File(dataDir, "harness-log.txt").absolutePath}")
+
+        val report = HarnessInvariants.buildReport(
+            repoKeys = repoKeys,
+            mode = mode,
+            filters = filters,
+            durationMs = System.currentTimeMillis() - runStartMs,
+            timedOut = timedOut.get(),
+            runtime = runtime,
+            plugins = pluginChecks,
+            settings = settingsChecks,
+            providers = providerChecks,
+            logLines = logs,
+        )
+
+        val jsonOut = System.getProperty("harness.jsonOut")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: File(dataDir, "harness-report.json")
+        val junitOut = System.getProperty("harness.junitOut")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: File(dataDir, "harness-junit.xml")
+        HarnessReportWriter.writeJson(report, jsonOut)
+        HarnessReportWriter.writeJunitXml(report, junitOut)
+        println("JSON report written to ${jsonOut.absolutePath}")
+        println("JUnit XML written to ${junitOut.absolutePath}")
+
+        if (report.invariants.isNotEmpty()) {
+            println()
+            println("== Desktop invariant failures (${report.invariants.size})")
+            for (inv in report.invariants) {
+                println("   [${inv.code}] ${inv.message}")
+            }
+            kotlin.system.exitProcess(1)
+        }
         kotlin.system.exitProcess(0)
     }
 
-    private suspend fun testSettingsPages(activity: com.lagradost.cloudstream3.MainActivity, dataDir: File) {
+    private suspend fun testSettingsPages(
+        activity: com.lagradost.cloudstream3.MainActivity,
+        dataDir: File,
+        deadlineMs: Long,
+        timedOut: AtomicBoolean,
+    ): List<SettingsCheckResult> {
         val extDir = File(dataDir, "files/Extensions")
         val cs3Files = extDir.walkTopDown().filter { it.isFile && it.extension.equals("cs3", ignoreCase = true) }.sortedBy { it.name }.toList()
         println()
         println("== Settings-only instance checks under PluginSandbox (${cs3Files.size} plugins)")
         var okCount = 0
         var hasSettingsCount = 0
+        var skippedCount = 0
         var failCount = 0
+        val results = mutableListOf<SettingsCheckResult>()
         for (f in cs3Files) {
+            if (System.currentTimeMillis() >= deadlineMs) {
+                timedOut.set(true)
+                println("   [budget reached] stopping remaining settings checks")
+                break
+            }
             val name = f.nameWithoutExtension.replace(Regex("[.]-?[0-9]+$"), "")
-            val where = com.lagradost.desktop.isolate.Isolation.whereIs(f.absolutePath)
-            val reason = com.lagradost.desktop.isolate.Isolation.reasonInApp(f.absolutePath)
+            val where = com.lagradost.desktop.isolate.Isolation.whereIs(f.absolutePath)?.name
+                ?: "InApp(${com.lagradost.desktop.isolate.Isolation.reasonInApp(f.absolutePath)})"
             val beforeEvents = com.lagradost.desktop.sandbox.PluginSandbox.events().size
-            val inst = withTimeoutOrNull(30_000) { PluginManager.settingsOnlyInstance(activity, f) }
+            val outcome = withTimeoutOrNull(30_000) { PluginManager.settingsOnlyInstanceResult(activity, f) }
             val afterEvents = com.lagradost.desktop.sandbox.PluginSandbox.events()
             val newEvents = if (afterEvents.size > beforeEvents) afterEvents.subList(beforeEvents, afterEvents.size) else emptyList()
-            val evNote = if (newEvents.isEmpty()) "" else " SANDBOX=[${newEvents.joinToString("; ") { "${it.plugin}: ${it.what}" }}]"
-            if (inst != null) {
-                okCount++
-                val has = inst.openSettings != null
-                if (has) hasSettingsCount++
-                println("   $name [where=${where ?: "InApp($reason)"}]: OK (openSettings=$has)$evNote")
-            } else {
-                failCount++
-                println("   $name [where=${where ?: "InApp($reason)"}]: FAILED$evNote")
+            val evStrings = newEvents.map { "${it.plugin}: ${it.what}" }
+            val evNote = if (evStrings.isEmpty()) "" else " SANDBOX=[${evStrings.joinToString("; ")}]"
+            when (outcome) {
+                is PluginManager.SettingsOnlyResult.Loaded -> {
+                    okCount++
+                    val has = outcome.plugin.openSettings != null
+                    if (has) hasSettingsCount++
+                    println("   $name [where=$where]: OK (openSettings=$has)$evNote")
+                    results += SettingsCheckResult(name, "OK", has, where, null, evStrings)
+                }
+                is PluginManager.SettingsOnlyResult.Skipped -> {
+                    skippedCount++
+                    println("   $name [where=$where]: SKIPPED (${outcome.reason})$evNote")
+                    results += SettingsCheckResult(name, "SKIPPED", false, where, outcome.reason, evStrings)
+                }
+                is PluginManager.SettingsOnlyResult.Failed -> {
+                    failCount++
+                    val reason = "${outcome.error.javaClass.simpleName}: ${outcome.error.message?.take(120) ?: ""}".trimEnd(':', ' ')
+                    println("   $name [where=$where]: FAILED ($reason)$evNote")
+                    results += SettingsCheckResult(name, "FAILED", false, where, reason, evStrings)
+                }
+                null -> {
+                    failCount++
+                    println("   $name [where=$where]: FAILED (timeout)$evNote")
+                    results += SettingsCheckResult(name, "FAILED", false, where, "timeout", evStrings)
+                }
             }
         }
-        println("   settingsOnlyInstance: $okCount/${cs3Files.size} OK ($hasSettingsCount with openSettings), $failCount FAILED")
+        println("   settingsOnlyInstance: $okCount/${cs3Files.size} OK ($hasSettingsCount with openSettings), $skippedCount SKIPPED, $failCount FAILED")
+        return results
     }
 
     /** Downloads and loads the plugins of [repoKeys] whose name contains one of [filters] (all when empty); name -> status */
-    suspend fun installPlugins(activity: com.lagradost.cloudstream3.MainActivity, repoKeys: List<String>, filters: List<String>): ConcurrentHashMap<String, String> = kotlinx.coroutines.coroutineScope {
-        val pluginResults = ConcurrentHashMap<String, String>()
+    suspend fun installPlugins(activity: com.lagradost.cloudstream3.MainActivity, repoKeys: List<String>, filters: List<String>): ConcurrentHashMap<String, String> {
+        val detailed = installPluginsDetailed(activity, repoKeys, filters)
+        return ConcurrentHashMap<String, String>().apply {
+            detailed.forEach { put(it.key, "${it.status} (${it.detail})") }
+        }
+    }
+
+    private suspend fun installPluginsDetailed(
+        activity: com.lagradost.cloudstream3.MainActivity,
+        repoKeys: List<String>,
+        filters: List<String>,
+    ): List<PluginCheckResult> = kotlinx.coroutines.coroutineScope {
+        val results = java.util.Collections.synchronizedList(mutableListOf<PluginCheckResult>())
         for (key in repoKeys) {
             if (key == "local") {
                 val extDir = File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files/Extensions")
-                val files = extDir.walkTopDown().filter { it.isFile && it.extension.equals("cs3", ignoreCase = true) }.toList()
+                val files = extDir.walkTopDown().filter { it.isFile && it.extension.equals("cs3", ignoreCase = true) }.sortedBy { it.name }.toList()
                 println("== Local Extensions: ${files.size} files in ${extDir.absolutePath}")
                 for (f in files) {
                     val name = f.nameWithoutExtension.replace(Regex("[.]-?[0-9]+$"), "")
                     if (filters.isNotEmpty() && filters.none { name.lowercase().contains(it) }) continue
                     val start = System.currentTimeMillis()
                     val data = com.lagradost.cloudstream3.plugins.PluginData(name, "local://$name", true, f.absolutePath, 1)
+                    var errText: String? = null
                     val ok = try {
                         PluginManager.loadPluginFile(activity, f, data)
                     } catch (t: Throwable) {
+                        errText = "${t.javaClass.simpleName}: ${t.message}"
                         println("   ! $name: $t")
                         false
                     }
-                    val where = com.lagradost.desktop.isolate.Isolation.whereIs(f.absolutePath) ?: "InApp(${com.lagradost.desktop.isolate.Isolation.reasonInApp(f.absolutePath)})"
-                    pluginResults["local/$name"] = "${if (ok) "OK" else "FAILED"} ($where, ${System.currentTimeMillis() - start} ms)"
+                    val where = com.lagradost.desktop.isolate.Isolation.whereIs(f.absolutePath)?.name
+                        ?: "InApp(${com.lagradost.desktop.isolate.Isolation.reasonInApp(f.absolutePath)})"
+                    val elapsed = System.currentTimeMillis() - start
+                    results += PluginCheckResult(
+                        key = "local/$name",
+                        status = if (ok) "OK" else "FAILED",
+                        detail = if (errText != null) "$where, $elapsed ms, $errText" else "$where, $elapsed ms",
+                        where = where,
+                        durationMs = elapsed,
+                    )
                 }
                 continue
             }
@@ -157,6 +282,7 @@ object ExtensionHarness {
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
                         val start = System.currentTimeMillis()
+                        var errText: String? = null
                         val ok = try {
                             PluginManager.downloadPlugin(
                                 activity,
@@ -167,18 +293,33 @@ object ExtensionHarness {
                                 true
                             )
                         } catch (t: Throwable) {
+                            errText = "${t.javaClass.simpleName}: ${t.message}"
                             println("   ! ${w.plugin.internalName}: $t")
                             false
                         }
-                        val status = if (ok) "OK" else "FAILED"
-                        pluginResults["$key/${w.plugin.internalName}"] =
-                            "$status (${System.currentTimeMillis() - start} ms, status=${w.plugin.status})"
+                        val elapsed = System.currentTimeMillis() - start
+                        val sandboxedPath = com.lagradost.desktop.isolate.Isolation.sandboxedPathFor(w.plugin.url)
+                        val where = if (sandboxedPath != null) {
+                            com.lagradost.desktop.isolate.Isolation.whereIs(sandboxedPath)?.name ?: "Sandbox"
+                        } else {
+                            "InApp"
+                        }
+                        results += PluginCheckResult(
+                            key = "$key/${w.plugin.internalName}",
+                            status = if (ok) "OK" else "FAILED",
+                            detail = buildString {
+                                append("$elapsed ms, status=${w.plugin.status}, where=$where")
+                                if (errText != null) append(", $errText")
+                            },
+                            where = where,
+                            durationMs = elapsed,
+                        )
                     }
                 }
             }.awaitAll()
         }
 
-        pluginResults
+        results.toList()
     }
 
     /**
@@ -234,7 +375,11 @@ object ExtensionHarness {
         }
     }
 
-    private suspend fun testProviders(apis: List<MainAPI>) = kotlinx.coroutines.coroutineScope {
+    private suspend fun testProviders(
+        apis: List<MainAPI>,
+        deadlineMs: Long,
+        timedOut: AtomicBoolean,
+    ): List<ProviderCheckResult> = kotlinx.coroutines.coroutineScope {
         println()
         println("== Provider tests (${apis.size})")
         val semaphore = Semaphore(8)
@@ -243,14 +388,30 @@ object ExtensionHarness {
             async(Dispatchers.IO) {
                 semaphore.withPermit {
                     val r = ProviderResult(api.name)
-                    withTimeoutOrNull(120_000) { testProvider(api, r) } ?: run { r.links += " (timeout)" }
-                    println("   [${done.incrementAndGet()}/${apis.size}] ${r.name}: home=${r.mainPage} search=${r.search} load=${r.load} links=${r.links} play=${r.play}")
-                    r
+                    val remaining = deadlineMs - System.currentTimeMillis()
+                    if (remaining <= 5_000L) {
+                        timedOut.set(true)
+                        r.links = "SKIPPED(budget)"
+                    } else {
+                        val perProviderTimeout = minOf(120_000L, remaining)
+                        withTimeoutOrNull(perProviderTimeout) { testProvider(api, r) } ?: run { r.links += " (timeout)" }
+                    }
+                    println("   [${done.incrementAndGet()}/${apis.size}] ${r.name}: home=${r.mainPage} search=${r.search} load=${r.load} links=${r.links} play=${r.play} mpv=${r.mpv}")
+                    ProviderCheckResult(
+                        name = r.name,
+                        mainPage = r.mainPage,
+                        search = r.search,
+                        load = r.load,
+                        links = r.links,
+                        play = r.play,
+                        mpv = r.mpv,
+                    )
                 }
             }
         }.awaitAll()
         val ok = results.count { it.links.startsWith("OK") }
         println("   providers with playable links: $ok/${results.size}")
+        results
     }
 
     private suspend fun testProvider(api: MainAPI, r: ProviderResult) {
@@ -299,12 +460,17 @@ object ExtensionHarness {
         r.links = try {
             api.loadLinks(data, false, { subs++ }, { synchronized(links) { links.add(it) } })
             if (links.isNotEmpty()) {
-                // do the first links of different kinds answer with something a player can use?
+                // Probe distinct links through the desktop VideoProxyRouter (HlsProxy / DashProxy / RangeProxy)
                 val sample = synchronized(links) { links.distinctBy { it.name }.take(4) }
-                r.play = sample.joinToString(" | ") { l -> l.name.take(18) + ": " + probe(l) }
-                // an extension with a video interceptor (in the sandbox or in the app): the first link is read through it, as the player's proxies do
-                val viaInterceptor = links.firstNotNullOfOrNull { l -> runCatching { api.getVideoInterceptor(l) }.getOrNull()?.let { l to it } }
-                if (viaInterceptor != null) r.play += " | interceptor: " + probeThrough(viaInterceptor.first, viaInterceptor.second)
+                val probed = sample.map { l -> l to probe(l) }
+                r.play = probed.joinToString(" | ") { (l, status) -> l.name.take(18) + ": " + status }
+                val mpvEnabled = System.getProperty("harness.mpvProbe")?.toBooleanStrictOrNull() ?: true
+                val firstHealthy = probed.firstOrNull { (_, status) ->
+                    status.startsWith("OK") || status.startsWith("m3u8 ok") || status.startsWith("dash ok") || status.startsWith("media")
+                }?.first
+                if (mpvEnabled && firstHealthy != null) {
+                    r.mpv = mpvProbe(firstHealthy)
+                }
             }
             if (links.isNotEmpty()) "OK(${links.size} links, $subs subs)" else "EMPTY"
         } catch (t: Throwable) {
@@ -313,55 +479,104 @@ object ExtensionHarness {
         }
     }
 
-    private fun probeThrough(link: ExtractorLink, interceptor: okhttp3.Interceptor): String = runCatching {
-        val headers = okhttp3.Headers.Builder().also { b -> link.headers.forEach { (k, v) -> runCatching { b.add(k, v) } } }
-        if (link.referer.isNotBlank() && headers.get("Referer") == null) headers.add("Referer", link.referer)
-        val client = com.lagradost.cloudstream3.app.baseClient.newBuilder().addInterceptor(interceptor).build()
-        client.newCall(okhttp3.Request.Builder().url(link.url).headers(headers.build()).build()).execute().use { res ->
-            val head = res.body.source().let { s -> s.request(200); s.buffer.snapshot().utf8().take(200) }
-            "HTTP ${res.code} ${res.header("Content-Type").orEmpty().take(40)} ${if (head.startsWith("#EXTM3U")) "m3u8" else "${head.length}b"}"
-        }
-    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message?.take(80)}" }
-
-    private val probeClient: java.net.http.HttpClient by lazy {
-        java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.ALWAYS).connectTimeout(java.time.Duration.ofSeconds(10)).build()
+    private val loopbackProbeClient by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .readTimeout(Duration.ofSeconds(15))
+            .callTimeout(Duration.ofSeconds(20))
+            .build()
     }
 
     private class Fetched(val code: Int, val type: String, val bytes: ByteArray)
 
-    /** Reads at most [limit] bytes: a server that ignores Range sends the whole file, and with a video that is gigabytes held in memory */
-    private fun fetch(url: String, headers: Map<String, String>, range: Boolean, limit: Int = 4096): Fetched {
-        val b = java.net.http.HttpRequest.newBuilder(java.net.URI.create(url)).timeout(java.time.Duration.ofSeconds(15)).GET()
-        if (range) b.header("Range", "bytes=0-4095")
-        for ((k, v) in headers) runCatching { b.header(k, v) }
-        val r = probeClient.send(b.build(), java.net.http.HttpResponse.BodyHandlers.ofInputStream())
-        val bytes = r.body().use { it.readNBytes(limit) }
-        return Fetched(r.statusCode(), r.headers().firstValue("content-type").orElse(""), bytes)
+    /** Reads at most [limit] bytes from a local loopback proxy URL wrapped by [VideoProxyRouter]. */
+    private fun fetchLoopback(url: String, range: Boolean, limit: Int = 4096): Fetched {
+        val req = Request.Builder().url(url).get()
+        if (range) req.header("Range", "bytes=0-${limit - 1}")
+        loopbackProbeClient.newCall(req.build()).execute().use { r ->
+            val src = r.body.source()
+            src.request(limit.toLong())
+            val bytes = src.buffer.readByteArray(minOf(src.buffer.size, limit.toLong()))
+            return Fetched(r.code, r.header("content-type") ?: "", bytes)
+        }
     }
 
-    /** A cheap stand-in for playing: the address answers, and the first bytes look like media (playlist + first segment) */
-    private fun probe(link: ExtractorLink): String = runCatching {
-        val headers = HashMap(link.headers)
-        if (link.referer.isNotBlank() && headers.keys.none { it.equals("Referer", true) }) headers["Referer"] = link.referer
-        val r = fetch(link.url, headers, true)
-        val head = String(r.bytes.copyOf(minOf(r.bytes.size, 200)), Charsets.ISO_8859_1)
-        val type = r.type
-        when {
-            r.code !in 200..299 -> "HTTP ${r.code}"
-            head.startsWith("#EXTM3U") -> {
-                val text = String(fetch(link.url, headers, false, 4_000_000).bytes, Charsets.UTF_8)
-                val seg = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-                if (seg == null) "m3u8 (no entries)"
-                else {
-                    val abs = java.net.URI.create(link.url).resolve(seg).toString()
-                    val s = fetch(abs, headers, true)
-                    if (s.code !in 200..299) "m3u8, segment HTTP ${s.code}"
-                    else if (seg.startsWith("#EXT-X-STREAM-INF")) "m3u8 master" else "m3u8 ok" + if (text.contains("#EXT-X-STREAM-INF")) " (master)" else ""
+    /**
+     * Routes [link] through [VideoProxyRouter.wrap] (matching real playback across HlsProxy, DashProxy,
+     * RangeProxy, normalized headers, and extension video interceptors) and verifies the proxied response.
+     */
+    internal fun probe(link: ExtractorLink): String {
+        var wrapped: String? = null
+        return try {
+            wrapped = VideoProxyRouter.wrap(link)
+            val isHls = VideoProxyRouter.isHls(link)
+            val isDash = VideoProxyRouter.isDash(link)
+            val r = fetchLoopback(wrapped, range = !isHls && !isDash, limit = if (isHls || isDash) 262_144 else 4096)
+            val head = String(r.bytes.copyOf(minOf(r.bytes.size, 256)), Charsets.ISO_8859_1)
+            val type = r.type
+            when {
+                r.code !in 200..299 -> "HTTP ${r.code}"
+                head.startsWith("#EXTM3U") -> {
+                    val text = String(r.bytes, Charsets.UTF_8)
+                    val seg = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                    if (seg == null) "m3u8 (no entries)"
+                    else {
+                        val abs = URI.create(wrapped).resolve(seg).toString()
+                        val s = fetchLoopback(abs, range = !seg.contains(".m3u8", ignoreCase = true), limit = 4096)
+                        if (s.code !in 200..299) "m3u8, segment HTTP ${s.code}"
+                        else "m3u8 ok" + if (text.contains("#EXT-X-STREAM-INF")) " (master)" else ""
+                    }
                 }
+                isDash || head.contains("<MPD", ignoreCase = true) -> {
+                    if (head.contains("<MPD", ignoreCase = true) || String(r.bytes, Charsets.UTF_8).contains("<MPD", ignoreCase = true)) {
+                        "dash ok"
+                    } else {
+                        "dash invalid (${r.bytes.size}b)"
+                    }
+                }
+                head.contains("<html", true) || head.contains("<!doctype", true) -> "HTML page, not media"
+                type.contains("video") || type.contains("audio") || type.contains("octet") || type.contains("mpegurl") || type.contains("dash") || r.bytes.size >= 1024 -> "media ($type)"
+                else -> "? $type ${r.bytes.size}b"
             }
-            head.contains("<html", true) || head.contains("<!doctype", true) -> "HTML page, not media"
-            type.contains("video") || type.contains("octet") || type.contains("mpegurl") || type.contains("dash") || r.bytes.size >= 1024 -> "media ($type)"
-            else -> "? $type ${r.bytes.size}b"
+        } catch (t: Throwable) {
+            "ERR ${t.javaClass.simpleName}: ${t.message?.take(60)}"
+        } finally {
+            VideoProxyRouter.cancel(wrapped)
         }
-    }.getOrElse { "ERR ${it.javaClass.simpleName}" }
+    }
+
+    /** Bounded headless [MpvPlayer] playback probe modeled on [LinkLab.mpvProbe]. */
+    internal suspend fun mpvProbe(link: ExtractorLink, openTimeoutMs: Long = 15_000L, playWaitMs: Long = 1_500L): String {
+        val unavailable = Mpv.unavailableReason
+        if (unavailable != null) return "SKIP(libmpv unavailable)"
+        return mpvProbeSemaphore.withPermit {
+            MpvPlayer.headless = true
+            val player = MpvPlayer()
+            val outcome = CompletableDeferred<String>()
+            player.initCallbacks({ event ->
+                when (event) {
+                    is StatusEvent -> if (event.isPlaying == CSPlayerLoading.IsPlaying) outcome.complete("opened")
+                    is ErrorEvent -> outcome.complete("ERR ${event.error.message}")
+                    else -> {}
+                }
+            })
+            try {
+                player.loadPlayer(DesktopBootstrap.activity, false, link, null, null, emptySet(), null, true, false)
+                val first = withTimeoutOrNull(openTimeoutMs) { outcome.await() } ?: "TIMEOUT opening"
+                if (first != "opened") first else {
+                    delay(playWaitMs)
+                    val pos = player.getMpvPropertyString("time-pos")?.toDoubleOrNull() ?: 0.0
+                    val codec = player.getMpvPropertyString("video-format")
+                        ?: player.getMpvPropertyString("audio-codec-name")
+                        ?: "-"
+                    if (pos > 0.1) "PLAY $codec t=${"%.1f".format(java.util.Locale.US, pos)}"
+                    else "OPENED ($codec t=$pos)"
+                }
+            } catch (t: Throwable) {
+                "EXC ${t.javaClass.simpleName}: ${t.message?.take(60)}"
+            } finally {
+                runCatching { player.release() }
+            }
+        }
+    }
 }

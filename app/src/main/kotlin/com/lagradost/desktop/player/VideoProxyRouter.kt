@@ -2,6 +2,7 @@ package com.lagradost.desktop.player
 
 import android.util.Log
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.AudioFile
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -15,12 +16,17 @@ import okhttp3.Interceptor
  */
 object VideoProxyRouter {
     private const val TAG = "VideoProxyRouter"
+    private val HOP_BY_HOP_HEADERS = setOf("host", "content-length", "connection", "accept-encoding", "range")
 
     fun isHls(link: ExtractorLink): Boolean =
-        link.type == ExtractorLinkType.M3U8 || link.url.contains(".m3u8", ignoreCase = true)
+        link.type == ExtractorLinkType.M3U8 || isHlsUrl(link.url)
 
     fun isDash(link: ExtractorLink): Boolean =
-        link.type == ExtractorLinkType.DASH || link.url.substringBefore('?').endsWith(".mpd", ignoreCase = true)
+        link.type == ExtractorLinkType.DASH || isDashUrl(link.url)
+
+    fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
+
+    fun isDashUrl(url: String): Boolean = url.substringBefore('?').endsWith(".mpd", ignoreCase = true)
 
     /** Resolves the extension's video interceptor for [link], or null when none is defined or resolution fails. */
     fun resolveInterceptor(link: ExtractorLink): Interceptor? =
@@ -35,12 +41,83 @@ object VideoProxyRouter {
         val hasUa = link.headers.entries.any { it.key.equals("User-Agent", ignoreCase = true) && it.value.isNotBlank() }
         if (!hasUa) put("User-Agent", defaultUserAgent)
         for ((k, v) in link.headers) {
-            if (k.equals("Range", ignoreCase = true)) continue
+            if (k.lowercase() in HOP_BY_HOP_HEADERS) continue
             if (k.equals("User-Agent", ignoreCase = true) && v.isBlank()) continue
             put(k, v)
         }
         val hasReferer = link.headers.entries.any { it.key.equals("Referer", ignoreCase = true) && it.value.isNotBlank() }
         if (link.referer.isNotBlank() && !hasReferer) put("Referer", link.referer)
+    }
+
+    /** Merges [track]'s per-track headers case-insensitively over [link]'s normalized headers, stripping hop-by-hop headers. */
+    fun normalizeAudioHeaders(
+        link: ExtractorLink,
+        track: AudioFile,
+        defaultUserAgent: String = USER_AGENT,
+    ): Map<String, String> {
+        val merged = LinkedHashMap<String, String>(normalizeHeaders(link, defaultUserAgent))
+        for ((k, v) in track.headers.orEmpty()) {
+            if (k.lowercase() in HOP_BY_HOP_HEADERS) continue
+            if (k.equals("User-Agent", ignoreCase = true) && v.isBlank()) continue
+            merged.keys.removeIf { it.equals(k, ignoreCase = true) }
+            merged[k] = v
+        }
+        return merged
+    }
+
+    /**
+     * Wraps an external [AudioFile] track in the matching loopback proxy when per-track headers or a [VideoInterceptor]
+     * are present; returns the encoded URL directly when neither is needed.
+     */
+    fun wrapAudioTrack(
+        link: ExtractorLink,
+        track: AudioFile,
+        headers: Map<String, String>? = null,
+        interceptor: Interceptor? = resolveInterceptor(link),
+        defaultUserAgent: String = USER_AGENT,
+    ): String {
+        val address = UrlFix.encode(track.url)
+        val hasCustomHeaders = !track.headers.isNullOrEmpty()
+        if (!hasCustomHeaders && interceptor == null) return address
+        val merged = headers ?: normalizeAudioHeaders(link, track, defaultUserAgent)
+        return when {
+            isDashUrl(address) -> DashProxy.wrap(
+                url = address,
+                headers = merged,
+                interceptor = interceptor,
+            )
+            isHlsUrl(address) -> HlsProxy.wrap(
+                url = address,
+                headers = merged,
+                interceptor = interceptor,
+            )
+            else -> RangeProxy.wrap(
+                url = address,
+                headers = merged,
+                interceptor = interceptor,
+            )
+        }
+    }
+
+    /** Sniffs HLS (`#EXTM3U`) or DASH (`<MPD`) manifest types from HTTP `Content-Type` and/or leading response bytes. */
+    fun sniffManifestType(contentType: String?, headBytes: ByteArray? = null): ExtractorLinkType? {
+        val ct = contentType?.substringBefore(';')?.trim()?.lowercase()
+        if (ct != null) {
+            if (ct.contains("mpegurl")) return ExtractorLinkType.M3U8
+            if (ct.contains("dash+xml")) return ExtractorLinkType.DASH
+        }
+        if (headBytes != null && headBytes.isNotEmpty()) {
+            val head = String(headBytes, 0, minOf(headBytes.size, 512), Charsets.UTF_8)
+                .removePrefix("\uFEFF")
+                .trimStart()
+            if (head.startsWith("#EXTM3U")) return ExtractorLinkType.M3U8
+            if (head.startsWith("<MPD", ignoreCase = true) ||
+                (head.startsWith("<?xml", ignoreCase = true) && head.contains("<MPD", ignoreCase = true))
+            ) {
+                return ExtractorLinkType.DASH
+            }
+        }
+        return null
     }
 
     /** Wraps [link] in [DashProxy], [HlsProxy], or [RangeProxy] with normalized headers and the resolved interceptor. */

@@ -12,6 +12,7 @@ import com.lagradost.desktop.runtime.web.JcefRuntime
 import org.cef.CefClient
 import org.cef.CefSettings
 import org.cef.browser.CefBrowser
+import org.cef.browser.CefBrowserHeadlessOsr
 import org.cef.browser.CefFrame
 import org.cef.callback.CefBeforeDownloadCallback
 import org.cef.callback.CefCallback
@@ -36,7 +37,6 @@ import org.cef.network.CefPostData
 import org.cef.network.CefPostDataElement
 import org.cef.network.CefRequest
 import org.cef.network.CefResponse
-import org.json.JSONArray
 import org.json.JSONObject
 import java.awt.EventQueue
 import java.io.ByteArrayInputStream
@@ -189,7 +189,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                     val c = JcefRuntime.createClient()
                     client = c
                     installHandlers(c)
-                    val b = c.createBrowser("about:blank", true, false)
+                    val b = createBrowser(c)
                     synchronized(browserLock) { browser = b }
                     b.createImmediately()
                 } catch (t: Throwable) {
@@ -200,6 +200,9 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
             }
         }
     }
+
+    internal fun createBrowser(c: CefClient, headless: Boolean = java.awt.GraphicsEnvironment.isHeadless()): CefBrowser =
+        if (headless) CefBrowserHeadlessOsr(c, "about:blank") else c.createBrowser("about:blank", true, false)
 
     private val hasPermit = AtomicBoolean(false)
 
@@ -250,9 +253,11 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
      * Windows screen scale (1.5 on a 150% display). Compose and Android views are in physical px;
      * the Swing surface JCEF paints into is that size divided by this scale.
      */
-    private fun screenScale(): Double {
-        val scale = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
-            .defaultScreenDevice.defaultConfiguration.defaultTransform.scaleX
+    internal fun screenScale(): Double {
+        val scale = runCatching {
+            java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
+                .defaultScreenDevice.defaultConfiguration.defaultTransform.scaleX
+        }.getOrDefault(1.0)
         return if (scale.isFinite() && scale > 0.0) scale else 1.0
     }
 
@@ -276,7 +281,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     }
 
     private fun applyUserAgentInternal(b: CefBrowser, ua: String) {
-        devTools(b, "Emulation.setUserAgentOverride", JSONObject().put("userAgent", ua))
+        devTools(b, "Emulation.setUserAgentOverride", JcefRuntime.userAgentOverrideParams(ua))
     }
 
     override fun layoutChanged() {
@@ -389,76 +394,17 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         withBrowser { b -> setupExecutor.execute { installBridgeScript(b) } }
     }
 
-    private fun exposedMethods(obj: Any): List<String> =
-        obj.javaClass.methods.filter { it.isAnnotationPresent(JavascriptInterface::class.java) }.map { it.name }.distinct()
-
     @Synchronized
     private fun installBridgeScript(b: CefBrowser) {
         bridgeScriptId?.let { devTools(b, "Page.removeScriptToEvaluateOnNewDocument", JSONObject().put("identifier", it)) }
         bridgeScriptId = null
-        if (jsInterfaces.isEmpty()) return
-        val id = b.identifier
-        val sb = StringBuilder("(function(){function __csCall(n,m,a){var x=new XMLHttpRequest();")
-        sb.append("x.open('POST','${JcefRuntime.BRIDGE_ORIGIN}/$id/'+encodeURIComponent(n)+'/'+encodeURIComponent(m),false);")
-        sb.append("x.send(JSON.stringify(Array.prototype.slice.call(a)));var r=JSON.parse(x.responseText||'{}');")
-        sb.append("if(r.e)throw new Error(r.e);return r.v;}")
-        for ((name, obj) in jsInterfaces) {
-            sb.append("window[").append(JSONObject.quote(name)).append("]={")
-            sb.append(exposedMethods(obj).joinToString(",") { m -> "${JSONObject.quote(m)}:function(){return __csCall(${JSONObject.quote(name)},${JSONObject.quote(m)},arguments);}" })
-            sb.append("};")
-        }
-        sb.append("})();")
+        val source = JsBridge.script(b.identifier, jsInterfaces) ?: return
         devTools(b, "Page.enable")
-        val resp = devTools(b, "Page.addScriptToEvaluateOnNewDocument", JSONObject().put("source", sb.toString()))
+        val resp = devTools(b, "Page.addScriptToEvaluateOnNewDocument", JSONObject().put("source", source))
         bridgeScriptId = try {
             JSONObject(resp ?: "{}").optString("identifier").ifEmpty { null }
         } catch (_: Throwable) {
             null
-        }
-    }
-
-    /** Invoke a @JavascriptInterface method, returns the JSON response for the page */
-    private fun invokeBridge(name: String, method: String, argsJson: String): String {
-        val obj = jsInterfaces[name] ?: return JSONObject().put("e", "No interface $name").toString()
-        return try {
-            val args = JSONArray(argsJson.ifBlank { "[]" })
-            val candidates = obj.javaClass.methods.filter {
-                it.name == method && it.isAnnotationPresent(JavascriptInterface::class.java) && it.parameterCount == args.length()
-            }
-            val m = candidates.firstOrNull() ?: return JSONObject().put("e", "Method not found").toString()
-            val params = m.parameterTypes.mapIndexed { i, t -> convertArg(args.opt(i), t) }.toTypedArray()
-            val result = m.invoke(obj, *params)
-            JSONObject().put("v", if (result == null || m.returnType == Void.TYPE) JSONObject.NULL else result).toString()
-        } catch (t: Throwable) {
-            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
-            Log.e(TAG, "JavascriptInterface $name.$method threw: ${Log.getStackTraceString(cause)}")
-            JSONObject().put("e", cause.toString()).toString()
-        }
-    }
-
-    private fun convertArg(v: Any?, t: Class<*>): Any? {
-        if (v == null || v == JSONObject.NULL) {
-            return when (t) {
-                java.lang.Integer.TYPE -> 0
-                java.lang.Long.TYPE -> 0L
-                java.lang.Double.TYPE -> 0.0
-                java.lang.Float.TYPE -> 0f
-                java.lang.Boolean.TYPE -> false
-                java.lang.Short.TYPE -> 0.toShort()
-                java.lang.Byte.TYPE -> 0.toByte()
-                java.lang.Character.TYPE -> 0.toChar()
-                String::class.java -> if (v == JSONObject.NULL) null else "undefined"
-                else -> null
-            }
-        }
-        return when (t) {
-            String::class.java -> if (v is String) v else v.toString()
-            java.lang.Integer.TYPE, java.lang.Integer::class.java -> (v as? Number)?.toInt() ?: v.toString().toIntOrNull() ?: 0
-            java.lang.Long.TYPE, java.lang.Long::class.java -> (v as? Number)?.toLong() ?: v.toString().toLongOrNull() ?: 0L
-            java.lang.Double.TYPE, java.lang.Double::class.java -> (v as? Number)?.toDouble() ?: v.toString().toDoubleOrNull() ?: 0.0
-            java.lang.Float.TYPE, java.lang.Float::class.java -> (v as? Number)?.toFloat() ?: v.toString().toFloatOrNull() ?: 0f
-            java.lang.Boolean.TYPE, java.lang.Boolean::class.java -> (v as? Boolean) ?: v.toString().toBoolean()
-            else -> v
         }
     }
 
@@ -852,9 +798,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         private var offset = 0
 
         override fun processRequest(request: CefRequest, callback: CefCallback): Boolean {
-            val path = request.url.removePrefix(JcefRuntime.BRIDGE_ORIGIN).trim('/').split('/')
-            val name = java.net.URLDecoder.decode(path.getOrNull(1) ?: "", "UTF-8")
-            val method = java.net.URLDecoder.decode(path.getOrNull(2) ?: "", "UTF-8")
+            val (name, method) = JsBridge.target(request.url)
             val sb = StringBuilder()
             request.postData?.let { pd ->
                 val elements = java.util.Vector<CefPostDataElement>()
@@ -866,7 +810,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 }
             }
             bridgeExecutor.execute {
-                body = invokeBridge(name, method, sb.toString()).toByteArray(Charsets.UTF_8)
+                body = JsBridge.invoke(jsInterfaces, name, method, sb.toString()).toByteArray(Charsets.UTF_8)
                 callback.Continue()
             }
             return true

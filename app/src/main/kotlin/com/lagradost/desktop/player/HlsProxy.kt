@@ -10,6 +10,8 @@ import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import okhttp3.Cookie
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -34,9 +36,44 @@ object HlsProxy {
     private val headersById = ConcurrentHashMap<String, Map<String, String>>()
     // the extension's video interceptor of a wrapped stream (getVideoInterceptor): applied to its playlists, keys and segments, which then all come through here
     private val interceptorsById = ConcurrentHashMap<String, okhttp3.Interceptor>()
+    // cookies handed out by the CDN per session (host -> name -> value), modeled on DashProxy.Entry.remember
+    private class SessionCookies {
+        private data class Key(val name: String, val domain: String, val path: String)
+        private val cookies = LinkedHashMap<Key, Cookie>()
+
+        @Synchronized
+        fun isNotEmpty(): Boolean = cookies.values.any { it.expiresAt > System.currentTimeMillis() }
+
+        @Synchronized
+        fun remember(url: HttpUrl, setCookie: String) {
+            val cookie = Cookie.parse(url, setCookie) ?: return
+            val key = Key(cookie.name, cookie.domain, cookie.path)
+            cookies.remove(key)
+            if (cookie.expiresAt <= System.currentTimeMillis()) return
+            cookies[key] = cookie
+            if (cookies.size > 128) cookies.remove(cookies.keys.first())
+        }
+
+        @Synchronized
+        fun cookieFor(url: HttpUrl, own: String?): String? {
+            val now = System.currentTimeMillis()
+            val mine = cookies.values.filter { it.expiresAt > now && it.matches(url) }
+                .sortedByDescending { it.path.length }
+                .joinToString("; ") { "${it.name}=${it.value}" }
+            return listOfNotNull(own?.takeIf { it.isNotBlank() }, mine.takeIf { it.isNotEmpty() })
+                .joinToString("; ")
+                .takeIf { it.isNotEmpty() }
+        }
+    }
+    private val cookiesById = ConcurrentHashMap<String, SessionCookies>()
     // URLs authorized for /pl and /seg per active session (root playlist + rewritten playlist entries only)
     private val allowedPlaylistsById = ConcurrentHashMap<String, MutableSet<String>>()
     private val allowedSegmentsById = ConcurrentHashMap<String, MutableSet<String>>()
+
+    private fun rememberCookie(id: String?, url: HttpUrl, setCookie: String) {
+        if (id == null) return
+        cookiesById.computeIfAbsent(id) { SessionCookies() }.remember(url, setCookie)
+    }
 
     private fun allowPlaylist(id: String, url: String) {
         allowedPlaylistsById.computeIfAbsent(id) { ConcurrentHashMap.newKeySet() }.add(url)
@@ -149,6 +186,38 @@ object HlsProxy {
         }
     }
 
+    /** The session ID of a [wrap] or [serve] address, or null if not recognized. */
+    fun sessionId(address: String): String? = idOf(address)
+
+    /**
+     * Fetches an authorized session resource (such as a whole-file subtitle discovered by [singleSubtitleFile])
+     * using the session's registered headers, CDN cookies, and extension [VideoInterceptor], guarded by [PrivateNetworkHttp].
+     */
+    fun fetchSessionResource(address: String, url: String, maxBytes: Int): ByteArray? {
+        val id = idOf(address) ?: return null
+        val headers = headersById[id] ?: return null
+        if (allowedSegmentsById[id]?.contains(url) != true || !isAllowedUrl(url)) return null
+        requireAllowedUrl(url)
+        val interceptor = interceptorsById[id]
+        val base = com.lagradost.cloudstream3.app.baseClient
+        val clientBuilder = base.newBuilder()
+            .callTimeout(if (interceptor != null) 60 else 15, java.util.concurrent.TimeUnit.SECONDS)
+            .apply { interceptor?.let { addInterceptor(it) } }
+        val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+        val call = client.newCall(requestFor(url, headers, id))
+        activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
+        return try {
+            call.execute().use { r ->
+                for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
+                if (!r.isSuccessful) return null
+                val bytes = r.body.byteStream().use { it.readNBytes(maxBytes + 1) }
+                if (bytes.isEmpty() || bytes.size > maxBytes) null else bytes
+            }
+        } finally {
+            activeCalls[id]?.remove(call)
+        }
+    }
+
     private fun idOf(address: String): String? {
         address.substringAfter("h=", "").substringBefore("&").takeIf { it.isNotEmpty() }?.let { return it }
         if (address.contains("/gen/")) {
@@ -242,6 +311,7 @@ object HlsProxy {
         if (id.isNotEmpty()) {
             headersById.remove(id)
             interceptorsById.remove(id)
+            cookiesById.remove(id)
             allowedPlaylistsById.remove(id)
             allowedSegmentsById.remove(id)
             streamSubtitlesById.remove(id)
@@ -279,6 +349,7 @@ object HlsProxy {
         generatedById.clear()
         headersById.clear()
         interceptorsById.clear()
+        cookiesById.clear()
         allowedPlaylistsById.clear()
         allowedSegmentsById.clear()
         streamSubtitlesById.clear()
@@ -336,12 +407,13 @@ object HlsProxy {
                         .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
                         .apply { interceptor?.let { addInterceptor(it) } }
                     val client = PrivateNetworkHttp.guard(builder, base.dns).build()
-                    call = client.newCall(requestFor(url, headers))
+                    call = client.newCall(requestFor(url, headers, id))
                     incoming.call = call
                     if (incoming.cancelled) { call.cancel(); break }
                     activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
                     try {
                         call.execute().use { r ->
+                            for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
                             if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES && !incoming.cancelled) {
                                 Log.w(TAG, "segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
                                 Thread.sleep(250L * attempt)
@@ -454,16 +526,7 @@ object HlsProxy {
 
     private fun passRange(ex: HttpExchange, url: String, id: String, range: String) {
         requireAllowedUrl(url)
-        val builder = Request.Builder().url(url.toHttpUrlOrNull() ?: toUri(url).toString().toHttpUrl())
-        var userAgent = false
-        for ((k, v) in headersById[id].orEmpty()) {
-            if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) || k.equals("Accept-Encoding", true) || k.equals("Range", true)) continue
-            if (k.equals("User-Agent", true)) userAgent = true
-            com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
-        }
-        if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
-        builder.header("Range", range)
-        val req = builder.build()
+        val req = requestFor(url, headersById[id].orEmpty(), id).newBuilder().header("Range", range).build()
         val interceptor = interceptorsById[id]
         for (attempt in 1..SEGMENT_RETRIES) {
             val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
@@ -479,6 +542,7 @@ object HlsProxy {
             var headersSent = false
             try {
                 call.execute().use { r ->
+                    for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
                     if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES) {
                         Log.w(TAG, "range segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
                         Thread.sleep(250L * attempt)
@@ -560,7 +624,9 @@ object HlsProxy {
         val segments = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
         segments.singleOrNull()?.let {
             val resolved = resolve(finalUrl, it)
-            return if (isAllowedUrl(resolved)) resolved else null
+            if (!isAllowedUrl(resolved)) return null
+            allowSegment(id, resolved)
+            return resolved
         }
         // a playlist of several files stays in the master and the player asks for it next: it gets this copy. It was fetched again after this
         // check (one more wait: 0.8 s of a 1.4 s start with ten subtitle languages, 0.2 s per request on a test server)
@@ -760,6 +826,7 @@ object HlsProxy {
             eldest?.key?.let { key ->
                 headersById.remove(key)
                 interceptorsById.remove(key)
+                cookiesById.remove(key)
                 allowedSegmentsById.remove(key)
             }
             return true
@@ -861,15 +928,23 @@ object HlsProxy {
     private fun get(url: String, headers: Map<String, String>): Pair<Int, ByteArray> = getFull(url, headers).let { it.first to it.second }
 
     /** [get] and the address the answer came from after the redirects: relative addresses in a playlist are meant against that one */
-    private fun requestFor(url: String, headers: Map<String, String>): Request {
-        val builder = Request.Builder().url(url.toHttpUrlOrNull() ?: toUri(url).toString().toHttpUrl())
+    private fun requestFor(url: String, headers: Map<String, String>, id: String? = null): Request {
+        val targetUrl = url.toHttpUrlOrNull() ?: toUri(url).toString().toHttpUrl()
+        val builder = Request.Builder().url(targetUrl)
         var userAgent = false
+        var ownCookie: String? = null
         for ((k, v) in headers) {
             // the client sets these itself
-            if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) || k.equals("Accept-Encoding", true)) continue
+            if (k.equals("Host", true) || k.equals("Content-Length", true) || k.equals("Connection", true) || k.equals("Accept-Encoding", true) || k.equals("Range", true)) continue
+            if (k.equals("Cookie", true)) {
+                ownCookie = v
+                continue
+            }
             if (k.equals("User-Agent", true)) userAgent = true
             com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
         }
+        val mergedCookie = id?.let { cookiesById[it]?.cookieFor(targetUrl, ownCookie) } ?: ownCookie?.takeIf { it.isNotBlank() }
+        if (mergedCookie != null) com.lagradost.desktop.net.RawHeaders.set(builder, "Cookie", mergedCookie)
         if (!userAgent) builder.header("User-Agent", com.lagradost.cloudstream3.USER_AGENT)
         return builder.build()
     }
@@ -927,12 +1002,17 @@ object HlsProxy {
         val base = if (fresh) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
         val clientBuilder = base.newBuilder().callTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }
         val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
-        val call = client.newCall(requestFor(url, headers))
+        val call = client.newCall(requestFor(url, headers, id))
         if (id != null) {
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
         }
         try {
-            call.execute().use { r -> return Triple(r.code, r.body.bytes(), r.request.url.toString()) }
+            call.execute().use { r ->
+                if (id != null) {
+                    for (c in r.headers("Set-Cookie")) rememberCookie(id, r.request.url, c)
+                }
+                return Triple(r.code, r.body.bytes(), r.request.url.toString())
+            }
         } finally {
             if (id != null) {
                 activeCalls[id]?.remove(call)
@@ -1109,6 +1189,7 @@ object HlsProxy {
         if (disguised) Log.i(TAG, "segments are disguised as other files: served through the proxy")
         // with the extension's interceptor every address goes through it (it decodes segments, answers key requests)
         val intercepted = interceptorsById.containsKey(id)
+        val hasSessionCookies = cookiesById[id]?.isNotEmpty() == true
         val viaProxy = { absolute: String ->
             requireAllowedUrl(absolute)
             allowSegment(id, absolute)
@@ -1129,7 +1210,7 @@ object HlsProxy {
                     out.append(
                         when {
                             line.startsWith("#EXT-X-STREAM-INF") && allSubtitlesOut -> line.replace(Regex(""",SUBTITLES="[^"]*""""), "")
-                            (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-MAP")) && intercepted ->
+                            (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY") || line.startsWith("#EXT-X-MAP")) && (intercepted || hasSessionCookies) ->
                                 uriAttribute.replace(line) { m -> if (m.groupValues[1].isBlank() || m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(requireAllowedUrl(resolve(playlistUrl, m.groupValues[1]))) + "\"" }
                             line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY") ->
                                 uriAttribute.replace(line) { m -> "URI=\"" + keyAddress(m.groupValues[1], playlistUrl, embedded, headers) + "\"" }
@@ -1152,14 +1233,14 @@ object HlsProxy {
                 else -> {
                     val absolute = requireAllowedUrl(resolve(playlistUrl, line.trim()))
                     val isLiveStart = !master && segmentIndex++ == liveStart
-                    // variants are playlists (through here); media segments stay on their server
+                    // variants are playlists (through here); media segments stay on their server unless disguised, intercepted, or carrying session cookies
                     if (master && nextIsVariant) variants.add(absolute)
                     out.append(
                         when {
                             master && nextIsVariant -> playlistAddress(absolute, id)
                             prefetchFirst -> { prefetchFirst = false; prefetchSegment(absolute, id, headers) }
                             isLiveStart -> prefetchSegment(absolute, id, headers)
-                            disguised || intercepted -> viaProxy(absolute)
+                            disguised || intercepted || hasSessionCookies -> viaProxy(absolute)
                             else -> absolute
                         },
                     )

@@ -66,6 +66,9 @@ open class WebView : AbsoluteLayout {
         @JvmStatic
         fun getSafeBrowsingPrivacyPolicyUrl(): android.net.Uri = android.net.Uri.parse("https://www.google.com/chrome/privacy/")
 
+        @JvmStatic
+        fun getWebViewClassLoader(): ClassLoader = WebView::class.java.classLoader
+
         internal fun forEachLive(block: (WebView) -> Unit) {
             for (ref in live) {
                 val v = ref.get()
@@ -255,6 +258,7 @@ open class WebView : AbsoluteLayout {
     open fun pauseTimers() {}
     open fun resumeTimers() {}
     open fun clearCache(includeDiskFiles: Boolean) = engine.clearCache()
+    open fun clearStorage(origin: String? = null) = engine.clearStorage(origin)
     open fun clearHistory() {}
     open fun clearFormData() {}
     open fun clearMatches() {}

@@ -31,15 +31,7 @@ class CloudflareKiller : Interceptor {
         }
     }
 
-    init {
-        // Needs to clear cookies between sessions to generate new cookies.
-        safe {
-            // This can throw an exception on unsupported devices :(
-            CookieManager.getInstance().removeAllCookies(null)
-        }
-    }
-
-    val savedCookies: MutableMap<String, Map<String, String>> = mutableMapOf()
+    val savedCookies: MutableMap<String, Map<String, String>> = java.util.concurrent.ConcurrentHashMap()
 
     /**
      * Gets the headers with cookies, webview user agent included!
@@ -72,7 +64,28 @@ class CloudflareKiller : Interceptor {
                 }
             }
             else -> {
-                return@runBlocking proceed(request, cookies)
+                val response = proceed(request, cookies)
+                if (!(response.header("Server") in CLOUDFLARE_SERVERS && response.code in ERROR_CODES)) {
+                    return@runBlocking response
+                }
+                savedCookies.remove(request.url.host, cookies)
+                cookies["cf_clearance"]?.let { staleClearance ->
+                    safe {
+                        com.lagradost.desktop.runtime.web.WebCookies.dropCloudflareCookies(
+                            request.url.host,
+                            onlyClearance = true,
+                            onlyValue = staleClearance,
+                        )
+                    }
+                }
+                if (!com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolving(request.url.host)) {
+                    return@runBlocking response
+                }
+                response.close()
+                bypassCloudflare(request)?.let {
+                    Log.d(TAG, "Succeeded bypassing cloudflare: ${request.url}")
+                    return@runBlocking it
+                }
             }
         }
 
@@ -181,7 +194,9 @@ class CloudflareKiller : Interceptor {
         }
 
         val cookies = savedCookies[request.url.host] ?: run {
-            com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(request.url.host)
+            if (WebViewResolver.remote == null) {
+                com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(request.url.host)
+            }
             return null
         }
         return proceed(request, cookies)

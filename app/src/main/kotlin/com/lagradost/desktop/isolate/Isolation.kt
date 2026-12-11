@@ -141,7 +141,10 @@ object Isolation {
     suspend fun openSettings(context: android.content.Context, path: String): Boolean {
         val plugin = com.lagradost.cloudstream3.plugins.PluginManager.settingsOnlyInstance(context, File(path)) ?: return false
         val open = plugin.openSettings ?: return false
-        java.awt.EventQueue.invokeLater { runCatching { open(context) }.onFailure { Log.w(TAG, "settings page: $it") } }
+        java.awt.EventQueue.invokeLater {
+            runCatching { open(context) }.onFailure { Log.w(TAG, "settings page: $it") }
+            IsolatedHost.notifySettingsChanged()
+        }
         return true
     }
 

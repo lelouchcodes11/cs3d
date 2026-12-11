@@ -15,13 +15,28 @@ open class MediaCodecInfo internal constructor(
     open fun isSoftwareOnly(): Boolean = !hwAccelerated
     open fun isVendor(): Boolean = false
     open fun isAlias(): Boolean = false
-    open fun getCapabilitiesForType(type: String): CodecCapabilities = CodecCapabilities()
+    open fun getCapabilitiesForType(type: String): CodecCapabilities =
+        CodecCapabilities(if (type.startsWith("video/", ignoreCase = true)) VideoCapabilities() else null)
 
-    open class CodecCapabilities {
+    open class CodecCapabilities @JvmOverloads constructor(
+        private val videoCapabilities: VideoCapabilities? = VideoCapabilities(),
+    ) {
         @JvmField var colorFormats: IntArray = IntArray(0)
         @JvmField var profileLevels: Array<CodecProfileLevel> = emptyArray()
         open fun isFeatureSupported(name: String): Boolean = false
         open fun isFeatureRequired(name: String): Boolean = false
+        open fun getVideoCapabilities(): VideoCapabilities? = videoCapabilities
+    }
+
+    open class VideoCapabilities {
+        open fun isSizeSupported(width: Int, height: Int): Boolean =
+            width > 0 && height > 0 && width <= 7680 && height <= 4320
+
+        open fun areSizeAndRateSupported(width: Int, height: Int, frameRate: Double): Boolean =
+            isSizeSupported(width, height) && frameRate >= 0.0
+
+        open fun getWidthAlignment(): Int = 2
+        open fun getHeightAlignment(): Int = 2
     }
 
     open class CodecProfileLevel {

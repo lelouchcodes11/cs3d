@@ -21,34 +21,99 @@ import java.util.concurrent.atomic.AtomicLong
  * makes, keeps the answer open, and hands its body to the app piece by piece.
  */
 internal object WorkerInterceptors {
-    private class Open(val response: Response, val source: BufferedSource, @Volatile var used: Long)
+    internal const val DEFAULT_MAX_CACHE_ENTRIES = 256
+
+    @Volatile
+    internal var maxCacheEntries: Int = DEFAULT_MAX_CACHE_ENTRIES
+
+    private class Open(
+        val plugin: String?,
+        val response: Response,
+        val source: BufferedSource,
+        val contentLength: Long,
+        @Volatile var used: Long,
+    )
+
+    private data class CacheKey(val plugin: String?, val apiName: String, val url: String)
 
     private val open = ConcurrentHashMap<Long, Open>()
     private val ids = AtomicLong()
     private class Cached(val interceptor: Interceptor?)
 
-    private val cache = HashMap<String, Cached>()
+    private val cache = object : LinkedHashMap<CacheKey, Cached>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, Cached>?): Boolean = size > maxCacheEntries
+    }
 
     /** The extension's interceptor for this link (asked once per link, like the player does) */
     fun interceptorOf(api: MainAPI, link: ExtractorLink): Interceptor? = synchronized(cache) {
-        cache.getOrPut(api.name + "\u0000" + link.url) { Cached(runCatching { api.getVideoInterceptor(link) }.getOrNull()) }.interceptor
+        val key = CacheKey(api.sourcePlugin, api.name, link.url)
+        cache.getOrPut(key) { Cached(runCatching { api.getVideoInterceptor(link) }.getOrNull()) }.interceptor
+    }
+
+    /** Evicts cached interceptors and closes any open responses belonging to [path]. */
+    fun clearForPlugin(path: String) {
+        synchronized(cache) {
+            cache.keys.removeIf { it.plugin == path }
+        }
+        for ((id, o) in open.entries.toList()) {
+            if (o.plugin == path) close(id)
+        }
+    }
+
+    internal fun clearAll() {
+        synchronized(cache) { cache.clear() }
+        for (id in open.keys.toList()) close(id)
+    }
+
+    internal fun cacheSize(): Int = synchronized(cache) { cache.size }
+    internal fun openCount(): Int = open.size
+
+    internal fun buildRequest(r: JsonNode): Request {
+        val method = r.get("method")?.asText() ?: "GET"
+        val builder = Request.Builder().url(r.get("url").asText())
+        val headersNode = r.get("headers")
+        when {
+            headersNode != null && headersNode.isArray -> {
+                headersNode.forEach { pair ->
+                    if (pair.isArray && pair.size() >= 2) {
+                        builder.addHeader(pair.get(0).asText(), pair.get(1).asText())
+                    }
+                }
+            }
+            headersNode != null && headersNode.isObject -> {
+                headersNode.fields().forEach { (k, v) -> builder.addHeader(k, v.asText()) }
+            }
+        }
+        val contentType = r.get("contentType")?.takeIf { !it.isNull }?.asText()?.toMediaTypeOrNull()
+        val body = r.get("body")?.takeIf { !it.isNull }?.asText()?.let { Base64.getDecoder().decode(it).toRequestBody(contentType) }
+        builder.method(
+            method,
+            body ?: if (method == "POST" || method == "PUT" || method == "PATCH") {
+                ByteArray(0).toRequestBody(contentType ?: "application/octet-stream".toMediaTypeOrNull())
+            } else {
+                null
+            },
+        )
+        return builder.build()
+    }
+
+    internal fun registerOpenForTest(plugin: String?, response: Response): Long {
+        val id = ids.incrementAndGet()
+        open[id] = Open(plugin, response, response.body.source(), response.body.contentLength(), System.currentTimeMillis())
+        return id
     }
 
     fun open(api: MainAPI, b: JsonNode): JsonNode {
         reap()
         val link = IsolationSerde.read(b.get("link"), ExtractorLink::class.java) ?: error("not a link")
         val interceptor = interceptorOf(api, link)
-        val r = b.get("request")
-        val method = r.get("method")?.asText() ?: "GET"
-        val builder = Request.Builder().url(r.get("url").asText())
-        r.get("headers")?.fields()?.forEach { (k, v) -> builder.header(k, v.asText()) }
-        val body = r.get("body")?.asText()?.let { Base64.getDecoder().decode(it).toRequestBody(null) }
-        builder.method(method, body ?: if (method == "POST" || method == "PUT" || method == "PATCH") ByteArray(0).toRequestBody("application/octet-stream".toMediaTypeOrNull()) else null)
+        val request = buildRequest(b.get("request"))
         val client = app.baseClient.newBuilder().callTimeout(0, TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }.build()
-        val response = client.newCall(builder.build()).execute()
+        val response = client.newCall(request).execute()
         val id = ids.incrementAndGet()
-        open[id] = Open(response, response.body.source(), System.currentTimeMillis())
-        return mapper.createObjectNode().put("id", id).put("code", response.code).put("message", response.message).put("contentLength", response.body.contentLength()).also { n ->
+        val contentLength = response.body.contentLength()
+        open[id] = Open(api.sourcePlugin, response, response.body.source(), contentLength, System.currentTimeMillis())
+        return mapper.createObjectNode().put("id", id).put("code", response.code).put("message", response.message).put("contentLength", contentLength).also { n ->
             n.set<JsonNode>("headers", mapper.createArrayNode().also { a -> response.headers.forEach { (k, v) -> a.add(mapper.createArrayNode().add(k).add(v)) } })
         }
     }
@@ -57,13 +122,29 @@ internal object WorkerInterceptors {
         val o = open[b.get("id").asLong()] ?: error("this answer is closed")
         o.used = System.currentTimeMillis()
         val buffer = ByteArray(b.get("max").asInt(1_048_576).coerceIn(1, 4_194_304))
-        // the piece is filled (a read hands out only what has arrived, often 8 KB): every call is a round trip for the app. "last": the answer ended with it.
         var n = 0
         var ended = false
-        while (n < buffer.size) {
-            val got = o.source.read(buffer, n, buffer.size - n)
-            if (got < 0) { ended = true; break }
-            n += got
+        if (o.contentLength >= 0L) {
+            // Fixed-length response (VOD): coalesce reads up to buffer.size to minimize IPC round trips.
+            while (n < buffer.size) {
+                val got = o.source.read(buffer, n, buffer.size - n)
+                if (got < 0) { ended = true; break }
+                n += got
+            }
+        } else {
+            // Unknown-length response (chunked/live stream): return after the first read plus any already-buffered bytes so live streams never stall.
+            val first = o.source.read(buffer, 0, buffer.size)
+            if (first < 0) {
+                ended = true
+            } else {
+                n = first
+                while (n < buffer.size && o.source.buffer.size > 0L) {
+                    val toRead = minOf((buffer.size - n).toLong(), o.source.buffer.size).toInt()
+                    val got = o.source.read(buffer, n, toRead)
+                    if (got <= 0) break
+                    n += got
+                }
+            }
         }
         if (n == 0) return mapper.createObjectNode().put("eof", true)
         return mapper.createObjectNode().put("data", Base64.getEncoder().encodeToString(if (n == buffer.size) buffer else buffer.copyOf(n))).put("last", ended)

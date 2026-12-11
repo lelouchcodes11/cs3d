@@ -41,6 +41,8 @@ class RemoteBridge(val methods: Map<String, Set<Int>>, val call: (method: String
 
 /** What the app tells a page's view in the sandbox: see [RemoteEngine.event] */
 object RemoteBrowsers {
+    const val MAX_INLINE_DATA_CHARS = 4_000_000
+
     @Volatile
     var factory: RemoteBrowserFactory? = null
 
@@ -95,15 +97,31 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
             .put("blockImages", s.blockImages || !s.loadImages).put("blockNetwork", s.blockNetwork)
     }
 
-    /** The cookies this process holds for the site of [url] (an extension that set one before the page was opened): the app's page starts with them */
-    private fun cookiesFor(url: String): JSONArray {
+    /** The cookies and bounded domain-scoped removal tombstones this process holds for the site of [url]: the app's page starts with them */
+    internal fun cookiesFor(url: String): JSONArray {
         val out = JSONArray()
         val host = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull() ?: return out
+        WebCookies.takeBulkClearForHost(host)?.let { mode ->
+            out.put(JSONObject().put("clear", mode).put("domain", host))
+        }
+        var remaining = 199 - out.length()
+        for (c in WebCookies.tombstonesForHost(host)) {
+            if (remaining <= 0) break
+            out.put(
+                JSONObject().put("name", c.name).put("value", "").put("domain", c.domain).put("path", c.path)
+                    .put("expires", 0L).put("secure", c.secure).put("httpOnly", c.httpOnly),
+            )
+            remaining--
+        }
         for (c in WebCookies.all()) {
+            if (remaining <= 0) break
             val d = c.domain.trimStart('.').lowercase()
             if (host == d || host.endsWith(".$d")) {
-                out.put(JSONObject().put("name", c.name).put("value", c.value).put("domain", c.domain).put("path", c.path)
-                    .put("expires", c.expires ?: JSONObject.NULL).put("secure", c.secure).put("httpOnly", c.httpOnly))
+                out.put(
+                    JSONObject().put("name", c.name).put("value", c.value).put("domain", c.domain).put("path", c.path)
+                        .put("expires", c.expires ?: JSONObject.NULL).put("secure", c.secure).put("httpOnly", c.httpOnly),
+                )
+                remaining--
             }
         }
         return out
@@ -138,6 +156,10 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
 
     override fun load(url: String, headers: Map<String, String>, postData: ByteArray?) {
         if (destroyed) return
+        if (url.length > RemoteBrowsers.MAX_INLINE_DATA_CHARS && url.startsWith("data:", ignoreCase = true)) {
+            rejectOversizedData("data:")
+            return
+        }
         originalUrl = url
         val o = JSONObject().put("url", url).put("headers", JSONObject(headers)).put("settings", settingsJson()).put("cookies", cookiesFor(url))
         if (postData != null) o.put("post", Base64.getEncoder().encodeToString(postData))
@@ -146,8 +168,16 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
 
     override fun loadDataAt(baseUrl: String, data: String, mime: String, encoding: String) {
         if (destroyed) return
+        if (data.length > RemoteBrowsers.MAX_INLINE_DATA_CHARS) {
+            rejectOversizedData(baseUrl)
+            return
+        }
         originalUrl = baseUrl
         sendOp("loadData", JSONObject().put("base", baseUrl).put("data", data).put("mime", mime).put("encoding", encoding).put("settings", settingsJson()))
+    }
+
+    private fun rejectOversizedData(url: String) {
+        event("error", JSONObject().put("url", url).put("main", true).put("description", "too much data"))
     }
 
     override fun reload() = sendOp("reload", JSONObject())

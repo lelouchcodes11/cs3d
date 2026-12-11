@@ -45,8 +45,16 @@ object WebCookies {
 
     @Volatile var backend: BrowserBackend? = null
 
+    private const val MAX_TOMBSTONES = 256
+    private const val MAX_CLEAR_HOSTS = 256
+
     private val lock = Any()
     private var cookies = LinkedHashMap<String, WebCookie>()
+    private val tombstones = LinkedHashMap<String, WebCookie>()
+    private var allClearGen = 0L
+    private var sessionClearGen = 0L
+    private val hostAllClearSent = LinkedHashMap<String, Long>()
+    private val hostSessionClearSent = LinkedHashMap<String, Long>()
     private var revision = 0L
     private var nextRead = 0L
     private var acceptedRead = 0L
@@ -71,10 +79,10 @@ object WebCookies {
     }
 
     private fun refreshFromBrowser(): Boolean {
-        val browser = backend ?: return true
         val ticket = beginBrowserRead()
+        val browser = ticket.backend ?: return true
         val ui = java.awt.EventQueue.isDispatchThread()
-        return refresh.refresh(if (ui) 200 else 1500, browser.canWaitForCookies(), browser::readCookies) {
+        return refresh.refresh(if (ui) 200 else 1500, browser.canWaitForCookies(), browser::readCookies, browser) {
             replaceAll(it, ticket)
         }
     }
@@ -85,6 +93,121 @@ object WebCookies {
     private val saveQueued = AtomicBoolean(false)
 
     private val file: File get() = File(AndroidRuntime.dataDir, "web/cookies.bin")
+    private val keyFile: File get() = File(AndroidRuntime.dataDir, "web/cookies.key")
+
+    private val isWindows: Boolean = System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
+
+    internal interface CookieCipher {
+        fun encrypt(plain: ByteArray): ByteArray
+        fun decrypt(ciphertext: ByteArray): ByteArray
+    }
+
+    internal object WindowsDpapiCipher : CookieCipher {
+        override fun encrypt(plain: ByteArray): ByteArray =
+            com.sun.jna.platform.win32.Crypt32Util.cryptProtectData(plain)
+
+        override fun decrypt(ciphertext: ByteArray): ByteArray =
+            com.sun.jna.platform.win32.Crypt32Util.cryptUnprotectData(ciphertext)
+    }
+
+    internal class AesGcmCookieCipher(private val keyFileProvider: () -> File) : CookieCipher {
+        private val random = java.security.SecureRandom()
+        private val keyLock = Any()
+
+        companion object {
+            private val PREFIX = byteArrayOf('C'.code.toByte(), 'S'.code.toByte(), 'C'.code.toByte(), 'K'.code.toByte(), 1)
+            private const val KEY_BYTES = 32
+            private const val IV_BYTES = 12
+            private const val TAG_BITS = 128
+            private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        }
+
+        private fun loadKey(createIfMissing: Boolean): javax.crypto.spec.SecretKeySpec = synchronized(keyLock) {
+            val kf = keyFileProvider()
+            if (kf.isFile) {
+                val bytes = kf.readBytes()
+                require(bytes.size == KEY_BYTES) { "Invalid cookie key length: ${bytes.size}" }
+                applyOwnerOnlyPermissions(kf.toPath())
+                return javax.crypto.spec.SecretKeySpec(bytes, "AES")
+            }
+            if (!createIfMissing) error("Cookie key file missing")
+            val raw = ByteArray(KEY_BYTES).also { random.nextBytes(it) }
+            kf.parentFile?.mkdirs()
+            val tmp = File(kf.parentFile, kf.name + ".tmp")
+            writeOwnerOnlyFile(tmp.toPath(), raw)
+            moveReplacing(tmp.toPath(), kf.toPath())
+            applyOwnerOnlyPermissions(kf.toPath())
+            javax.crypto.spec.SecretKeySpec(raw, "AES")
+        }
+
+        override fun encrypt(plain: ByteArray): ByteArray {
+            val key = loadKey(createIfMissing = true)
+            val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+            val cipher = javax.crypto.Cipher.getInstance(TRANSFORMATION)
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+            val encrypted = cipher.doFinal(plain)
+            val out = ByteArray(PREFIX.size + iv.size + encrypted.size)
+            System.arraycopy(PREFIX, 0, out, 0, PREFIX.size)
+            System.arraycopy(iv, 0, out, PREFIX.size, iv.size)
+            System.arraycopy(encrypted, 0, out, PREFIX.size + iv.size, encrypted.size)
+            return out
+        }
+
+        override fun decrypt(ciphertext: ByteArray): ByteArray {
+            val minLen = PREFIX.size + IV_BYTES + (TAG_BITS / 8)
+            require(ciphertext.size >= minLen) { "Cookie store truncated" }
+            for (i in PREFIX.indices) {
+                require(ciphertext[i] == PREFIX[i]) { "Unsupported cookie store header" }
+            }
+            val key = loadKey(createIfMissing = false)
+            val iv = ciphertext.copyOfRange(PREFIX.size, PREFIX.size + IV_BYTES)
+            val cipher = javax.crypto.Cipher.getInstance(TRANSFORMATION)
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(TAG_BITS, iv))
+            return cipher.doFinal(ciphertext, PREFIX.size + IV_BYTES, ciphertext.size - PREFIX.size - IV_BYTES)
+        }
+    }
+
+    internal val cipher: CookieCipher = if (isWindows) WindowsDpapiCipher else AesGcmCookieCipher { keyFile }
+
+    private val ownerOnlyPerms: Set<java.nio.file.attribute.PosixFilePermission> =
+        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
+
+    private fun applyOwnerOnlyPermissions(path: java.nio.file.Path) {
+        if (isWindows) return
+        runCatching { java.nio.file.Files.setPosixFilePermissions(path, ownerOnlyPerms) }
+    }
+
+    private fun writeOwnerOnlyFile(path: java.nio.file.Path, bytes: ByteArray) {
+        java.nio.file.Files.deleteIfExists(path)
+        if (!isWindows) {
+            val created = runCatching {
+                java.nio.file.Files.createFile(path, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(ownerOnlyPerms))
+                true
+            }.getOrDefault(false)
+            if (created) {
+                java.nio.file.Files.write(path, bytes)
+                applyOwnerOnlyPermissions(path)
+                return
+            }
+        }
+        java.nio.file.Files.write(path, bytes)
+        applyOwnerOnlyPermissions(path)
+    }
+
+    private fun moveReplacing(src: java.nio.file.Path, dst: java.nio.file.Path) {
+        try {
+            java.nio.file.Files.move(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            java.nio.file.Files.move(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    internal fun resetLoadedForTest() {
+        synchronized(lock) {
+            cookies = LinkedHashMap()
+            loaded.set(false)
+        }
+    }
 
     private fun ensureLoaded() {
         synchronized(lock) {
@@ -94,7 +217,7 @@ object WebCookies {
                     runCatching {
                         val f = file
                         if (!f.isFile) return@runCatching
-                        val json = String(com.sun.jna.platform.win32.Crypt32Util.cryptUnprotectData(f.readBytes()), Charsets.UTF_8)
+                        val json = String(cipher.decrypt(f.readBytes()), Charsets.UTF_8)
                         val array = JSONArray(json)
                         val map = LinkedHashMap<String, WebCookie>()
                         for (i in 0 until array.length()) {
@@ -132,12 +255,13 @@ object WebCookies {
                 if (c.httpOnly) o.put("h", true)
                 array.put(o)
             }
-            val bytes = com.sun.jna.platform.win32.Crypt32Util.cryptProtectData(array.toString().toByteArray(Charsets.UTF_8))
+            val bytes = cipher.encrypt(array.toString().toByteArray(Charsets.UTF_8))
             val f = file
             f.parentFile.mkdirs()
             val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeBytes(bytes)
-            java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            writeOwnerOnlyFile(tmp.toPath(), bytes)
+            moveReplacing(tmp.toPath(), f.toPath())
+            applyOwnerOnlyPermissions(f.toPath())
             true
         }.getOrElse { Log.w(TAG, "cookie store not saved"); false }
     })
@@ -339,11 +463,29 @@ object WebCookies {
     }
 
     /** Stores [cookie] (an expired one deletes) and gives it to the running engine */
+    /** Remove a mirrored worker cookie only while its original value is still current. */
+    fun removeIfUnchanged(cookie: WebCookie) {
+        synchronized(lock) {
+            if (cookies[cookie.key] == cookie) put(cookie.copy(expires = 0L))
+        }
+    }
+
     fun put(cookie: WebCookie) {
         ensureLoaded()
         synchronized(lock) {
             revision++
-            if (cookie.expired()) cookies.remove(cookie.key) else cookies[cookie.key] = cookie
+            if (cookie.expired()) {
+                cookies.remove(cookie.key)
+                tombstones.remove(cookie.key)
+                tombstones[cookie.key] = cookie.copy(value = "", expires = 0L)
+                while (tombstones.size > MAX_TOMBSTONES) {
+                    val eldest = tombstones.keys.firstOrNull() ?: break
+                    tombstones.remove(eldest)
+                }
+            } else {
+                cookies[cookie.key] = cookie
+                tombstones.remove(cookie.key)
+            }
             // Enqueue the native write before a later reader can obtain its revision ticket.
             // Cloudflare's own cookies are the browser's: only the browser gets a real clearance, and the session cookie of a request the app made itself
             // (another client to Cloudflare) or a clearance an extension saved earlier and writes back overwrote the one the check page was using, so every
@@ -375,6 +517,7 @@ object WebCookies {
         ensureLoaded()
         val removed = synchronized(lock) {
             revision++
+            sessionClearGen++
             val session = cookies.values.filter { it.expires == null }
             session.forEach { cookies.remove(it.key) }
             backend?.let { b -> session.forEach { runCatching { b.delete(it) } } }
@@ -388,6 +531,8 @@ object WebCookies {
         ensureLoaded()
         val had = synchronized(lock) {
             revision++
+            allClearGen++
+            tombstones.clear()
             val any = cookies.isNotEmpty()
             cookies = LinkedHashMap()
             backend?.let { runCatching { it.deleteAll() } }
@@ -395,6 +540,64 @@ object WebCookies {
         }
         scheduleSave()
         return had
+    }
+
+    /**
+     * Returns pending bulk-clear mode ("all" or "session") for [host] if a worker bulk clear
+     * occurred since the last sync for that host, and marks it consumed for [host].
+     */
+    internal fun takeBulkClearForHost(host: String): String? {
+        val h = host.lowercase()
+        return synchronized(lock) {
+            val sentAll = hostAllClearSent[h] ?: 0L
+            if (allClearGen > sentAll) {
+                hostAllClearSent.remove(h)
+                hostAllClearSent[h] = allClearGen
+                while (hostAllClearSent.size > MAX_CLEAR_HOSTS) {
+                    val eldest = hostAllClearSent.keys.firstOrNull() ?: break
+                    hostAllClearSent.remove(eldest)
+                }
+                hostSessionClearSent.remove(h)
+                hostSessionClearSent[h] = sessionClearGen
+                while (hostSessionClearSent.size > MAX_CLEAR_HOSTS) {
+                    val eldest = hostSessionClearSent.keys.firstOrNull() ?: break
+                    hostSessionClearSent.remove(eldest)
+                }
+                return@synchronized "all"
+            }
+            val sentSession = hostSessionClearSent[h] ?: 0L
+            if (sessionClearGen > sentSession) {
+                hostSessionClearSent.remove(h)
+                hostSessionClearSent[h] = sessionClearGen
+                while (hostSessionClearSent.size > MAX_CLEAR_HOSTS) {
+                    val eldest = hostSessionClearSent.keys.firstOrNull() ?: break
+                    hostSessionClearSent.remove(eldest)
+                }
+                return@synchronized "session"
+            }
+            null
+        }
+    }
+
+    /** Returns bounded expired-cookie tombstones matching [host]. */
+    internal fun tombstonesForHost(host: String): List<WebCookie> {
+        val h = host.lowercase()
+        return synchronized(lock) {
+            tombstones.values.filter { c ->
+                val d = c.domain.trimStart('.').lowercase()
+                h == d || h.endsWith(".$d")
+            }
+        }
+    }
+
+    internal fun resetTombstonesForTesting() {
+        synchronized(lock) {
+            tombstones.clear()
+            allClearGen = 0L
+            sessionClearGen = 0L
+            hostAllClearSent.clear()
+            hostSessionClearSent.clear()
+        }
     }
 
     private fun parseHttpDate(s: String): Long? {

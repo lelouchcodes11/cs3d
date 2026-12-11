@@ -17,10 +17,13 @@ internal object JsBridge {
         else obj.javaClass.methods.filter { it.isAnnotationPresent(JavascriptInterface::class.java) }.map { it.name }.distinct()
 
     /** The document-creation script for [interfaces] of the browser [browserId], null when there are none */
-    fun script(browserId: Any, interfaces: Map<String, Any>): String? {
+    fun script(browserId: Any, interfaces: Map<String, Any>, inlineHostSuffix: String? = null): String? {
         if (interfaces.isEmpty()) return null
         val sb = StringBuilder("(function(){function __csCall(n,m,a){var x=new XMLHttpRequest();")
-        sb.append("x.open('POST','$ORIGIN/$browserId/'+encodeURIComponent(n)+'/'+encodeURIComponent(m),false);")
+        val origin = inlineHostSuffix?.let {
+            "(location.hostname.endsWith(${JSONObject.quote(it)})?location.origin+'/__cs_bridge':'$ORIGIN')"
+        } ?: "'$ORIGIN'"
+        sb.append("x.open('POST',$origin+'/$browserId/'+encodeURIComponent(n)+'/'+encodeURIComponent(m),false);")
         sb.append("x.send(JSON.stringify(Array.prototype.slice.call(a)));var r=JSON.parse(x.responseText||'{}');")
         sb.append("if(r.e)throw new Error(r.e);return r.v;}")
         for ((name, obj) in interfaces) {

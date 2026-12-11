@@ -1,0 +1,163 @@
+name: Extension Parity (Nightly Matrix)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Repository shard to run (all, official, phisher, megix, cnc, raghav)"
+        type: choice
+        default: all
+        options:
+          - all
+          - official
+          - phisher
+          - megix
+          - cnc
+          - raghav
+      mode:
+        description: "Harness mode"
+        type: choice
+        default: audit
+        options:
+          - audit
+          - full
+          - settings
+          - load
+      plugin_filter:
+        description: "Optional space-separated plugin name filters"
+        type: string
+        default: ""
+      os:
+        description: "Target runner OS"
+        type: choice
+        default: both
+        options:
+          - both
+          - ubuntu-latest
+          - windows-latest
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  select-shards:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - id: matrix
+        env:
+          SELECTED_REPO: ${{ inputs.repo || 'all' }}
+          SELECTED_OS: ${{ inputs.os || 'both' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          repos = ["official", "phisher", "megix", "cnc", "raghav"]
+          systems = ["ubuntu-latest", "windows-latest"]
+          if os.environ["SELECTED_REPO"] != "all":
+              repos = [os.environ["SELECTED_REPO"]]
+          if os.environ["SELECTED_OS"] != "both":
+              systems = [os.environ["SELECTED_OS"]]
+          print("value=" + json.dumps({"repo": repos, "os": systems}))
+          PY
+
+  parity-shard:
+    needs: select-shards
+    name: Parity (${{ matrix.os }} / ${{ matrix.repo }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-shards.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: ${{ matrix.os == 'windows-latest' }}
+
+      - name: Install libmpv and Xvfb (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv2 xvfb
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run sharded ExtensionHarness (Linux under Xvfb)
+        if: runner.os == 'Linux'
+        env:
+          HARNESS_MODE: ${{ inputs.mode || 'audit' }}
+          HARNESS_FILTER: ${{ inputs.plugin_filter || '' }}
+          REPO_SHARD: ${{ matrix.repo }}
+        run: |
+          ARGS="build/harness-data/${REPO_SHARD} ${REPO_SHARD} ${HARNESS_MODE}"
+          if [ -n "${HARNESS_FILTER}" ]; then
+            ARGS="${ARGS} ${HARNESS_FILTER}"
+          fi
+          xvfb-run -a ./gradlew :app:runHarness --no-daemon \
+            -Pargs="${ARGS}" \
+            -Pjvm="-Dharness.budgetSeconds=420 -Dharness.jsonOut=build/parity-reports/${REPO_SHARD}/harness-report.json -Dharness.junitOut=build/parity-reports/${REPO_SHARD}/harness-junit.xml"
+
+      - name: Run sharded ExtensionHarness (Windows AppContainer)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          HARNESS_MODE: ${{ inputs.mode || 'audit' }}
+          HARNESS_FILTER: ${{ inputs.plugin_filter || '' }}
+          REPO_SHARD: ${{ matrix.repo }}
+        run: |
+          $harnessArgs = "build/harness-data/$env:REPO_SHARD $env:REPO_SHARD $env:HARNESS_MODE"
+          if ($env:HARNESS_FILTER) {
+            $harnessArgs = "$harnessArgs $env:HARNESS_FILTER"
+          }
+          .\gradlew.bat :app:runHarness --no-daemon `
+            "-Pargs=$harnessArgs" `
+            "-Pjvm=-Dharness.budgetSeconds=420 -Dharness.jsonOut=build/parity-reports/$env:REPO_SHARD/harness-report.json -Dharness.junitOut=build/parity-reports/$env:REPO_SHARD/harness-junit.xml"
+
+      - name: Publish shard summary
+        if: always()
+        shell: bash
+        env:
+          REPO_SHARD: ${{ matrix.repo }}
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          REPORT="app/build/parity-reports/${REPO_SHARD}/harness-report.json"
+          if [ -f "${REPORT}" ]; then
+            python3 - "${REPORT}" "${MATRIX_OS}" "${REPO_SHARD}" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          s = data.get("summary", {})
+          rt = data.get("runtime", {})
+          print(f"### Extension Parity: `{sys.argv[2]}` / `{sys.argv[3]}`")
+          print(f"- **Plugins loaded**: {s.get('pluginsLoaded', 0)}/{s.get('pluginsTotal', 0)} (failed: {s.get('pluginsFailed', 0)})")
+          print(f"- **Settings checks**: {s.get('settingsOk', 0)} OK ({s.get('settingsWithPage', 0)} with page), {s.get('settingsSkipped', 0)} skipped (`BasePlugin`), {s.get('settingsFailed', 0)} failed")
+          print(f"- **Providers**: {s.get('providersWithLinks', 0)}/{s.get('providersTotal', 0)} with links ({s.get('providersPlayable', 0)} playable)")
+          print(f"- **Runtime**: Isolation={rt.get('isolationEnabled')}, FallbackAllowed={rt.get('fallbackAllowed')}, AppContainer={rt.get('appContainerAvailable')}, AwtHeadless={rt.get('awtHeadless')}")
+          print(f"- **Desktop invariant failures**: {s.get('invariantFailures', 0)}")
+          for inv in data.get("invariants", []):
+              print(f"  - `{inv.get('code')}`: {inv.get('message')}")
+          PY
+          fi
+
+      - name: Upload sanitized parity reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-parity-${{ matrix.os }}-${{ matrix.repo }}
+          path: |
+            app/build/parity-reports/${{ matrix.repo }}/harness-report.json
+            app/build/parity-reports/${{ matrix.repo }}/harness-junit.xml
+          if-no-files-found: warn

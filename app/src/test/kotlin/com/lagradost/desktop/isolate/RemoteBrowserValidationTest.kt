@@ -103,6 +103,50 @@ class RemoteBrowserValidationTest {
     }
 
     @Test
+    fun validateClearStorageRequiresTheCurrentPublicOrigin() {
+        assertEquals(
+            "https://8.8.8.8",
+            RemoteBrowserHost.validateClearStorage("https://8.8.8.8", "https://8.8.8.8/watch/1"),
+        )
+        assertEquals("https://8.8.8.8", RemoteBrowserHost.validateClearStorage(null, "https://8.8.8.8/watch/1"))
+        assertNull(RemoteBrowserHost.validateClearStorage(null, null))
+
+        val crossOriginErr = assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage("https://93.184.216.34", "https://8.8.8.8/watch/1")
+        }
+        assertEquals("origin does not match current page", crossOriginErr.message)
+
+        assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage("https://8.8.8.8:8443", "https://8.8.8.8/watch/1")
+        }
+
+        val noCurrentPageErr = assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage("https://8.8.8.8", null)
+        }
+        assertEquals("origin does not match current page", noCurrentPageErr.message)
+
+        val privateOriginErr = assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage("http://127.0.0.1", "http://127.0.0.1/")
+        }
+        assertEquals("that address is not allowed", privateOriginErr.message)
+
+        val privateCurrentErr = assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage(null, "http://127.0.0.1/")
+        }
+        assertEquals("the page is on an address that is not allowed", privateCurrentErr.message)
+
+        val blankOriginErr = assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage("about:blank", "https://8.8.8.8/")
+        }
+        assertEquals("not a web address", blankOriginErr.message)
+
+        val fileOriginErr = assertFailsWith<IllegalArgumentException> {
+            RemoteBrowserHost.validateClearStorage("file:///etc/passwd", "https://8.8.8.8/")
+        }
+        assertEquals("not a web address", fileOriginErr.message)
+    }
+
+    @Test
     fun workerBrowserForwardsLoadAndLoadDataFailuresToOnReceivedError() {
         val acceptedLoads = mutableListOf<String>()
         val peer = connect { incoming ->

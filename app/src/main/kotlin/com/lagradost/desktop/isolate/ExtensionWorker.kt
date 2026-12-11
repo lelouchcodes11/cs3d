@@ -19,11 +19,13 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.syncproviders.SyncIdName
+import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.UiHost
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Request
 import java.io.File
@@ -148,10 +150,15 @@ object ExtensionWorker {
             // what the tests ask: what this process can do on the PC (only when the app that started it asked for the probe)
             "probe" -> if (System.getProperty("cloudstream.workerprobe") != null) SandboxProbe.run(b) else error("unknown operation probe")
             "settings" -> { applySettings(b); null }
+            "clearCooldowns" -> {
+                com.lagradost.desktop.runtime.web.CloudflareGate.clearRetryCooldowns()
+                null
+            }
             "loadPlugin" -> loadPlugin(b)
             "unloadPlugin" -> {
                 val path = b.get("path").asText()
                 WorkerVerifiers.stopForPlugin(path)
+                WorkerInterceptors.clearForPlugin(path)
                 PluginManager.unloadPlugin(path)
                 null
             }
@@ -211,14 +218,17 @@ object ExtensionWorker {
             }
             // an extractor the extension registered, asked for by the app (a trailer, an extension in the app that meets that host)
             "extract" -> {
-                val path = b.get("path").asText()
-                val api = com.lagradost.cloudstream3.utils.extractorApis.toList().firstOrNull { it.sourcePlugin == path && it.name == b.get("name").asText() } ?: error("no extractor ${b.get("name")}")
+                val api = extractor(b)
                 api.getUrl(
                     b.get("url").asText(), b.get("referer")?.takeIf { !it.isNull }?.asText(),
                     { sub: SubtitleFile -> req.emit("sub", mapper.valueToTree<JsonNode>(sub)) },
                     { link: ExtractorLink -> req.emit("link", IsolationSerde.write(link, ExtractorLink::class.java)) },
                 )
                 null
+            }
+            "extractorUrl" -> {
+                val api = extractor(b)
+                mapper.valueToTree<JsonNode>(api.getExtractorUrl(b.get("id").asText()))
             }
             "hasInterceptor" -> {
                 val api = provider(b.get("path").asText(), b.get("api").asText())
@@ -304,12 +314,36 @@ object ExtensionWorker {
             "extractors",
             mapper.createArrayNode().also { a ->
                 com.lagradost.cloudstream3.utils.extractorApis.toList().filter { it.sourcePlugin == path }
-                    .forEach { a.add(mapper.createObjectNode().put("name", it.name).put("mainUrl", it.mainUrl).put("requiresReferer", it.requiresReferer)) }
+                    .forEach {
+                        a.add(
+                            mapper.createObjectNode()
+                                .put("name", it.name)
+                                .put("mainUrl", it.mainUrl)
+                                .put("requiresReferer", it.requiresReferer)
+                                .put("hasCustomExtractorUrl", overridesExtractorUrl(it)),
+                        )
+                    }
             },
         )
         result.put("hasSettings", hasSettings)
         return result
     }
+
+    private fun extractor(b: JsonNode): ExtractorApi {
+        val path = b.get("path")?.asText()
+        val name = b.get("name")?.asText().orEmpty()
+        val mainUrl = b.get("mainUrl")?.takeIf { !it.isNull }?.asText()?.takeIf { it.isNotEmpty() }
+        val all = com.lagradost.cloudstream3.utils.extractorApis.toList()
+        val found = if (mainUrl != null) {
+            all.firstOrNull { it.sourcePlugin == path && it.name == name && it.mainUrl == mainUrl }
+        } else {
+            all.firstOrNull { it.sourcePlugin == path && it.name == name }
+        }
+        return found ?: error("no extractor $name" + (if (mainUrl != null) " ($mainUrl)" else ""))
+    }
+
+    internal fun overridesExtractorUrl(api: ExtractorApi): Boolean =
+        runCatching { api.javaClass.getMethod("getExtractorUrl", String::class.java).declaringClass != ExtractorApi::class.java }.getOrDefault(false)
 
     internal fun overridesInterceptor(api: MainAPI): Boolean =
         runCatching { api.javaClass.getMethod("getVideoInterceptor", ExtractorLink::class.java).declaringClass != MainAPI::class.java }.getOrDefault(false)
@@ -319,12 +353,16 @@ object ExtensionWorker {
             api.javaClass.getMethod("extractorVerifierJob", String::class.java, kotlin.coroutines.Continuation::class.java).declaringClass != MainAPI::class.java
         }.getOrDefault(false)
 
+    private val resolveSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
     /** The hidden browser of an extension (a Cloudflare check, a page that shows the video address only to a browser) is the app's: the app opens it and sends what it sees */
-    private class RemoteBrowser(private val rpc: () -> RpcPeer) : WebViewResolver.Remote {
+    internal class RemoteBrowser(private val rpc: () -> RpcPeer) : WebViewResolver.Remote {
         override suspend fun resolve(
             resolver: WebViewResolver, request: Request, requestCallBack: (Request) -> Boolean,
         ): Pair<Request?, List<Request>> {
+            val resolveId = "wv-${resolveSeq.incrementAndGet()}"
             val body = mapper.createObjectNode()
+                .put("resolveId", resolveId)
                 .put("url", request.url.toString()).put("method", request.method)
                 .put("intercept", source(resolver.interceptUrl)).put("userAgent", resolver.userAgent).put("script", resolver.script)
                 .put("timeout", resolver.timeout)
@@ -335,25 +373,30 @@ object ExtensionWorker {
             // a Cloudflare check may be held until its extension is the one in use (see IsolatedHost.webview): the call waits as long
             val cloudflareSolve = source(resolver.interceptUrl) == ".^"
             val hold = if (cloudflareSolve) 190_000 else 15_000
-            // the extension says "enough" by returning true from its callback (it saw the .m3u8 it waits for): in the app that closes the page at once, here the
-            // call is cancelled (the app then closes its page) instead of the page running to its whole time limit
+            // the extension says "enough" by returning true from its callback (it saw the .m3u8 it waits for): ask the host to stop the page cooperatively
+            // so the host still emits final cookies and webViewUserAgent before closing the page instead of losing them to abrupt cancellation
             val stop = java.util.concurrent.atomic.AtomicBoolean(false)
-            var callJob: kotlinx.coroutines.Deferred<JsonNode>? = null
-            val reply: JsonNode = kotlinx.coroutines.coroutineScope {
+            val reply: JsonNode? = kotlinx.coroutines.coroutineScope {
+                val peerRef = rpc()
+                val stopBody = mapper.createObjectNode().put("resolveId", resolveId)
                 val d = async {
-                    rpc().call("webview", body, resolver.timeout + hold) { op, node ->
+                    peerRef.call("webview", body, resolver.timeout + hold) { op, node ->
                         when (op) {
                             "request" -> runCatching { toRequest(node) }.getOrNull()?.let { r ->
                                 synchronized(collected) { collected += r }
-                                if (requestCallBack(r) && !cloudflareSolve && stop.compareAndSet(false, true)) callJob?.cancel()
+                                if (requestCallBack(r) && !cloudflareSolve && stop.compareAndSet(false, true)) {
+                                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                                        runCatching { peerRef.call("webviewStop", stopBody, 5_000) }
+                                    }
+                                }
                             }
                             "script" -> resolver.scriptCallback?.invoke(node.asText())
                         }
                     }
                 }
-                callJob = d
-                try { d.await() } catch (e: kotlinx.coroutines.CancellationException) { if (stop.get()) null else throw e }
-            } ?: return null to synchronized(collected) { collected.toList() }
+                d.await()
+            }
+            if (reply == null) return null to synchronized(collected) { collected.toList() }
             // the cookies the app's browser holds for this site (the Cloudflare clearance) are this process's too from now on: its own requests carry them
             reply.get("cookies")?.forEach { c -> runCatching { com.lagradost.desktop.runtime.web.WebCookies.put(mapper.treeToValue(c, com.lagradost.desktop.runtime.web.WebCookie::class.java)) } }
             // Cloudflare ties its clearance to the user agent that passed the check: this process's requests use the browser's from now on

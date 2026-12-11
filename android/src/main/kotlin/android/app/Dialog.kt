@@ -116,11 +116,25 @@ open class Dialog : DialogInterface, Window.Callback, LifecycleOwner {
         if (mShowing) return
         dispatchOnCreate(null)
         // a window the app itself puts up for a check the user is waiting on (the app's CheckWindow): its own rules decided already
-        if (!appCheckWindow) {
-            // a window of an extension that is not the one in use and that nobody asked for (a donation popup): not shown
-            if (!isFragmentDialog && com.lagradost.desktop.runtime.web.CloudflareGate.refuseIdlePopup(mCaller ?: javaClass)) return
+        if (!appCheckWindow && !isFragmentDialog) {
+            val owner = mCaller ?: javaClass
+            var notified = false
+            val onRefused = {
+                if (!notified) {
+                    notified = true
+                    notifyRefused()
+                }
+            }
             // Settings > General > Cloudflare solvers: off, a page in a dialog (an extension's challenge window) is not shown
-            if (!isFragmentDialog && com.lagradost.desktop.runtime.web.CloudflareGate.refuseBrowserDialog(mWindow.getDecorView(), javaClass) { cancel() }) return
+            if (com.lagradost.desktop.runtime.web.CloudflareGate.refuseBrowserDialog(mWindow.getDecorView(), owner, onRefused)) {
+                onRefused()
+                return
+            }
+            // a window of an extension that is not the one in use and that nobody asked for (a donation popup): not shown
+            if (com.lagradost.desktop.runtime.web.CloudflareGate.refuseIdlePopup(owner)) {
+                onRefused()
+                return
+            }
         }
         onStart()
         mLifecycle.currentState = Lifecycle.State.RESUMED
@@ -128,6 +142,11 @@ open class Dialog : DialogInterface, Window.Callback, LifecycleOwner {
         showing.remove(this); showing.add(this)
         AndroidRuntime.host.showDialog(this)
         mOnShowListener?.onShow(this)
+    }
+
+    private fun notifyRefused() {
+        mOnCancelListener?.onCancel(this)
+        mOnDismissListener?.onDismiss(this)
     }
 
     open fun hide() {

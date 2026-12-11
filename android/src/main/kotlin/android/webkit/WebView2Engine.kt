@@ -37,6 +37,8 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         private const val TAG = "WebView"
         private const val DEFAULT_WIDTH = 1280
         private const val DEFAULT_HEIGHT = 720
+        private const val INLINE_HOST_SUFFIX = ".cloudstream-inline.invalid"
+        private val INLINE_HTML = Regex("text/html(?:;charset=([A-Za-z0-9._-]+))?(;base64)?", RegexOption.IGNORE_CASE)
         private val serial = AtomicInteger()
         private val bridgeExecutor = Executors.newCachedThreadPool { r -> Thread(r, "JavaBridge").also { it.isDaemon = true } }
         private val interceptExecutor = Executors.newCachedThreadPool { r -> Thread(r, "webview-intercept").also { it.isDaemon = true } }
@@ -60,6 +62,10 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     private val programmatic = ConcurrentHashMap.newKeySet<String>()
     private val pendingData = ConcurrentHashMap<String, Triple<String, String, String>>()
+    private class InlinePage(val origin: String, val dataUrl: String, val type: String, val bytes: ByteArray) {
+        val documentUrl = "$origin/document"
+    }
+    @Volatile private var inlinePage: InlinePage? = null
     private val jsInterfaces = ConcurrentHashMap<String, Any>()
     private var bridgeScriptId: String? = null
 
@@ -168,7 +174,8 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             val url = source(core) ?: return@on
             if (url == "about:blank") return@on
             lastUrl = url
-            main.post { view.client.doUpdateVisitedHistory(view, url, false) }
+            val displayUrl = publicUrl(url)
+            main.post { view.client.doUpdateVisitedHistory(view, displayUrl, false) }
         }
         on(core, 15, IID_NAVIGATION_COMPLETED) { _, a -> if (a != null) onNavigationCompleted(core, a) }
         on(core, 21, IID_SCRIPT_DIALOG) { _, a -> if (a != null) onScriptDialog(a) }
@@ -213,7 +220,23 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     // ------------------------------------------------------------------ navigation
 
-    override fun currentUrl(): String? = lastUrl
+    override fun currentUrl(): String? = lastUrl?.let(::publicUrl)
+
+    private fun publicUrl(url: String): String = inlinePage?.takeIf { it.documentUrl == url }?.dataUrl ?: url
+
+    /** Give inline HTML a fresh, intercepted origin for synchronous calls to its own Java bridge. */
+    private fun inlineHtml(url: String): InlinePage? {
+        if (!url.startsWith("data:", ignoreCase = true)) return null
+        val comma = url.indexOf(',')
+        if (comma < 5) return null
+        val format = INLINE_HTML.matchEntire(url.substring(5, comma)) ?: return null
+        val encoding = format.groupValues[1].ifBlank { "UTF-8" }
+        val body = url.substring(comma + 1)
+        val bytes = if (format.groupValues[2].isEmpty()) Uri.decode(body).toByteArray(charset(encoding))
+        else runCatching { java.util.Base64.getDecoder().decode(body) }.getOrNull() ?: return null
+        val origin = "https://${java.util.UUID.randomUUID()}$INLINE_HOST_SUFFIX"
+        return InlinePage(origin, url, "text/html; charset=$encoding", bytes)
+    }
 
     override fun pageBackground(argb: Int) = setPageBackground(argb)
 
@@ -221,12 +244,15 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (destroyed) return
         if (debug) Log.i(TAG, "$id load $url (state $state)")
         if (originalUrl == null) originalUrl = url
-        loadedUrl = url
-        programmatic.add(url)
+        val inline = if (postData == null) inlineHtml(url) else null
+        val target = inline?.documentUrl ?: url
         withCore { core ->
             // a new page replaces the one a closed page would have reopened
             resumeUrl = null
-            navigate(core, url, headers, postData)
+            if (inline != null) inlinePage = inline
+            loadedUrl = target
+            programmatic.add(target)
+            navigate(core, target, headers, postData)
         }
     }
 
@@ -265,7 +291,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (debug) Log.i(TAG, "$id navigation starting $url")
         if (url == "about:blank") return
         view.networkGuard?.let { guard ->
-            if (!guard(url)) {
+            if (url != inlinePage?.documentUrl && !guard(url)) {
                 Log.w(TAG, "$id navigation refused (an address of this PC or its network): ${url.take(120)}")
                 Com.putBool(a, 8, true)
                 return
@@ -285,8 +311,9 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (url == "about:blank" && lastUrl == null) return
         lastUrl = url
         progress = 10
+        val displayUrl = publicUrl(url)
         main.post {
-            view.client.onPageStarted(view, url, null)
+            view.client.onPageStarted(view, displayUrl, null)
             view.chromeClient?.onProgressChanged(view, 10)
         }
     }
@@ -312,13 +339,14 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (url == "about:blank" && lastUrl == null) return
         lastUrl = url
         progress = 100
+        val displayUrl = publicUrl(url)
         // the cookies the page has just set are in the jar before onPageFinished: logins look for their cookie there (FebBox `ui` in
         // StreamPlay / CineStream)
         rt.pullCookies {
             main.post {
                 view.chromeClient?.onProgressChanged(view, 100)
-                view.client.onPageCommitVisible(view, url)
-                view.client.onPageFinished(view, url)
+                view.client.onPageCommitVisible(view, displayUrl)
+                view.client.onPageFinished(view, displayUrl)
             }
         }
         execute(core, "document.documentElement.scrollHeight") { v -> contentHeight = v.toDoubleOrNull()?.toInt() ?: 0 }
@@ -358,7 +386,19 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         val request = Com.getPtr(a, 3) ?: return
         try {
             val url = Com.getString(request, 3) ?: return
-            if (url.startsWith(JsBridge.ORIGIN)) {
+            val inline = inlinePage
+            if (inline != null && url == inline.documentUrl) {
+                respond(a, 200, "OK", mapOf("Content-Type" to inline.type), inline.bytes)
+                return
+            }
+            if (inline != null && (lastUrl == inline.documentUrl || navigating == inline.documentUrl)) {
+                val inlineBridge = "${inline.origin}/__cs_bridge"
+                if (url.startsWith("$inlineBridge/$id/")) {
+                    bridgeCall(a, request, JsBridge.ORIGIN + url.removePrefix(inlineBridge))
+                    return
+                }
+            }
+            if (url.startsWith("${JsBridge.ORIGIN}/$id/")) {
                 bridgeCall(a, request, url)
                 return
             }
@@ -567,7 +607,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     private fun installBridgeScript(core: Pointer) {
         bridgeScriptId?.let { Com.call(core, 28, WString(it)) }
         bridgeScriptId = null
-        val script = JsBridge.script(id, jsInterfaces) ?: return
+        val script = JsBridge.script(id, jsInterfaces, INLINE_HOST_SUFFIX) ?: return
         val handler = com.lagradost.desktop.runtime.web.wv2.ComObject.completed(IID_ADD_SCRIPT_DONE) { hr, result ->
             if (Com.ok(hr)) bridgeScriptId = result?.getWideString(0)
         }

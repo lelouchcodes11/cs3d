@@ -6,6 +6,7 @@ internal class FakeCefRequest(
     private var referrerUrl: String? = null,
     private val headers: MutableMap<String, String> = LinkedHashMap(),
     private var resourceType: ResourceType? = ResourceType.RT_MAIN_FRAME,
+    private var postDataValue: CefPostData? = null,
 ) : CefRequest() {
     override fun dispose() {}
     override fun getIdentifier(): Long = 1L
@@ -17,8 +18,8 @@ internal class FakeCefRequest(
     override fun setReferrer(url: String?, policy: ReferrerPolicy?) { this.referrerUrl = url }
     override fun getReferrerURL(): String? = referrerUrl
     override fun getReferrerPolicy(): ReferrerPolicy = ReferrerPolicy.REFERRER_POLICY_DEFAULT
-    override fun getPostData(): CefPostData? = null
-    override fun setPostData(postData: CefPostData?) {}
+    override fun getPostData(): CefPostData? = postDataValue
+    override fun setPostData(postData: CefPostData?) { this.postDataValue = postData }
     override fun getHeaderByName(name: String?): String? = headers[name]
     override fun setHeaderByName(name: String?, value: String?, overwrite: Boolean) {
         if (name != null && value != null && (overwrite || !headers.containsKey(name))) {

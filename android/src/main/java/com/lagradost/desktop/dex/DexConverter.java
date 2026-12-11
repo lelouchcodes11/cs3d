@@ -61,7 +61,7 @@ import java.util.zip.ZipOutputStream;
 public final class DexConverter {
 
     /** Bump when the conversion output changes, to invalidate cached jars */
-    public static final int VERSION = 7;
+    public static final int VERSION = 8;
 
     /** Test switch: aggressive register allocation for every method, not only oversized ones */
     public static final boolean FORCE_AGGRESSIVE = Boolean.getBoolean("cloudstream.dex.aggressive");
@@ -162,6 +162,19 @@ public final class DexConverter {
                                 "com/lagradost/desktop/runtime/ExtensionSystemProperties",
                                 "getProperties",
                                 "()Ljava/util/Properties;",
+                                false
+                        );
+                        return;
+                    }
+                    if (opcode == Opcodes.INVOKEVIRTUAL
+                            && "androidx/compose/ui/input/key/KeyEvent".equals(owner)
+                            && "unbox-impl".equals(mName)
+                            && "()Landroid/view/KeyEvent;".equals(mDesc)) {
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "com/lagradost/desktop/runtime/ComposeKeyEventBridge",
+                                "unboxToAndroid",
+                                "(Landroidx/compose/ui/input/key/KeyEvent;)Landroid/view/KeyEvent;",
                                 false
                         );
                         return;

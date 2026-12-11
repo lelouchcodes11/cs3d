@@ -1,5 +1,7 @@
 package android.os;
 
+import com.lagradost.desktop.sandbox.SandboxGate;
+
 public class Process {
     public static final int THREAD_PRIORITY_DEFAULT = 0;
     public static final int THREAD_PRIORITY_LOWEST = 19;
@@ -13,7 +15,7 @@ public class Process {
     public static final int THREAD_PRIORITY_LESS_FAVORABLE = +1;
 
     public static int myPid() {
-        return (int) ProcessHandle.current().pid();
+        return SandboxGate.run(() -> (int) ProcessHandle.current().pid());
     }
 
     public static int myTid() {

@@ -158,6 +158,18 @@ class RemoteMainApiContractTest {
         assertEquals(15_000L, remote.quickSearchTimeoutMs)
         assertEquals(180_000L, remote.loadTimeoutMs)
         assertTrue(meta.hasVerifier)
+        assertTrue(remote.canBeOverridden)
+
+        val nonOverridable = object : PlainProvider() {
+            override var canBeOverridden = false
+        }
+        val nonOverridableRemote = RemoteMainAPI(
+            RemoteMainAPI.Meta.from(
+                "/plugins/no-override.cs3",
+                ProviderDescriptor.from(nonOverridable, hasInterceptor = false, hasVerifier = false).toJson(),
+            ),
+        )
+        assertFalse(nonOverridableRemote.canBeOverridden, "canBeOverridden=false must propagate from ProviderDescriptor to RemoteMainAPI")
 
         val clone = remote.cloned("FullClone", "https://clone.test/", "en")
         assertEquals("FullClone", clone.name)

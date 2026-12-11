@@ -64,6 +64,9 @@ object CloudflareGate {
         solves.remove(solve)
     }
 
+    /** Optional host-side hook invoked when [clearRetryCooldowns] is called (e.g., to propagate to the sandbox worker). */
+    @Volatile var onClearRetryCooldowns: (() -> Unit)? = null
+
     /** Clears temporary per-host failure/cancel cooldowns and repeated-dialog pauses (e.g. when the user clicks Reload). */
     fun clearRetryCooldowns() {
         failedHosts.clear()
@@ -72,6 +75,7 @@ object CloudflareGate {
             shown.clear()
             pausedUntil = 0L
         }
+        runCatching { onClearRetryCooldowns?.invoke() }
     }
 
     /** The user pressed Cancel: every solve in progress is stopped, and those sites are left alone for two minutes (their next request is not held up again) */
@@ -180,14 +184,16 @@ object CloudflareGate {
     /** Whether the extension that owns the plugin class [owner] is one the user is using */
     fun inUseOwner(owner: Class<*>?): Boolean = inUse(runCatching { apisOfLoader(owner?.classLoader) }.getOrDefault(emptySet()), owner?.name ?: "a dialog", window = true)
 
-    /** Whether a page may be opened to pass the check of [host]: the solvers are on, the extension is in use and the user did not just cancel that site's */
-    fun allowsSolving(host: String): Boolean {
+    /** Whether policy and cooldowns allow solving for [host] (independent of whether its extension is currently active in [inUseHost]). */
+    fun allowsSolvingPolicy(host: String): Boolean {
         if (!solversOn) return false
-        if (!inUseHost(host)) return false
         if (recentlyFailed(host)) return false
         val at = cancelledHosts[host] ?: return true
         return System.currentTimeMillis() - at > CANCELLED_MS
     }
+
+    /** Whether a page may be opened to pass the check of [host]: the solvers are on, the extension is in use and the user did not just cancel that site's */
+    fun allowsSolving(host: String): Boolean = allowsSolvingPolicy(host) && inUseHost(host)
 
     /**
      * Whether a hidden check of [host] that did not pass by itself may be shown to the user in a window (to tick the box): [allowsSolving], and for a site of an

@@ -17,6 +17,10 @@ object DesktopAudio {
     var boostMilliBel: Int = 0
         internal set
 
+    /** True while a desktop media player is actively playing audio/video. */
+    @Volatile
+    var isMusicActive: Boolean = false
+
     private val listeners = CopyOnWriteArrayList<(Double) -> Unit>()
 
     /** STREAM_MUSIC level plus the loudness boost (1000 mB = +100%) */
