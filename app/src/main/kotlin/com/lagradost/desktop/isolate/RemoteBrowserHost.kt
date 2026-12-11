@@ -298,6 +298,7 @@ object RemoteBrowserHost {
                     expires = node.get("expires")?.takeIf { it.isNumber }?.asLong(),
                     secure = node.get("secure")?.asBoolean() == true,
                     httpOnly = node.get("httpOnly")?.asBoolean() == true,
+                    sameSite = WebCookies.normalizeSameSite(node.get("sameSite")?.takeIf { it.isTextual }?.asText()),
                 )
                 val key = site to cookie.key
                 val previous = written.remove(key)
@@ -336,6 +337,7 @@ object RemoteBrowserHost {
         val data = b.get("data")?.asText().orEmpty()
         require(data.length <= android.webkit.RemoteBrowsers.MAX_INLINE_DATA_CHARS) { "too much data" }
         applySettings(page.view, b.get("settings"))
+        page.workerCookies.apply(base, b.get("cookies"))
         page.view.loadDataWithBaseURL(base, data, b.get("mime")?.asText()?.take(100) ?: "text/html", b.get("encoding")?.asText()?.take(40) ?: "utf-8", null)
     }
 
@@ -393,6 +395,8 @@ object RemoteBrowserHost {
             // the cookies are read from the browser itself on the page's queue (not on the main thread): the clearance a check has just given is what the extension must see
             page.later {
                 if (target != null) runCatching { WebCookies.freshHeader(target) }
+                val hosts = listOfNotNull(target?.let { host(it) }).distinct()
+                node.set<JsonNode>("hosts", mapper.valueToTree(hosts))
                 node.set<JsonNode>("cookies", cookiesFor(target))
                 page.ask("finished", node, 15_000)
             }

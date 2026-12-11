@@ -316,14 +316,18 @@ object JcefRuntime {
         // the app's jar (WebCookies) is the one that counts: Chromium gets it now, mirrors every change, and hands its jar back after page
         // loads and every two seconds (a Cloudflare check sets its cookie without a new page)
         runCatching {
-            deleteCookies(null, null)
-            WebCookies.all().forEach(::pushCookie)
+            val jarCookies = WebCookies.all()
+            val existingCookies = if (jarCookies.isEmpty()) null else runCatching { readCookies(1200).map(::toWebCookie) }.getOrNull()
+            syncInitialCookies(
+                jarCookies = jarCookies,
+                browserCookies = existingCookies,
+                deleteAll = { deleteCookies(null, null) },
+                deleteOne = ::deleteCookie,
+                pushOne = ::pushCookie,
+            )
             WebCookies.backend = object : WebCookies.BrowserBackend {
                 override fun push(cookie: WebCookie) = cookieReads.execute { pushCookie(cookie) }
-                override fun delete(cookie: WebCookie) = cookieReads.execute {
-                    deleteCookies("https://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
-                    deleteCookies("http://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
-                }
+                override fun delete(cookie: WebCookie) = cookieReads.execute { deleteCookie(cookie) }
                 override fun deleteAll() = cookieReads.execute { deleteCookies(null, null) }
                 override fun canWaitForCookies(): Boolean = canWaitForCookieRead
                 override fun readCookies(complete: (List<WebCookie>?) -> Unit) = cookieReads.execute {
@@ -334,6 +338,49 @@ object JcefRuntime {
                 .scheduleWithFixedDelay({ refreshCookiesThen {} }, 2, 2, TimeUnit.SECONDS)
         }.onFailure { Log.w(TAG, "cookies not shared with Chromium: ${it.message}") }
         return cefApp
+    }
+
+    internal fun syncInitialCookies(
+        jarCookies: List<WebCookie>,
+        browserCookies: List<WebCookie>?,
+        deleteAll: () -> Unit,
+        deleteOne: (WebCookie) -> Unit,
+        pushOne: (WebCookie) -> Unit,
+    ) {
+        if (jarCookies.isEmpty()) {
+            deleteAll()
+            return
+        }
+        if (browserCookies == null) {
+            jarCookies.forEach(pushOne)
+            return
+        }
+        val jarByKey = jarCookies.associateBy { it.key }
+        val browserByKey = browserCookies.associateBy { it.key }
+        for ((key, existing) in browserByKey) {
+            if (key !in jarByKey) {
+                deleteOne(existing)
+            }
+        }
+        for ((key, desired) in jarByKey) {
+            val existing = browserByKey[key]
+            if (existing == null || !sameJcefCookie(existing, desired)) {
+                pushOne(desired)
+            }
+        }
+    }
+
+    private fun sameJcefCookie(a: WebCookie, b: WebCookie): Boolean {
+        if (a.value != b.value || a.secure != b.secure || a.httpOnly != b.httpOnly) return false
+        val ae = a.expires
+        val be = b.expires
+        if (ae == null || be == null) return ae == be
+        return kotlin.math.abs(ae - be) < 2_000L
+    }
+
+    private fun deleteCookie(cookie: WebCookie) {
+        deleteCookies("https://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
+        deleteCookies("http://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
     }
 
     private fun toWebCookie(c: CefCookie): WebCookie =

@@ -108,6 +108,86 @@ class HostAuthoritativeRpcStateSyncTest {
         assertEquals(setOf("init_sess", "cf_clearance", "mirror_uid"), names)
     }
 
+    @Test
+    fun workerCookiesApplyPreservesSameSiteForLoadAndLoadData() {
+        val url = "https://embed.example.com/frame"
+        val jar = RemoteBrowserHost.WorkerCookies()
+        val future = System.currentTimeMillis() + 3_600_000L
+
+        jar.apply(
+            url,
+            mapper.readTree(
+                """[
+                    {"name":"third_party","value":"tp1","domain":".example.com","path":"/","expires":$future,"secure":true,"httpOnly":true,"sameSite":"NONE"},
+                    {"name":"strict_tok","value":"st1","domain":"embed.example.com","path":"/","expires":$future,"secure":false,"httpOnly":false,"sameSite":"strict"},
+                    {"name":"bad_ss","value":"b1","domain":"embed.example.com","path":"/","expires":$future,"sameSite":"bogus"}
+                ]""",
+            ),
+        )
+
+        val stored = WebCookies.all().associateBy { it.name }
+        assertEquals("NONE", stored["third_party"]?.sameSite)
+        assertEquals("STRICT", stored["strict_tok"]?.sameSite)
+        assertNull(stored["bad_ss"]?.sameSite)
+    }
+
+    @Test
+    fun extensionWorkerReconcilesVisitedRedirectHostsAndEvictsHostDeletedCookies() = runBlocking {
+        val hostToWorkerIn = PipedInputStream(64 * 1024)
+        val hostToWorkerOut = PipedOutputStream(hostToWorkerIn)
+        val workerToHostIn = PipedInputStream(64 * 1024)
+        val workerToHostOut = PipedOutputStream(workerToHostIn)
+
+        val future = System.currentTimeMillis() + 3_600_000L
+        // Worker starts with stale cookies on initial + redirect host, plus an unrelated host cookie
+        WebCookies.put(WebCookie("cf_clearance", "stale-cf", ".initial.example.com", "/", future))
+        WebCookies.put(WebCookie("old_mirror_sid", "expired-on-host", "mirror.example.net", "/", future))
+        WebCookies.put(WebCookie("unrelated_sess", "keep-me", "other.example.org", "/", future))
+
+        val hostPeer = RpcPeer("test-host", workerToHostIn, hostToWorkerOut) { req ->
+            when (req.op) {
+                "webview" -> {
+                    // Host visited initial.example.com -> redirected to mirror.example.net;
+                    // host dropped cf_clearance and old_mirror_sid, and set a non-cf_clearance session cookie with SameSite=NONE on mirror.example.net
+                    val hostJar = listOf(
+                        WebCookie("mirror_session", "live-mirror-42", ".mirror.example.net", "/", future, secure = true, httpOnly = true, sameSite = "NONE"),
+                        WebCookie("unrelated_host_cookie", "do-not-leak", "secret.example.org", "/", future),
+                    )
+                    val hostsFinal = setOf("initial.example.com", "mirror.example.net")
+                    val cookies = IsolatedHost.cookiesForVisitedHosts(hostsFinal, hostJar).distinctBy { it.key }
+                    mapper.createObjectNode().also { n ->
+                        n.putNull("final")
+                        n.set<com.fasterxml.jackson.databind.JsonNode>("cookies", mapper.valueToTree(cookies))
+                        n.set<com.fasterxml.jackson.databind.JsonNode>("hosts", mapper.valueToTree(hostsFinal.toList()))
+                        n.put("userAgent", "Mozilla/5.0 ReconcileTestUA")
+                    }
+                }
+                else -> error("unexpected op ${req.op}")
+            }
+        }
+        val workerPeer = RpcPeer("test-worker", hostToWorkerIn, workerToHostOut) { null }
+        hostPeer.start()
+        workerPeer.start()
+        try {
+            val remote = ExtensionWorker.RemoteBrowser { workerPeer }
+            val resolver = WebViewResolver(Regex("never-matches"))
+            val req = Request.Builder().url("https://initial.example.com/login").build()
+
+            remote.resolve(resolver, req) { false }
+
+            val workerCookies = WebCookies.all().associateBy { it.name }
+            assertEquals("live-mirror-42", workerCookies["mirror_session"]?.value, "Non-cf_clearance redirect cookie must reach worker jar")
+            assertEquals("NONE", workerCookies["mirror_session"]?.sameSite, "SameSite must be preserved across RPC")
+            assertFalse("cf_clearance" in workerCookies, "Host-deleted cf_clearance on initial host must be evicted")
+            assertFalse("old_mirror_sid" in workerCookies, "Host-deleted cookie on redirect host must be evicted")
+            assertFalse("unrelated_host_cookie" in workerCookies, "Unvisited host cookies must not leak to worker")
+            assertEquals("keep-me", workerCookies["unrelated_sess"]?.value, "Unrelated worker cookies must remain intact")
+        } finally {
+            hostPeer.close("done")
+            workerPeer.close("done")
+        }
+    }
+
     // --- Requirement 4: Cooperative webviewStop preserves cookies and userAgent on early callback exit ---
 
     @Test

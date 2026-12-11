@@ -182,4 +182,86 @@ class WebCookiesTest {
         badHeader[0] = 0
         assertTrue(runCatching { cipher.decrypt(badHeader) }.isFailure, "Invalid header must be rejected")
     }
+
+    @Test fun sameSiteRoundTripsThroughSetSaveAndReloadAndLegacyEntriesLoadCleanly() {
+        val future = System.currentTimeMillis() + 3_600_000L
+        assertTrue(WebCookies.set("https://embed.example.invalid/player", "c_none=1; Path=/; Secure; SameSite=None; Max-Age=3600"))
+        assertTrue(WebCookies.set("https://embed.example.invalid/player", "c_lax=2; Path=/; SameSite=Lax; Max-Age=3600"))
+        assertTrue(WebCookies.set("https://embed.example.invalid/player", "c_strict=3; Path=/; HttpOnly; SameSite=Strict; Max-Age=3600"))
+        assertTrue(WebCookies.set("https://embed.example.invalid/player", "c_omitted=4; Path=/; Max-Age=3600"))
+        assertTrue(WebCookies.set("https://embed.example.invalid/player", "c_invalid=5; Path=/; SameSite=Unknown; Max-Age=3600"))
+
+        val before = WebCookies.all().associateBy { it.name }
+        assertEquals("NONE", before["c_none"]?.sameSite)
+        assertEquals("LAX", before["c_lax"]?.sameSite)
+        assertEquals("STRICT", before["c_strict"]?.sameSite)
+        assertNull(before["c_omitted"]?.sameSite)
+        assertNull(before["c_invalid"]?.sameSite)
+
+        WebCookies.flush()
+        WebCookies.resetLoadedForTest()
+        val after = WebCookies.all().associateBy { it.name }
+        assertEquals("NONE", after["c_none"]?.sameSite)
+        assertEquals("LAX", after["c_lax"]?.sameSite)
+        assertEquals("STRICT", after["c_strict"]?.sameSite)
+        assertNull(after["c_omitted"]?.sameSite)
+        assertNull(after["c_invalid"]?.sameSite)
+
+        // Legacy cookies.bin without "ss" field loads cleanly with sameSite = null
+        val legacyJson = """[{"n":"legacy","v":"v1","d":"legacy.example.invalid","p":"/","e":$future,"s":true,"h":true}]"""
+        val jarFile = java.io.File(AndroidRuntime.dataDir, "web/cookies.bin")
+        jarFile.parentFile.mkdirs()
+        jarFile.writeBytes(WebCookies.cipher.encrypt(legacyJson.toByteArray(Charsets.UTF_8)))
+        WebCookies.resetLoadedForTest()
+        val legacy = WebCookies.all().single()
+        assertEquals("legacy", legacy.name)
+        assertEquals("v1", legacy.value)
+        assertTrue(legacy.secure)
+        assertTrue(legacy.httpOnly)
+        assertNull(legacy.sameSite)
+    }
+
+    @Test fun replaceAllPreservesStoredSameSiteWhenBrowserOmitsItForMatchingKeyAndValue() {
+        val future = System.currentTimeMillis() + 3_600_000L
+        val stored = WebCookie("embed_tok", "v1", ".embed.example.invalid", "/", future, secure = true, httpOnly = true, sameSite = "NONE")
+        WebCookies.put(stored)
+
+        // JCEF read returns sameSite = null with same key and value -> stored SameSite=NONE is preserved
+        val ticket1 = WebCookies.beginBrowserRead()
+        assertTrue(WebCookies.replaceAll(listOf(stored.copy(sameSite = null)), ticket1))
+        assertEquals("NONE", WebCookies.all().single().sameSite)
+
+        // If the browser explicitly reports a new SameSite, it takes precedence
+        val ticket2 = WebCookies.beginBrowserRead()
+        assertTrue(WebCookies.replaceAll(listOf(stored.copy(sameSite = "STRICT")), ticket2))
+        assertEquals("STRICT", WebCookies.all().single().sameSite)
+
+        // If value rotates while browser omits SameSite, old SameSite is not blindly carried over
+        val ticket3 = WebCookies.beginBrowserRead()
+        assertTrue(WebCookies.replaceAll(listOf(stored.copy(value = "v2", sameSite = null)), ticket3))
+        assertNull(WebCookies.all().single().sameSite)
+    }
+
+    @Test fun reconcileHostsEvictsHostDeletedCookiesWithoutGeneratingTombstones() {
+        val future = System.currentTimeMillis() + 3_600_000L
+        WebCookies.resetTombstonesForTesting()
+        WebCookies.put(WebCookie("cf_clearance", "stale", ".app.example.invalid", "/", future))
+        WebCookies.put(WebCookie("session", "old", "app.example.invalid", "/", future, sameSite = "LAX"))
+        WebCookies.put(WebCookie("other_site", "keep", "other.example.invalid", "/", future))
+
+        val hostSnapshot = listOf(
+            WebCookie("session", "new", "app.example.invalid", "/", future, secure = true, sameSite = "NONE"),
+        )
+        WebCookies.reconcileHosts(listOf("app.example.invalid"), hostSnapshot)
+
+        val remaining = WebCookies.all().associateBy { it.name }
+        assertFalse("cf_clearance" in remaining, "Host-deleted cookie for reconciled host must be evicted")
+        assertEquals("new", remaining["session"]?.value)
+        assertEquals("NONE", remaining["session"]?.sameSite)
+        assertEquals("keep", remaining["other_site"]?.value, "Cookies for unrelated hosts must remain untouched")
+        assertTrue(
+            WebCookies.tombstonesForHost("app.example.invalid").isEmpty(),
+            "Host-authoritative eviction must not generate outbound worker tombstones",
+        )
+    }
 }

@@ -109,7 +109,8 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
             if (remaining <= 0) break
             out.put(
                 JSONObject().put("name", c.name).put("value", "").put("domain", c.domain).put("path", c.path)
-                    .put("expires", 0L).put("secure", c.secure).put("httpOnly", c.httpOnly),
+                    .put("expires", 0L).put("secure", c.secure).put("httpOnly", c.httpOnly)
+                    .put("sameSite", c.sameSite ?: JSONObject.NULL),
             )
             remaining--
         }
@@ -119,7 +120,8 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
             if (host == d || host.endsWith(".$d")) {
                 out.put(
                     JSONObject().put("name", c.name).put("value", c.value).put("domain", c.domain).put("path", c.path)
-                        .put("expires", c.expires ?: JSONObject.NULL).put("secure", c.secure).put("httpOnly", c.httpOnly),
+                        .put("expires", c.expires ?: JSONObject.NULL).put("secure", c.secure).put("httpOnly", c.httpOnly)
+                        .put("sameSite", c.sameSite ?: JSONObject.NULL),
                 )
                 remaining--
             }
@@ -173,7 +175,11 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
             return
         }
         originalUrl = baseUrl
-        sendOp("loadData", JSONObject().put("base", baseUrl).put("data", data).put("mime", mime).put("encoding", encoding).put("settings", settingsJson()))
+        sendOp(
+            "loadData",
+            JSONObject().put("base", baseUrl).put("data", data).put("mime", mime).put("encoding", encoding)
+                .put("settings", settingsJson()).put("cookies", cookiesFor(baseUrl)),
+        )
     }
 
     private fun rejectOversizedData(url: String) {
@@ -270,16 +276,28 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
             "finished" -> {
                 readState(d)
                 // the cookies the page has just set are in this process's jar before onPageFinished (a login looks for its cookie there)
+                val reconciledHosts = ArrayList<String>()
+                d.optJSONArray("hosts")?.let { hs ->
+                    for (i in 0 until hs.length()) {
+                        hs.optString(i).takeIf { it.isNotBlank() }?.let { reconciledHosts.add(it) }
+                    }
+                }
+                val incomingCookies = ArrayList<WebCookie>()
                 d.optJSONArray("cookies")?.let { a ->
                     for (i in 0 until a.length()) runCatching {
                         val c = a.getJSONObject(i)
-                        WebCookies.put(
+                        val sameSite = if (c.isNull("sameSite")) null else WebCookies.normalizeSameSite(c.optString("sameSite"))
+                        incomingCookies.add(
                             WebCookie(
                                 c.getString("name"), c.getString("value"), c.getString("domain"), c.optString("path", "/"),
                                 if (c.isNull("expires")) null else c.getLong("expires"), c.optBoolean("secure"), c.optBoolean("httpOnly"),
+                                sameSite,
                             ),
                         )
                     }
+                }
+                if (reconciledHosts.isNotEmpty() || incomingCookies.isNotEmpty()) {
+                    WebCookies.reconcileHosts(reconciledHosts, incomingCookies)
                 }
                 progress = 100
                 main.post {

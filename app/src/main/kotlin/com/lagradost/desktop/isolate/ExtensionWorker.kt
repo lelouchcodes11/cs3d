@@ -397,8 +397,17 @@ object ExtensionWorker {
                 d.await()
             }
             if (reply == null) return null to synchronized(collected) { collected.toList() }
-            // the cookies the app's browser holds for this site (the Cloudflare clearance) are this process's too from now on: its own requests carry them
-            reply.get("cookies")?.forEach { c -> runCatching { com.lagradost.desktop.runtime.web.WebCookies.put(mapper.treeToValue(c, com.lagradost.desktop.runtime.web.WebCookie::class.java)) } }
+            // the cookies the app's browser holds for this site (and allowed redirect hosts) are reconciled into this process's jar
+            val reconciledHosts = reply.get("hosts")?.mapNotNull { it.asText()?.takeIf { h -> h.isNotBlank() } }.orEmpty()
+            val incomingCookies = reply.get("cookies")?.mapNotNull { c ->
+                runCatching {
+                    val parsed = mapper.treeToValue(c, com.lagradost.desktop.runtime.web.WebCookie::class.java)
+                    parsed.copy(sameSite = com.lagradost.desktop.runtime.web.WebCookies.normalizeSameSite(parsed.sameSite))
+                }.getOrNull()
+            }.orEmpty()
+            if (reconciledHosts.isNotEmpty() || incomingCookies.isNotEmpty()) {
+                com.lagradost.desktop.runtime.web.WebCookies.reconcileHosts(reconciledHosts, incomingCookies)
+            }
             // Cloudflare ties its clearance to the user agent that passed the check: this process's requests use the browser's from now on
             reply.get("userAgent")?.asText()?.takeIf { it.isNotBlank() }?.let { WebViewResolver.webViewUserAgent = it }
             // the extension looks for the clearance in the cookies while its page works (CloudflareKiller does, at every request of the page); here the cookies come only when the page
