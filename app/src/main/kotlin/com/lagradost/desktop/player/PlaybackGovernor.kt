@@ -2,6 +2,9 @@ package com.lagradost.desktop.player
 
 import android.util.Log
 import com.lagradost.desktop.runtime.ui.MpvSurfaceView
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * The standard video player draws every frame with the CPU (mpv's software renderer into a bitmap that the window shows). A fast PC does that in a few
@@ -22,6 +25,8 @@ class PlaybackGovernor(
     private val isPlaying: () -> Boolean,
     private val onStep: (Int) -> Unit,
     private val onStillSlow: () -> Unit,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     companion object {
         private const val TAG = "PlaybackGovernor"
@@ -42,7 +47,11 @@ class PlaybackGovernor(
         }
     }
 
+    private data class MpvSample(val dropped: Long, val fps: Double?, val cache: Boolean)
+
+    @Volatile
     private var appliedTo: MpvPlayer? = null
+    private val appliedMpv = HashMap<String, String>()
     private var appliedLevel = -1
     private var lastSerial = -1
     private var lastDropped = -1L
@@ -53,8 +62,7 @@ class PlaybackGovernor(
     var lastNote = "not looked at yet"
         private set
 
-    private fun apply(player: MpvPlayer?) {
-        val l = level
+    private fun applySurface(l: Int) {
         // the surface part first, it needs no core
         surface.smoothAllowed = l < 1
         surface.qualityCapPixels = when {
@@ -62,22 +70,48 @@ class PlaybackGovernor(
             l >= 2 -> 1_100_000L
             else -> 0L
         }
+    }
+
+    private fun setMpvOption(player: MpvPlayer, key: String, target: String, defaultValue: String) {
+        val current = appliedMpv[key] ?: defaultValue
+        if (current != target) {
+            player.setMpvProperty(key, target)
+            appliedMpv[key] = target
+        }
+    }
+
+    private fun applyMpv(player: MpvPlayer, l: Int) {
+        if (player !== appliedTo) {
+            appliedTo = player
+            appliedMpv.clear()
+        }
+        // an unchanged option is not set again: setting a decoder option makes mpv restart the decoder (a hitch in the picture)
+        setMpvOption(player, "framedrop", if (l >= 1) "decoder+vo" else "vo", "vo")
+        setMpvOption(player, "vd-lavc-fast", if (l >= 2) "yes" else "no", "no")
+        setMpvOption(player, "vd-lavc-skiploopfilter", if (l >= 3) "nonref" else "default", "default")
+    }
+
+    private fun apply(player: MpvPlayer?) {
+        val l = level
+        applySurface(l)
         if (player != null) {
-            // an unchanged option is not set again: setting a decoder option makes mpv restart the decoder (a hitch in the picture)
-            if (l >= 1) player.setMpvProperty("framedrop", "decoder+vo")
-            if (l >= 2) player.setMpvProperty("vd-lavc-fast", "yes")
-            if (l >= 3) player.setMpvProperty("vd-lavc-skiploopfilter", "nonref")
+            applyMpv(player, l)
+        } else if (appliedTo != null) {
+            appliedTo = null
+            appliedMpv.clear()
         }
         appliedLevel = l
     }
 
     /** Called about every five seconds while a video page is open */
-    fun check() {
+    suspend fun check() {
         val p = MpvPlayer.active ?: return
         // a new core (another source, a reload) or a step set from outside: the state of the steps is put on it
         if (p !== appliedTo || appliedLevel != level) {
-            appliedTo = p
-            apply(p)
+            val l = level
+            withContext(mainDispatcher) { applySurface(l) }
+            withContext(ioDispatcher) { applyMpv(p, l) }
+            appliedLevel = l
             lastDropped = -1L
             slowWindows = 0
         }
@@ -86,39 +120,48 @@ class PlaybackGovernor(
         if (serial == lastSerial) return
         lastSerial = serial
 
-        val dropped = (p.getMpvPropertyString("frame-drop-count")?.toLongOrNull() ?: 0L) +
-            (p.getMpvPropertyString("decoder-frame-drop-count")?.toLongOrNull() ?: 0L)
+        val sample = withContext(ioDispatcher) {
+            val dropped = (p.getMpvPropertyString("frame-drop-count")?.toLongOrNull() ?: 0L) +
+                (p.getMpvPropertyString("decoder-frame-drop-count")?.toLongOrNull() ?: 0L)
+            val fps = p.getMpvPropertyString("container-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
+                ?: p.getMpvPropertyString("estimated-vf-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
+            val cache = p.getMpvPropertyString("paused-for-cache") == "yes"
+            MpvSample(dropped, fps, cache)
+        }
         val before = lastDropped
-        lastDropped = dropped
-        val fps = p.getMpvPropertyString("container-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
-            ?: p.getMpvPropertyString("estimated-vf-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
-        val cache = p.getMpvPropertyString("paused-for-cache") == "yes"
+        lastDropped = sample.dropped
+        val fps = sample.fps
+        val cache = sample.cache
         val secs = surface.stats.windowSeconds
+        val playing = withContext(mainDispatcher) { isPlaying() }
         // paused, loading, waiting for the network, or nothing to compare with: not a measure of this PC
-        if (before < 0 || !isPlaying() || cache || fps == null || secs <= 0.0) {
+        if (before < 0 || !playing || cache || fps == null || secs <= 0.0) {
             slowWindows = 0
-            lastNote = "not measured (playing=${isPlaying()} cache=$cache fps=$fps)"
+            lastNote = "not measured (playing=$playing cache=$cache fps=$fps)"
             return
         }
         val interval = 1000.0 / fps
-        val dropRatio = (dropped - before).coerceAtLeast(0) / (fps * secs)
+        val dropRatio = (sample.dropped - before).coerceAtLeast(0) / (fps * secs)
         val cpu = surface.stats.windowCpuMs
         val behind = dropRatio > 0.10
         val heavy = cpu > interval * 0.70
-        lastNote = "level $level: %.0f fps film, %d dropped in %.1f s (%.0f %%), render %.1f ms of %.1f ms".format(fps, dropped - before, secs, dropRatio * 100, cpu, interval)
+        lastNote = "level $level: %.0f fps film, %d dropped in %.1f s (%.0f %%), render %.1f ms of %.1f ms".format(fps, sample.dropped - before, secs, dropRatio * 100, cpu, interval)
         if (!(behind || heavy)) { slowWindows = 0; return }
         if (++slowWindows < 2) return
         slowWindows = 0
         if (level < MAX_LEVEL) {
             stepped = level + 1
-            Log.w(TAG, "the video is too heavy for this PC ($lastNote): step $level")
-            apply(p)
+            val newLevel = level
+            Log.w(TAG, "the video is too heavy for this PC ($lastNote): step $newLevel")
+            withContext(mainDispatcher) { applySurface(newLevel) }
+            withContext(ioDispatcher) { applyMpv(p, newLevel) }
+            appliedLevel = newLevel
             lastDropped = -1L
-            onStep(level)
+            withContext(mainDispatcher) { onStep(newLevel) }
         } else if (!suggested) {
             suggested = true
             Log.w(TAG, "still too heavy after the last step ($lastNote)")
-            onStillSlow()
+            withContext(mainDispatcher) { onStillSlow() }
         }
     }
 }

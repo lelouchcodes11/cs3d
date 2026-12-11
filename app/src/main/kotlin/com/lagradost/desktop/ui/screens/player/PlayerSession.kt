@@ -459,7 +459,14 @@ class PlayerSession(
                     }
                     if (live) updateLive()
                     // every 5 s: does this PC keep up with the picture (see PlaybackGovernor)
-                    if (++governorTicks % 20 == 0) withContext(Dispatchers.IO) { runCatching { governor.check() } }
+                    if (++governorTicks % 20 == 0) {
+                        try {
+                            governor.check()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                        }
+                    }
                     val pos = positionMs
                     val stamp = vm.state.stamps.firstOrNull { pos >= it.timestamp.startMs && pos < it.timestamp.endMs }
                     if (stamp != activeStamp) activeStamp = stamp
