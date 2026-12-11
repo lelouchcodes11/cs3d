@@ -74,7 +74,9 @@ internal class JcefHeadless(
                         req.getHeaderMap(headers)
                         req.referrerURL?.takeIf { it.isNotEmpty() && headers.keys.none { k -> k.equals("Referer", true) } }?.let { headers["Referer"] = it }
                         val decision = try {
-                            onRequest(HeadlessBrowser.Request(url, req.method ?: "GET", headers, main, isNavigation, req.resourceType?.name))
+                            JcefRuntime.inNativeCookieCallback {
+                                onRequest(HeadlessBrowser.Request(url, req.method ?: "GET", headers, main, isNavigation, req.resourceType?.name))
+                            }
                         } catch (t: Throwable) {
                             Log.w(TAG, "onRequest failed for ${url.take(120)}: ${t.message ?: t.javaClass.simpleName}", t)
                             HeadlessBrowser.Decision.BLOCK
