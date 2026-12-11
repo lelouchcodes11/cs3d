@@ -51,6 +51,7 @@ object RemoteBrowserHost {
     private const val MAX_PER_EXTENSION = 6
     private const val MAX_SCRIPT = 2_000_000
     private const val MAX_DATA = 4_000_000
+    internal const val MAX_FIND_QUERY = 1_000
     private val idPattern = Regex("r[0-9]{1,9}")
     private val namePattern = Regex("[A-Za-z_\$][A-Za-z0-9_\$]{0,63}")
 
@@ -64,6 +65,7 @@ object RemoteBrowserHost {
         @Volatile var alert = false
         @Volatile var confirm = false
         @Volatile var prompt = false
+        @Volatile var serviceWorker = false
     }
 
     private class Page(val id: String, val path: String) {
@@ -136,6 +138,7 @@ object RemoteBrowserHost {
                     loadResource = b.get("loadResource")?.asBoolean() == true; httpError = b.get("httpError")?.asBoolean() == true
                     console = b.get("console")?.asBoolean() == true; alert = b.get("alert")?.asBoolean() == true
                     confirm = b.get("confirm")?.asBoolean() == true; prompt = b.get("prompt")?.asBoolean() == true
+                    serviceWorker = b.get("serviceWorker")?.asBoolean() == true
                 }
                 null
             }
@@ -180,6 +183,26 @@ object RemoteBrowserHost {
             "bridge" -> { onMain { bridge(page, b) }; null }
             "unbridge" -> { onMain { page.view.removeJavascriptInterface(b.get("name")?.asText().orEmpty()) }; null }
             "mouse" -> { onMain { mouse(page, b) }; null }
+            "find" -> {
+                val text = b.get("text")?.asText().orEmpty()
+                validateFindQuery(text)
+                val current = onMain { page.view.getUrl() }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    require(current == null || PrivateNetworkGuard.isAllowed(current)) { "the page is on an address that is not allowed" }
+                }
+                onMain { page.view.findAllAsync(text) }
+                null
+            }
+            "findNext" -> {
+                val forward = b.get("forward")?.asBoolean() != false
+                val current = onMain { page.view.getUrl() }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    require(current == null || PrivateNetworkGuard.isAllowed(current)) { "the page is on an address that is not allowed" }
+                }
+                onMain { page.view.findNext(forward) }
+                null
+            }
+            "clearMatches" -> { onMain { page.view.clearMatches() }; null }
             "eval" -> {
                 val script = b.get("script")?.asText().orEmpty()
                 require(script.length <= MAX_SCRIPT) { "script too long" }
@@ -210,11 +233,18 @@ object RemoteBrowserHost {
                     v.setBackgroundColor(com.lagradost.desktop.net.CheckWindow.pageColor())
                     v.setWebViewClient(forwardClient(page))
                     v.setWebChromeClient(forwardChrome(page))
+                    v.setFindListener { active, count, _ ->
+                        page.send("findResult", mapper.createObjectNode().put("active", active).put("count", count))
+                    }
                 }
             }
         }.onFailure { Log.w(TAG, "no page could be made for ${File(path).name}: $it") }.isSuccess
         if (made) { pages[id] = page; startSweep() } else page.shutdown()
         return mapper.createObjectNode().put("ok", made)
+    }
+
+    internal fun validateFindQuery(text: String) {
+        require(text.length <= MAX_FIND_QUERY) { "find query too long" }
     }
 
     internal fun validateLoad(url: String, hasPost: Boolean): Boolean {
@@ -420,7 +450,7 @@ object RemoteBrowserHost {
 
         // called by the page's engine on its own threads: the answer is waited for, briefly
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-            if (request == null || !page.flags.intercept) return null
+            if (request == null || (!page.flags.intercept && !page.flags.serviceWorker)) return null
             val r = page.ask("intercept", requestNode(request), 4_000) ?: return null
             val body = runCatching { Base64.getDecoder().decode(r.get("body")?.asText().orEmpty()) }.getOrDefault(ByteArray(0))
             val headers = HashMap<String, String>()

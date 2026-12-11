@@ -362,7 +362,27 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         }
     }
 
-    override fun find(text: String) = withBrowser { b -> b.find(text, true, false, false) }
+    override fun find(text: String) {
+        evaluate(WebViewFind.findScript(text)) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
+
+    override fun findNext(forward: Boolean) {
+        evaluate(WebViewFind.findNextScript(forward)) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
+
+    override fun clearMatches() {
+        browser?.takeIf { created }?.let { runCatching { it.stopFinding(true) } }
+        evaluate(WebViewFind.clearMatchesScript()) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
 
     // ------------------------------------------------------------------ javascript
 
@@ -719,13 +739,26 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                     return StaticResourceHandler(200, "OK", mime, enc, emptyMap(), ByteArrayInputStream(data.toByteArray(charset(enc))))
                 }
             }
-            if (!overridesIntercept) return null
+            val swClient = ServiceWorkerController.currentClient()
+            if (!overridesIntercept && swClient == null) return null
             val req = toRequest(request, frame?.isMain == true && mainNavigation)
-            val response = try {
-                JcefRuntime.inNativeCookieCallback { view.client.shouldInterceptRequest(view, req) }
-            } catch (t: Throwable) {
-                Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+            val clientResponse = if (overridesIntercept) {
+                try {
+                    JcefRuntime.inNativeCookieCallback { view.client.shouldInterceptRequest(view, req) }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                    null
+                }
+            } else {
                 null
+            }
+            val response = clientResponse ?: swClient?.let { sw ->
+                try {
+                    JcefRuntime.inNativeCookieCallback { sw.shouldInterceptRequest(req) }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "ServiceWorkerClient.shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                    null
+                }
             } ?: return null
             return StaticResourceHandler(
                 response.getStatusCode(), response.getReasonPhrase() ?: "OK", response.getMimeType() ?: "text/plain",
