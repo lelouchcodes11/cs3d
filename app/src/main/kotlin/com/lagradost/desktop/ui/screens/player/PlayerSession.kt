@@ -122,7 +122,7 @@ class PlayerSession(
             showHud(Icons.Warning, if (step == 1) "This PC finds the video heavy: smooth motion off" else "This PC finds the video heavy: a lighter picture")
         },
         onStillSlow = {
-            if (com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) {
+            if (canOfferGpuPlayer()) {
                 com.lagradost.desktop.ui.fluent.Overlays.show(
                     com.lagradost.desktop.ui.fluent.Overlays.Dialog(
                         title = "This video is heavy for this PC",
@@ -140,13 +140,18 @@ class PlayerSession(
                     },
                 )
             } else {
+                val message = if (com.lagradost.desktop.DesktopPlatform.isWindows) {
+                    "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                } else {
+                    "The picture was made lighter and still does not keep up. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                }
                 com.lagradost.desktop.ui.fluent.Overlays.show(
                     com.lagradost.desktop.ui.fluent.Overlays.Dialog(
                         title = "This video is heavy for this PC",
                         close = "Close", width = androidx.compose.ui.unit.Dp(480f),
                     ) {
                         com.lagradost.desktop.ui.fluent.FText(
-                            "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance.",
+                            message,
                             color = com.lagradost.desktop.ui.fluent.Fluent.colors.textSecondary,
                         )
                     },
@@ -2724,6 +2729,12 @@ class PlayerSession(
     companion object {
         @Volatile
         var active: PlayerSession? = null
+
+        /** Whether the Windows-only native GPU player dialog may be offered (matches [NativeVideo.available] platform & policy gates). */
+        internal fun canOfferGpuPlayer(
+            isWindows: Boolean = com.lagradost.desktop.DesktopPlatform.isWindows,
+            gpuVideoAllowed: Boolean = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed,
+        ): Boolean = isWindows && gpuVideoAllowed
         const val VOLUME_KEY = "desktop_player_volume"
         const val AUDIO_LANG_KEY = "desktop_player_audio_lang"
         const val SPEED_KEY_PREFIX = "desktop_player_speed:"

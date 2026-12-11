@@ -64,7 +64,12 @@ enum class AudioDecoder(val label: String, val detail: String, val spdif: String
  */
 enum class VideoDecoder(val label: String, val detail: String, val native: String, val copy: String) {
     Auto("Auto", "The graphics card decodes. Fastest.", "auto-safe", "auto-copy-safe"),
-    Compatible("Compatible", "An older way of the graphics card. Try this for green or flickering pictures.", "dxva2-copy", "dxva2-copy"),
+    Compatible(
+        "Compatible",
+        "An older way of the graphics card. Try this for green or flickering pictures.",
+        if (com.lagradost.desktop.DesktopPlatform.isWindows) "dxva2-copy" else "vaapi-copy",
+        if (com.lagradost.desktop.DesktopPlatform.isWindows) "dxva2-copy" else "vaapi-copy",
+    ),
     Off("Off (processor)", "No graphics card decoding. Fixes any decoder glitch, but heavier on slow PCs.", "no", "no"),
 }
 

@@ -190,6 +190,7 @@ object VideoProxyRouter {
         startBehindSeconds: Double = 0.0,
         audioLanguage: String? = null,
         forcedType: ExtractorLinkType? = null,
+        clearKeys: Map<String, String> = emptyMap(),
     ): String {
         if (link is ExtractorLinkPlayList) {
             val playlist = buildPlaylistM3u8(link.playlist)
@@ -208,6 +209,7 @@ object VideoProxyRouter {
                 startBehindSeconds = startBehindSeconds,
                 exactBandwidth = dashExactBandwidth,
                 interceptor = interceptor,
+                clearKeys = clearKeys,
             )
             forcedType == ExtractorLinkType.M3U8 || isHls(link) -> HlsProxy.wrap(
                 url = address,

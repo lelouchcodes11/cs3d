@@ -209,6 +209,25 @@ class GraphicsTest {
     }
 
     @Test
+    fun compatibleDecoderResolvesPlatformCopyBackendAndRespectsSafeGraphics() {
+        val compat = com.lagradost.desktop.ui.fluent.VideoDecoder.Compatible
+        assertEquals("dxva2-copy", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(compat, useNative = true, hwdecAllowed = true, isWindows = true))
+        assertEquals("dxva2-copy", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(compat, useNative = false, hwdecAllowed = true, isWindows = true))
+        assertEquals("vaapi-copy", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(compat, useNative = true, hwdecAllowed = true, isWindows = false))
+        assertEquals("vaapi-copy", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(compat, useNative = false, hwdecAllowed = true, isWindows = false))
+        assertEquals("no", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(compat, useNative = false, hwdecAllowed = false, isWindows = false))
+        assertEquals("no", com.lagradost.desktop.player.MpvPlayer.resolveHwdec(compat, useNative = false, hwdecAllowed = false, isWindows = true))
+    }
+
+    @Test
+    fun gpuPlayerPromptIsGatedToWindowsWithGpuVideoAllowed() {
+        assertTrue(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = true, gpuVideoAllowed = true))
+        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = true, gpuVideoAllowed = false))
+        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = false, gpuVideoAllowed = true))
+        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = false, gpuVideoAllowed = false))
+    }
+
+    @Test
     fun lowEndPcModeStaysIndependentOfSafeGraphicsPolicy() {
         val prevApi = Graphics.api
         val prevFellBack = Graphics.fellBack

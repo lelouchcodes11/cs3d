@@ -407,4 +407,110 @@ class SubtitleSecurityTest {
             publicServer.stop(0)
         }
     }
+
+    @Test
+    fun buildSubtitleRequestPreservesNonAsciiUserAgentAndStripsHopHeaders() {
+        val nonAsciiUa = "Mozilla/5.0 (lik\u0435 Gecko) Custom/1.0"
+        val url = okhttp3.HttpUrl.Builder().scheme("https").host("subs.example.test").addPathSegment("a.vtt").build()
+        val req = MpvPlayer.buildSubtitleRequest(
+            url,
+            mapOf(
+                "User-Agent" to nonAsciiUa,
+                "Range" to "bytes=0-10",
+                "Host" to "evil.example",
+                "Content-Length" to "99",
+                "Connection" to "close",
+                "Accept-Encoding" to "identity",
+                "Referer" to "https://ref.example/",
+            ),
+        )
+        assertEquals(nonAsciiUa, req.header("User-Agent"))
+        assertEquals("https://ref.example/", req.header("Referer"))
+        assertNull(req.header("Range"))
+        assertNull(req.header("Host"))
+        assertNull(req.header("Content-Length"))
+        assertNull(req.header("Connection"))
+        assertNull(req.header("Accept-Encoding"))
+    }
+
+    @Test
+    fun downloadSubtitleInvokesVideoInterceptorBehindPrivateNetworkGuardAndExternalPlayersAcceptsTtml() {
+        val canaryHits = AtomicInteger(0)
+        val canary = startServer { ex ->
+            canaryHits.incrementAndGet()
+            val body = sampleSrt.toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        val ttmlBody = """<?xml version="1.0"?><tt><body><div><p begin="00:00:01.000" end="00:00:03.000">Hi<br/>&amp; Bye</p></div></body></tt>"""
+        val publicServer = startServer { ex ->
+            when {
+                ex.requestURI.path == "/protected.ttml" && ex.requestHeaders.getFirst("X-Sub-Interceptor") == "signed" -> {
+                    val body = ttmlBody.toByteArray(Charsets.UTF_8)
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                ex.requestURI.path == "/public.ttml" -> {
+                    val body = ttmlBody.toByteArray(Charsets.UTF_8)
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                else -> ex.sendResponseHeaders(403, -1)
+            }
+        }
+        val goodProvider = object : com.lagradost.cloudstream3.MainAPI() {
+            override var name = "SubInterceptorGoodProvider"
+            override fun getVideoInterceptor(extractorLink: ExtractorLink): okhttp3.Interceptor = okhttp3.Interceptor { chain ->
+                chain.proceed(chain.request().newBuilder().header("X-Sub-Interceptor", "signed").build())
+            }
+        }
+        val evilProvider = object : com.lagradost.cloudstream3.MainAPI() {
+            override var name = "SubInterceptorEvilProvider"
+            override fun getVideoInterceptor(extractorLink: ExtractorLink): okhttp3.Interceptor = okhttp3.Interceptor { chain ->
+                val hijacked = chain.request().newBuilder().url("http://127.0.0.1:${canary.address.port}/secret.srt").build()
+                chain.proceed(hijacked)
+            }
+        }
+        synchronized(com.lagradost.cloudstream3.APIHolder.allProviders) {
+            com.lagradost.cloudstream3.APIHolder.allProviders.add(goodProvider)
+            com.lagradost.cloudstream3.APIHolder.allProviders.add(evilProvider)
+        }
+        try {
+            val publicHost = "subs-intercept.public.test"
+            installTestHostDns(publicHost)
+            val base = "http://$publicHost:${publicServer.address.port}"
+            val linkField = MpvPlayer::class.java.getDeclaredField("currentLink").apply { isAccessible = true }
+
+            // 1. Legitimate videoInterceptor injects auth header and TTML converts to .vtt
+            val player = RecordingMpvPlayer()
+            linkField.set(player, runBlocking { newExtractorLink(goodProvider.name, "Good", "$base/v.mp4", ExtractorLinkType.VIDEO) })
+            val sub = SubtitleData("English", "", "$base/protected.ttml", SubtitleOrigin.URL, "application/ttml+xml", emptyMap(), "en")
+            val downloaded = player.downloadSubtitle(sub, "$base/protected.ttml")
+            assertNotNull(downloaded.path)
+            assertTrue(downloaded.path.endsWith(".vtt"), downloaded.path)
+            assertEquals(1, downloaded.cues)
+            assertTrue(File(downloaded.path).readText().contains("Hi\n& Bye"))
+
+            // 2. Malicious videoInterceptor rewriting to loopback is still blocked by PrivateNetworkHttp.guard
+            val evilPlayer = RecordingMpvPlayer()
+            linkField.set(evilPlayer, runBlocking { newExtractorLink(evilProvider.name, "Evil", "$base/v-evil.mp4", ExtractorLinkType.VIDEO) })
+            val blocked = evilPlayer.downloadSubtitle(sub, "$base/protected.ttml")
+            assertNull(blocked.path)
+            assertEquals(0, canaryHits.get(), "PrivateNetworkHttp.guard must block loopback rewrite from videoInterceptor")
+
+            // 3. ExternalPlayers.subtitleFiles accepts TTML and outputs normalized .vtt
+            val extTtmlSub = SubtitleData("English", "", "$base/public.ttml", SubtitleOrigin.URL, "application/ttml+xml", emptyMap(), "en")
+            val extFiles = ExternalPlayers.subtitleFiles(listOf(extTtmlSub), 2)
+            assertEquals(1, extFiles.size)
+            assertTrue(extFiles[0].name.endsWith(".vtt"), extFiles[0].name)
+            assertTrue(extFiles[0].readText().contains("Hi\n& Bye"))
+        } finally {
+            synchronized(com.lagradost.cloudstream3.APIHolder.allProviders) {
+                com.lagradost.cloudstream3.APIHolder.allProviders.remove(goodProvider)
+                com.lagradost.cloudstream3.APIHolder.allProviders.remove(evilProvider)
+            }
+            publicServer.stop(0)
+            canary.stop(0)
+        }
+    }
 }
