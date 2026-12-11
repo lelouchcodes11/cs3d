@@ -87,11 +87,12 @@ fun PosterGrid(
 /** "See all": one list in a full page grid; when the extension has more pages they are asked for as the end of the list comes into view */
 @Composable
 fun SectionPage(route: Route.Section) {
-    var items by androidx.compose.runtime.remember(route) { androidx.compose.runtime.mutableStateOf(route.items) }
-    var hasMore by androidx.compose.runtime.remember(route) { androidx.compose.runtime.mutableStateOf(route.more != null) }
+    var items by com.lagradost.desktop.core.rememberEntryState("section:items") { androidx.compose.runtime.mutableStateOf(route.items) }
+    var hasMore by com.lagradost.desktop.core.rememberEntryState("section:hasMore") { androidx.compose.runtime.mutableStateOf(route.more != null) }
+    // transient in-flight flag: always resets to false when re-entering composition so interrupted pagination can resume on Back
     var loading by androidx.compose.runtime.remember(route) { androidx.compose.runtime.mutableStateOf(false) }
     // pages that brought nothing new in a row (an extension that repeats itself, a request that was refused): the list is complete
-    var empty by androidx.compose.runtime.remember(route) { androidx.compose.runtime.mutableStateOf(0) }
+    var empty by com.lagradost.desktop.core.rememberEntryState("section:empty") { androidx.compose.runtime.mutableStateOf(0) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val loadMore: () -> Unit = {
         val more = route.more

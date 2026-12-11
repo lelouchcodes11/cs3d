@@ -133,11 +133,11 @@ private fun activeProviders(types: List<TvType>, selectedApis: Set<String>): Set
         .ifEmpty { notFiltered }.map { it.first }.toSet()
 }
 
-/** What the search page that last ran a search keeps for its return (the results themselves stay in the view model): which page it was and where its list stood */
-private object SearchPageMemory {
-    var nonce = 0L
-    var listState = androidx.compose.foundation.lazy.LazyListState()
-    var seen = HashSet<String>()
+/** Per-entry search page state: whether the initial search ran, which rows already faded in, and the vertical list scroll state */
+private class SearchPageState {
+    var initialized = false
+    val seen = HashSet<String>()
+    val listState = androidx.compose.foundation.lazy.LazyListState()
 }
 
 @Composable
@@ -147,7 +147,8 @@ fun SearchScreen(route: Route.Search) {
     val scope = rememberCoroutineScope()
     var types by remember { mutableStateOf(DataStoreHelper.searchPreferenceTags) }
     var apis by remember { mutableStateOf(DataStoreHelper.searchPreferenceProviders.toSet()) }
-    var merged by remember { mutableStateOf(false) }
+    var merged by com.lagradost.desktop.core.rememberEntryState("search:merged") { mutableStateOf(false) }
+    val pageState = com.lagradost.desktop.core.rememberEntryState("search:pageState") { SearchPageState() }
     val query = route.query?.trim().orEmpty()
 
     fun run() {
@@ -167,11 +168,11 @@ fun SearchScreen(route: Route.Search) {
         ShellState.searchText = query
         vm.updateHistory()
         // coming back to this page (Back from a title that was opened from it) shows the results it already has: the search is not made again
-        if (SearchPageMemory.nonce == route.nonce && query.isNotEmpty()) {
+        if (pageState.initialized && query.isNotEmpty() && vm.lastQuery == query) {
             android.util.Log.i("SearchScreen", "back on the results of \"$query\": not searched again")
             return@LaunchedEffect
         }
-        SearchPageMemory.nonce = route.nonce
+        pageState.initialized = true
         if (query.isNotEmpty()) run() else vm.clearSearch()
     }
 
@@ -200,11 +201,10 @@ fun SearchScreen(route: Route.Search) {
     val validTypes = remember(route.nonce) {
         DesktopBootstrap.activityOrNull()?.let { runCatching { it.filterProviderByPreferredMedia().flatMap { api -> api.supportedTypes }.distinct().filter { t -> t != TvType.Torrent }.sorted() }.getOrNull() }.orEmpty()
     }
-    // rows that were already shown do not fade in again when they scroll back into view
-    // both are kept while the page is in the history, so Back from a title lands where the list was left (never clobbered by off-screen warmup)
-    val kept = !warming && SearchPageMemory.nonce == route.nonce
-    val seen = remember(route.nonce) { if (warming) HashSet() else if (kept) SearchPageMemory.seen else HashSet<String>().also { SearchPageMemory.seen = it } }
-    val listState = remember(route.nonce) { if (warming) androidx.compose.foundation.lazy.LazyListState() else if (kept) SearchPageMemory.listState else androidx.compose.foundation.lazy.LazyListState().also { SearchPageMemory.listState = it } }
+    // rows that were already shown do not fade in again when they scroll back into view;
+    // both live in Entry state so Back from a title lands where the list was left (never clobbered by off-screen warmup)
+    val seen = pageState.seen
+    val listState = pageState.listState
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val cardWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)
@@ -502,7 +502,7 @@ private fun chooseTypes(validTypes: List<TvType>, current: List<TvType>, onTypes
 @Composable
 private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, validTypes: List<TvType>, types: List<TvType>, cardWidth: androidx.compose.ui.unit.Dp, onTypes: (List<TvType>) -> Unit) {
     val c = Fluent.colors
-    var text by remember { mutableStateOf("") }
+    var text by com.lagradost.desktop.core.rememberEntryState("search:draft") { mutableStateOf("") }
     // Ctrl+K reaches this box too: the one in the top bar is not shown on this page
     val focus = ShellState.searchFocus
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
@@ -513,7 +513,7 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
         }
     }
     LaunchedEffect(Unit) { if (!warming) runCatching { focus.requestFocus() } }
-    val filters = remember { com.lagradost.desktop.ui.screens.explore.ExploreFilters() }
+    val filters = com.lagradost.desktop.core.rememberEntryState("search:exploreFilters") { com.lagradost.desktop.ui.screens.explore.ExploreFilters() }
     val rows = remember(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage, com.lagradost.desktop.tmdb.Tmdb.region, com.lagradost.desktop.tmdb.Tmdb.enabled) { com.lagradost.desktop.ui.screens.explore.ExploreClient.rows(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage) }
     // the wheel glides here as on every other page (it jumped a step per notch on this one)
     val pageState = rememberLazyListState()

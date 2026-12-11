@@ -65,6 +65,9 @@ class LibraryViewModel : ViewModel() {
     var currentSortingMethod: ListSorting? = sortingMethods.firstOrNull()
         private set
 
+    var activeQuery: String? = null
+        private set
+
     fun switchList(name: String) {
         // desktop: a list that is gone (an account signed out meanwhile, a saved choice from before) is ignored: indexOf gave -1 and the page crashed
         currentSyncApi = availableSyncApis.getOrNull(availableApiNames.indexOf(name)) ?: return
@@ -86,6 +89,7 @@ class LibraryViewModel : ViewModel() {
             currentSortingMethod = method
             DataStoreHelper.librarySortingMode = method.ordinal
         }
+        activeQuery = if (method == ListSorting.Query) query?.takeIf { it.isNotBlank() } else null
 
         // desktop: new pages, not the old ones sorted in place: those were posted again as the very same (equal) list, so the page saw no
         // change and kept the old order until something else redrew it
