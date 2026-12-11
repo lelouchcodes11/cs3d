@@ -128,6 +128,97 @@ enum class Upscaler(val label: String, val detail: String, val scaler: String, v
     Anime4kC("Anime4K · Mode C", "Low resolution or noisy anime (480p, old DVD rips): removes the noise while enlarging.", "spline36", 2),
     Anime4kAHq("Anime4K · Mode A, high quality", "Mode A with the largest networks. Needs a strong graphics card; it drops frames on a weak one.", "spline36", 3),
     ;
+
+    fun isHeavyOnLowEnd(lowEndActive: Boolean = Appearance.light): Boolean = lowEndActive && load >= HEAVY_UPSCALER_LOAD
+
+    companion object {
+        const val HEAVY_UPSCALER_LOAD = 2
+    }
+}
+
+/** Shared runtime upscaling state across Settings and PlayerMenu */
+enum class UpscalerEffectiveState {
+    /** Blocked by safe graphics / software renderer or automatic Direct3D fallback */
+    BlockedBySafeGraphics,
+    /** User selected Upscaler.Off */
+    Off,
+    /** Saved upscaler is non-Off, but Native GPU player is disabled so it will not run */
+    InactiveNativePlayerOff,
+    /** Saved upscaler and Native GPU player are enabled, but the current playback session is standard (vo=libmpv) */
+    PendingNextVideo,
+    /** Active on the current native GPU playback session (or ready for playback when no session is open) */
+    Active,
+}
+
+/** Evaluated runtime upscaling capability and UI summary */
+data class UpscalerStatus(
+    val state: UpscalerEffectiveState,
+    val mode: Upscaler,
+    val heavyOnLowEnd: Boolean,
+    val fellBack: Boolean,
+    val canApplyLive: Boolean,
+) {
+    /** Compact mode name matching PlayerMenu rows */
+    val shortModeLabel: String
+        get() = mode.label.substringBefore(" (").substringBefore(", ")
+
+    /** Summary shown in PlayerMenu > More settings > Upscaling */
+    fun playerMenuSummary(): String = when (state) {
+        UpscalerEffectiveState.BlockedBySafeGraphics -> "Off (safe graphics)"
+        UpscalerEffectiveState.Off -> Upscaler.Off.label
+        UpscalerEffectiveState.InactiveNativePlayerOff -> "Off (GPU player off)"
+        UpscalerEffectiveState.PendingNextVideo -> "Next video · $shortModeLabel"
+        UpscalerEffectiveState.Active -> shortModeLabel
+    }
+
+    /** Short status line for Settings > General > Performance link card */
+    fun performanceLinkSummary(): String = when (state) {
+        UpscalerEffectiveState.BlockedBySafeGraphics -> if (fellBack) {
+            "GPU upscaling is paused while safe graphics fallback is active"
+        } else {
+            "GPU upscaling is paused while safe graphics mode is active"
+        }
+        UpscalerEffectiveState.InactiveNativePlayerOff -> "$shortModeLabel is saved, but Native GPU player is off"
+        UpscalerEffectiveState.PendingNextVideo -> "$shortModeLabel will start on the next video"
+        UpscalerEffectiveState.Off -> if (Appearance.nativePlayer) "Native GPU player is on · Upscaling is off" else "Standard player · Upscaling is off"
+        UpscalerEffectiveState.Active -> if (heavyOnLowEnd) "$shortModeLabel active · Heavy GPU load in Low-end PC mode" else "Active: $shortModeLabel"
+    }
+
+    companion object {
+        fun evaluate(
+            upscaler: Upscaler,
+            gpuVideoAllowed: Boolean,
+            nativePlayerPref: Boolean,
+            activeSessionNative: Boolean?,
+            lowEndActive: Boolean,
+            fellBack: Boolean = false,
+        ): UpscalerStatus {
+            val state = when {
+                !gpuVideoAllowed -> UpscalerEffectiveState.BlockedBySafeGraphics
+                upscaler == Upscaler.Off -> UpscalerEffectiveState.Off
+                activeSessionNative == true -> UpscalerEffectiveState.Active
+                !nativePlayerPref -> UpscalerEffectiveState.InactiveNativePlayerOff
+                activeSessionNative == false -> UpscalerEffectiveState.PendingNextVideo
+                else -> UpscalerEffectiveState.Active
+            }
+            return UpscalerStatus(
+                state = state,
+                mode = upscaler,
+                heavyOnLowEnd = upscaler.isHeavyOnLowEnd(lowEndActive),
+                fellBack = fellBack,
+                canApplyLive = gpuVideoAllowed && activeSessionNative == true,
+            )
+        }
+
+        fun current(activeSessionNative: Boolean? = com.lagradost.desktop.player.MpvPlayer.active?.native): UpscalerStatus = evaluate(
+            upscaler = Appearance.upscaler,
+            gpuVideoAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed,
+            nativePlayerPref = Appearance.nativePlayer,
+            activeSessionNative = activeSessionNative,
+            lowEndActive = Appearance.light,
+            fellBack = com.lagradost.desktop.platform.Graphics.fellBack,
+        )
+    }
 }
 
 /**

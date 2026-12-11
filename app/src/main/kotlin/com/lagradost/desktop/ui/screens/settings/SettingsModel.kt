@@ -24,8 +24,18 @@ class GroupBuilder {
     var action: (@Composable () -> Unit)? = null
 
     /** A settings card: [title] and [about] on the left, the [control] on the right */
-    fun card(title: String, about: String? = null, keywords: String = "", glyph: String? = null, control: @Composable () -> Unit = {}) {
-        items += SettingItem(title, title, about, keywords) { SettingsCard(title, about, glyph = glyph) { control() } }.also { it.hasIcon = glyph != null }
+    fun card(
+        title: String,
+        about: String? = null,
+        keywords: String = "",
+        glyph: String? = null,
+        titleBadge: (@Composable () -> Unit)? = null,
+        below: (@Composable () -> Unit)? = null,
+        control: @Composable () -> Unit = {},
+    ) {
+        items += SettingItem(title, title, about, keywords) {
+            SettingsCard(title, about, glyph = glyph, titleBadge = titleBadge, below = below) { control() }
+        }.also { it.hasIcon = glyph != null }
     }
 
     /** A card that opens something when it is clicked */
