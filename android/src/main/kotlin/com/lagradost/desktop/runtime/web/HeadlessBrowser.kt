@@ -49,7 +49,8 @@ class HeadlessBrowser(
         val destroyed: Boolean
         val lastHttpStatusCode: Int
         fun load(url: String, headers: Map<String, String>, method: String = "GET", postData: ByteArray? = null)
-        fun evaluate(script: String, callback: ((String) -> Unit)?)
+        val failedReason: String? get() = null
+        fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)? = null)
         fun currentUrl(): String?
         fun destroy()
     }
@@ -58,6 +59,8 @@ class HeadlessBrowser(
         if (WebView2Runtime.isAvailable) Wv2Headless(userAgent, onRequest, onPageFinished) else JcefHeadless(userAgent, onRequest, onPageFinished)
 
     val destroyed: Boolean get() = impl.destroyed
+
+    val failedReason: String? get() = impl.failedReason
 
     val lastHttpStatusCode: Int get() = impl.lastHttpStatusCode
 
@@ -70,7 +73,10 @@ class HeadlessBrowser(
     ) = impl.load(url, headers, method, postData)
 
     /** Evaluate JavaScript in the page, [callback] gets the JSON encoded result */
-    fun evaluate(script: String, callback: ((String) -> Unit)?) = impl.evaluate(script, callback)
+    fun evaluate(script: String, callback: ((String) -> Unit)?) = impl.evaluate(script, callback, null)
+
+    /** Evaluate JavaScript in the page, invoking [onError] immediately if the browser runtime fails to initialize or closes. */
+    fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) = impl.evaluate(script, callback, onError)
 
     fun currentUrl(): String? = impl.currentUrl()
 
@@ -106,6 +112,8 @@ internal class Wv2Headless(
     }
 
     @Volatile override var destroyed = false
+        private set
+    @Volatile override var failedReason: String? = null
         private set
     @Volatile override var lastHttpStatusCode: Int = 0
         private set
@@ -255,12 +263,21 @@ internal class Wv2Headless(
         if (destroyed) return
         lastHttpStatusCode = 0
         mainFrameUrl = url
-        withCore { navigate(it, url, headers, postData, method) }
+        withCore(onFailed = { reason -> failedReason = reason }) { navigate(it, url, headers, postData, method) }
     }
 
-    override fun evaluate(script: String, callback: ((String) -> Unit)?) {
-        if (destroyed) return
-        withCore { core -> execute(core, script) { v -> runCatching { callback?.invoke(v) }.onFailure { Log.w(TAG, "callback: ${it.message}") } } }
+    override fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) {
+        if (destroyed) {
+            val why = failedReason ?: "WebView2 browser destroyed"
+            if (onError != null) runCatching { onError(why) }.onFailure { Log.w(TAG, "error callback: ${it.message}") }
+            else runCatching { callback?.invoke("null") }.onFailure { Log.w(TAG, "callback: ${it.message}") }
+            return
+        }
+        withCore(onFailed = { reason ->
+            failedReason = reason
+            if (onError != null) runCatching { onError(reason) }.onFailure { Log.w(TAG, "error callback: ${it.message}") }
+            else runCatching { callback?.invoke("null") }.onFailure { Log.w(TAG, "callback: ${it.message}") }
+        }) { core -> execute(core, script) { v -> runCatching { callback?.invoke(v) }.onFailure { Log.w(TAG, "callback: ${it.message}") } } }
     }
 
     override fun currentUrl(): String? = url

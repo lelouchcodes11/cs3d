@@ -158,16 +158,23 @@ internal object BrowserFetch {
     internal interface PageHandle {
         val destroyed: Boolean
         val lastHttpStatusCode: Int get() = 0
+        val failedReason: String? get() = null
         fun load(url: String, headers: Map<String, String>) {}
         fun evaluate(script: String, callback: ((String) -> Unit)?)
+        fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) {
+            evaluate(script, callback)
+        }
         fun destroy()
     }
 
     private class BrowserPageHandle(private val browser: HeadlessBrowser) : PageHandle {
         override val destroyed: Boolean get() = browser.destroyed
         override val lastHttpStatusCode: Int get() = browser.lastHttpStatusCode
+        override val failedReason: String? get() = browser.failedReason
         override fun load(url: String, headers: Map<String, String>) = browser.load(url, headers)
         override fun evaluate(script: String, callback: ((String) -> Unit)?) = browser.evaluate(script, callback)
+        override fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) =
+            browser.evaluate(script, callback, onError)
         override fun destroy() = browser.destroy()
     }
 
@@ -327,6 +334,12 @@ internal object BrowserFetch {
                 if (PrivateNetworkGuard.isAllowed(r.url)) HeadlessBrowser.Decision.Continue else HeadlessBrowser.Decision.Block
             }
             handle.load(url, navHeaders)
+            val initError = handle.failedReason
+            if (initError != null) {
+                Log.w(TAG, "WebView2 init failed for $host: $initError")
+                CloudflareGate.publishNotice(host, CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED, initError)
+                return@withPermit Page(403, "text/html", "")
+            }
             // a check that does not pass by itself is shown to the user (a box to tick), and this page loads again once that page is through; one nobody can see
             // ends at the unattended limit (see CheckWindow)
             val stopped = CompletableDeferred<Unit>()
@@ -334,20 +347,45 @@ internal object BrowserFetch {
             val window = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                 com.lagradost.desktop.net.CheckWindow.supervise(url, host, null, stop = { stopped.complete(Unit) }, onPassed = { runCatching { activeHandle.load(url, navHeaders) } })
             }
+            var fatalError: String? = null
             val found = try { withTimeoutOrNull(timeoutMs) {
                 var page: Page? = null
-                while (page == null && !stopped.isCompleted) {
+                while (page == null && !stopped.isCompleted && fatalError == null) {
+                    val existingErr = handle.failedReason
+                    if (existingErr != null) {
+                        fatalError = existingErr
+                        break
+                    }
                     delay(450)
-                    val s = state(activeHandle) ?: continue
+                    val postDelayErr = handle.failedReason
+                    if (postDelayErr != null) {
+                        fatalError = postDelayErr
+                        break
+                    }
+                    val stateOutcome = stateResult(handle)
+                    if (stateOutcome.error != null) {
+                        fatalError = stateOutcome.error
+                        break
+                    }
+                    val s = stateOutcome.value ?: continue
                     val observedStatus = activeHandle.lastHttpStatusCode
                     if (s.ready == "complete" && !s.challenge && (s.length > 0 || observedStatus in 100..599)) {
-                        val text = evaluate(activeHandle, CONTENT_SCRIPT) ?: continue
-                        val status = observedStatus.takeIf { it in 100..599 } ?: 200
-                        page = Page(status, s.type.ifBlank { "text/html" }, text.take(MAX_CHARS))
+                        val contentOutcome = evaluateOutcome(handle, CONTENT_SCRIPT)
+                        if (contentOutcome.error != null) {
+                            fatalError = contentOutcome.error
+                            break
+                        }
+                        val text = contentOutcome.value ?: continue
+                        page = Page(observedStatus.takeIf { it in 100..599 } ?: 200, s.type.ifBlank { "text/html" }, text.take(MAX_CHARS))
                     }
                 }
                 page
             } } finally { window.cancel() }
+            if (fatalError != null) {
+                Log.w(TAG, "WebView2 init/eval failed for $host: $fatalError")
+                CloudflareGate.publishNotice(host, CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED, fatalError)
+                return@withPermit Page(403, "text/html", "")
+            }
             if (found != null) {
                 val origin = originOf(url)
                 if (origin != null) {
@@ -363,17 +401,33 @@ internal object BrowserFetch {
         }
     }
 
-    private suspend fun evaluate(browser: PageHandle, script: String, timeoutMs: Long = 5_000): String? {
-        val out = CompletableDeferred<String?>()
-        runCatching { browser.evaluate(script) { json -> out.complete(runCatching { mapper.readTree(json).takeIf { it.isTextual }?.asText() }.getOrNull()) } }
-            .onFailure { out.complete(null) }
-        return withTimeoutOrNull(timeoutMs) { out.await() }
+    private class EvalOutcome<T>(val value: T? = null, val error: String? = null)
+
+    private suspend fun evaluateOutcome(browser: PageHandle, script: String, timeoutMs: Long = 5_000): EvalOutcome<String> {
+        val out = CompletableDeferred<EvalOutcome<String>>()
+        runCatching {
+            browser.evaluate(
+                script,
+                callback = { json ->
+                    out.complete(EvalOutcome(value = runCatching { mapper.readTree(json).takeIf { it.isTextual }?.asText() }.getOrNull()))
+                },
+                onError = { reason ->
+                    out.complete(EvalOutcome(error = reason))
+                },
+            )
+        }.onFailure { t -> out.complete(EvalOutcome(error = t.message ?: t.javaClass.simpleName)) }
+        return withTimeoutOrNull(timeoutMs) { out.await() } ?: EvalOutcome()
     }
 
-    private suspend fun state(browser: PageHandle): State? {
-        val text = evaluate(browser, STATE_SCRIPT) ?: return null
-        val n: JsonNode = runCatching { mapper.readTree(text) }.getOrNull() ?: return null
-        return State(n.get("r")?.asText().orEmpty(), n.get("c")?.asBoolean() == true, n.get("t")?.asText().orEmpty(), n.get("n")?.asInt() ?: 0)
+    private suspend fun evaluate(browser: PageHandle, script: String, timeoutMs: Long = 5_000): String? =
+        evaluateOutcome(browser, script, timeoutMs).value
+
+    private suspend fun stateResult(browser: PageHandle): EvalOutcome<State> {
+        val outcome = evaluateOutcome(browser, STATE_SCRIPT)
+        if (outcome.error != null) return EvalOutcome(error = outcome.error)
+        val text = outcome.value ?: return EvalOutcome()
+        val n: JsonNode = runCatching { mapper.readTree(text) }.getOrNull() ?: return EvalOutcome()
+        return EvalOutcome(State(n.get("r")?.asText().orEmpty(), n.get("c")?.asBoolean() == true, n.get("t")?.asText().orEmpty(), n.get("n")?.asInt() ?: 0))
     }
 
     /** What the sandbox may ask: the address, as the answer of the site (code 0: the rules do not let the app open a page for that site) */

@@ -55,7 +55,8 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
     protected var core2: Pointer? = null
     @Volatile var state = State.NONE
         protected set
-    private val pending = ArrayList<(Pointer) -> Unit>()
+    private class PendingAction(val action: (Pointer) -> Unit, val onFailed: ((String) -> Unit)?)
+    private val pending = ArrayList<PendingAction>()
     @Volatile var lastActivity = System.currentTimeMillis()
 
     val isReady: Boolean get() = state == State.READY
@@ -73,16 +74,19 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
     /** One line for /webstate */
     open fun describe(now: Long): String = "${javaClass.simpleName} $state idle=${(now - lastActivity) / 1000}s by $origin"
 
-    /** Runs [action] with the page's ICoreWebView2 on the WebView2 thread (the page is made first when needed) */
-    fun withCore(action: (Pointer) -> Unit) {
+    /** Runs [action] with the page's ICoreWebView2 on the WebView2 thread (the page is made first when needed). Calls [onFailed] if initialization fails or the page closes/crashes before running. */
+    fun withCore(onFailed: ((String) -> Unit)? = null, action: (Pointer) -> Unit) {
         lastActivity = System.currentTimeMillis()
         rt.post {
             when (state) {
-                State.READY -> core?.let(action)
-                State.CLOSED -> {}
-                State.CREATING -> pending.add(action)
+                State.READY -> {
+                    val c = core
+                    if (c != null) action(c) else onFailed?.let { cb -> runCatching { cb("WebView2 core unavailable") }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                }
+                State.CLOSED -> onFailed?.let { cb -> runCatching { cb("WebView2 page closed") }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                State.CREATING -> pending.add(PendingAction(action, onFailed))
                 State.NONE -> {
-                    pending.add(action)
+                    pending.add(PendingAction(action, onFailed))
                     create()
                 }
             }
@@ -132,7 +136,11 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
                 state = State.READY
                 val actions = pending.toList()
                 pending.clear()
-                if (cw != null) actions.forEach { a -> runCatching { a(cw) }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                if (cw != null) {
+                    actions.forEach { a -> runCatching { a.action(cw) }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                } else {
+                    actions.forEach { a -> a.onFailed?.let { cb -> runCatching { cb("WebView2 core unavailable") }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } } }
+                }
                 onReady()
             }
             val hr = Com.call(env, 3, window.pointer, handler.pointer)
@@ -141,11 +149,19 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         }
     }
 
-    private fun failed(why: String) {
-        Log.e(TAG, why)
+    private fun drainPendingFailed(why: String) {
+        val failedActions = pending.toList()
         pending.clear()
+        failedActions.forEach { item ->
+            item.onFailed?.let { cb -> runCatching { cb(why) }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+        }
+    }
+
+    internal fun failed(why: String) {
+        Log.e(TAG, why)
         releasePointers(close = false)
         if (state != State.CLOSED) state = State.NONE
+        drainPendingFailed(why)
     }
 
     /** Event handlers and settings of a new page */
@@ -219,9 +235,9 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         rt.post {
             if (state == State.CLOSED) return@post
             state = State.CLOSED
-            pending.clear()
             releasePointers(close = true)
             rt.unregister(this)
+            drainPendingFailed("WebView2 page closed")
         }
     }
 
@@ -235,9 +251,9 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
     /** The browser process is gone (WebView2 thread) */
     open fun dropAfterCrash() {
         if (state == State.CLOSED) return
-        pending.clear()
         releasePointers(close = false)
         state = State.NONE
+        drainPendingFailed("WebView2 process crashed")
     }
 
     internal fun attachPointersForTest(

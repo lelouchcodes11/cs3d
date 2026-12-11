@@ -72,7 +72,9 @@ object RemoteBrowserHost {
         lateinit var view: WebView
         val flags = Flags()
         val workerCookies = WorkerCookies()
-        @Volatile var dialog: android.app.Dialog? = null
+        @Volatile var dialog: CheckDialog? = null
+        @Volatile var handoffHost: String? = null
+        @Volatile var completing = false
         @Volatile var closed = false
         /** When the extension last used the page, or the page last told it something (see [sweepIdle]) */
         @Volatile var lastUse = System.currentTimeMillis()
@@ -222,8 +224,14 @@ object RemoteBrowserHost {
 
     private suspend fun open(id: String, path: String): JsonNode {
         val ok = owns(path) && pages.size < MAX_PAGES && pages.values.count { it.path == path } < MAX_PER_EXTENSION && !pages.containsKey(id)
+        if (!ok) return mapper.createObjectNode().put("ok", false)
         // the page of a sandboxed extension is only safe on the engine whose requests the app can all look at (WebView2)
-        if (!ok || !com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) return mapper.createObjectNode().put("ok", false)
+        if (!com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) {
+            val label = runCatching { APIHolder.allProviders.toList().firstOrNull { it.sourcePlugin == path }?.name }.getOrNull()
+                ?: File(path).nameWithoutExtension.ifBlank { "extension" }
+            CloudflareGate.publishNotice(label, CloudflareGate.NoticeReason.WEBVIEW2_MISSING)
+            return mapper.createObjectNode().put("ok", false)
+        }
         val page = Page(id, path)
         val made = runCatching {
             onMain {
@@ -539,7 +547,18 @@ object RemoteBrowserHost {
         } else {
             page.challengeSince = 0L
             page.refusalLogged = false
-            if (page.autoShown) { page.autoShown = false; hideWindow(page) }
+            if (page.autoShown) {
+                page.autoShown = false
+                val dialog = page.dialog
+                if (dialog != null && !page.completing) {
+                    page.completing = true
+                    dialog.passed = true
+                    page.handoffHost?.let { CloudflareGate.markCompleting(it) }
+                    main.postDelayed({
+                        if (page.dialog === dialog) hideWindow(page)
+                    }, 700)
+                }
+            }
         }
     }
 
@@ -588,6 +607,13 @@ object RemoteBrowserHost {
         dialog.show()
         // the app's own rules for such windows may have refused it: then there is no window to keep
         if (!dialog.isShowing()) { page.dialog = null; (page.view.getParent() as? ViewGroup)?.removeView(page.view); return false }
+        val handoffKey = runCatching { page.view.getUrl()?.let { host(it) } }.getOrNull()
+            ?: extension?.takeIf { it.isNotBlank() }
+            ?: File(page.path).nameWithoutExtension.ifBlank { page.id }
+        page.handoffHost = handoffKey
+        page.completing = false
+        CloudflareGate.markWindowOpen(handoffKey)
+        com.lagradost.desktop.net.CheckWindow.attention()
         // the extension lays its own clicks out by the size of its view (Turnstile's box): it is told the size the page really has
         for (delay in longArrayOf(600, 1_800)) main.postDelayed({
             val v = page.view
@@ -616,8 +642,12 @@ object RemoteBrowserHost {
     }
 
     private fun hideWindow(page: Page) {
-        val dialog = page.dialog ?: return
+        val dialog = page.dialog
         page.dialog = null
+        page.completing = false
+        page.handoffHost?.let { CloudflareGate.clearPhase(it) }
+        page.handoffHost = null
+        if (dialog == null) return
         runCatching { dialog.setOnCancelListener(null) }
         runCatching { dialog.dismiss() }
         (page.view.getParent() as? ViewGroup)?.removeView(page.view)
