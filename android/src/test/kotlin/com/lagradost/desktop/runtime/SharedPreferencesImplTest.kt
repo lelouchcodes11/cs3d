@@ -21,6 +21,9 @@ class SharedPreferencesImplTest {
         assertEquals(setOf("0/watch/1", "0/watch/2"), before.toSet())
         assertEquals(setOf("0/watch/2", "0/watch/5"), prefs.keysStartingWith("0/watch/").toSet())
         assertTrue(prefs.keysStartingWith("missing/").isEmpty())
+        assertTrue(prefs.firstKeyStartingWith("0/watch/") in setOf("0/watch/2", "0/watch/5"))
+        assertEquals("1/watch/4", prefs.firstKeyStartingWith("1/watch/"))
+        assertNull(prefs.firstKeyStartingWith("missing/"))
     }
 
     @Test

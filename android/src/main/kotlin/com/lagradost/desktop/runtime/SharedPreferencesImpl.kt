@@ -1008,6 +1008,12 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         return lock.read { map.keys.filter { it.startsWith(prefix) } }
     }
 
+    /** Sample one saved record without building a list of every matching key. */
+    fun firstKeyStartingWith(prefix: String): String? {
+        ensureLoaded()
+        return lock.read { map.keys.firstOrNull { it.startsWith(prefix) } }
+    }
+
     override fun getAll(): Map<String, *> {
         ensureLoaded()
         return lock.read { HashMap(map) }

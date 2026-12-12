@@ -2,11 +2,19 @@ package com.lagradost.desktop
 
 import android.util.Log
 import androidx.preference.PreferenceManager
-import kotlinx.coroutines.delay
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
+import com.lagradost.cloudstream3.utils.DataStore.getKey
+import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.cloudstream3.utils.RESULT_FAVORITES_STATE_DATA
+import com.lagradost.cloudstream3.utils.RESULT_RESUME_WATCHING
+import com.lagradost.cloudstream3.utils.RESULT_SUBSCRIBED_STATE_DATA
+import com.lagradost.cloudstream3.utils.RESULT_WATCH_STATE_DATA
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.desktop.runtime.AndroidRuntime
+import com.lagradost.desktop.runtime.SharedPreferencesImpl
 import com.lagradost.desktop.runtime.web.JcefRuntime
+import kotlinx.coroutines.delay
 
 /**
  * Work that the window's own thread used to do the first time a page needed it, done at the start on a thread of its own instead (measured in a
@@ -52,6 +60,15 @@ object Warmups {
         Log.i(TAG, "$what warmed in ${System.currentTimeMillis() - t} ms")
     }
 
+    // One record initializes the decoder for the whole type. The actual screens
+    // read fresh data, so decoding an entire library here only creates garbage.
+    private inline fun <reified T : Any> warmRecord(account: String, folder: String) {
+        val context = AndroidRuntime.context
+        val prefs = context.getSharedPrefs() as? SharedPreferencesImpl ?: return
+        val key = prefs.firstKeyStartingWith("$account/$folder/") ?: return
+        context.getKey<T>(key)
+    }
+
     private fun work() {
         // the bundled Chromium of older versions left about 560 MB in the data folder (its files and its profile); with WebView2 they are unused
         if (com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) ioSafe {
@@ -80,18 +97,14 @@ object Warmups {
         }
         // the XML files of the app's strings (a page's first string waited for them)
         timed("resources") { DesktopBootstrap.resourceIndex().warm(AndroidRuntime.context.resources.configuration) }
-        // the saved lists the first pages read: parsing their JSON the first time includes setting up Jackson for the classes
         timed("saved data") {
-            val reads: List<() -> Any?> = listOf(
-                { DataStoreHelper.searchPreferenceTags },
-                { DataStoreHelper.getAllResumeStateIds()?.take(8)?.forEach { DataStoreHelper.getLastWatched(it) } },
-                { DataStoreHelper.getAllWatchStateIds() },
-                { DataStoreHelper.getAllBookmarkedData() },
-                { DataStoreHelper.getAllSubscriptions() },
-                { DataStoreHelper.getAllFavorites() },
-                { DataStoreHelper.getCurrentAccount() },
-            )
-            for (read in reads) runCatching { read() }
+            val account = DataStoreHelper.currentAccount
+            runCatching { DataStoreHelper.searchPreferenceTags }
+            runCatching { warmRecord<DownloadObjects.ResumeWatching>(account, RESULT_RESUME_WATCHING) }
+            runCatching { warmRecord<DataStoreHelper.BookmarkedData>(account, RESULT_WATCH_STATE_DATA) }
+            runCatching { warmRecord<DataStoreHelper.SubscribedData>(account, RESULT_SUBSCRIBED_STATE_DATA) }
+            runCatching { warmRecord<DataStoreHelper.FavoritesData>(account, RESULT_FAVORITES_STATE_DATA) }
+            runCatching { DataStoreHelper.getCurrentAccount() }
         }
         // extension files that the list of installed extensions lost (see PluginManager.adoptDownloadedPlugins) come back a little after the start
         ioSafe {
