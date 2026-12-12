@@ -44,22 +44,31 @@ object DashPeriods {
         return out.takeIf { it.isNotEmpty() }
     }
 
-    /** [xml] (a live manifest) with ONE Period: all of them joined when they only split one timeline, else the newest one (see the class notes) */
-    fun merge(xml: String): String {
-        if (!DYNAMIC.containsMatchIn(xml.take(4096))) return xml
+    /**
+     * [xml] with ONE Period: all of them joined when they only split one contiguous timeline.
+     * For dynamic manifests, non-contiguous periods fall back to the newest period.
+     * For static manifests (when [includeStatic] is true), non-contiguous periods are returned unchanged.
+     */
+    fun merge(xml: String, includeStatic: Boolean = false): String {
+        val isDynamic = DYNAMIC.containsMatchIn(xml.take(4096))
+        if (!isDynamic && !includeStatic) return xml
         val periods = PERIOD.findAll(xml).toList()
         if (periods.size < 2) return xml
-        // Periods that are not one timeline (other segment names, a gap in the numbers, a real ad from elsewhere): the player gets the newest one, the
-        // one that is live now. Not as good as joining (what was listed before it is out of reach), but never stuck on an old piece.
-        fun newestOnly() = xml.substring(0, periods.first().range.first) + periods.last().value + xml.substring(periods.last().range.last + 1)
-        val all = periods.map { templates(it.value) ?: return newestOnly() }
+        // For dynamic manifests, periods that are not one timeline fall back to the newest period.
+        // For static manifests, never drop earlier periods; return unchanged if they do not form a contiguous timeline.
+        fun fallback() = if (isDynamic) {
+            xml.substring(0, periods.first().range.first) + periods.last().value + xml.substring(periods.last().range.last + 1)
+        } else {
+            xml
+        }
+        val all = periods.map { templates(it.value) ?: return fallback() }
         val first = all.first()
         for (i in 1 until all.size) {
             val prev = all[i - 1]
             val next = all[i]
-            if (next.map { it.media } != first.map { it.media }) return newestOnly()
+            if (next.map { it.media } != first.map { it.media }) return fallback()
             // the numbers go on from one Period to the next, for every stream
-            for (k in next.indices) if (next[k].startNumber != prev[k].startNumber + prev[k].count) return newestOnly()
+            for (k in next.indices) if (next[k].startNumber != prev[k].startNumber + prev[k].count) return fallback()
         }
         // the first Period, each timeline holding the segments of every Period, with no length of its own (it ended at the first marker)
         var k = 0

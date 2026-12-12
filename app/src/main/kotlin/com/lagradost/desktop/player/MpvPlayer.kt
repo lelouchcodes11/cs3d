@@ -630,8 +630,10 @@ open class MpvPlayer internal constructor(
     /** DASH manifests read ahead: the files of an on-demand one, or [NO_FILES] for any other kind (see OnDemandDash) */
     private val onDemand = java.util.concurrent.ConcurrentHashMap<String, OnDemandDash.Files>()
     private val NO_FILES = OnDemandDash.Files("", null, 0)
-    /** Manifest type sniffed by RangeProxy for an extensionless stream, persisted across retry escalation */
+    /** Manifest type sniffed by RangeProxy or pre-routing probe for an extensionless stream, persisted across retry escalation */
     @Volatile private var detectedManifestType: Pair<String, com.lagradost.cloudstream3.utils.ExtractorLinkType>? = null
+    /** Per-link pre-routing manifest probe results (`M3U8`, `DASH`, or `NONE`) to avoid re-probing on loadPlayer re-entry */
+    private val probedManifests = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Embedded text subtitles and audio metadata from the active OnDemandDash resolution */
     @Volatile private var currentOnDemandSubtitles: List<OnDemandDash.SubtitleTrack> = emptyList()
     @Volatile private var currentOnDemandSessionAddress: String? = null
@@ -1836,6 +1838,41 @@ open class MpvPlayer internal constructor(
         val generation = loadGeneration.incrementAndGet()
         // count this load right away so a stale END_FILE from the previous file cannot fail the new source while a DASH probe or license fetch runs
         if (link != null || data != null) loadsRequested.incrementAndGet()
+        val currentKey = link?.let(::linkKey)
+        if (link != null && currentKey != null &&
+            link !is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList &&
+            !VideoProxyRouter.isHls(link) &&
+            !VideoProxyRouter.isDash(link) &&
+            link.type != com.lagradost.cloudstream3.utils.ExtractorLinkType.TORRENT &&
+            link.type != com.lagradost.cloudstream3.utils.ExtractorLinkType.MAGNET &&
+            com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url))
+        ) {
+            val cachedProbe = probedManifests[currentKey]
+            if (cachedProbe == null) {
+                val headers = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
+                val interceptor = videoInterceptor(link)
+                if (headless) {
+                    val probed = VideoProxyRouter.probeManifestType(link, headers, interceptor)
+                    probedManifests[currentKey] = probed?.name ?: "NONE"
+                    if (probed != null) detectedManifestType = currentKey to probed
+                } else {
+                    Thread({
+                        val probed = VideoProxyRouter.probeManifestType(link, headers, interceptor)
+                        probedManifests[currentKey] = probed?.name ?: "NONE"
+                        mainHandler.post {
+                            if (generation == loadGeneration.get() && !isReleased) {
+                                if (probed != null) detectedManifestType = currentKey to probed
+                                loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
+                            }
+                        }
+                    }, "manifest-probe").apply { isDaemon = true }.start()
+                    return
+                }
+            } else if (cachedProbe != "NONE" && detectedManifestType?.first != currentKey) {
+                val probed = runCatching { com.lagradost.cloudstream3.utils.ExtractorLinkType.valueOf(cachedProbe) }.getOrNull()
+                if (probed != null) detectedManifestType = currentKey to probed
+            }
+        }
         if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
             com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url)) &&
             !onDemand.containsKey(link.url)
@@ -1858,10 +1895,9 @@ open class MpvPlayer internal constructor(
             return
         }
         val onDemandFiles = link?.let { onDemand[it.url] }?.takeIf { it !== NO_FILES }
-        val currentKey = link?.let(::linkKey)
         if (link != null && currentKey != lastLinkUrl) {
             lastLinkUrl = currentKey
-            detectedManifestType = null
+            if (detectedManifestType?.first != currentKey) detectedManifestType = null
             // HLS goes through the local playlist server: it loads the many playlists of a master at the same time (ffmpeg asks
             // for them one after the other, ~10 s for a service that lists dozens of subtitle playlists) and repairs wrappers;
             // DASH goes through DashProxy, which keeps live channels from repeating a segment (the "2 second loop")
@@ -2247,6 +2283,7 @@ open class MpvPlayer internal constructor(
         val all = hlsSubs + extraOnDemandSubs
         if (all.isEmpty()) return
         val sessionAddress = address ?: currentOnDemandSessionAddress
+        val linkHeaders = currentLink?.let { VideoProxyRouter.normalizeHeaders(it, defaultUserAgent) }.orEmpty()
         val subs = all.filter(isWanted) + all.filterNot(isWanted)
         val firstOthers = subs.indexOfFirst { !isWanted(it) }
         val pool = java.util.concurrent.Executors.newFixedThreadPool(8) { r -> Thread(r, "stream-subtitles").apply { isDaemon = true } }
@@ -2256,7 +2293,7 @@ open class MpvPlayer internal constructor(
             pool.submit<String?> {
                 val t0 = System.currentTimeMillis()
                 try {
-                    if (sub.url.contains("/gen/")) sub.url else shiftedStreamSubtitle(sub.url, sessionAddress)
+                    if (sub.url.contains("/gen/")) sub.url else shiftedStreamSubtitle(sub.url, sessionAddress, linkHeaders)
                 } finally {
                     fetchMs.addAndGet(System.currentTimeMillis() - t0)
                 }
@@ -2289,8 +2326,13 @@ open class MpvPlayer internal constructor(
      * audio (Netflix Squid Game: 0.71-0.93 s over 5 lines, Prime Sardar 2: 0.75-1.0 s; the same with the previous libmpv). The file is fetched once
      * through the guarded HTTP client and saved locally (with cues shifted when needed); null = blocked or could not be fetched (never passed raw to mpv).
      */
-    internal fun shiftedStreamSubtitle(url: String, sessionAddress: String? = null): String? {
-        val sessionKey = sessionAddress?.let { HlsProxy.sessionId(it) ?: RangeProxy.sessionId(it) }.orEmpty()
+    internal fun shiftedStreamSubtitle(
+        url: String,
+        sessionAddress: String? = null,
+        headers: Map<String, String> = currentLink?.let { VideoProxyRouter.normalizeHeaders(it, defaultUserAgent) }.orEmpty(),
+    ): String? {
+        val sessionKey = sessionAddress?.let { HlsProxy.sessionId(it) ?: RangeProxy.sessionId(it) }
+            ?: headers.entries.sortedBy { it.key.lowercase() }.joinToString("&") { "${it.key.lowercase()}=${it.value}" }
         val cacheKey = "$sessionKey|$url"
         return shiftedStreamSubs.getOrPut(cacheKey) {
             runCatching {
@@ -2302,7 +2344,7 @@ open class MpvPlayer internal constructor(
                     else -> {
                         val httpUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
                         val client = subtitleHttpClient(timeoutSeconds = 15)
-                        client.newCall(buildSubtitleRequest(httpUrl)).execute().use { response ->
+                        client.newCall(buildSubtitleRequest(httpUrl, headers)).execute().use { response ->
                             if (!response.isSuccessful) return@runCatching ""
                             val read = response.body.byteStream().use { it.readNBytes(SUBTITLE_DOWNLOAD_LIMIT + 1) }
                             if (read.isEmpty() || read.size > SUBTITLE_DOWNLOAD_LIMIT) return@runCatching ""
@@ -2825,6 +2867,7 @@ open class MpvPlayer internal constructor(
         currentOnDemandSessionAddress = null
         currentOnDemandAudioMeta = emptyMap()
         detectedManifestType = null
+        probedManifests.clear()
         // Only this player's own stream (above): the page of the next video is made before the one that is left is let go of, and cancelling every stream
         // here cancelled the new video's first requests and took its playlist server away (it then played plain: no live start, no repairs).
 
