@@ -108,15 +108,7 @@ object PrivateNetworkGuard {
             val fresh = java.util.concurrent.CompletableFuture<Boolean>()
             val existing = pending.putIfAbsent(normalized, fresh)
             val job = if (existing == null) {
-                lookups.execute {
-                    try {
-                        fresh.complete(compute(normalized))
-                    } catch (_: Throwable) {
-                        fresh.complete(false)
-                    } finally {
-                        pending.remove(normalized, fresh)
-                    }
-                }
+                lookups.execute(LookupTask(normalized, fresh))
                 fresh
             } else {
                 existing
@@ -133,7 +125,41 @@ object PrivateNetworkGuard {
 
     private const val UI_WAIT_MS = 800L
     private val pending = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Boolean>>()
-    private val lookups = java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r, "network-guard-lookup").apply { isDaemon = true } }
+
+    private class LookupTask(
+        val host: String,
+        val future: java.util.concurrent.CompletableFuture<Boolean>,
+    ) : Runnable {
+        override fun run() {
+            try {
+                future.complete(compute(host))
+            } catch (_: Throwable) {
+                future.complete(false)
+            } finally {
+                pending.remove(host, future)
+            }
+        }
+    }
+
+    private val failClosedRejectionHandler = java.util.concurrent.RejectedExecutionHandler { runnable, _ ->
+        if (runnable is LookupTask) {
+            pending.remove(runnable.host, runnable.future)
+            runnable.future.complete(false)
+        }
+    }
+
+    internal fun newLookupPool(
+        maxThreads: Int = 8,
+        queueCapacity: Int = 64,
+    ): java.util.concurrent.ThreadPoolExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+        maxThreads = maxThreads,
+        name = "network-guard-lookup",
+        queueCapacity = queueCapacity,
+        rejectionHandler = failClosedRejectionHandler,
+    )
+
+    @Volatile
+    internal var lookups: java.util.concurrent.ThreadPoolExecutor = newLookupPool()
 
     private fun compute(host: String): Boolean = resolvePublic(host).isNotEmpty()
 

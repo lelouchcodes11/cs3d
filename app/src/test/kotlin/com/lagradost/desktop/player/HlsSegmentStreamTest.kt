@@ -286,4 +286,114 @@ class HlsSegmentStreamTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun incomingCapFallsBackToPassThroughForKnownAndChunkedOversizedSegments() {
+        assertEquals(16 * 1024 * 1024, HlsProxy.MAX_INCOMING_BYTES)
+        assertEquals(16, HlsProxy.MAX_FIRST_SEGMENTS)
+        assertEquals(64L * 1024 * 1024, HlsProxy.MAX_FIRST_SEGMENTS_TOTAL_BYTES)
+
+        val payload = ts(200) // 37,600 bytes > 16 KiB test cap
+        val disguised = png + payload
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            createContext("/known.m3u8") { ex ->
+                val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.0,\nbig-known.png\n#EXT-X-ENDLIST\n".toByteArray()
+                ex.sendResponseHeaders(200, text.size.toLong()); ex.responseBody.use { it.write(text) }
+            }
+            createContext("/big-known.png") { ex ->
+                ex.sendResponseHeaders(200, disguised.size.toLong())
+                ex.responseBody.use { it.write(disguised) }
+            }
+            createContext("/chunked.m3u8") { ex ->
+                val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.0,\nbig-chunked.png\n#EXT-X-ENDLIST\n".toByteArray()
+                ex.sendResponseHeaders(200, text.size.toLong()); ex.responseBody.use { it.write(text) }
+            }
+            createContext("/big-chunked.png") { ex ->
+                ex.sendResponseHeaders(200, 0) // chunked transfer (Content-Length = -1)
+                ex.responseBody.use { out ->
+                    var offset = 0
+                    while (offset < disguised.size) {
+                        val len = minOf(4096, disguised.size - offset)
+                        out.write(disguised, offset, len)
+                        out.flush()
+                        offset += len
+                    }
+                }
+            }
+            start()
+        }
+        val prevCap = HlsProxy.maxIncomingBytes
+        HlsProxy.cancelAll()
+        HlsProxy.maxIncomingBytes = 16 * 1024
+        try {
+            // 1. Known Content-Length > cap: prefetch overflows immediately, /seg falls back to direct pass-through with disguise stripped
+            val knownAddr = HlsProxy.wrap("http://127.0.0.1:${server.address.port}/known.m3u8", emptyMap())
+            val knownPlaylist = URI(knownAddr).toURL().readText()
+            val knownSeg = knownPlaylist.lineSequence().first { it.contains("/seg?") }
+            Thread.sleep(200)
+            assertTrue(HlsProxy.firstSegmentTotalBytes() <= HlsProxy.maxIncomingBytes.toLong(), "Known-length overflow must not buffer past cap")
+            val knownBody = URI(knownSeg).toURL().openStream().use { it.readBytes() }
+            assertEquals(payload.size, knownBody.size, "Known-length pass-through must deliver complete stripped payload")
+            assertEquals(0x47.toByte(), knownBody[0])
+            HlsProxy.cancel(knownAddr)
+
+            // 2. Chunked / unknown Content-Length > cap: prefetch stops at cap, /seg falls back to direct pass-through with disguise stripped
+            val chunkedAddr = HlsProxy.wrap("http://127.0.0.1:${server.address.port}/chunked.m3u8", emptyMap())
+            val chunkedPlaylist = URI(chunkedAddr).toURL().readText()
+            val chunkedSeg = chunkedPlaylist.lineSequence().first { it.contains("/seg?") }
+            Thread.sleep(250)
+            assertTrue(HlsProxy.firstSegmentTotalBytes() <= HlsProxy.maxIncomingBytes.toLong(), "Chunked overflow must not buffer past cap")
+            val chunkedBody = URI(chunkedSeg).toURL().openStream().use { it.readBytes() }
+            assertEquals(payload.size, chunkedBody.size, "Chunked pass-through must deliver complete stripped payload")
+            assertEquals(0x47.toByte(), chunkedBody[0])
+            HlsProxy.cancel(chunkedAddr)
+        } finally {
+            HlsProxy.maxIncomingBytes = prevCap
+            HlsProxy.cancelAll()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun firstSegmentsCapsEntriesAndTotalBytesWithOldestEviction() {
+        val segmentBytes = ByteArray(20 * 1024) { 0x47 }
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 16).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            createContext("/") { ex ->
+                val path = ex.requestURI.path
+                if (path.endsWith(".m3u8")) {
+                    val idx = path.removePrefix("/p").removeSuffix(".m3u8")
+                    val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.0,\nseg-$idx.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                    ex.sendResponseHeaders(200, text.size.toLong()); ex.responseBody.use { it.write(text) }
+                } else {
+                    ex.sendResponseHeaders(200, segmentBytes.size.toLong()); ex.responseBody.use { it.write(segmentBytes) }
+                }
+            }
+            start()
+        }
+        val prevMaxEntries = HlsProxy.maxFirstSegments
+        val prevMaxTotal = HlsProxy.maxFirstSegmentsTotalBytes
+        HlsProxy.cancelAll()
+        HlsProxy.maxFirstSegments = 4
+        HlsProxy.maxFirstSegmentsTotalBytes = 50L * 1024 // fits at most 2 segments of 20 KiB
+        try {
+            repeat(6) { i ->
+                val wrapped = HlsProxy.wrap("http://127.0.0.1:${server.address.port}/p$i.m3u8", emptyMap())
+                URI(wrapped).toURL().readText()
+                Thread.sleep(50)
+            }
+            Thread.sleep(250)
+            assertTrue(HlsProxy.firstSegmentCount() <= 4, "firstSegments count (${HlsProxy.firstSegmentCount()}) must stay <= maxFirstSegments")
+            assertTrue(
+                HlsProxy.firstSegmentTotalBytes() <= HlsProxy.maxFirstSegmentsTotalBytes,
+                "firstSegments total bytes (${HlsProxy.firstSegmentTotalBytes()}) must stay <= maxFirstSegmentsTotalBytes (${HlsProxy.maxFirstSegmentsTotalBytes})",
+            )
+        } finally {
+            HlsProxy.maxFirstSegments = prevMaxEntries
+            HlsProxy.maxFirstSegmentsTotalBytes = prevMaxTotal
+            HlsProxy.cancelAll()
+            server.stop(0)
+        }
+    }
 }

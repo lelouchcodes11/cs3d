@@ -153,9 +153,11 @@ internal class Wv2Headless(
         private const val TAG = "HeadlessBrowser"
         private const val CERT_ERROR_ACTION_CANCEL = 1
         internal const val MAX_REQUEST_BODY_BYTES = 1_048_576
-        private val interceptExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
-            Thread(r, "wv2-headless-intercept").apply { isDaemon = true }
-        }
+        private val interceptExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 12,
+            name = "wv2-headless-intercept",
+            queueCapacity = 256,
+        )
         private val contexts = arrayOf(
             "All", "Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch", "TextTrack", "EventSource", "WebSocket",
             "Manifest", "SignedExchange", "Ping", "CSPViolationReport", "Other",

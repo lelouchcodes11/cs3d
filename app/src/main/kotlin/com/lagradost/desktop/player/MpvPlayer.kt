@@ -35,9 +35,17 @@ open class MpvPlayer internal constructor(
     internal constructor(mpv: Mpv) : this({ mpv })
     companion object {
         /** A pool of up to [n] daemon threads that end when idle for 30 s (tasks wait in order when all are busy) */
-        internal fun idlePool(n: Int, name: String): java.util.concurrent.ExecutorService =
-            java.util.concurrent.ThreadPoolExecutor(n, n, 30, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue()) { r -> Thread(r, name).apply { isDaemon = true } }
-                .apply { allowCoreThreadTimeOut(true) }
+        internal fun idlePool(n: Int, name: String, queueCapacity: Int = 256): java.util.concurrent.ExecutorService =
+            com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+                maxThreads = n,
+                name = name,
+                keepAliveSeconds = 30L,
+                queueCapacity = queueCapacity,
+            )
+
+        private val streamSubtitlesPool = idlePool(4, "stream-subtitles", queueCapacity = 128)
+        private val backgroundPool = idlePool(6, "MpvPlayer-Bg", queueCapacity = 64)
+        private val teardownPool = idlePool(2, "MpvPlayer-Teardown", queueCapacity = 64)
 
         private const val TAG = "MpvPlayer"
         /** Link headers mpv must not send as given: it makes them itself for every request (Range for each seek) */
@@ -1904,7 +1912,7 @@ open class MpvPlayer internal constructor(
                 val probed = runProbes()
                 if (probed != null && currentKey != null) detectedManifestType = currentKey to probed
             } else {
-                Thread({
+                backgroundPool.execute {
                     val probed = runProbes()
                     mainHandler.post {
                         if (generation == loadGeneration.get() && !isReleased) {
@@ -1912,7 +1920,7 @@ open class MpvPlayer internal constructor(
                             loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
                         }
                     }
-                }, "manifest-probe").apply { isDaemon = true }.start()
+                }
                 return
             }
         } else if (mainProbeEligible && cachedMainProbe != null && cachedMainProbe != "NONE" && currentKey != null && detectedManifestType?.first != currentKey) {
@@ -1925,7 +1933,7 @@ open class MpvPlayer internal constructor(
         ) {
             val headers = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
             val interceptor = videoInterceptor(link)
-            Thread({
+            backgroundPool.execute {
                 val files = runCatching { OnDemandDash.resolve(com.lagradost.desktop.net.UrlFix.encode(link.url), headers, interceptor) }
                     .onFailure { Log.w(TAG, "DASH manifest not read ahead: ${it.message}") }.getOrNull()
                 onDemand[link.url] = files ?: NO_FILES
@@ -1937,7 +1945,7 @@ open class MpvPlayer internal constructor(
                         files.cancelAll()
                     }
                 }
-            }, "dash-probe").apply { isDaemon = true }.start()
+            }
             return
         }
         val onDemandFiles = link?.let { onDemand[it.url] }?.takeIf { it !== NO_FILES }
@@ -1996,7 +2004,7 @@ open class MpvPlayer internal constructor(
                     }
                 }
                 val interceptor = videoInterceptor(link)
-                Thread({
+                backgroundPool.execute {
                     val keys = runCatching {
                         ClearKeyLicense.fetch(
                             licenseUrl = licenseUrl,
@@ -2015,7 +2023,7 @@ open class MpvPlayer internal constructor(
                             else loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
                         }
                     }
-                }, "clearkey-license").apply { isDaemon = true }.start()
+                }
                 return
             }
         }
@@ -2335,11 +2343,11 @@ open class MpvPlayer internal constructor(
         val linkHeaders = currentLink?.let { VideoProxyRouter.normalizeHeaders(it, defaultUserAgent) }.orEmpty()
         val subs = all.filter(isWanted) + all.filterNot(isWanted)
         val firstOthers = subs.indexOfFirst { !isWanted(it) }
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(8) { r -> Thread(r, "stream-subtitles").apply { isDaemon = true } }
         val started = System.currentTimeMillis()
         val fetchMs = java.util.concurrent.atomic.AtomicLong(0)
         val files = subs.map { sub ->
-            pool.submit<String?> {
+            streamSubtitlesPool.submit<String?> {
+                if (!hasActiveCore || generation != fileGeneration) return@submit null
                 val t0 = System.currentTimeMillis()
                 try {
                     if (sub.url.contains("/gen/")) sub.url else shiftedStreamSubtitle(sub.url, sessionAddress, linkHeaders)
@@ -2348,10 +2356,12 @@ open class MpvPlayer internal constructor(
                 }
             }
         }
-        pool.shutdown()
         val existingFiles = if (subs.isEmpty()) mutableSetOf() else existingSubtitleFiles(::getMpvPropertyString)
         for ((i, sub) in subs.withIndex()) {
-            if (!hasActiveCore || generation != fileGeneration) { pool.shutdownNow(); return }
+            if (!hasActiveCore || generation != fileGeneration) {
+                files.forEach { it.cancel(true) }
+                return
+            }
             // the wanted language is in: the automatic choice can take it now, the others follow
             if (i == firstOthers && i > 0) {
                 Log.i(TAG, "stream subtitles in the chosen language added after ${System.currentTimeMillis() - started} ms")
@@ -2733,16 +2743,16 @@ open class MpvPlayer internal constructor(
         val key = generation to sub
         synchronized(this) { if (switchWatch == key) return; switchWatch = key }
         val began = System.currentTimeMillis()
-        Thread({
+        backgroundPool.execute {
             try {
                 var nudges = 0
                 while (true) {
                     Thread.sleep(400)
-                    if (!hasActiveCore || isReleased || generation != fileGeneration || preferredSubtitle != sub) return@Thread
+                    if (!hasActiveCore || isReleased || generation != fileGeneration || preferredSubtitle != sub) return@execute
                     // the viewer paused or the film ended: nothing to wait for
                     if (userPaused || isEnded || currentPositionMs - positionBefore >= 600) {
                         postEvent(SubtitleLoadEvent(SubtitleLoadState.Loaded, sub))
-                        return@Thread
+                        return@execute
                     }
                     val waited = System.currentTimeMillis() - began
                     // still: jump on a little, which is what the viewer had to do to get the picture going again (pausing and playing did nothing: the
@@ -2756,9 +2766,9 @@ open class MpvPlayer internal constructor(
                     }
                     if (waited > SWITCH_PATIENCE_MS) break
                 }
-                if (!reopen) return@Thread
+                if (!reopen) return@execute
                 Log.w(TAG, "subtitle track $trackId: the picture stood still for ${SWITCH_PATIENCE_MS / 1000} s after the switch, opening the file again with it")
-                val ctx = currentContext ?: return@Thread
+                val ctx = currentContext ?: return@execute
                 mainHandler.post {
                     if (!hasActiveCore || isReleased || generation != fileGeneration || preferredSubtitle != sub) return@post
                     openWithSid = trackId
@@ -2769,7 +2779,7 @@ open class MpvPlayer internal constructor(
             } finally {
                 synchronized(this) { if (switchWatch == key) switchWatch = null }
             }
-        }, "MpvPlayer-TrackSwitch").apply { isDaemon = true }.start()
+        }
     }
 
     override fun setActiveSubtitles(subtitles: Set<SubtitleData>) {
@@ -2946,7 +2956,7 @@ open class MpvPlayer internal constructor(
         core.releaseLease()
 
         val started = System.currentTimeMillis()
-        Thread({
+        teardownPool.execute {
             try {
                 // the event loop polls this core; it must exit completely before the core is destroyed (a timed join returned early while FILE_LOADED waited on mpv, freeing ctx under it)
                 core.eventThread?.let { if (it !== Thread.currentThread()) it.join() }
@@ -2963,7 +2973,7 @@ open class MpvPlayer internal constructor(
                 Log.i(TAG, "core destroyed after ${System.currentTimeMillis() - started} ms")
                 core.destroyed.complete(Unit)
             }
-        }, "MpvPlayer-Destroy").apply { isDaemon = true; start() }
+        }
     }
 
     /** Completes when the core is gone, together with the video window it made (a native player page must not go away before) */
@@ -2978,13 +2988,13 @@ open class MpvPlayer internal constructor(
         if (!core.tryAcquire()) return
         try {
             // the call waits for the core: not on the UI thread. The core lease ensures destroy waits for it.
-            Thread({
+            teardownPool.execute {
                 try {
                     runCatching { mpv.mpv_set_property_string(core.handle, "wid", "0") }
                 } finally {
                     core.releaseLease()
                 }
-            }, "MpvPlayer-Detach").apply { isDaemon = true; start() }
+            }
         } catch (t: Throwable) {
             core.releaseLease()
             throw t

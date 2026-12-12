@@ -35,6 +35,14 @@ object OAuthCallback {
     @Volatile private var activeNonce: String? = null
     @Volatile private var onLink: ((String) -> Unit)? = null
 
+    private val executor by lazy {
+        com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 4,
+            name = "oauth-callback",
+            queueCapacity = 64,
+        )
+    }
+
     /** Starts the loopback HTTP server if not already running */
     @Synchronized
     fun start(): Boolean {
@@ -44,7 +52,7 @@ object OAuthCallback {
             try {
                 val server = HttpServer.create(InetSocketAddress(InetAddress.getByName(host), PORT), 0)
                 server.createContext("/") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: $it"); runCatching { ex.close() } } }
-                server.executor = Executors.newCachedThreadPool { r -> Thread(r, "oauth-callback").apply { isDaemon = true } }
+                server.executor = executor
                 server.start()
                 started += server
             } catch (t: Throwable) {

@@ -94,7 +94,11 @@ object RangeProxy {
 
     private val server: HttpServer by lazy {
         HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32).apply {
-            executor = Executors.newCachedThreadPool { r -> Thread(r, "RangeProxy").apply { isDaemon = true } }
+            executor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+                maxThreads = 12,
+                name = "RangeProxy",
+                queueCapacity = 128,
+            )
             createContext("/m") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: ${it.message}") }; ex.close() }
             start()
             com.lagradost.desktop.net.NetProxy.allowLocalPort(address.port)
