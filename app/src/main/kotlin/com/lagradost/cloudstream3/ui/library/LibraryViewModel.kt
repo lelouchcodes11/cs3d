@@ -15,6 +15,8 @@ import com.lagradost.cloudstream3.syncproviders.SyncAPI
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 
 enum class ListSorting(@StringRes val stringRes: Int) {
     Query(R.string.none),
@@ -49,7 +51,7 @@ class LibraryViewModel : ViewModel() {
 
     var currentSyncApi = availableSyncApis.let { allApis ->
         val lastSelection = getKey<String>("$currentAccount/$LAST_SYNC_API_KEY")
-        availableSyncApis.firstOrNull { it.name == lastSelection } ?: allApis.firstOrNull()
+        allApis.firstOrNull { it.name == lastSelection } ?: allApis.firstOrNull()
     }
         private set(value) {
             field = value
@@ -70,19 +72,39 @@ class LibraryViewModel : ViewModel() {
 
     fun switchList(name: String) {
         // desktop: a list that is gone (an account signed out meanwhile, a saved choice from before) is ignored: indexOf gave -1 and the page crashed
-        currentSyncApi = availableSyncApis.getOrNull(availableApiNames.indexOf(name)) ?: return
-        _currentApiName.postValue(currentSyncApi?.name)
+        currentSyncApi = availableSyncApis.firstOrNull { it.name == name } ?: return
         reloadPages(true)
     }
 
-    fun sort(method: ListSorting, query: String? = null) = ioSafe {
-        val value = _pages.value ?: return@ioSafe
-        if (value is Resource.Success) {
-            sort(method, query, value.value)
-        }
+    private var sortJob: Job? = null
+
+    // LiveData.postValue is asynchronous. A keystroke after a source change must
+    // see the new loading state even if the EDT still displays the previous list.
+    private var latestPages: Resource<List<SyncAPI.Page>>? = null
+
+    private fun postPages(value: Resource<List<SyncAPI.Page>>) {
+        latestPages = value
+        _pages.postValue(value)
     }
 
-    private fun sort(method: ListSorting, query: String? = null, items: List<SyncAPI.Page>) {
+    @Synchronized
+    fun sort(method: ListSorting, query: String? = null): Job {
+        sortJob?.cancel()
+        val source = (latestPages ?: _pages.value) as? Resource.Success
+        return ioSafe {
+            val sorted = (source ?: return@ioSafe).value.map { page ->
+                ensureActive()
+                page.copy().also { it.sort(method, query) }
+            }
+            // A new query, source switch or refresh invalidates a computation already in flight.
+            synchronized(this@LibraryViewModel) {
+                ensureActive()
+                publish(method, query, sorted)
+            }
+        }.also { sortJob = it }
+    }
+
+    private fun publish(method: ListSorting, query: String?, sorted: List<SyncAPI.Page>) {
         // desktop: typing in the library's search box orders the titles by closeness to the words; that is not a sort order the viewer
         // picked. It replaced theirs ("A-Z" became "None", remembered after a restart) and clearing the box left the search's order.
         if (method != ListSorting.Query || query == null) {
@@ -91,61 +113,49 @@ class LibraryViewModel : ViewModel() {
         }
         activeQuery = if (method == ListSorting.Query) query?.takeIf { it.isNotBlank() } else null
 
-        // desktop: new pages, not the old ones sorted in place: those were posted again as the very same (equal) list, so the page saw no
-        // change and kept the old order until something else redrew it
-        val sorted = items.map { page -> page.copy().also { it.sort(method, query) } }
-        _pages.postValue(Resource.Success(sorted))
+        postPages(Resource.Success(sorted))
     }
 
     // desktop: each load is numbered; only the newest one may fill the page. Switching from a slow AniList to the local list showed
     // the local list, then AniList's late answer replaced it while the switcher still said "Local".
     private val loadGeneration = java.util.concurrent.atomic.AtomicInteger()
 
+    @Synchronized
     fun reloadPages(forceReload: Boolean) {
         // Only skip loading if its not forced and pages is not empty
         if (!forceReload && (pages.value as? Resource.Success)?.value?.isNotEmpty() == true &&
             currentSyncApi?.requireLibraryRefresh != true
         ) return
 
+        val repo = currentSyncApi ?: return
         val generation = loadGeneration.incrementAndGet()
+        sortJob?.cancel()
+        _currentApiName.postValue(repo.name)
+        postPages(Resource.Loading())
         ioSafe {
-            currentSyncApi?.let { repo ->
-                _currentApiName.postValue(repo.name)
-                _pages.postValue(Resource.Loading())
-                val libraryResource = repo.library()
-                if (generation != loadGeneration.get()) return@let
-                val err = libraryResource.exceptionOrNull()
-                if (err != null) {
-                    _pages.postValue(throwAbleToResource(err))
-                    return@let
+            val result = repo.library()
+            if (generation != loadGeneration.get()) return@ioSafe
+            val library = result.getOrNull()
+            if (library == null) {
+                val failure = result.exceptionOrNull()?.let { throwAbleToResource(it) }
+                    ?: Resource.Failure(false, "Unable to fetch library")
+                synchronized(this@LibraryViewModel) {
+                    if (generation == loadGeneration.get()) postPages(failure)
                 }
-                val library = libraryResource.getOrNull()
-                if (library == null) {
-                    _pages.postValue(Resource.Failure(false, "Unable to fetch library"))
-                    return@let
-                }
+                return@ioSafe
+            }
 
+            val method = ListSorting.entries.getOrNull(DataStoreHelper.librarySortingMode)
+                ?.takeIf { it in library.supportedListSorting } ?: ListSorting.Query
+            val sorted = library.allLibraryLists.map {
+                if (generation != loadGeneration.get()) return@ioSafe
+                SyncAPI.Page(it.name, it.items).apply { sort(method) }
+            }
+            synchronized(this@LibraryViewModel) {
+                if (generation != loadGeneration.get()) return@ioSafe
                 sortingMethods = library.supportedListSorting.toList()
                 repo.requireLibraryRefresh = false
-
-                val pages = library.allLibraryLists.map {
-                    SyncAPI.Page(
-                        it.name,
-                        it.items
-                    )
-                }
-
-                val desiredSortingMethod =
-                    ListSorting.entries.getOrNull(DataStoreHelper.librarySortingMode)
-                if (desiredSortingMethod != null && library.supportedListSorting.contains(
-                        desiredSortingMethod
-                    )
-                ) {
-                    sort(desiredSortingMethod, null, pages)
-                } else {
-                    // null query = no sorting
-                    sort(ListSorting.Query, null, pages)
-                }
+                publish(method, null, sorted)
             }
         }
     }
@@ -154,7 +164,10 @@ class LibraryViewModel : ViewModel() {
         MainActivity.reloadLibraryEvent += ::reloadPages
     }
 
+    @Synchronized
     override fun onCleared() {
+        loadGeneration.incrementAndGet()
+        sortJob?.cancel()
         MainActivity.reloadLibraryEvent -= ::reloadPages
         super.onCleared()
     }

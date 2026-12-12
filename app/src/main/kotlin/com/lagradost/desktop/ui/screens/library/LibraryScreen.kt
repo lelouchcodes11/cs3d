@@ -150,17 +150,21 @@ fun LibraryScreen() {
     val items = remember(everything, kind) { everything.ofKind(kind) }
     val apis = vm.availableApiNames
     // how many titles of each kind the whole list has (the switch shows them; one without any anime hides the switch's Anime count as 0)
-    val allTitles = remember(titles) { titles?.flatMap { it.items }.orEmpty() }
-    val kindTotal = remember(allTitles, kind) { if (kind == Kind.All) allTitles.size else allTitles.count { it.isOfKind(kind) } }
+    val total = remember(titles) { titles.orEmpty().sumOf { it.items.size } }
     val tabTitles = remember(titles, ctx) { titles?.map { it.title.asStringNull(ctx) ?: "" }.orEmpty() }
-    val tabCounts = remember(titles, kind) { titles?.map { it.items.ofKind(kind).size }.orEmpty() }
+    val tabCounts = remember(titles, kind) {
+        titles.orEmpty().map { page ->
+            if (kind == Kind.All) page.items.size else page.items.count { it.isOfKind(kind) }
+        }
+    }
+    val kindTotal = tabCounts.sum()
     // the page opened on Watching, empty ("Nothing here yet"), with every title under Plan to Watch: once per visit, when the list comes in, an empty
     // tab gives way to the first one with titles (a tab picked by hand later stays picked, even when empty)
     var autoPicked by remember { mutableStateOf(false) }
     LaunchedEffect(titles) {
         if (autoPicked || titles.isNullOrEmpty()) return@LaunchedEffect
         autoPicked = true
-        if (everything.ofKind(kind).isEmpty()) titles.indexOfFirst { it.items.ofKind(kind).isNotEmpty() }.takeIf { it >= 0 }?.let { vm.switchPage(it) }
+        if (items.isEmpty()) tabCounts.indexOfFirst { it > 0 }.takeIf { it >= 0 }?.let { vm.switchPage(it) }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -207,23 +211,23 @@ fun LibraryScreen() {
                             // the service said it is down (AniList was switched off, MyAnimeList in maintenance): the list below is the one saved by the last good answer
                             apiName?.let { n -> com.lagradost.desktop.net.ServiceOutage.notes[n] }?.let { note ->
                                 com.lagradost.desktop.ui.fluent.NoticeBar(
-                                    com.lagradost.desktop.i18n.Tr.t(note.message) + if (allTitles.isNotEmpty()) " " + com.lagradost.desktop.i18n.Tr.t("This is the list saved the last time it loaded.") else "",
+                                    com.lagradost.desktop.i18n.Tr.t(note.message) + if (total > 0) " " + com.lagradost.desktop.i18n.Tr.t("This is the list saved the last time it loaded.") else "",
                                     action = "Try again", onAction = { vm.reloadPages(true) },
                                 )
                                 Box(Modifier.height(16.dp))
                             }
-                            com.lagradost.desktop.ui.fluent.PageHeader("Library", icon = Icons.Library, tint = androidx.compose.ui.graphics.Color(0xFF4C8DFF), subtitle = if (allTitles.isEmpty()) null else "${if (kind == Kind.All) (if (allTitles.size == 1) "1 title" else "${allTitles.size} titles") else "${items.size} of $kindTotal · ${kind.label}"}${apiName?.takeIf { apis.size > 1 }?.let { " · $it" } ?: ""}", trailing = {
+                            com.lagradost.desktop.ui.fluent.PageHeader("Library", icon = Icons.Library, tint = androidx.compose.ui.graphics.Color(0xFF4C8DFF), subtitle = if (total == 0) null else "${if (kind == Kind.All) (if (total == 1) "1 title" else "$total titles") else "${items.size} of $kindTotal · ${kind.label}"}${apiName?.takeIf { apis.size > 1 }?.let { " · $it" } ?: ""}", trailing = {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                     // an empty library has no toolbar row below: list switcher and Refresh sit neatly beside Stats
-                                    if (allTitles.isEmpty()) {
+                                    if (total == 0) {
                                         if (apis.size > 1) ComboBox(apis, apiName?.takeIf { it in apis } ?: apis.firstOrNull(), { it }, { vm.switchList(it) }, icon = Icons.Cloud, minWidth = 140.dp)
                                         IconButton(Icons.Refresh, { vm.reloadPages(true) }, tooltip = "Refresh", kind = ButtonKind.Standard)
                                     }
                                     Button("Stats", { Navigator.go(com.lagradost.desktop.core.Route.Stats) }, kind = ButtonKind.Standard, icon = Icons.Chart)
                                 }
                             })
-                            if (allTitles.isNotEmpty()) Box(Modifier.height(18.dp))
-                            if (allTitles.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (total > 0) Box(Modifier.height(18.dp))
+                            if (total > 0) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TextBox(query, { query = it; if (it.isBlank()) vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null) else vm.sort(ListSorting.Query, it) }, Modifier.weight(1f).widthIn(max = 420.dp), placeholder = "Search your library", leadingIcon = Icons.Search)
                                 Box(Modifier.weight(0.01f))
                                 if (vm.sortingMethods.size > 1) ComboBox(
@@ -236,7 +240,7 @@ fun LibraryScreen() {
                                 Box {
                                     IconButton(Icons.Filter, { filterOpen = true }, tooltip = "Show: ${kind.label}", kind = if (kind == Kind.All) ButtonKind.Standard else ButtonKind.Accent)
                                     if (filterOpen) com.lagradost.desktop.ui.fluent.MenuFlyout(
-                                        Kind.entries.map { k -> MenuItem(k.label + "   " + allTitles.count { it.isOfKind(k) }, k.glyph, checked = k == kind) { kind = k; saveKind(k) } },
+                                        Kind.entries.map { k -> MenuItem(k.label + "   " + titles.orEmpty().sumOf { page -> page.items.count { it.isOfKind(k) } }, k.glyph, checked = k == kind) { kind = k; saveKind(k) } },
                                         onDismiss = { filterOpen = false },
                                     )
                                 }
@@ -244,7 +248,7 @@ fun LibraryScreen() {
                             }
                             Box(Modifier.height(18.dp))
                             // the statuses (Watching, Completed ...)
-                            if (titles != null && titles.isNotEmpty() && allTitles.isNotEmpty()) {
+                            if (titles != null && titles.isNotEmpty() && total > 0) {
                                 Box(Modifier.fillMaxWidth()) {
                                     com.lagradost.desktop.ui.fluent.UnderlineTabs(tabTitles, index, { vm.switchPage(it) }, counts = tabCounts)
                                 }
@@ -255,7 +259,7 @@ fun LibraryScreen() {
                                     com.lagradost.desktop.ui.fluent.EmptyState(Icons.Library, when (kind) { Kind.Anime -> "No anime in this list"; Kind.Movies -> "No movies in this list"; else -> "No TV shows in this list" }, "The other titles of this list are under “All”.") {
                                         Button("Show all", { kind = Kind.All; saveKind(kind) }, kind = ButtonKind.Accent, height = 36.dp)
                                     }
-                                } else com.lagradost.desktop.ui.fluent.EmptyState(Icons.Library, "Nothing here yet", if (allTitles.isEmpty()) "Use “Add to library” on a title page, or sign in to AniList or MyAnimeList (Settings > Accounts and sync) to bring your lists here." else "Use “Add to library” on a title to collect it in this list.") {
+                                } else com.lagradost.desktop.ui.fluent.EmptyState(Icons.Library, "Nothing here yet", if (total == 0) "Use “Add to library” on a title page, or sign in to AniList or MyAnimeList (Settings > Accounts and sync) to bring your lists here." else "Use “Add to library” on a title to collect it in this list.") {
                                     Button("Browse titles", { Navigator.goTab(Tab.Home) }, kind = ButtonKind.Accent, icon = Icons.Home, height = 36.dp)
                                 }
                             }

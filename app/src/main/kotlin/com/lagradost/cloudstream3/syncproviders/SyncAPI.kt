@@ -136,11 +136,12 @@ abstract class SyncAPI : AuthAPI() {
         fun sort(method: ListSorting?, query: String? = null) {
             items = when (method) {
                 ListSorting.Query ->
-                    if (query != null) {
-                        items.sortedBy {
-                            -Levenshtein.partialRatio(
-                                query.lowercase(), it.name.lowercase()
-                            )
+                    if (query != null && items.size > 1) {
+                        // Score each title once. Keep ties in input order, just like a stable sort.
+                        val needle = query.lowercase()
+                        val byScore = items.groupBy { Levenshtein.partialRatio(needle, it.name.lowercase()) }
+                        buildList(items.size) {
+                            for (score in byScore.keys.sortedDescending()) addAll(byScore.getValue(score))
                         }
                     } else items
 

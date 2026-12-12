@@ -324,6 +324,22 @@ class EntryStateStoreTest {
     }
 
     @Test
+    fun libraryRankingPreservesFuzzyScoresAndStableTies() {
+        val names = listOf("NARUTO", "One Piece", "Naruto", "Naru", "Another", "Náruto", "Naruto II", "ナルト")
+        val items = names.mapIndexed { index, name ->
+            SyncAPI.LibraryItem(name, "https://example.invalid/$index", "$index", null, null, null, null, "Local", null, null, null, null, null)
+        }
+        for (query in listOf("nAruTO", "", "ナ", "narto", "one piece")) {
+            val expected = items.sortedByDescending {
+                com.lagradost.cloudstream3.utils.Levenshtein.partialRatio(query.lowercase(), it.name.lowercase())
+            }
+            val page = SyncAPI.Page(txt("Watching"), items)
+            page.sort(ListSorting.Query, query)
+            assertEquals(expected, page.items)
+        }
+    }
+
+    @Test
     fun libraryViewModelTracksActiveQueryAndClearsOnSortReset() {
         val vm = LibraryViewModel()
         val items = listOf(
@@ -338,15 +354,17 @@ class EntryStateStoreTest {
             mutablePages.value = Resource.Success(listOf(SyncAPI.Page(txt("Watching"), items)))
         }
 
-        vm.sort(ListSorting.Query, "naruto")
-        Thread.sleep(150)
+        kotlinx.coroutines.runBlocking {
+            val stale = List(12) { vm.sort(ListSorting.Query, "alpha$it") }
+            vm.sort(ListSorting.Query, "naruto").join()
+            stale.forEach { it.join() }
+        }
         flushEdt()
         assertEquals("naruto", vm.activeQuery)
         val afterQuery = (vm.pages.value as Resource.Success).value.first().items.map { it.name }
         assertEquals("Naruto", afterQuery.first())
 
-        vm.sort(ListSorting.AlphabeticalA, null)
-        Thread.sleep(150)
+        kotlinx.coroutines.runBlocking { vm.sort(ListSorting.AlphabeticalA, null).join() }
         flushEdt()
         assertNull(vm.activeQuery)
         val afterClear = (vm.pages.value as Resource.Success).value.first().items.map { it.name }
