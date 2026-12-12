@@ -930,11 +930,7 @@ open class MpvPlayer internal constructor(
         startEventLoop(core)
         postEvent(PlayerAttachedEvent(exoPlayer))
         // the saved subtitle look (settings, Player, Subtitles), and later changes of it
-        controlExecutor.execute {
-            if (!isReleased && activeCore.get() === core) {
-                runCatching { SubtitleStyler.apply(this, queuedStyle ?: com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
-            }
-        }
+        runCatching { SubtitleStyler.apply(this, queuedStyle ?: com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
         return true
     }
 
@@ -1778,7 +1774,26 @@ open class MpvPlayer internal constructor(
         subtitle: SubtitleData?,
         autoPlay: Boolean?,
         preview: Boolean
+    ) = loadPlayerInternal(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview, resumedFromGeneration = null)
+
+    private fun loadPlayerInternal(
+        context: Context,
+        sameEpisode: Boolean,
+        link: ExtractorLink?,
+        data: ExtractorUri?,
+        startPosition: Long?,
+        subtitles: Set<SubtitleData>,
+        subtitle: SubtitleData?,
+        autoPlay: Boolean?,
+        preview: Boolean,
+        resumedFromGeneration: Int?,
     ) {
+        if (resumedFromGeneration != null) {
+            val stale = synchronized(pendingPropsLock) {
+                isReleased || loadGeneration.get() != resumedFromGeneration
+            }
+            if (stale) return
+        }
         if (link != null) {
             // a source that answers with a web page instead of a video address (JIO TV's playlist service sends a decoy video page when it refuses
             // a request): mpv would take the page for a file name and sit there for 30 s, so the player says what happened at once
@@ -1799,17 +1814,18 @@ open class MpvPlayer internal constructor(
             }
         }
         if (!hasActiveCore && !headless) {
+            if (resumedFromGeneration != null) return
             currentContext = context
             currentLink = link
             currentUri = data
             startPositionMs = startPosition
             activeSubtitles = subtitles.toMutableSet()
             preferredSubtitle = subtitle
-            val generation = loadGeneration.incrementAndGet()
             val initFuture = java.util.concurrent.CompletableFuture<Unit>()
-            synchronized(pendingPropsLock) {
+            val generation = synchronized(pendingPropsLock) {
                 isReleased = false
                 destroyed = initFuture
+                loadGeneration.incrementAndGet()
             }
             initInFlightCount.incrementAndGet()
             initExecutor.execute {
@@ -1818,9 +1834,7 @@ open class MpvPlayer internal constructor(
                     published = initMpvIfNeeded(expectedGeneration = generation, lifecycleFuture = initFuture)
                     if (published && generation == loadGeneration.get() && !isReleased) {
                         mainHandler.post {
-                            if (generation == loadGeneration.get() && !isReleased) {
-                                loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
-                            }
+                            loadPlayerInternal(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview, resumedFromGeneration = generation)
                         }
                     }
                 } catch (t: Throwable) {
@@ -1836,6 +1850,12 @@ open class MpvPlayer internal constructor(
                 }
             }
             return
+        }
+        if (resumedFromGeneration != null) {
+            val stale = synchronized(pendingPropsLock) {
+                isReleased || loadGeneration.get() != resumedFromGeneration || !hasActiveCore
+            }
+            if (stale) return
         }
         initMpvIfNeeded()
         currentContext = context
@@ -2863,12 +2883,13 @@ open class MpvPlayer internal constructor(
     override fun onResume(context: Context) {}
 
     override fun release() {
-        synchronized(pendingPropsLock) {
+        val core = synchronized(pendingPropsLock) {
             isReleased = true
+            loadGeneration.incrementAndGet()
             pendingProperties.clear()
             pendingSubtitleStyle = null
+            activeCore.getAndSet(null)
         }
-        loadGeneration.incrementAndGet()
         eventGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent -= styleListener
@@ -2908,7 +2929,6 @@ open class MpvPlayer internal constructor(
 
         // Detach everything from the caller's thread at once; tearing the core down can block for seconds on a
         // stuck network read, which froze the whole window when leaving a video.
-        val core = activeCore.getAndSet(null)
         fileLoaded = false
         // without a core there is nothing to wait for: [destroyed] stays what it was (done, or the close of the core before still under way)
         if (core == null) return
