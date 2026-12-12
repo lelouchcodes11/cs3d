@@ -59,6 +59,10 @@ import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement.saniti
 import com.lagradost.cloudstream3.utils.extractorApis
 import com.lagradost.cloudstream3.utils.txt
 import dalvik.system.PathClassLoader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
@@ -286,8 +290,10 @@ object PluginManager {
     /** desktop: the file name of the plugin whose classes [loader] loads (null for the app's own classes) */
     fun pluginFileOfLoader(loader: ClassLoader?): String? = synchronized(classLoaders) { classLoaders.entries.firstOrNull { it.key === loader }?.value?.filename }
 
-    val localPluginsReady = kotlinx.coroutines.CompletableDeferred<Unit>()
-    val onlinePluginsReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val localPluginsReady = CompletableDeferred<Unit>()
+    @Volatile
+    var onlinePluginsReady = CompletableDeferred<Unit>()
+        private set
 
     var loadedLocalPlugins = false
         private set(value) {
@@ -300,6 +306,14 @@ object PluginManager {
             field = value
             if (value) onlinePluginsReady.complete(Unit)
         }
+
+    internal fun setOnlineReadinessForTest(
+        loaded: Boolean,
+        ready: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply { if (loaded) complete(Unit) },
+    ) {
+        onlinePluginsReady = ready
+        loadedOnlinePlugins = loaded
+    }
 
     private suspend fun maybeLoadPlugin(context: Context, file: File) {
         val name = file.name
@@ -370,7 +384,6 @@ object PluginManager {
 
         // Load all plugins as fast as possible!
         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(activity)
-        afterPluginsLoadedEvent.invoke(false)
 
         // desktop: the update check downloads and converts extensions, which is not urgent and must not compete with the first minutes of use
         kotlinx.coroutines.delay(4_000)
@@ -433,7 +446,6 @@ object PluginManager {
         }
 
         // ioSafe {
-        loadedOnlinePlugins = true
         afterPluginsLoadedEvent.invoke(false)
         // desktop: Home already shows the extension that was just updated (it loaded with the old version): it loads again with the new one
         val home = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage)
@@ -572,22 +584,37 @@ object PluginManager {
     suspend fun ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(context: Context) {
         assertNonRecursiveCallstack()
 
-        // desktop: files that are not in this data folder are fetched first
-        (context as? Activity)?.let { act ->
-            try {
-                downloadMissingPluginFiles(act)
-            } catch (e: Exception) {
-                logError(e)
-            }
-        }
+        var cancelled = false
+        try {
+            currentCoroutineContext().ensureActive()
 
-        // Load all plugins as fast as possible!
-        (getPluginsOnline()).toList().amap { pluginData ->
-            loadPlugin(
-                context,
-                File(pluginData.filePath),
-                pluginData
-            )
+            // desktop: files that are not in this data folder are fetched first
+            (context as? Activity)?.let { act ->
+                try {
+                    downloadMissingPluginFiles(act)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logError(e)
+                }
+            }
+
+            // Load all plugins as fast as possible!
+            (getPluginsOnline()).toList().amap { pluginData ->
+                loadPlugin(
+                    context,
+                    File(pluginData.filePath),
+                    pluginData
+                )
+            }
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
+        } finally {
+            if (!cancelled) {
+                loadedOnlinePlugins = true
+                afterPluginsLoadedEvent.invoke(false)
+            }
         }
     }
 
@@ -1073,7 +1100,6 @@ object PluginManager {
         showToast(activity.getString(R.string.starting_plugin_update_manually), Toast.LENGTH_LONG)
 
         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(activity)
-        afterPluginsLoadedEvent.invoke(false)
 
         val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
             ?: emptyArray()) + PREBUILT_REPOSITORIES
@@ -1134,7 +1160,6 @@ object PluginManager {
             }
         }
 
-        loadedOnlinePlugins = true
         afterPluginsLoadedEvent.invoke(false)
 
         Log.i("PluginManager", "Plugin update done!")
