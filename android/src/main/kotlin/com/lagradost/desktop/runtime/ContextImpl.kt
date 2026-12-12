@@ -72,9 +72,17 @@ class ContextImpl private constructor(
         }
 
         private fun prefsFileFor(name: String): File {
+            require(name.isNotBlank() && !name.contains('/') && !name.contains('\\') && !name.contains("..")) {
+                "Invalid SharedPreferences name: $name"
+            }
             val isHost = SharedPreferencesImpl.isHostPreferenceName(name)
             val dir = if (isHost) AndroidRuntime.hostSharedPrefsDir() else AndroidRuntime.sharedPrefsDir()
-            val fileBase = if (isHost) name.lowercase(java.util.Locale.ROOT) else name
+            val fileBase = if (isHost) {
+                val lower = name.lowercase(java.util.Locale.ROOT)
+                if (lower.endsWith(".xml")) lower.dropLast(4) else lower
+            } else {
+                name
+            }
             return File(dir, "$fileBase.xml")
         }
 

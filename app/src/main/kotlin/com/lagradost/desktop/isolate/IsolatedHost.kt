@@ -444,10 +444,11 @@ object IsolatedHost {
             ExtensionKeyRegistry.isAllowed("rebuild_preference", it) || (!ExtensionKeyRegistry.isAppReserved(it) && !appStoreKey.containsMatchIn(it))
         })
         val files = mapper.createObjectNode()
-        val appFiles = setOf("com.lagradost.cloudstream3_preferences", "rebuild_preference")
-        AndroidRuntime.sharedPrefsDir().listFiles { f -> f.isFile && f.name.endsWith(".xml") }?.forEach { f ->
-            val name = f.name.removeSuffix(".xml")
-            if (name !in appFiles && Regex("[A-Za-z0-9._-]{1,120}").matches(name)) files.set<JsonNode>(name, typed(ctx.getSharedPreferences(name, 0).all) { true })
+        AndroidRuntime.sharedPrefsDir().listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }?.forEach { f ->
+            val name = f.name.dropLast(4)
+            if (!com.lagradost.desktop.runtime.SharedPreferencesImpl.isHostPreferenceName(name) && Regex("[A-Za-z0-9._-]{1,120}").matches(name)) {
+                files.set<JsonNode>(name, typed(ctx.getSharedPreferences(name, 0).all) { true })
+            }
         }
         root.set<JsonNode>("files", files)
         root.put("userAgent", runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull())
@@ -514,11 +515,11 @@ object IsolatedHost {
     internal fun applyProviderMainPages(reply: JsonNode?) {
         val providersNode = reply?.get("providers")?.takeIf { it.isArray } ?: return
         val byKey = HashMap<Pair<String, String>, List<com.lagradost.cloudstream3.MainPageData>>()
-        for (entry in providersNode) {
+        for (entry in providersNode.take(256)) {
             val path = entry.get("path")?.asText()?.takeIf { it.isNotBlank() } ?: continue
             val name = entry.get("name")?.asText()?.takeIf { it.isNotBlank() } ?: continue
             val pagesNode = entry.get("mainPage")?.takeIf { it.isArray } ?: continue
-            val pages = pagesNode.mapNotNull { node ->
+            val pages = pagesNode.take(256).mapNotNull { node ->
                 runCatching {
                     val desc = mapper.treeToValue(node, ProviderDescriptor.MainPageDescriptor::class.java)
                     com.lagradost.cloudstream3.MainPageData(desc.name, desc.data, desc.horizontal)
@@ -868,6 +869,7 @@ object IsolatedHost {
             return browsers.withPermit {
                 // re-validate and pre-resolve off the UI thread right before WebView navigation
                 require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
+                runCatching { WebCookies.freshHeader(url) }
                 val cookiesBefore = WebCookies.all().associateBy { it.key }
                 val clearanceBefore = if (cloudflareSolve) {
                     cookiesBefore.values.filter { it.name == "cf_clearance" }.associate { it.key to it.value }

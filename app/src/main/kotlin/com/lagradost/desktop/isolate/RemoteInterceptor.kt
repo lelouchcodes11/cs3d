@@ -52,7 +52,7 @@ class RemoteInterceptor(private val api: RemoteMainAPI, private val link: Extrac
                         ?: throw PrivateNetworkBlockedException("Blocked redirect hop with missing URL")
                     val validatedHopUrl = validateReportedUrl(hopUrlText, linkLoopbackOrigin)
                     val hopHeadersBuilder = Headers.Builder()
-                    hop.get("setCookies")?.takeIf { it.isArray }?.forEach { cookieNode ->
+                    hop.get("setCookies")?.takeIf { it.isArray }?.take(64)?.forEach { cookieNode ->
                         if (cookieNode.isTextual) {
                             hopHeadersBuilder.addUnsafeNonAscii("Set-Cookie", cookieNode.asText())
                         }

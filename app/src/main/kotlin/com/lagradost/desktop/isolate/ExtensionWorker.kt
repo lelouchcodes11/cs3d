@@ -263,7 +263,11 @@ object ExtensionWorker {
         val defaultPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
         merge(defaultPrefs, payload.get("default"))
         merge(ctx.getSharedPreferences("rebuild_preference", 0), payload.get("store"))
-        payload.get("files")?.fields()?.forEach { (name, values) -> if (Regex("[A-Za-z0-9._-]{1,120}").matches(name)) merge(ctx.getSharedPreferences(name, 0), values) }
+        payload.get("files")?.fields()?.forEach { (name, values) ->
+            if (!com.lagradost.desktop.runtime.SharedPreferencesImpl.isHostPreferenceName(name) && Regex("[A-Za-z0-9._-]{1,120}").matches(name)) {
+                merge(ctx.getSharedPreferences(name, 0), values)
+            }
+        }
         // settings that take effect only when the HTTP client or provider config is updated (the worker started before it received the app's settings,
         // and the user can also change DNS at runtime without restarting)
         runCatching {

@@ -191,9 +191,15 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                     if (!entry.isFile) continue
                     val name = entry.name
                     if (name.endsWith(".xml.wal", ignoreCase = true)) {
-                        val xmlFile = File(sharedPrefsDir, name.dropLast(".wal".length))
-                        withFileLock(xmlFile) {
-                            migrateLegacyWalExclusive(xmlFile, entry)
+                        val rawXmlName = name.dropLast(".wal".length)
+                        val normalizedXmlName = if (isHostPreferenceName(rawXmlName)) rawXmlName.lowercase(java.util.Locale.ROOT) else rawXmlName
+                        val xmlFile = File(sharedPrefsDir, normalizedXmlName)
+                        runCatching {
+                            withFileLock(xmlFile) {
+                                migrateLegacyWalExclusive(xmlFile, entry)
+                            }
+                        }.onFailure {
+                            android.util.Log.w("SharedPreferences", "legacy WAL migration skipped for $name: ${it.message}")
                         }
                     } else if (name.endsWith(".lock", ignoreCase = true)) {
                         runCatching { entry.delete() }
@@ -236,55 +242,63 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                     val name = entry.name
                     when {
                         name.endsWith(".xml", ignoreCase = true) && isHostPreferenceName(name) -> {
-                            val targetXml = File(hostPrefsDir, name.lowercase(java.util.Locale.ROOT))
-                            withFileLock(targetXml) {
-                                if (!entry.isFile) return@withFileLock
-                                if (targetXml.isFile) {
-                                    java.nio.file.Files.deleteIfExists(entry.toPath())
-                                } else {
-                                    java.nio.file.Files.createDirectories(hostPrefsDir.toPath())
-                                    try {
-                                        java.nio.file.Files.move(
-                                            entry.toPath(),
-                                            targetXml.toPath(),
-                                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                        )
-                                    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                                        java.nio.file.Files.move(
-                                            entry.toPath(),
-                                            targetXml.toPath(),
-                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                        )
+                            runCatching {
+                                val targetXml = File(hostPrefsDir, name.lowercase(java.util.Locale.ROOT))
+                                withFileLock(targetXml) {
+                                    if (!entry.isFile) return@withFileLock
+                                    if (targetXml.isFile) {
+                                        java.nio.file.Files.deleteIfExists(entry.toPath())
+                                    } else {
+                                        java.nio.file.Files.createDirectories(hostPrefsDir.toPath())
+                                        try {
+                                            java.nio.file.Files.move(
+                                                entry.toPath(),
+                                                targetXml.toPath(),
+                                                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                            )
+                                        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                                            java.nio.file.Files.move(
+                                                entry.toPath(),
+                                                targetXml.toPath(),
+                                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                            )
+                                        }
                                     }
                                 }
+                            }.onFailure {
+                                android.util.Log.w("SharedPreferences", "host preference migration skipped for $name: ${it.message}")
                             }
                         }
                         name.endsWith(".xml.bak", ignoreCase = true) && isHostPreferenceName(name.dropLast(".bak".length)) -> {
-                            val xmlName = name.dropLast(".bak".length).lowercase(java.util.Locale.ROOT)
-                            val targetXml = File(hostPrefsDir, xmlName)
-                            withFileLock(targetXml) {
-                                if (!entry.isFile) return@withFileLock
-                                if (targetXml.isFile || File(sharedPrefsDir, name.dropLast(".bak".length)).isFile) {
-                                    java.nio.file.Files.deleteIfExists(entry.toPath())
-                                } else {
-                                    java.nio.file.Files.createDirectories(hostPrefsDir.toPath())
-                                    val targetBak = File(hostPrefsDir, "$xmlName.bak")
-                                    try {
-                                        java.nio.file.Files.move(
-                                            entry.toPath(),
-                                            targetBak.toPath(),
-                                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                        )
-                                    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                                        java.nio.file.Files.move(
-                                            entry.toPath(),
-                                            targetBak.toPath(),
-                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                        )
+                            runCatching {
+                                val xmlName = name.dropLast(".bak".length).lowercase(java.util.Locale.ROOT)
+                                val targetXml = File(hostPrefsDir, xmlName)
+                                withFileLock(targetXml) {
+                                    if (!entry.isFile) return@withFileLock
+                                    if (targetXml.isFile || File(sharedPrefsDir, name.dropLast(".bak".length)).isFile) {
+                                        java.nio.file.Files.deleteIfExists(entry.toPath())
+                                    } else {
+                                        java.nio.file.Files.createDirectories(hostPrefsDir.toPath())
+                                        val targetBak = File(hostPrefsDir, "$xmlName.bak")
+                                        try {
+                                            java.nio.file.Files.move(
+                                                entry.toPath(),
+                                                targetBak.toPath(),
+                                                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                            )
+                                        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                                            java.nio.file.Files.move(
+                                                entry.toPath(),
+                                                targetBak.toPath(),
+                                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                            )
+                                        }
                                     }
                                 }
+                            }.onFailure {
+                                android.util.Log.w("SharedPreferences", "host preference backup migration skipped for $name: ${it.message}")
                             }
                         }
                         name.endsWith(".xml.tmp", ignoreCase = true) && isHostPreferenceName(name.dropLast(".tmp".length)) -> {
