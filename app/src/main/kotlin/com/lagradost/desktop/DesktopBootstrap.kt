@@ -133,14 +133,21 @@ object DesktopBootstrap {
         Warmups.start()
     }
 
+    /** Whether headless bootstrap should start JCEF eagerly (off by default; `-Dcloudstream.jcefearly=true` opts in, matching [Warmups.start]). */
+    internal fun shouldStartJcefEarly(
+        isWorker: Boolean = System.getProperty("cloudstream.worker") != null,
+        usesWebView2: Boolean = com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2,
+        earlyProperty: String? = System.getProperty("cloudstream.jcefearly"),
+    ): Boolean = !isWorker && !usesWebView2 && earlyProperty == "true"
+
     /** Headless tools (ExtensionHarness): the runtime, the application and a MainActivity instance */
     fun init(dataDir: File? = null): MainActivity {
         runCatching { Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) } // before OkHttp is first used, see main()
         if (dataDir != null) AndroidRuntime.init(dataDir) else AndroidRuntime.init()
         TrustStore.installAsync(AndroidRuntime.dataDir)
-        // bundled Chromium (only where WebView2 is missing) takes a few seconds to start, do it in the background right away
-        // (the extension sandbox process has no browser of its own: its hidden browser is the app's)
-        if (System.getProperty("cloudstream.worker") == null && !com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) com.lagradost.desktop.runtime.web.JcefRuntime.startAsync()
+        // Bundled Chromium (JCEF) starts lazily on first HeadlessBrowser or WebView demand;
+        // -Dcloudstream.jcefearly=true opts into background startup (matching Warmups.start).
+        if (shouldStartJcefEarly()) com.lagradost.desktop.runtime.web.JcefRuntime.startAsync()
 
         // Android ships a Bouncy Castle based "BC" provider (e.g. AES/CBC/PKCS7Padding)
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {

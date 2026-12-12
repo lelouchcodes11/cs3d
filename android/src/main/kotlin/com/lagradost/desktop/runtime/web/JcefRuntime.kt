@@ -15,9 +15,11 @@ import org.cef.network.CefCookie
 import org.cef.network.CefCookieManager
 import org.json.JSONObject
 import java.awt.EventQueue
+import java.awt.GraphicsEnvironment
 import java.io.File
 import java.net.URI
 import java.util.Date
+import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -32,7 +34,116 @@ import java.util.concurrent.atomic.AtomicReference
 object JcefRuntime {
     private const val TAG = "JcefRuntime"
     private const val SENTINEL_URL = "https://cloudstream-cookie-sentinel.invalid/"
+    private const val GPU_MODE_PROPERTY = "cloudstream.jcef.gpu"
+    private const val GPU_INIT_MARKER_FILE = "jcef-gpu-init.marker"
     const val BRIDGE_ORIGIN = JsBridge.ORIGIN
+
+    /** Policy mode for Chromium GPU acceleration on Linux (`-Dcloudstream.jcef.gpu=auto|on|off`). */
+    enum class GpuMode {
+        AUTO,
+        ON,
+        OFF,
+    }
+
+    /** Evaluated Linux GPU policy decision for JCEF startup. */
+    data class GpuDecision(
+        val disableGpu: Boolean,
+        val reason: String,
+    )
+
+    /** Snapshot of Linux host environment signals used to decide whether Chromium GPU acceleration is safe. */
+    internal data class LinuxGpuEnvironment(
+        val osName: String,
+        val gpuProperty: String?,
+        val gpuVideoAllowed: Boolean,
+        val skikoRenderApi: String?,
+        val awtHeadless: Boolean,
+        val display: String?,
+        val waylandDisplay: String?,
+        val hasReadableDriRenderNode: Boolean,
+        val priorCrashMarkerPresent: Boolean,
+    )
+
+    /**
+     * Supplied by the desktop app (`Graphics.gpuVideoAllowed`) so `--safe-graphics`, `--software`,
+     * and automatic renderer fallback disable Chromium hardware GPU acceleration as well.
+     */
+    @Volatile
+    var gpuAllowedProvider: () -> Boolean = { true }
+
+    internal fun parseGpuMode(raw: String?): GpuMode = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "on", "true", "1", "hardware" -> GpuMode.ON
+        "off", "false", "0", "software" -> GpuMode.OFF
+        else -> GpuMode.AUTO
+    }
+
+    internal fun startupMarkerFile(dataDir: File): File = File(dataDir, GPU_INIT_MARKER_FILE)
+
+    internal fun recordStartupMarker(marker: File) {
+        runCatching {
+            marker.parentFile?.mkdirs()
+            marker.writeText("jcef-gpu-init=${System.currentTimeMillis()}\n")
+        }
+    }
+
+    internal fun clearStartupMarker(marker: File) {
+        runCatching {
+            if (marker.exists()) marker.delete()
+        }
+    }
+
+    internal fun hasReadableDriRenderNode(driDir: File = File("/dev/dri")): Boolean {
+        if (!driDir.isDirectory) return false
+        return runCatching {
+            driDir.listFiles()?.any { node ->
+                node.name.startsWith("renderD") && node.exists() && !node.isDirectory && node.canRead()
+            } == true
+        }.getOrDefault(false)
+    }
+
+    private fun isSoftwareSkikoApi(renderApi: String?): Boolean {
+        val normalized = renderApi?.trim()?.uppercase(Locale.ROOT) ?: return false
+        return normalized == "SOFTWARE" || normalized.startsWith("SOFTWARE_")
+    }
+
+    internal fun evaluateLinuxGpuPolicy(env: LinuxGpuEnvironment): GpuDecision {
+        if (!env.osName.lowercase(Locale.ROOT).contains("linux")) {
+            return GpuDecision(disableGpu = false, reason = "non-Linux host")
+        }
+        return when (parseGpuMode(env.gpuProperty)) {
+            GpuMode.ON -> GpuDecision(disableGpu = false, reason = "explicit -D$GPU_MODE_PROPERTY=on")
+            GpuMode.OFF -> GpuDecision(disableGpu = true, reason = "explicit -D$GPU_MODE_PROPERTY=off")
+            GpuMode.AUTO -> when {
+                !env.gpuVideoAllowed || isSoftwareSkikoApi(env.skikoRenderApi) ->
+                    GpuDecision(disableGpu = true, reason = "safe graphics / software renderer")
+                env.priorCrashMarkerPresent ->
+                    GpuDecision(disableGpu = true, reason = "prior JCEF GPU startup crash marker present")
+                env.awtHeadless ->
+                    GpuDecision(disableGpu = true, reason = "AWT headless environment")
+                env.display.isNullOrBlank() && env.waylandDisplay.isNullOrBlank() ->
+                    GpuDecision(disableGpu = true, reason = "DISPLAY and WAYLAND_DISPLAY are unset")
+                !env.hasReadableDriRenderNode ->
+                    GpuDecision(disableGpu = true, reason = "no readable DRI3 render node under /dev/dri")
+                else ->
+                    GpuDecision(disableGpu = false, reason = "DRI3 render node available")
+            }
+        }
+    }
+
+    internal fun linuxGpuArgs(decision: GpuDecision): List<String> =
+        if (decision.disableGpu) listOf("--disable-gpu", "--disable-gpu-compositing") else emptyList()
+
+    private fun currentLinuxGpuEnvironment(dataDir: File): LinuxGpuEnvironment = LinuxGpuEnvironment(
+        osName = System.getProperty("os.name").orEmpty(),
+        gpuProperty = System.getProperty(GPU_MODE_PROPERTY),
+        gpuVideoAllowed = runCatching { gpuAllowedProvider() }.getOrDefault(true),
+        skikoRenderApi = System.getProperty("skiko.renderApi"),
+        awtHeadless = runCatching { GraphicsEnvironment.isHeadless() }.getOrDefault(true),
+        display = System.getenv("DISPLAY"),
+        waylandDisplay = System.getenv("WAYLAND_DISPLAY"),
+        hasReadableDriRenderNode = hasReadableDriRenderNode(),
+        priorCrashMarkerPresent = runCatching { startupMarkerFile(dataDir).isFile }.getOrDefault(false),
+    )
 
     /** Chrome version shipped by the bundled CEF, used for the default user agent */
     const val CHROME_VERSION = "146.0.7680.179"
@@ -177,6 +288,13 @@ object JcefRuntime {
         settings.user_agent = defaultUserAgent
         settings.log_severity = CefSettings.LogSeverity.LOGSEVERITY_DISABLE
         settings.locale = java.util.Locale.getDefault().toLanguageTag()
+        val gpuEnv = currentLinuxGpuEnvironment(AndroidRuntime.dataDir)
+        val isLinux = gpuEnv.osName.lowercase(Locale.ROOT).contains("linux")
+        val gpuDecision = evaluateLinuxGpuPolicy(gpuEnv)
+        val gpuArgs = linuxGpuArgs(gpuDecision)
+        if (isLinux) {
+            Log.i(TAG, "Linux JCEF GPU policy: disableGpu=${gpuDecision.disableGpu} (${gpuDecision.reason})")
+        }
         // Headless and background browsers must run at full speed (Cloudflare challenges rely on timers)
         builder.addJcefArgs(
             "--disable-background-timer-throttling",
@@ -196,6 +314,9 @@ object JcefRuntime {
             "--disable-component-update",
             "--renderer-process-limit=4",
         )
+        if (gpuArgs.isNotEmpty()) {
+            builder.addJcefArgs(*gpuArgs.toTypedArray())
+        }
         builder.setAppHandler(object : MavenCefAppHandlerAdapter() {
             override fun stateHasChanged(state: CefApp.CefAppState) {
                 if (state == CefApp.CefAppState.TERMINATED) {
@@ -204,7 +325,15 @@ object JcefRuntime {
                 }
             }
         })
+        val markerFile = startupMarkerFile(AndroidRuntime.dataDir)
+        val trackGpuCrashMarker = isLinux && !gpuDecision.disableGpu
+        if (trackGpuCrashMarker) {
+            recordStartupMarker(markerFile)
+        }
         val cefApp = builder.build()
+        if (trackGpuCrashMarker) {
+            clearStartupMarker(markerFile)
+        }
         app = cefApp
         Log.i(TAG, "JCEF ${cefApp.version} initialised")
         // Guarantees that cookie visitors are called at least once, see visitCookies

@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.preference.PreferenceManager
 import com.lagradost.desktop.runtime.AndroidRuntime
+import com.lagradost.desktop.runtime.web.JcefRuntime
 import java.io.File
 import java.util.Locale
 import kotlin.concurrent.thread
@@ -88,6 +89,13 @@ object Graphics {
     var fellBack = false
         private set
 
+    @Volatile
+    private var safeGraphicsRequested = false
+
+    init {
+        JcefRuntime.gpuAllowedProvider = { gpuVideoAllowed && !safeGraphicsRequested }
+    }
+
     /** Runtime playback capability gates derived from the active window renderer and fallback state */
     data class CapabilityPolicy(
         val gpuVideoAllowed: Boolean,
@@ -139,11 +147,13 @@ object Graphics {
         didFallBack: Boolean,
         runtimeNote: String = note,
         needsRestart: Boolean = restartRequired,
+        safeGraphicsArg: Boolean = false,
     ) {
         api = renderApi
         fellBack = didFallBack
         note = runtimeNote
         restartRequired = needsRestart
+        safeGraphicsRequested = safeGraphicsArg
     }
 
     private fun prefs() = PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
@@ -207,6 +217,8 @@ object Graphics {
 
     /** Called once at the start, after the preferences exist and before the first window: sets `skiko.renderApi` and starts the health timer */
     fun applyAtStart(explicitProperty: Boolean, fromArgs: RenderChoice? = null) {
+        JcefRuntime.gpuAllowedProvider = { gpuVideoAllowed && !safeGraphicsRequested }
+        safeGraphicsRequested = fromArgs == RenderChoice.Software
         runCatching {
             if (fromArgs != null) {
                 setChoice(fromArgs)

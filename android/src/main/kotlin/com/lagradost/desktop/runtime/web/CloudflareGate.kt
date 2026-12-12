@@ -59,14 +59,19 @@ object CloudflareGate {
         FAILED,
     }
 
-    /** Structured reason for a user-facing Cloudflare/WebView2 recovery notice. */
+    /** Structured reason for a user-facing Cloudflare/browser recovery notice. */
     enum class NoticeReason {
         SOLVERS_DISABLED,
         CANCELLED_COOLDOWN,
         FAILED_COOLDOWN,
         WEBVIEW2_MISSING,
         WEBVIEW2_INIT_FAILED,
+        JCEF_INIT_FAILED,
     }
+
+    /** Returns the backend-appropriate initialization failure notice reason. */
+    fun browserInitFailureReason(usesWebView2: Boolean = WebRuntime.usesWebView2): NoticeReason =
+        if (usesWebView2) NoticeReason.WEBVIEW2_INIT_FAILED else NoticeReason.JCEF_INIT_FAILED
 
     /** Active actionable notice rendered in the bottom-right status chip. */
     data class HandoffNotice(
@@ -129,7 +134,7 @@ object CloudflareGate {
         if (key.isEmpty()) return false
         val now = System.currentTimeMillis()
         val phase = when (reason) {
-            NoticeReason.WEBVIEW2_MISSING, NoticeReason.WEBVIEW2_INIT_FAILED -> Phase.FAILED
+            NoticeReason.WEBVIEW2_MISSING, NoticeReason.WEBVIEW2_INIT_FAILED, NoticeReason.JCEF_INIT_FAILED -> Phase.FAILED
             NoticeReason.SOLVERS_DISABLED, NoticeReason.CANCELLED_COOLDOWN, NoticeReason.FAILED_COOLDOWN -> Phase.BLOCKED
         }
         synchronized(handoffLock) {

@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.utils.Coroutines.main
 import com.lagradost.desktop.runtime.web.CloudflareGate
 import com.lagradost.desktop.runtime.web.HeadlessBrowser
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
+import com.lagradost.desktop.runtime.web.WebRuntime
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -183,6 +184,11 @@ internal object BrowserFetch {
         BrowserPageHandle(HeadlessBrowser(userAgent = null, onRequest = onRequest))
     }
 
+    @Volatile
+    internal var usesWebView2Provider: () -> Boolean = { WebRuntime.usesWebView2 }
+
+    private fun backendName(usesWebView2: Boolean): String = if (usesWebView2) "WebView2" else "Chromium (JCEF)"
+
     /** A hidden page that is open on [origin] with the clearance in it */
     internal class Session(val origin: String, val browser: PageHandle) {
         @Volatile var lastUsed = System.currentTimeMillis()
@@ -335,8 +341,9 @@ internal object BrowserFetch {
             handle.load(url, navHeaders)
             val initError = handle.failedReason
             if (initError != null) {
-                Log.w(TAG, "WebView2 init failed for $host: $initError")
-                CloudflareGate.publishNotice(host, CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED, initError)
+                val usesWv2 = usesWebView2Provider()
+                Log.w(TAG, "${backendName(usesWv2)} init failed for $host: $initError")
+                CloudflareGate.publishNotice(host, CloudflareGate.browserInitFailureReason(usesWv2), initError)
                 return@withPermit Page(403, "text/html", "")
             }
             // a check that does not pass by itself is shown to the user (a box to tick), and this page loads again once that page is through; one nobody can see
@@ -381,8 +388,9 @@ internal object BrowserFetch {
                 page
             } } finally { window.cancel() }
             if (fatalError != null) {
-                Log.w(TAG, "WebView2 init/eval failed for $host: $fatalError")
-                CloudflareGate.publishNotice(host, CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED, fatalError)
+                val usesWv2 = usesWebView2Provider()
+                Log.w(TAG, "${backendName(usesWv2)} init/eval failed for $host: $fatalError")
+                CloudflareGate.publishNotice(host, CloudflareGate.browserInitFailureReason(usesWv2), fatalError)
                 return@withPermit Page(403, "text/html", "")
             }
             if (found != null) {
