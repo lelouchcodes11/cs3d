@@ -35,6 +35,8 @@ object HlsProxy {
     private val headersById = ConcurrentHashMap<String, Map<String, String>>()
     // the extension's video interceptor of a wrapped stream (getVideoInterceptor): applied to its playlists, keys and segments, which then all come through here
     private val interceptorsById = ConcurrentHashMap<String, okhttp3.Interceptor>()
+    // wrapped streams that must route segments, init segments, and keys through /seg so session headers are sent upstream
+    private val proxyMediaIds = ConcurrentHashMap.newKeySet<String>()
     // cookies handed out by the CDN per session, shared via ProxyCookieStore
     private val cookiesById = ConcurrentHashMap<String, ProxyCookieStore>()
     // URLs authorized for /pl and /seg per active session (root playlist + rewritten playlist entries only)
@@ -59,11 +61,11 @@ object HlsProxy {
     private fun isAllowedUrl(url: String): Boolean =
         runCatching { PrivateNetworkHttp.isAllowedHttpUrl(toUri(url).toString()) }.getOrDefault(false)
 
-    private fun requireAllowedUrl(url: String): String {
+    internal fun requireAllowedUrl(url: String): String {
         val normalized = runCatching { toUri(url).toString() }
             .getOrElse { throw PrivateNetworkBlockedException("Blocked malformed URL") }
         PrivateNetworkHttp.requireAllowedHttpUrl(normalized)
-        return url
+        return normalized
     }
 
     /** A subtitle rendition of a master playlist that is one whole file (WebVTT/SRT), handed to the player as a subtitle file instead */
@@ -284,6 +286,7 @@ object HlsProxy {
         if (id.isNotEmpty()) {
             headersById.remove(id)
             interceptorsById.remove(id)
+            proxyMediaIds.remove(id)
             cookiesById.remove(id)
             allowedPlaylistsById.remove(id)
             allowedSegmentsById.remove(id)
@@ -322,6 +325,7 @@ object HlsProxy {
         generatedById.clear()
         headersById.clear()
         interceptorsById.clear()
+        proxyMediaIds.clear()
         cookiesById.clear()
         allowedPlaylistsById.clear()
         allowedSegmentsById.clear()
@@ -748,15 +752,24 @@ object HlsProxy {
      * less): ffmpeg starts three segments before the end of the first copy of each live playlist it reads, so that copy is given without its last segments, once
      * per playlist; every later copy is the whole playlist and playback goes on from the next segment, no seek and nothing else changed.
      */
-    fun wrap(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null, startBehindSeconds: Double = 0.0, audioLanguage: String? = null): String {
+    fun wrap(
+        url: String,
+        headers: Map<String, String>,
+        interceptor: okhttp3.Interceptor? = null,
+        startBehindSeconds: Double = 0.0,
+        audioLanguage: String? = null,
+        proxyMedia: Boolean = false,
+    ): String {
         require(isAllowedUrl(url)) { "Blocked private-network URL" }
+        val normalizedUrl = toUri(url).toString()
         val id = PrivateNetworkHttp.newSessionId()
         headersById[id] = headers
         // the audio language chosen before (see oneAudio); none for a live channel, which keeps its own
         if (audioLanguage != null) audioWantedById[id] = audioLanguage
         if (interceptor != null) interceptorsById[id] = interceptor
+        if (proxyMedia) proxyMediaIds.add(id)
         if (startBehindSeconds > 0.0) startCuts[id] = StartCut(startBehindSeconds)
-        return playlistAddress(url, id)
+        return playlistAddress(normalizedUrl, id)
     }
 
     private class StartCut(val seconds: Double) {
@@ -1087,18 +1100,54 @@ object HlsProxy {
         ex.responseBody.use { it.write(body) }
     }
 
-    /** Addresses in playlists may hold characters a URI does not allow (`en-us.[CC].m3u8`, spaces): those are percent-encoded */
-    private fun toUri(url: String): URI = runCatching { URI.create(url) }.getOrElse {
-        val sb = StringBuilder()
-        for (ch in url) {
-            if (ch.code <= 32 || ch.code > 126 || ch in "[]{}|\\^`\"<>") {
-                for (b in ch.toString().toByteArray(Charsets.UTF_8)) sb.append('%').append("%02X".format(b))
-            } else sb.append(ch)
+    private fun isHexDigit(ch: Char): Boolean = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+    /** Escapes any `%` that is not followed by two hexadecimal digits so URI/HttpUrl parsing accepts bare percent signs. */
+    private fun escapeBarePercents(url: String): String {
+        var i = url.indexOf('%')
+        if (i < 0) return url
+        val sb = StringBuilder(url.length + 8)
+        var last = 0
+        while (i >= 0) {
+            val validEscape = i + 2 < url.length && isHexDigit(url[i + 1]) && isHexDigit(url[i + 2])
+            if (!validEscape) {
+                sb.append(url, last, i).append("%25")
+                last = i + 1
+            }
+            i = url.indexOf('%', i + 1)
         }
-        URI.create(sb.toString())
+        if (last == 0) return url
+        sb.append(url, last, url.length)
+        return sb.toString()
     }
 
-    private fun resolve(base: String, ref: String): String = runCatching { toUri(base).resolve(toUri(ref)).toString() }.getOrDefault(ref)
+    /** Addresses in playlists may hold characters a URI does not allow (`en-us.[CC].m3u8`, spaces, bare `%`): those are percent-encoded */
+    private fun toUri(url: String): URI {
+        val percentEscaped = escapeBarePercents(url.trim())
+        return runCatching { URI.create(percentEscaped) }.getOrElse {
+            val sb = StringBuilder(percentEscaped.length + 16)
+            for (ch in percentEscaped) {
+                if (ch.code <= 32 || ch.code > 126 || ch in "[]{}|\\^`\"<>") {
+                    for (b in ch.toString().toByteArray(Charsets.UTF_8)) sb.append('%').append("%02X".format(b))
+                } else sb.append(ch)
+            }
+            URI.create(sb.toString())
+        }
+    }
+
+    internal fun resolve(base: String, ref: String): String {
+        val cleanRef = escapeBarePercents(ref.trim())
+        val baseUrl = base.trim().let { raw ->
+            raw.toHttpUrlOrNull()
+                ?: escapeBarePercents(raw).toHttpUrlOrNull()
+                ?: runCatching { toUri(raw).toString().toHttpUrlOrNull() }.getOrNull()
+        }
+        if (baseUrl != null) {
+            baseUrl.resolve(cleanRef)?.toString()?.let { return it }
+            runCatching { baseUrl.resolve(toUri(cleanRef).toString())?.toString() }.getOrNull()?.let { return it }
+        }
+        return runCatching { toUri(base).resolve(toUri(cleanRef)).toString() }.getOrDefault(cleanRef)
+    }
 
     /** `https://wrapper/api/parse?url=<real playlist>&...` -> the real playlist address */
     private fun embeddedAddress(playlistUrl: String): String? =
@@ -1174,10 +1223,11 @@ object HlsProxy {
         // with the extension's interceptor every address goes through it (it decodes segments, answers key requests)
         val intercepted = interceptorsById.containsKey(id)
         val hasSessionCookies = cookiesById[id]?.isNotEmpty() == true
+        val proxyMedia = id in proxyMediaIds
         val viaProxy = { absolute: String ->
-            requireAllowedUrl(absolute)
-            allowSegment(id, absolute)
-            "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(absolute, "UTF-8")}"
+            val validated = requireAllowedUrl(absolute)
+            allowSegment(id, validated)
+            "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(validated, "UTF-8")}"
         }
         // what the player will ask for next, in the order it is needed: video variants, audio, subtitles
         val variants = ArrayList<String>()
@@ -1194,10 +1244,22 @@ object HlsProxy {
                     out.append(
                         when {
                             line.startsWith("#EXT-X-STREAM-INF") && allSubtitlesOut -> line.replace(Regex(""",SUBTITLES="[^"]*""""), "")
-                            (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY") || line.startsWith("#EXT-X-MAP")) && (intercepted || hasSessionCookies) ->
+                            (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY")) && (intercepted || hasSessionCookies || proxyMedia) ->
                                 uriAttribute.replace(line) { m -> if (m.groupValues[1].isBlank() || m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(requireAllowedUrl(resolve(playlistUrl, m.groupValues[1]))) + "\"" }
                             line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY") ->
                                 uriAttribute.replace(line) { m -> "URI=\"" + keyAddress(m.groupValues[1], playlistUrl, embedded, headers) + "\"" }
+                            line.startsWith("#EXT-X-MAP") ->
+                                uriAttribute.replace(line) { m ->
+                                    val rawUri = m.groupValues[1]
+                                    if (rawUri.isBlank() || rawUri.startsWith("data:", true)) {
+                                        m.value
+                                    } else {
+                                        val resolved = requireAllowedUrl(resolve(playlistUrl, rawUri))
+                                        val initDisguised = DISGUISED.containsMatchIn(resolved.substringBefore('?').substringBefore('#'))
+                                        val target = if (intercepted || hasSessionCookies || proxyMedia || disguised || initDisguised) viaProxy(resolved) else resolved
+                                        "URI=\"$target\""
+                                    }
+                                }
                             // renditions (audio, subtitles) are playlists of their own: through here, keys get repaired there
                             line.startsWith("#EXT-X-MEDIA") && master ->
                                 uriAttribute.replace(line) { m ->
@@ -1205,7 +1267,7 @@ object HlsProxy {
                                     (if (line.contains("TYPE=SUBTITLES") || line.contains("TYPE=CLOSED-CAPTIONS")) subtitles else audio).add(absolute)
                                     "URI=\"" + playlistAddress(absolute, id) + "\""
                                 }
-                            // every other address in a tag (init segments, parts, hints, reports) must not resolve against this server
+                            // every other address in a tag (parts, hints, reports) must not resolve against this server
                             else -> uriAttribute.replace(line) { m ->
                                 val rawUri = m.groupValues[1]
                                 if (rawUri.isBlank() || rawUri.startsWith("data:", true)) m.value
@@ -1217,14 +1279,14 @@ object HlsProxy {
                 else -> {
                     val absolute = requireAllowedUrl(resolve(playlistUrl, line.trim()))
                     val isLiveStart = !master && segmentIndex++ == liveStart
-                    // variants are playlists (through here); media segments stay on their server unless disguised, intercepted, or carrying session cookies
+                    // variants are playlists (through here); media segments stay on their server unless disguised, intercepted, carrying session cookies, or explicitly proxied
                     if (master && nextIsVariant) variants.add(absolute)
                     out.append(
                         when {
                             master && nextIsVariant -> playlistAddress(absolute, id)
                             prefetchFirst -> { prefetchFirst = false; prefetchSegment(absolute, id, headers) }
                             isLiveStart -> prefetchSegment(absolute, id, headers)
-                            disguised || intercepted || hasSessionCookies -> viaProxy(absolute)
+                            disguised || intercepted || hasSessionCookies || proxyMedia -> viaProxy(absolute)
                             else -> absolute
                         },
                     )
