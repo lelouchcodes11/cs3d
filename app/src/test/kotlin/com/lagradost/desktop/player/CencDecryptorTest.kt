@@ -351,4 +351,56 @@ class CencDecryptorTest {
         val mdat = extractMdatPayload(decrypted)
         assertContentEquals(plain, mdat.copyOfRange(iv.size, mdat.size))
     }
+
+    @Test
+    fun processInitSegmentPreservesExactByteLengthWithFreePadding() {
+        val init = buildInitSegment(
+            trackId = 1,
+            encType = "encv",
+            origFourcc = "avc1",
+            schemeType = "cenc",
+            kidHex = videoKidHex,
+            perSampleIvSize = 8,
+        )
+        val topLevelPssh = fullBox("pssh", 0, 0, ByteArray(24))
+        val trailingSidx = fullBox("sidx", 0, 0, u32(1), u32(1000))
+        val input = init + topLevelPssh + trailingSidx
+
+        val result = CencDecryptor.processInitSegment(input)
+        assertTrue(result.modified, "Init segment with sinf and pssh must be modified")
+        assertEquals(input.size, result.bytes.size, "free-box padding must preserve exact byte length for SegmentBase offsets")
+        assertTrue(containsFourcc(result.bytes, "avc1"), "encv must be restored to avc1")
+        assertTrue(containsFourcc(result.bytes, "free"), "stripped sinf/pssh must be padded with free boxes")
+        assertFalse(containsFourcc(result.bytes, "sinf"), "sinf must be stripped")
+        assertFalse(containsFourcc(result.bytes, "pssh"), "pssh must be stripped")
+        // Trailing sidx box must remain at the exact same byte offset
+        val sidxOffset = init.size + topLevelPssh.size
+        assertContentEquals(trailingSidx, result.bytes.copyOfRange(sidxOffset, result.bytes.size))
+    }
+
+    @Test
+    fun processMediaSegmentDecryptsInPlaceWithoutCopying() {
+        val plain = ByteArray(48) { (it + 0x11).toByte() }
+        val iv = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val encrypted = encryptCtr(plain, videoKeyHex, iv)
+        val init = buildInitSegment(
+            trackId = 1,
+            encType = "encv",
+            origFourcc = "avc1",
+            schemeType = "cenc",
+            kidHex = videoKidHex,
+            perSampleIvSize = 8,
+        )
+        val parsed = CencDecryptor.processInitSegment(init).tracks
+        val seg = buildMediaSegmentWithSenc(trackId = 1, sampleBytes = encrypted, iv = iv)
+
+        val decrypted = CencDecryptor.processMediaSegment(
+            data = seg,
+            keysByKid = mapOf(videoKidHex to CencDecryptor.hexToBytes(videoKeyHex)!!),
+            lookupTrack = { parsed[it] },
+        )
+        assertTrue(decrypted === seg, "processMediaSegment must decrypt in place without allocating a second copy")
+        assertFalse(containsFourcc(decrypted, "senc"), "senc must be neutralized in place")
+        assertContentEquals(plain, extractMdatPayload(decrypted))
+    }
 }

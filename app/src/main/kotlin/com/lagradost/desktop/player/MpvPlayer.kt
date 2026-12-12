@@ -136,6 +136,22 @@ open class MpvPlayer internal constructor(
         internal fun shouldFetchClearKeyLicense(drm: com.lagradost.cloudstream3.utils.DrmExtractorLink?): Boolean =
             drm != null && drm.key.isNullOrBlank() && !drm.licenseUrl.isNullOrBlank()
 
+        internal fun clearKeyCacheKey(
+            drm: com.lagradost.cloudstream3.utils.DrmExtractorLink,
+            headers: Map<String, String>,
+            isDashLink: Boolean = VideoProxyRouter.isDash(drm),
+        ): ClearKeyLicense.CacheKey? {
+            val licenseUrl = drm.licenseUrl?.takeIf { it.isNotBlank() } ?: return null
+            val manifestUrl = drm.url.takeIf { isDashLink && it.startsWith("http", ignoreCase = true) }
+            return ClearKeyLicense.cacheKey(
+                licenseUrl = licenseUrl,
+                manifestUrl = manifestUrl,
+                explicitKid = drm.kid,
+                keyRequestParameters = drm.keyRequestParameters,
+                headers = headers,
+            )
+        }
+
         internal data class ResolvedClearKey(
             val keySet: List<Pair<String, String>>,
             val keyHex: String?,
@@ -631,6 +647,19 @@ open class MpvPlayer internal constructor(
     @Volatile
     private var fileGeneration = 0
     private var currentLink: ExtractorLink? = null
+    @Volatile
+    private var currentClearKeyCacheKey: ClearKeyLicense.CacheKey? = null
+
+    private fun invalidateClearKeyCache(link: ExtractorLink?) {
+        val activeKey = currentClearKeyCacheKey
+        if (activeKey != null) {
+            ClearKeyLicense.invalidate(activeKey)
+            return
+        }
+        val drm = link as? com.lagradost.cloudstream3.utils.DrmExtractorLink ?: return
+        val headers = VideoProxyRouter.normalizeHeaders(drm, defaultUserAgent)
+        clearKeyCacheKey(drm, headers, isDash(drm))?.let { ClearKeyLicense.invalidate(it) }
+    }
     private var currentUri: ExtractorUri? = null
     private var currentContext: Context? = null
     private var startPositionMs: Long? = null
@@ -955,9 +984,7 @@ open class MpvPlayer internal constructor(
                                 Regex("HTTP error (\\d{3})").find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { code -> lastHttpStatus = code }
                             }
                             if (text != null && (text.contains("decrypt", ignoreCase = true) || text.contains("cenc", ignoreCase = true)) && text.contains("error", ignoreCase = true)) {
-                                (currentLink as? com.lagradost.cloudstream3.utils.DrmExtractorLink)?.licenseUrl?.takeIf { it.isNotBlank() }?.let {
-                                    ClearKeyLicense.invalidate(it)
-                                }
+                                invalidateClearKeyCache(currentLink)
                             }
                         }
                     }
@@ -971,9 +998,7 @@ open class MpvPlayer internal constructor(
                             // ExoPlayer reports a failed source as a PlaybackException; the player UI then tries the next link
                             val message = mpv.mpv_error_string(end.error) ?: "error ${end.error}"
                             val failed = currentLink
-                            (failed as? com.lagradost.cloudstream3.utils.DrmExtractorLink)?.licenseUrl?.takeIf { it.isNotBlank() }?.let {
-                                ClearKeyLicense.invalidate(it)
-                            }
+                            invalidateClearKeyCache(failed)
                             val wrapper = failed?.url?.contains("enc-dec.app/api/parse-", ignoreCase = true) == true
                             val detected = playingAddress?.let { RangeProxy.detectedType(it) }
                             if (failed != null && onDemand[failed.url]?.let { it !== NO_FILES } == true) {
@@ -1747,10 +1772,13 @@ open class MpvPlayer internal constructor(
         // (off this thread, then the load starts again with the key in hand, see ClearKeyLicense)
         var licensed: List<Pair<String, String>>? = null
         val licenseUrl = drm?.licenseUrl
+        currentClearKeyCacheKey = null
         if (drm != null && shouldFetchClearKeyLicense(drm) && !licenseUrl.isNullOrBlank()) {
-            licensed = ClearKeyLicense.cached(licenseUrl)
+            val manifestHeaders = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
+            val cacheKey = clearKeyCacheKey(drm, manifestHeaders, isDash(link))!!
+            currentClearKeyCacheKey = cacheKey
+            licensed = ClearKeyLicense.cached(cacheKey)
             if (licensed == null) {
-                val manifestHeaders = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
                 val licenseHeaders = buildMap {
                     putAll(manifestHeaders)
                     for ((k, v) in drm.keyRequestParameters) {
@@ -1763,7 +1791,7 @@ open class MpvPlayer internal constructor(
                     val keys = runCatching {
                         ClearKeyLicense.fetch(
                             licenseUrl = licenseUrl,
-                            manifestUrl = link.url.takeIf { isDash(link) && it.startsWith("http", ignoreCase = true) },
+                            manifestUrl = cacheKey.manifestUrl,
                             manifestHeaders = manifestHeaders,
                             licenseHeaders = licenseHeaders,
                             interceptor = interceptor,
@@ -1771,7 +1799,7 @@ open class MpvPlayer internal constructor(
                         )
                     }.onFailure { Log.w(TAG, "license server not asked: ${it.message}") }.getOrDefault(emptyList())
                     Log.i(TAG, "license server ${licenseUrl.substringBefore('?').takeLast(40)}: ${keys.size} key(s)")
-                    ClearKeyLicense.remember(licenseUrl, keys)
+                    ClearKeyLicense.remember(cacheKey, keys)
                     mainHandler.post {
                         if (generation == loadGeneration && !isReleased) {
                             if (keys.isEmpty()) postEvent(ErrorEvent(androidx.media3.common.PlaybackException("The license server gave no key (a channel can be blocked on this network)", null, androidx.media3.common.PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED)))

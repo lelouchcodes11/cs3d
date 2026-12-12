@@ -8,6 +8,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,22 +30,71 @@ object ClearKeyLicense {
     @Volatile
     internal var nowMs: () -> Long = System::currentTimeMillis
 
+    data class CacheKey(
+        val licenseUrl: String,
+        val manifestUrl: String? = null,
+        val explicitKid: String? = null,
+        val authDigest: String = "",
+    )
+
     private class CacheEntry(val keys: List<Pair<String, String>>, val expiresAtMs: Long)
 
     private val cacheLock = Any()
-    private val cache = LinkedHashMap<String, CacheEntry>(MAX_CACHE_ENTRIES, 0.75f, true)
+    private val cache = LinkedHashMap<CacheKey, CacheEntry>(MAX_CACHE_ENTRIES, 0.75f, true)
 
-    /** The keys fetched earlier for [licenseUrl] if still within TTL (kept for channel zapping while allowing key rotation). */
-    fun cached(licenseUrl: String): List<Pair<String, String>>? = synchronized(cacheLock) {
-        val entry = cache[licenseUrl] ?: return null
+    fun cacheKey(
+        licenseUrl: String,
+        manifestUrl: String? = null,
+        explicitKid: String? = null,
+        keyRequestParameters: Map<String, String> = emptyMap(),
+        headers: Map<String, String> = emptyMap(),
+    ): CacheKey {
+        val normKid = explicitKid?.let { hexOf(it) } ?: explicitKid?.trim()?.takeIf { it.isNotEmpty() }
+        return CacheKey(
+            licenseUrl = licenseUrl.trim(),
+            manifestUrl = manifestUrl?.trim()?.takeIf { it.isNotEmpty() },
+            explicitKid = normKid,
+            authDigest = computeAuthDigest(keyRequestParameters, headers),
+        )
+    }
+
+    private fun computeAuthDigest(
+        keyRequestParameters: Map<String, String>,
+        headers: Map<String, String>,
+    ): String {
+        val params = keyRequestParameters.entries
+            .map { (k, v) -> k.trim().lowercase() to v }
+            .sortedWith(compareBy<Pair<String, String>> { it.first }.thenBy { it.second })
+        val authHeader = headers.entries.firstOrNull { it.key.equals("Authorization", ignoreCase = true) }?.value
+        val cookieHeader = headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+        if (params.isEmpty() && authHeader == null && cookieHeader == null) return ""
+        val md = MessageDigest.getInstance("SHA-256")
+        fun feed(tag: String, value: String) {
+            md.update(tag.toByteArray(Charsets.UTF_8))
+            md.update(0)
+            md.update(value.toByteArray(Charsets.UTF_8))
+            md.update(0)
+        }
+        for ((k, v) in params) feed("p:$k", v)
+        if (authHeader != null) feed("h:authorization", authHeader)
+        if (cookieHeader != null) feed("h:cookie", cookieHeader)
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** The keys fetched earlier for [key] if still within TTL (kept for channel zapping while allowing key rotation). */
+    fun cached(key: CacheKey): List<Pair<String, String>>? = synchronized(cacheLock) {
+        val entry = cache[key] ?: return null
         if (nowMs() >= entry.expiresAtMs) {
-            cache.remove(licenseUrl)
+            cache.remove(key)
             return null
         }
         entry.keys
     }
 
-    fun remember(licenseUrl: String, keys: List<Pair<String, String>>) {
+    /** The keys fetched earlier for [licenseUrl] if still within TTL (kept for channel zapping while allowing key rotation). */
+    fun cached(licenseUrl: String): List<Pair<String, String>>? = cached(cacheKey(licenseUrl))
+
+    fun remember(key: CacheKey, keys: List<Pair<String, String>>) {
         if (keys.isEmpty()) return
         val now = nowMs()
         synchronized(cacheLock) {
@@ -52,7 +102,7 @@ object ClearKeyLicense {
             while (it.hasNext()) {
                 if (now >= it.next().value.expiresAtMs) it.remove()
             }
-            cache[licenseUrl] = CacheEntry(keys, now + cacheTtlMs)
+            cache[key] = CacheEntry(keys, now + cacheTtlMs)
             while (cache.size > MAX_CACHE_ENTRIES) {
                 val eldest = cache.entries.iterator().next().key
                 cache.remove(eldest)
@@ -60,10 +110,23 @@ object ClearKeyLicense {
         }
     }
 
+    fun remember(licenseUrl: String, keys: List<Pair<String, String>>) = remember(cacheKey(licenseUrl), keys)
+
+    /** Removes cached keys for [key] so the next load re-fetches from the license server (e.g. after key rotation or decryption failure). */
+    fun invalidate(key: CacheKey) {
+        synchronized(cacheLock) {
+            cache.remove(key)
+        }
+    }
+
     /** Removes cached keys for [licenseUrl] so the next load re-fetches from the license server (e.g. after key rotation or decryption failure). */
     fun invalidate(licenseUrl: String) {
+        val trimmed = licenseUrl.trim()
         synchronized(cacheLock) {
-            cache.remove(licenseUrl)
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().key.licenseUrl == trimmed) it.remove()
+            }
         }
     }
 
@@ -112,9 +175,62 @@ object ClearKeyLicense {
         return out
     }
 
-    /** The key ids (hex) the manifest names (`cenc:default_KID`) */
-    fun manifestKids(manifest: String): List<String> =
-        Regex("""default_KID\s*=\s*["']([0-9a-fA-F-]{32,36})["']""").findAll(manifest).mapNotNull { hexOf(it.groupValues[1]) }.distinct().toList()
+    private val DEFAULT_KID_RE = Regex("""default_KID\s*=\s*["']([0-9a-fA-F-]{32,36})["']""")
+    private val PSSH_ELEMENT_RE = Regex("""<(?:[A-Za-z0-9_.-]+:)?pssh\b[^>]*>([^<]+)</(?:[A-Za-z0-9_.-]+:)?pssh>""", RegexOption.IGNORE_CASE)
+
+    /** Extracts 16-byte key IDs (hex) from a version >= 1 ISO/IEC 23001-7 PSSH box. */
+    private fun kidsFromPsshBox(bytes: ByteArray): List<String> {
+        if (bytes.size < 8) return emptyList()
+        val rawSize = ((bytes[0].toLong() and 0xFF) shl 24) or
+            ((bytes[1].toLong() and 0xFF) shl 16) or
+            ((bytes[2].toLong() and 0xFF) shl 8) or
+            (bytes[3].toLong() and 0xFF)
+        if (bytes[4] != 'p'.code.toByte() || bytes[5] != 's'.code.toByte() ||
+            bytes[6] != 's'.code.toByte() || bytes[7] != 'h'.code.toByte()
+        ) {
+            return emptyList()
+        }
+        val headerSize = if (rawSize == 1L) 16 else 8
+        // FullBox (4B version+flags) + SystemID (16B) + KID_count (4B) = 24B
+        if (headerSize + 24 > bytes.size) return emptyList()
+        val version = bytes[headerSize].toInt() and 0xFF
+        if (version < 1) return emptyList()
+        val kidCountOff = headerSize + 20
+        val kidCount = ((bytes[kidCountOff].toLong() and 0xFF) shl 24) or
+            ((bytes[kidCountOff + 1].toLong() and 0xFF) shl 16) or
+            ((bytes[kidCountOff + 2].toLong() and 0xFF) shl 8) or
+            (bytes[kidCountOff + 3].toLong() and 0xFF)
+        if (kidCount <= 0L) return emptyList()
+        val kidsStart = headerSize + 24
+        if (kidCount > (bytes.size - kidsStart) / 16L) return emptyList()
+        val out = ArrayList<String>(kidCount.toInt())
+        for (i in 0 until kidCount.toInt()) {
+            val off = kidsStart + i * 16
+            val sb = StringBuilder(32)
+            for (j in 0 until 16) {
+                val b = bytes[off + j].toInt() and 0xFF
+                sb.append(Character.forDigit(b ushr 4, 16))
+                sb.append(Character.forDigit(b and 0x0F, 16))
+            }
+            out.add(sb.toString())
+        }
+        return out
+    }
+
+    /** The key ids (hex) the manifest names (`cenc:default_KID` and version 1 `<cenc:pssh>` boxes). */
+    fun manifestKids(manifest: String): List<String> = buildList {
+        for (m in DEFAULT_KID_RE.findAll(manifest)) {
+            hexOf(m.groupValues[1])?.let(::add)
+        }
+        for (m in PSSH_ELEMENT_RE.findAll(manifest)) {
+            val cleaned = m.groupValues[1].replace(Regex("\\s+"), "")
+            if (cleaned.isEmpty()) continue
+            val decoded = runCatching { java.util.Base64.getDecoder().decode(cleaned) }.getOrNull()
+                ?: runCatching { java.util.Base64.getUrlDecoder().decode(cleaned) }.getOrNull()
+                ?: continue
+            addAll(kidsFromPsshBox(decoded))
+        }
+    }.distinct()
 
     private fun kidToBase64Url(hex: String): String =
         java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(16) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() })

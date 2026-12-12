@@ -155,6 +155,17 @@ internal object CencDecryptor {
         return out
     }
 
+    private fun buildFreeBox(size: Int): ByteArray {
+        require(size >= 8) { "Invalid box size for free padding: $size" }
+        val out = ByteArray(size)
+        writeS32(out, 0, size)
+        out[4] = 'f'.code.toByte()
+        out[5] = 'r'.code.toByte()
+        out[6] = 'e'.code.toByte()
+        out[7] = 'e'.code.toByte()
+        return out
+    }
+
     /**
      * Parses a segment that may contain `moov` (init), `moof`+`mdat` (media), or both.
      * Any `moov` protection boxes are stripped and recorded; any `moof`+`mdat` samples are decrypted.
@@ -209,6 +220,7 @@ internal object CencDecryptor {
             when (box.type) {
                 "pssh" -> {
                     modified = true
+                    out.write(buildFreeBox(box.size))
                 }
                 "moov" -> {
                     val (moovBytes, moovModified) = rewriteMoov(data, box, tracks)
@@ -250,7 +262,10 @@ internal object CencDecryptor {
         val payload = ByteArrayOutputStream(moov.size)
         for (child in children) {
             when (child.type) {
-                "pssh" -> modified = true
+                "pssh" -> {
+                    modified = true
+                    payload.write(buildFreeBox(child.size))
+                }
                 "trak" -> {
                     val (trakBytes, trakModified) = rewriteTrak(data, child, trexDefaultSizes, tracksOut)
                     if (trakModified) {
@@ -417,6 +432,7 @@ internal object CencDecryptor {
                         }
                     }
                 }
+                payload.write(buildFreeBox(child.size))
             } else {
                 payload.write(data, child.start, child.size)
             }
@@ -467,7 +483,7 @@ internal object CencDecryptor {
     }
 
     /**
-     * Decrypts all `moof` + `mdat` fragments in [data] using [keysByKid] and [lookupTrack].
+     * Decrypts all `moof` + `mdat` fragments in [data] in-place using [keysByKid] and [lookupTrack].
      * Replaces `senc`/`saiz`/`saio` boxes in `moof` with same-size `free` boxes so all offsets stay intact.
      */
     fun processMediaSegment(
@@ -476,24 +492,19 @@ internal object CencDecryptor {
         lookupTrack: (trackId: Int) -> TrackEncryptionInfo?,
     ): ByteArray {
         val topBoxes = readBoxes(data, 0, data.size)
-        val moofs = topBoxes.filter { it.type == "moof" }
-        if (moofs.isEmpty()) return data
+        if (topBoxes.none { it.type == "moof" }) return data
 
-        val out = data.copyOf()
-        var anyModified = false
         for (moofIndex in topBoxes.indices) {
             val moof = topBoxes[moofIndex]
             if (moof.type != "moof") continue
             val mdat = topBoxes.drop(moofIndex + 1).firstOrNull { it.type == "mdat" }
-            val moofChildren = readBoxes(out, moof.payloadStart, moof.end)
+            val moofChildren = readBoxes(data, moof.payloadStart, moof.end)
             for (traf in moofChildren) {
                 if (traf.type != "traf") continue
-                if (decryptTraf(out, moof, mdat, traf, keysByKid, lookupTrack)) {
-                    anyModified = true
-                }
+                decryptTraf(data, moof, mdat, traf, keysByKid, lookupTrack)
             }
         }
-        return if (anyModified) out else data
+        return data
     }
 
     private fun decryptTraf(

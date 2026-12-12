@@ -42,7 +42,8 @@ object MpvRecorder {
         var licensed: List<Pair<String, String>>? = null
         val licenseUrl = drm?.licenseUrl
         if (drm != null && MpvPlayer.shouldFetchClearKeyLicense(drm) && !licenseUrl.isNullOrBlank()) {
-            licensed = ClearKeyLicense.cached(licenseUrl)
+            val cacheKey = MpvPlayer.clearKeyCacheKey(drm, headers)!!
+            licensed = ClearKeyLicense.cached(cacheKey)
             if (licensed == null) {
                 val licenseHeaders = buildMap {
                     putAll(headers)
@@ -54,14 +55,14 @@ object MpvRecorder {
                 val fetched = runCatching {
                     ClearKeyLicense.fetch(
                         licenseUrl = licenseUrl,
-                        manifestUrl = link.url.takeIf { VideoProxyRouter.isDash(link) && it.startsWith("http", ignoreCase = true) },
+                        manifestUrl = cacheKey.manifestUrl,
                         manifestHeaders = headers,
                         licenseHeaders = licenseHeaders,
                         interceptor = interceptor,
                         explicitKid = drm.kid,
                     )
                 }.onFailure { Log.w(TAG, "license server not asked: ${it.message}") }.getOrDefault(emptyList())
-                ClearKeyLicense.remember(licenseUrl, fetched)
+                ClearKeyLicense.remember(cacheKey, fetched)
                 licensed = fetched
             }
         }
