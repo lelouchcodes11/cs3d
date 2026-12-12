@@ -79,7 +79,7 @@ object DesktopLifecycle {
     fun windowFocus(gained: Boolean) {
         windowFocused = gained
         val a: Activity = activity ?: return
-        if (gained) com.lagradost.desktop.platform.PrefsBackup.maybeBackup("window focus")
+        if (gained && com.lagradost.desktop.ui.Startup.revealed.isCompleted) com.lagradost.desktop.platform.PrefsBackup.maybeBackup("window focus")
         val app = AndroidRuntime.applicationContext as? Application ?: return
         if (gained) {
             val now = System.currentTimeMillis()

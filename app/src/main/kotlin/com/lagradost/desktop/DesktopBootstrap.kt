@@ -86,12 +86,34 @@ object DesktopBootstrap {
             .also { if (link != null) it.setData(android.net.Uri.parse(link)) }
 
     private val resourceIndexLock = Any()
-    private var resourceIndexValue: IndexedResourceTable? = null
+    @Volatile
+    private var resourceIndexFuture: java.util.concurrent.CompletableFuture<IndexedResourceTable>? = null
 
-    /** The index of the packaged Android resources takes about 0.6 s to read: main() asks for it on a worker, the start-up on the UI thread then finds it ready */
-    fun resourceIndex(): IndexedResourceTable = synchronized(resourceIndexLock) {
-        resourceIndexValue ?: IndexedResourceTable(DesktopBootstrap::class.java.classLoader).also { resourceIndexValue = it }
+    /**
+     * Starts loading the packaged Android resource index once on a background daemon thread.
+     * Both [resourceIndex] and the lazy [ContextImpl.appResourceTable] delegate share this future.
+     */
+    fun preloadResourceIndexAsync(): java.util.concurrent.CompletableFuture<IndexedResourceTable> {
+        resourceIndexFuture?.let { return it }
+        return synchronized(resourceIndexLock) {
+            resourceIndexFuture ?: java.util.concurrent.CompletableFuture<IndexedResourceTable>().also { future ->
+                resourceIndexFuture = future
+                Thread({
+                    try {
+                        future.complete(IndexedResourceTable(DesktopBootstrap::class.java.classLoader))
+                    } catch (t: Throwable) {
+                        future.completeExceptionally(t)
+                    }
+                }, "resource-index").apply { isDaemon = true }.start()
+            }
+        }
     }
+
+    /** The index of the packaged Android resources takes about 0.6 s to read: main() starts it on a worker, and callers share that future */
+    fun resourceIndex(): IndexedResourceTable = preloadResourceIndexAsync().get()
+
+    /** Completed once the background (or synchronous) engine startup finishes [onCreate] and attaches lifecycle/fragment hosts. */
+    val engineReady = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /** Starts the app's task. Must run on the main thread after [initApplication]. */
     fun launch(link: String? = null) = ActivityStack.start(launcherIntent(link))
@@ -126,7 +148,8 @@ object DesktopBootstrap {
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
             Security.addProvider(BouncyCastleProvider())
         }
-        ContextImpl.appResourceTable = resourceIndex()
+        preloadResourceIndexAsync()
+        ContextImpl.appResourceTable = com.lagradost.desktop.runtime.res.LazyResourceTable { resourceIndex() }
         AndroidRuntime.startApplication(CloudStreamApp())
         com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
         // work the window's thread would otherwise do the first time a page needs it, and Chromium when the last run needed it
@@ -166,25 +189,73 @@ object DesktopBootstrap {
         return act
     }
 
+    private val engineActivityLock = Any()
+    private val engineStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
-     * Native UI: the runtime, the application, and a MainActivity instance that is only the engine's
-     * Activity/Context (it is never created, so no Android view is inflated), then the engine start.
+     * Lightweight synchronous pre-window step: ensures [initApplication] has run and [activity] is
+     * attached so `DesktopBootstrap.activity` is non-null before `NativeWindow()` composes.
+     */
+    fun attachEngineActivity(): MainActivity {
+        initApplication()
+        return synchronized(engineActivityLock) {
+            if (::activity.isInitialized) return@synchronized activity
+            val act = MainActivity()
+            act.attach(AndroidRuntime.context, AndroidRuntime.applicationContext as? android.app.Application)
+            activity = act
+            CommonActivity.setActivityInstance(act)
+            act
+        }
+    }
+
+    private fun finishEngineStartup(act: MainActivity) {
+        try {
+            onCreate(act, loadPlugins = true, activityLifecycle = false)
+            // fragments of the engine activity (extension settings dialogs) run although the activity never started
+            act.startFragmentHost()
+            DesktopLifecycle.install(act)
+            ioSafe {
+                com.lagradost.desktop.ui.Startup.awaitRevealed()
+                com.lagradost.desktop.platform.PrefsBackup.maybeBackup("start")
+            }
+            // a sync extension that tries to empty the data store is stopped in SharedPreferencesImpl (WipeGuard); the person is told
+            com.lagradost.desktop.runtime.WipeGuard.onBlocked = { _, kept, _ ->
+                runCatching { com.lagradost.desktop.ui.Toasts.show("A sync extension tried to delete $kept of your saved items (extensions, library, history). They were kept.", false) }
+            }
+            com.lagradost.desktop.platform.StartupProfile.mark("engine started")
+        } catch (t: Throwable) {
+            Log.e(TAG, "Engine startup failed", t)
+            throw t
+        } finally {
+            engineReady.complete(Unit)
+        }
+    }
+
+    /**
+     * Native UI (non-blocking): attaches [MainActivity] synchronously so [activity] is available
+     * before `NativeWindow()` composes, then runs [onCreate] on a dedicated background engine thread
+     * and signals completion via [engineReady].
+     */
+    fun startEngineAsync(): MainActivity {
+        val act = attachEngineActivity()
+        com.lagradost.desktop.platform.StartupProfile.mark("startEngineAsync: activity attached")
+        if (engineStarted.compareAndSet(false, true)) {
+            Thread({ runCatching { finishEngineStartup(act) } }, "desktop-engine-start")
+                .apply { isDaemon = true }
+                .start()
+        }
+        return act
+    }
+
+    /**
+     * Synchronous engine start for headless tools and automated tests: initializes the runtime,
+     * attaches [MainActivity], and runs [onCreate] on the calling thread.
      */
     fun startEngine(): MainActivity {
-        initApplication()
+        val act = attachEngineActivity()
         com.lagradost.desktop.platform.StartupProfile.mark("startEngine: application ready")
-        val act = MainActivity()
-        act.attach(AndroidRuntime.context, AndroidRuntime.applicationContext as? android.app.Application)
-        activity = act
-        CommonActivity.setActivityInstance(act)
-        onCreate(act, loadPlugins = true, activityLifecycle = false)
-        // fragments of the engine activity (extension settings dialogs) run although the activity never started
-        act.startFragmentHost()
-        DesktopLifecycle.install(act)
-        com.lagradost.desktop.platform.PrefsBackup.maybeBackup("start")
-        // a sync extension that tries to empty the data store is stopped in SharedPreferencesImpl (WipeGuard); the person is told
-        com.lagradost.desktop.runtime.WipeGuard.onBlocked = { _, kept, _ ->
-            runCatching { com.lagradost.desktop.ui.Toasts.show("A sync extension tried to delete $kept of your saved items (extensions, library, history). They were kept.", false) }
+        if (engineStarted.compareAndSet(false, true)) {
+            finishEngineStartup(act)
         }
         return act
     }
@@ -409,6 +480,7 @@ object DesktopBootstrap {
                 }
 
                 ioSafe {
+                    com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame()
                     PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(act, false)
                 }
             }

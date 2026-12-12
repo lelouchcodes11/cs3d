@@ -74,6 +74,14 @@ object Startup {
     /** The extension update (a background job that can take a minute) is waited for this long, no longer */
     const val ONLINE_WAIT_MS = 1_200L
     const val LOGO_DP = 88
+
+    /** Bounded timeout fallback for post-reveal chores in headless or setup-wizard sessions */
+    const val POST_REVEAL_TIMEOUT_MS = 15_000L
+
+    /** Suspends until [revealed] completes, or returns after [timeoutMs] so headless/setup sessions still run post-launch chores. */
+    suspend fun awaitRevealed(timeoutMs: Long = POST_REVEAL_TIMEOUT_MS, signal: Deferred<Unit> = revealed) {
+        withTimeoutOrNull(timeoutMs) { signal.await() }
+    }
 }
 
 private fun homeSettled(): Boolean = runCatching {
@@ -97,12 +105,17 @@ internal suspend fun awaitStartupReadiness(
     localPluginsReady: Deferred<Unit>,
     onlinePluginsReady: Deferred<Unit>,
     warmingFlow: MutableStateFlow<Boolean>,
+    engineReady: Deferred<Unit> = CompletableDeferred(Unit),
     maxMs: Long = Startup.MAX_MS,
     warmMs: Long = Startup.WARM_MS,
     onlineWaitMs: Long = Startup.ONLINE_WAIT_MS,
     clockMs: () -> Long = System::currentTimeMillis,
     onStage: (String) -> Unit = {},
 ) {
+    if (!engineReady.isCompleted) {
+        onStage("Starting")
+        engineReady.await()
+    }
     if (isSetupNow()) return
     val started = clockMs()
     fun remaining(capMs: Long): Long = (capMs - (clockMs() - started)).coerceAtLeast(0L)
@@ -166,7 +179,8 @@ fun StartupReveal(content: @Composable () -> Unit) {
     // the loader's own pauses (a frozen line is what a slow start looks like): logged when the app is revealed
     val pauses = remember { StringBuilder() }
     var pauseCount by remember { mutableStateOf(0) }
-    // the app is drawn under the (opaque) loader from the moment the start has settled: see the reveal
+    // the app is mounted only once engineReady completes, and drawn under the (opaque) loader once settled
+    var engineSettled by remember { mutableStateOf(com.lagradost.desktop.DesktopBootstrap.engineReady.isCompleted) }
     var drawApp by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         val first = withFrameNanos { it }
@@ -190,6 +204,11 @@ fun StartupReveal(content: @Composable () -> Unit) {
     }
     LaunchedEffect(Unit) {
         val started = System.currentTimeMillis()
+        if (!engineSettled) {
+            Startup.stage = "Starting"
+            com.lagradost.desktop.DesktopBootstrap.engineReady.await()
+            engineSettled = true
+        }
         val pm = com.lagradost.cloudstream3.plugins.PluginManager
         awaitStartupReadiness(
             isSafeMode = pm.isSafeMode(),
@@ -198,6 +217,7 @@ fun StartupReveal(content: @Composable () -> Unit) {
             localPluginsReady = pm.localPluginsReady,
             onlinePluginsReady = pm.onlinePluginsReady,
             warmingFlow = Startup.warmingFlow,
+            engineReady = com.lagradost.desktop.DesktopBootstrap.engineReady,
             onStage = { stage ->
                 if (stage != Startup.stage) {
                     android.util.Log.i("Startup", "waiting for: $stage (${System.currentTimeMillis() - started} ms)")
@@ -234,7 +254,9 @@ fun StartupReveal(content: @Composable () -> Unit) {
         // The app is not drawn while the loader is up (only from the moment the start has settled, under the opaque loader, for its first draw); when the reveal begins it is drawn as it is (no alpha, no scale: a whole-window layer that
         // fades in and grows a little was two off-screen passes per frame and soft text, which a weak graphics chip showed as stutter and flicker)
         // and the loader, a plain colour with the logo, fades away over it
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (drawApp || leave.value > 0f) 1f else 0f }) { app() }
+        if (engineSettled) {
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (drawApp || leave.value > 0f) 1f else 0f }) { app() }
+        }
         if (!gone) {
             Box(
                 Modifier.fillMaxSize().graphicsLayer { alpha = 1f - leave.value; compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha }.background(c.bg),

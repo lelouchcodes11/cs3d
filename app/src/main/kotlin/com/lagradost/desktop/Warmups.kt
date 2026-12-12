@@ -2,6 +2,7 @@ package com.lagradost.desktop
 
 import android.util.Log
 import androidx.preference.PreferenceManager
+import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.web.JcefRuntime
@@ -48,6 +49,7 @@ object Warmups {
     }
 
     private fun work() {
+        kotlinx.coroutines.runBlocking { com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame() }
         // the bundled Chromium of older versions left about 560 MB in the data folder (its files and its profile); with WebView2 they are unused
         if (com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) Thread({
             Thread.sleep(20_000)
@@ -93,7 +95,12 @@ object Warmups {
                 if (n > 0) android.util.Log.i("Warmups", "$n extensions taken back into the list of installed ones")
             }
         }, "adopt-plugins").apply { isDaemon = true; priority = Thread.MIN_PRIORITY; start() }
-        // new episodes of the titles with the bell on (looked for a little after the start, then every few hours)
-        if (com.lagradost.desktop.platform.MultiInstance.number == 1) runCatching { com.lagradost.desktop.notify.UpdateNotices.start() }
+        // new episodes of the titles with the bell on (looked for after startup reveal, then every few hours)
+        if (com.lagradost.desktop.platform.MultiInstance.number == 1) {
+            ioSafe {
+                com.lagradost.desktop.ui.Startup.awaitRevealed()
+                runCatching { com.lagradost.desktop.notify.UpdateNotices.start() }
+            }
+        }
     }
 }

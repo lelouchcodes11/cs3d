@@ -245,9 +245,10 @@ object StremioAddons {
         }
     }
 
-    /** Start-up: the saved list, the providers of it, then the manifests are read again in the background (once a day) */
+    /** Start-up: after the first frame, load the saved list, register providers, then refresh manifests in the background (once a day) */
     fun start() {
         ioSafe {
+            com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame()
             load()
             syncProviders()
             val last = prefs().getLong(PREF + "_checked", 0L)

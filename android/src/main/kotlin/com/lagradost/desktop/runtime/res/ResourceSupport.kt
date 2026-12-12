@@ -408,7 +408,7 @@ object ResourceSupport {
         val table: Map<String, Int> = if (framework != null) {
             FRAMEWORK_ENUMS[framework] ?: return null
         } else {
-            val app = (com.lagradost.desktop.runtime.AndroidRuntime.applicationContext?.resources?.table ?: res.table) as? IndexedResourceTable ?: return null
+            val app = (com.lagradost.desktop.runtime.AndroidRuntime.applicationContext?.resources?.table ?: res.table)?.unwrap() as? IndexedResourceTable ?: return null
             val name = app.nameOf(attrId)?.takeIf { it.startsWith("attr/") }?.removePrefix("attr/") ?: return null
             app.attrValues(name) ?: return null
         }
@@ -425,7 +425,7 @@ object ResourceSupport {
         }
         // by name: framework attributes, the app's attributes (code libraries), then the set's own resources
         val name = FrameworkResources.attrName(attrId)
-            ?: (com.lagradost.desktop.runtime.AndroidRuntime.applicationContext?.resources?.table as? IndexedResourceTable)?.nameOf(attrId)?.takeIf { it.startsWith("attr/") }?.removePrefix("attr/")
+            ?: (com.lagradost.desktop.runtime.AndroidRuntime.applicationContext?.resources?.table?.unwrap() as? IndexedResourceTable)?.nameOf(attrId)?.takeIf { it.startsWith("attr/") }?.removePrefix("attr/")
             ?: try {
                 res.getResourceEntryName(attrId)
             } catch (e: Exception) {
@@ -443,7 +443,7 @@ object ResourceSupport {
     fun applyStyle(theme: Resources.Theme, resId: Int, force: Boolean) {
         val res = theme.resources
         val table = res.table ?: return
-        val indexed = table as? IndexedResourceTable
+        val indexed = table.unwrap() as? IndexedResourceTable
         for ((attr, v) in table.getStyle(resId, res.configuration)) {
             val tv = TypedValue()
             toTypedValue(res, v, tv)
