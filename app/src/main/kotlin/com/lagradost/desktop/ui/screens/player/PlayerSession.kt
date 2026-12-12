@@ -1596,12 +1596,16 @@ class PlayerSession(
     }
 
     private fun applySubtitle(sub: SubtitleData?, userInitiated: Boolean): Boolean {
-        if (!userInitiated && sub != null && sub != selectedSubtitle) android.util.Log.i("PlayerSession", "subtitle automatic: ${sub.name.trim()} ${sub.nameSuffix} [rank ${checkRank(sub)}, source ${sourceAffinity(sub)}]")
-        if (sub != selectedSubtitle && userInitiated) {
-            val tag = if (sub == null) "" else sub.getIETF_tag()
-            if (tag != null) {
-                setKey(SUBTITLE_AUTO_SELECT_KEY, tag)
-                preferredSubLang = tag
+        val changed = sub != selectedSubtitle
+        if (!userInitiated && sub != null && changed) android.util.Log.i("PlayerSession", "subtitle automatic: ${sub.name.trim()} ${sub.nameSuffix} [rank ${checkRank(sub)}, source ${sourceAffinity(sub)}]")
+        if (changed) {
+            SubtitleSync.cancel()
+            if (userInitiated) {
+                val tag = if (sub == null) "" else sub.getIETF_tag()
+                if (tag != null) {
+                    setKey(SUBTITLE_AUTO_SELECT_KEY, tag)
+                    preferredSubLang = tag
+                }
             }
         }
         selectedSubtitle = sub
