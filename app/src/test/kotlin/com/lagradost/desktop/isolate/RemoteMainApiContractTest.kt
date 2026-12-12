@@ -453,4 +453,92 @@ class RemoteMainApiContractTest {
         assertEquals(1, WorkerVerifiers.activeCount(pathB))
         assertFalse(cancelledB, "Unloading PluginA must not cancel PluginB's verifier job")
     }
+
+    @Test
+    fun emptyMainPageRemainsEmptyWithoutBlankFallback() {
+        val emptyProvider = object : PlainProvider() {
+            override val mainPage: List<MainPageData> = emptyList()
+        }
+        val descriptor = ProviderDescriptor.from(emptyProvider, hasInterceptor = false, hasVerifier = false)
+        val remote = RemoteMainAPI(RemoteMainAPI.Meta.from("/plugins/empty.cs3", descriptor.toJson()))
+        assertTrue(remote.mainPage.isEmpty(), "Empty mainPage must stay empty instead of emitting MainPageData(\"\", \"\", false)")
+    }
+
+    @Test
+    fun settingsRpcRefreshesDynamicProviderMainPageAndApiRepositoryDynamically() = runBlocking {
+        val freshDir = if (com.lagradost.desktop.runtime.AndroidRuntime.isInitialized) null
+        else java.io.File.createTempFile("dynamic-mainpage", "").also { it.delete(); it.mkdirs(); it.deleteOnExit() }
+        if (!com.lagradost.desktop.runtime.AndroidRuntime.isInitialized || com.lagradost.desktop.runtime.ContextImpl.appResourceTable == null) {
+            com.lagradost.desktop.DesktopBootstrap.init(freshDir ?: com.lagradost.desktop.runtime.AndroidRuntime.dataDir)
+        }
+
+        val path = "/plugins/ultima.cs3"
+        val sectionsKey = "ultima_sections_test_key"
+        val dynamicProvider = object : PlainProvider() {
+            override var name = "UltimaDynamic"
+            override val hasMainPage = true
+            override val mainPage: List<MainPageData>
+                get() {
+                    val raw = com.lagradost.cloudstream3.CloudStreamApp.getKey<String>(sectionsKey).orEmpty()
+                    if (raw.isBlank()) return emptyList()
+                    return raw.split(",").map { part ->
+                        val (label, url) = part.split("|")
+                        MainPageData(label, url, false)
+                    }
+                }
+        }
+        try {
+            com.lagradost.desktop.runtime.WipeGuard.allow {
+                com.lagradost.cloudstream3.CloudStreamApp.removeKey(sectionsKey)
+            }
+            registerWorkerProvider(path, dynamicProvider)
+            val rpc = connectToWorker()
+            val remote = remoteFor(path, dynamicProvider, rpc)
+            val clone = remote.cloned("UltimaClone", "https://clone.test", "en")
+            APIHolder.allProviders.add(remote)
+            APIHolder.allProviders.add(clone)
+            registeredApis += remote
+            registeredApis += clone
+
+            val repo = com.lagradost.cloudstream3.ui.APIRepository(remote)
+            assertTrue(remote.mainPage.isEmpty(), "Initial dynamic mainPage should be empty")
+            assertTrue(repo.mainPage.isEmpty(), "APIRepository.mainPage should initially be empty")
+
+            // Simulate settings RPC pushing new section config into worker
+            val payload = mapper.createObjectNode().apply {
+                val store = mapper.createObjectNode()
+                store.set<JsonNode>(
+                    sectionsKey,
+                    mapper.createObjectNode().put("t", "s").put("v", "\"Trending|/trending,New|/new\""),
+                )
+                set<JsonNode>("store", store)
+            }
+            val reply = rpc.call("settings", payload, 10_000)
+            IsolatedHost.applyProviderMainPages(reply)
+
+            val expected = listOf(
+                MainPageData("Trending", "/trending", false),
+                MainPageData("New", "/new", false),
+            )
+            assertEquals(expected, remote.mainPage, "RemoteMainAPI.mainPage must reflect updated sections without restart")
+            assertEquals(expected, repo.mainPage, "APIRepository.mainPage must dynamically reflect updated RemoteMainAPI.mainPage")
+            assertEquals(expected, clone.mainPage, "Cloned RemoteMainAPI must also reflect updated parent sections")
+
+            // Removing all sections must clear mainPage back to empty (no blank fallback)
+            val clearPayload = mapper.createObjectNode().apply {
+                val store = mapper.createObjectNode()
+                store.set<JsonNode>(sectionsKey, mapper.createObjectNode().put("t", "rm"))
+                set<JsonNode>("store", store)
+            }
+            val clearReply = rpc.call("settings", clearPayload, 10_000)
+            IsolatedHost.applyProviderMainPages(clearReply)
+
+            assertTrue(remote.mainPage.isEmpty(), "Cleared dynamic mainPage must remain empty")
+            assertTrue(repo.mainPage.isEmpty(), "APIRepository.mainPage must reflect cleared empty list")
+        } finally {
+            com.lagradost.desktop.runtime.WipeGuard.allow {
+                com.lagradost.cloudstream3.CloudStreamApp.removeKey(sectionsKey)
+            }
+        }
+    }
 }

@@ -109,6 +109,12 @@ object ExtensionKeyRegistry {
         frames.anyMatch { it.declaringClass.classLoader is BaseDexClassLoader }
     }
 
+    private fun isUiThread(): Boolean =
+        java.awt.EventQueue.isDispatchThread() || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+
+    private fun isActiveSettingsSessionUiCommit(): Boolean =
+        Isolation.isSettingsSessionActive() && isUiThread()
+
     internal fun onPreferencesCommitted(store: String, putKeys: Set<String>, removedKeys: Set<String>, cleared: Boolean) {
         if (store !in TRACKED_STORES) return
         // Fast path: normal app writes to app-reserved prefixes (0/..., desktop_*, result_*, auth_tokens/..., etc.)
@@ -117,7 +123,8 @@ object ExtensionKeyRegistry {
         val candidateRemovals = removedKeys.filter { !isAppReserved(it) }
         if (!cleared && candidatePuts.isEmpty() && candidateRemovals.isEmpty()) return
 
-        if (!isExtensionOnStack()) return
+        val inSettingsSession = isActiveSettingsSessionUiCommit()
+        if (!inSettingsSession && !isExtensionOnStack()) return
 
         var registryChanged = false
         var shouldSync = false
@@ -142,7 +149,7 @@ object ExtensionKeyRegistry {
             if (set.isEmpty()) keys.remove(store)
             if (registryChanged) saveLocked()
         }
-        if (shouldSync) {
+        if (shouldSync && !Isolation.isSettingsSessionActive()) {
             com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
                 IsolatedHost.notifySettingsChanged()
             })

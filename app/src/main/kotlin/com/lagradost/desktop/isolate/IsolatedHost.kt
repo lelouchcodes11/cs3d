@@ -504,9 +504,35 @@ object IsolatedHost {
             if (hash == settingsHash) return
             // only what changed since the last copy, and what was removed: the whole copy each time put back keys the user had cleared and wrote the
             // app's older value over one the extension had changed in the sandbox
-            rpc.call("settings", settingsDelta(lastSentSettings, snapshot), 30_000)
+            val reply = rpc.call("settings", settingsDelta(lastSentSettings, snapshot), 30_000)
             lastSentSettings = snapshot
             settingsHash = hash
+            applyProviderMainPages(reply)
+        }
+    }
+
+    internal fun applyProviderMainPages(reply: JsonNode?) {
+        val providersNode = reply?.get("providers")?.takeIf { it.isArray } ?: return
+        val byKey = HashMap<Pair<String, String>, List<com.lagradost.cloudstream3.MainPageData>>()
+        for (entry in providersNode) {
+            val path = entry.get("path")?.asText()?.takeIf { it.isNotBlank() } ?: continue
+            val name = entry.get("name")?.asText()?.takeIf { it.isNotBlank() } ?: continue
+            val pagesNode = entry.get("mainPage")?.takeIf { it.isArray } ?: continue
+            val pages = pagesNode.mapNotNull { node ->
+                runCatching {
+                    val desc = mapper.treeToValue(node, ProviderDescriptor.MainPageDescriptor::class.java)
+                    com.lagradost.cloudstream3.MainPageData(desc.name, desc.data, desc.horizontal)
+                }.getOrNull()
+            }
+            byKey[path to name] = pages
+        }
+        if (byKey.isEmpty()) return
+        for (api in com.lagradost.cloudstream3.APIHolder.allProviders.toList()) {
+            if (api !is RemoteMainAPI) continue
+            val updated = byKey[api.providerPath to api.providerName]
+                ?: api.cloneParentName?.let { parent -> byKey[api.providerPath to parent] }
+                ?: continue
+            api.updateMainPage(updated)
         }
     }
 

@@ -140,6 +140,7 @@ open class Dialog : DialogInterface, Window.Callback, LifecycleOwner {
         mLifecycle.currentState = Lifecycle.State.RESUMED
         mShowing = true
         showing.remove(this); showing.add(this)
+        notifyShown(this)
         AndroidRuntime.host.showDialog(this)
         mOnShowListener?.onShow(this)
     }
@@ -154,6 +155,7 @@ open class Dialog : DialogInterface, Window.Callback, LifecycleOwner {
             mShowing = false
             showing.remove(this)
             AndroidRuntime.host.dismissDialog(this)
+            notifyDismissed(this)
         }
     }
 
@@ -166,9 +168,13 @@ open class Dialog : DialogInterface, Window.Callback, LifecycleOwner {
         mShowing = false
         showing.remove(this)
         AndroidRuntime.host.dismissDialog(this)
-        onStop()
-        mLifecycle.currentState = Lifecycle.State.CREATED
-        mOnDismissListener?.onDismiss(this)
+        try {
+            onStop()
+            mLifecycle.currentState = Lifecycle.State.CREATED
+            mOnDismissListener?.onDismiss(this)
+        } finally {
+            notifyDismissed(this)
+        }
     }
 
     override fun cancel() {
@@ -234,6 +240,27 @@ open class Dialog : DialogInterface, Window.Callback, LifecycleOwner {
     companion object {
         /** The dialogs that are up, the newest last */
         private val showing = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
+
+        private val shownListeners = java.util.concurrent.CopyOnWriteArrayList<(Dialog) -> Unit>()
+        private val dismissedListeners = java.util.concurrent.CopyOnWriteArrayList<(Dialog) -> Unit>()
+
+        /** Registers observers invoked when any [Dialog] is shown or dismissed/hidden on the main thread. */
+        fun addLifecycleListener(onShown: (Dialog) -> Unit, onDismissed: (Dialog) -> Unit) {
+            shownListeners.add(onShown)
+            dismissedListeners.add(onDismissed)
+        }
+
+        private fun notifyShown(dialog: Dialog) {
+            for (listener in shownListeners) {
+                runCatching { listener(dialog) }
+            }
+        }
+
+        private fun notifyDismissed(dialog: Dialog) {
+            for (listener in dismissedListeners) {
+                runCatching { listener(dialog) }
+            }
+        }
 
         /** The Back callbacks of the newest dialog that is up (androidx.activity.compose.BackHandler registers there), or null */
         @JvmStatic

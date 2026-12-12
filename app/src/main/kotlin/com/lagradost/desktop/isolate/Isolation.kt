@@ -134,16 +134,80 @@ object Isolation {
             .onSuccess { Log.i(TAG, "${newFile.name} prepared before the swap in ${System.currentTimeMillis() - started} ms") }
     }
 
+    private val settingsSessionLock = Any()
+    private var settingsOpeningDepth = 0
+    private val trackedSettingsDialogs: MutableSet<android.app.Dialog> =
+        java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
+
+    @Volatile
+    internal var onSettingsSessionSync: () -> Unit = { IsolatedHost.notifySettingsChanged() }
+
+    init {
+        android.app.Dialog.addLifecycleListener(
+            onShown = ::onSettingsDialogShown,
+            onDismissed = ::onSettingsDialogDismissed,
+        )
+    }
+
+    /** True while an extension settings page is opening or any dialog opened during that settings session remains shown. */
+    fun isSettingsSessionActive(): Boolean = synchronized(settingsSessionLock) {
+        settingsOpeningDepth > 0 || trackedSettingsDialogs.isNotEmpty()
+    }
+
+    internal fun onSettingsDialogShown(dialog: android.app.Dialog) {
+        synchronized(settingsSessionLock) {
+            if (settingsOpeningDepth > 0 || trackedSettingsDialogs.isNotEmpty()) {
+                trackedSettingsDialogs.add(dialog)
+            }
+        }
+    }
+
+    internal fun onSettingsDialogDismissed(dialog: android.app.Dialog) {
+        val shouldNotify = synchronized(settingsSessionLock) {
+            val removed = trackedSettingsDialogs.remove(dialog)
+            removed && settingsOpeningDepth == 0 && trackedSettingsDialogs.isEmpty()
+        }
+        if (shouldNotify) {
+            onSettingsSessionSync()
+        }
+    }
+
+    internal fun resetSettingsSessionForTest() {
+        synchronized(settingsSessionLock) {
+            settingsOpeningDepth = 0
+            trackedSettingsDialogs.clear()
+        }
+        onSettingsSessionSync = { IsolatedHost.notifySettingsChanged() }
+    }
+
+    internal fun runSettingsSession(action: () -> Unit) {
+        synchronized(settingsSessionLock) { settingsOpeningDepth++ }
+        try {
+            runCatching { action() }.onFailure { Log.w(TAG, "settings page: $it") }
+        } finally {
+            // Posted after action() so any DialogFragment.show() / Handler.post scheduled during open(context)
+            // executes first and registers its Dialog before we check whether any dialogs remain open.
+            java.awt.EventQueue.invokeLater {
+                val shouldNotify = synchronized(settingsSessionLock) {
+                    if (settingsOpeningDepth > 0) settingsOpeningDepth--
+                    settingsOpeningDepth == 0 && trackedSettingsDialogs.isEmpty()
+                }
+                if (shouldNotify) {
+                    onSettingsSessionSync()
+                }
+            }
+        }
+    }
+
     /**
      * The settings page of an extension in the sandbox. The page is code of the extension that needs the app's window, so it is run in the app: on this click and not
-     * before, from a copy of the extension that registers nothing (its search and links stay in the sandbox). What the page saves reaches the sandbox with its next call.
+     * before, from a copy of the extension that registers nothing (its search and links stay in the sandbox). What the page saves reaches the sandbox when its dialog closes.
      */
     suspend fun openSettings(context: android.content.Context, path: String): Boolean {
         val plugin = com.lagradost.cloudstream3.plugins.PluginManager.settingsOnlyInstance(context, File(path)) ?: return false
         val open = plugin.openSettings ?: return false
         java.awt.EventQueue.invokeLater {
-            runCatching { open(context) }.onFailure { Log.w(TAG, "settings page: $it") }
-            IsolatedHost.notifySettingsChanged()
+            runSettingsSession { open(context) }
         }
         return true
     }

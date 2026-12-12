@@ -78,7 +78,7 @@ class APIRepository(val api: MainAPI) {
     val providerType = api.providerType
     val name = api.name
     val mainUrl = api.mainUrl
-    val mainPage = api.mainPage
+    val mainPage get() = api.mainPage
     val hasQuickSearch = api.hasQuickSearch
     val vpnStatus = api.vpnStatus
 

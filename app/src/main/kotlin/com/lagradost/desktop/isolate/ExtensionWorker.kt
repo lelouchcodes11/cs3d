@@ -19,6 +19,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.syncproviders.SyncIdName
+import com.lagradost.cloudstream3.utils.AppContextUtils.updateHasTrailers
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.desktop.DesktopBootstrap
@@ -149,7 +150,10 @@ object ExtensionWorker {
             "stats" -> Runtime.getRuntime().let { r -> mapper.createObjectNode().put("usedMb", (r.totalMemory() - r.freeMemory()) / 1_048_576).put("committedMb", r.totalMemory() / 1_048_576).put("maxMb", r.maxMemory() / 1_048_576).put("threads", Thread.activeCount()) }
             // what the tests ask: what this process can do on the PC (only when the app that started it asked for the probe)
             "probe" -> if (System.getProperty("cloudstream.workerprobe") != null) SandboxProbe.run(b) else error("unknown operation probe")
-            "settings" -> { applySettings(b); null }
+            "settings" -> {
+                applySettings(b)
+                providerMainPagesSnapshot()
+            }
             "clearCooldowns" -> {
                 com.lagradost.desktop.runtime.web.CloudflareGate.clearRetryCooldowns()
                 null
@@ -273,6 +277,26 @@ object ExtensionWorker {
             }
             MainAPI.settingsForProvider.enableAdult = defaultPrefs.getBoolean(ctx.getString(R.string.enable_nsfw_on_providers_key), false)
         }
+        runCatching { ctx.updateHasTrailers() }
+    }
+
+    internal fun providerMainPagesSnapshot(): JsonNode {
+        val providers = mapper.createArrayNode()
+        for (p in APIHolder.allProviders.toList()) {
+            if (p is RemoteMainAPI) continue
+            val path = p.sourcePlugin ?: continue
+            val mainPage = runCatching {
+                p.mainPage.map { ProviderDescriptor.MainPageDescriptor(it.name, it.data, it.horizontalImages) }
+            }.onFailure {
+                Log.w(TAG, "could not refresh mainPage for ${p.name}: ${it.message}")
+            }.getOrNull() ?: continue
+            val entry = mapper.createObjectNode()
+                .put("path", path)
+                .put("name", p.name)
+            entry.set<JsonNode>("mainPage", mapper.valueToTree(mainPage))
+            providers.add(entry)
+        }
+        return mapper.createObjectNode().also { it.set<JsonNode>("providers", providers) }
     }
 
     private fun merge(prefs: android.content.SharedPreferences, settings: JsonNode?) {

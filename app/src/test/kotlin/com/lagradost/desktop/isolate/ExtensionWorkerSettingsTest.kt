@@ -50,4 +50,34 @@ class ExtensionWorkerSettingsTest {
         assertNotSame(afterDns2, app.baseClient, "switching DNS back must rebuild app.baseClient")
         assertFalse(MainAPI.settingsForProvider.enableAdult, "disabling adult must apply immediately")
     }
+
+    @Test
+    fun trailerSettingUpdatesLoadResponseIsTrailersEnabledOnInitialSyncAndToggle() {
+        val freshDir = if (AndroidRuntime.isInitialized) null else File.createTempFile("worker-trailers", "").also { it.delete(); it.mkdirs(); it.deleteOnExit() }
+        if (!AndroidRuntime.isInitialized || com.lagradost.desktop.runtime.ContextImpl.appResourceTable == null) {
+            DesktopBootstrap.init(freshDir ?: AndroidRuntime.dataDir)
+        }
+        val ctx = AndroidRuntime.context
+        val trailersKey = ctx.getString(R.string.show_trailers_key)
+        val prevTrailers = com.lagradost.cloudstream3.LoadResponse.isTrailersEnabled
+        fun trailerPayload(enabled: Boolean) = mapper.createObjectNode().apply {
+            val def = mapper.createObjectNode()
+            def.set<com.fasterxml.jackson.databind.JsonNode>(
+                trailersKey,
+                mapper.createObjectNode().put("t", "b").put("v", enabled),
+            )
+            set<com.fasterxml.jackson.databind.JsonNode>("default", def)
+        }
+        try {
+            com.lagradost.cloudstream3.LoadResponse.isTrailersEnabled = true
+            ExtensionWorker.applySettings(trailerPayload(false))
+            assertFalse(com.lagradost.cloudstream3.LoadResponse.isTrailersEnabled, "initial sync with show_trailers_key=false must disable trailers")
+
+            ExtensionWorker.applySettings(trailerPayload(true))
+            assertTrue(com.lagradost.cloudstream3.LoadResponse.isTrailersEnabled, "toggling show_trailers_key=true must re-enable trailers")
+        } finally {
+            ExtensionWorker.applySettings(trailerPayload(prevTrailers))
+            com.lagradost.cloudstream3.LoadResponse.isTrailersEnabled = prevTrailers
+        }
+    }
 }
