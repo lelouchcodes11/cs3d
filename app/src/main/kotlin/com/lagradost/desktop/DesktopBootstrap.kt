@@ -93,6 +93,28 @@ object DesktopBootstrap {
         resourceIndexValue ?: IndexedResourceTable(DesktopBootstrap::class.java.classLoader).also { resourceIndexValue = it }
     }
 
+    internal fun isResourceIndexLoaded(): Boolean = synchronized(resourceIndexLock) { resourceIndexValue != null }
+
+    /**
+     * Delegating [com.lagradost.desktop.runtime.res.ResourceTable] that defers constructing [IndexedResourceTable]
+     * until a resource is actually accessed or background preloading completes.
+     */
+    internal class LazyResourceTable(
+        private val supplier: () -> com.lagradost.desktop.runtime.res.ResourceTable,
+    ) : com.lagradost.desktop.runtime.res.ResourceTable {
+        private val resolved: com.lagradost.desktop.runtime.res.ResourceTable get() = supplier()
+
+        override fun get(id: Int, config: android.content.res.Configuration) = resolved.get(id, config)
+        override fun getIdentifier(type: String, name: String) = resolved.getIdentifier(type, name)
+        override fun getResourceName(id: Int) = resolved.getResourceName(id)
+        override fun getPackageName(): String = "com.lagradost.cloudstream3"
+        override fun openFile(path: String) = resolved.openFile(path)
+        override fun isBinaryXml(path: String) = resolved.isBinaryXml(path)
+        override fun getStyle(styleId: Int, config: android.content.res.Configuration) = resolved.getStyle(styleId, config)
+        override fun openAsset(name: String) = resolved.openAsset(name)
+        override fun listAssets(path: String) = resolved.listAssets(path)
+    }
+
     /** Starts the app's task. Must run on the main thread after [initApplication]. */
     fun launch(link: String? = null) = ActivityStack.start(launcherIntent(link))
 
@@ -158,6 +180,61 @@ object DesktopBootstrap {
         CommonActivity.setActivityInstance(act)
         return act
     }
+
+    /**
+     * Lightweight bootstrap for [com.lagradost.desktop.isolate.ExtensionWorker]: initializes the Android runtime,
+     * security providers, application, and activity context without synchronously constructing [IndexedResourceTable].
+     */
+    fun initWorker(dataDir: File): MainActivity {
+        runCatching { Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) }
+        AndroidRuntime.init(dataDir)
+        TrustStore.installAsync(AndroidRuntime.dataDir)
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            Security.addProvider(BouncyCastleProvider())
+        }
+
+        ContextImpl.appResourceTable = LazyResourceTable { resourceIndex() }
+        ContextImpl.invalidateResources()
+        val application = CloudStreamApp()
+        AndroidRuntime.startApplication(application)
+        com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
+
+        val act = MainActivity()
+        act.attach(AndroidRuntime.context, application)
+        activity = act
+        CommonActivity.setActivityInstance(act)
+        return act
+    }
+
+    /**
+     * Minimal non-UI setup for [com.lagradost.desktop.isolate.ExtensionWorker] before RPC starts:
+     * skips UI-only work (`loadThemes`, `updateTv`, `SafeFile.check`), skips redundant pre-settings `initClient()`,
+     * and defers heavy warmup to [warmWorkerAsync] after `RpcPeer.start()`.
+     */
+    fun onCreateWorker(act: MainActivity) {
+        CommonActivity.setActivityInstance(act)
+        com.lagradost.desktop.net.ActiveProviders.install()
+    }
+
+    /**
+     * Background warmup executed after `RpcPeer.start()` in [com.lagradost.desktop.isolate.ExtensionWorker]
+     * so `ping` is answered immediately without blocking on [IndexedResourceTable] or provider/NewPipe warmup.
+     */
+    fun warmWorkerAsync(act: MainActivity): Thread = Thread({
+        runCatching {
+            val table = resourceIndex()
+            ContextImpl.appResourceTable = table
+            ContextImpl.invalidateResources()
+        }
+        runCatching {
+            initAll()
+            apis = allProviders.distinctBy { it }
+        }
+        runCatching {
+            org.schabi.newpipe.extractor.NewPipe.init(com.lagradost.cloudstream3.DownloaderTestImpl.getInstance())
+        }
+        runCatching { act.loadCache() }
+    }, "worker-warmup").apply { isDaemon = true; start() }
 
     /**
      * Native UI: the runtime, the application, and a MainActivity instance that is only the engine's

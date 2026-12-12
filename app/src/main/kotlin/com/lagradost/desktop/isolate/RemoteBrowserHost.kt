@@ -723,6 +723,8 @@ object RemoteBrowserHost {
         for (p in pages.values.toList()) if (path == null || p.path == path) close(p)
     }
 
+    internal fun activePageCount(): Int = pages.size
+
     /** A check that is still on this long after it appeared is shown to the user */
     private const val CHALLENGE_SHOW_MS = 6_000L
     private const val PAGE_IDLE_MS = 5 * 60_000L

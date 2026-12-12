@@ -714,6 +714,31 @@ object PluginManager {
     /** The sandbox process (see ExtensionWorker) loads its extensions with this: it does nothing else, so no gate and no second sandbox */
     suspend fun loadPluginFile(context: Context, file: File, data: PluginData): Boolean = loadPluginNow(context, file, data)
 
+    /**
+     * Reads `manifest.json` directly from a `.cs3` ZIP archive without constructing a [PathClassLoader]
+     * (which would eagerly trigger [com.lagradost.desktop.dex.DexCache.jarFor] on the host).
+     */
+    internal fun readManifestFromArchive(file: File): BasePlugin.Manifest? {
+        java.util.zip.ZipFile(file).use { zip ->
+            val entry = zip.getEntry("manifest.json") ?: return null
+            zip.getInputStream(entry).use { stream ->
+                InputStreamReader(stream, Charsets.UTF_8).use { reader ->
+                    return parseJson<BasePlugin.Manifest>(reader.readText())
+                }
+            }
+        }
+    }
+
+    @Volatile
+    internal var pathClassLoaderFactory: (String, ClassLoader) -> PathClassLoader = { path, parent ->
+        PathClassLoader(path, parent)
+    }
+
+    @Volatile
+    internal var tryLoadPlugin: suspend (File, PluginData) -> Boolean = { file, data ->
+        com.lagradost.desktop.isolate.Isolation.tryLoad(file, data)
+    }
+
     private suspend fun loadPluginNow(context: Context, file: File, data: PluginData): Boolean {
         val fileName = file.nameWithoutExtension
         val filePath = file.absolutePath
@@ -722,20 +747,15 @@ object PluginManager {
         // desktop: extensions are untrusted code; from the first one on, the sandbox watches what they do (Settings > General > Security)
         com.lagradost.desktop.sandbox.PluginSandbox.ensureInstalled()
 
+        var loader: PathClassLoader? = null
+        var loaderRegistered = false
         return try {
             // Desktop: upstream marks the file read-only here (Android 14 dynamic code loading rule).
             // That is not needed on desktop and would prevent replacing the file on Windows.
 
-            val loader = PathClassLoader(filePath, context.classLoader)
-            var manifest: BasePlugin.Manifest
-            loader.getResourceAsStream("manifest.json").use { stream ->
-                if (stream == null) {
-                    Log.e(TAG, "Failed to load plugin  $fileName: No manifest found")
-                    return false
-                }
-                InputStreamReader(stream).use { reader ->
-                    manifest = parseJson<BasePlugin.Manifest>(reader.readText())
-                }
+            val manifest = readManifestFromArchive(file) ?: run {
+                Log.e(TAG, "Failed to load plugin  $fileName: No manifest found")
+                return false
             }
 
             val name: String = manifest.name ?: "NO NAME".also {
@@ -770,21 +790,24 @@ object PluginManager {
             }
             if (skip) {
                 Log.w(TAG, "Plugin ${data.internalName} from ${data.url} is not loaded: another repository's copy of it is (same name, same or newer version)")
-                currentlyLoading = null
                 return true
             }
             twinToUnload?.let { unloadPlugin(it) }
 
             // desktop: the extension runs in the sandbox process (a Windows AppContainer) when it can; none of its code is loaded into the app then
-            if (com.lagradost.desktop.isolate.Isolation.tryLoad(file, data.copy(version = version))) {
+            if (tryLoadPlugin(file, data.copy(version = version))) {
                 Log.i(TAG, "Loaded plugin ${data.internalName} into the sandbox")
-                currentlyLoading = null
                 return true
             }
 
+            val pluginClassName = manifest.pluginClassName
+                ?: throw IllegalStateException("Missing pluginClassName in manifest.json of $filePath")
+            val createdLoader = pathClassLoaderFactory(filePath, context.classLoader)
+            loader = createdLoader
+
             @Suppress("UNCHECKED_CAST")
             val pluginClass: Class<*> =
-                loader.loadClass(manifest.pluginClassName) as Class<out BasePlugin?>
+                createdLoader.loadClass(pluginClassName) as Class<out BasePlugin?>
             val pluginInstance: BasePlugin =
                 pluginClass.getDeclaredConstructor().newInstance() as BasePlugin
 
@@ -808,7 +831,8 @@ object PluginManager {
                 plugins[filePath] = pluginInstance
             }
             synchronized(classLoaders) {
-                classLoaders[loader] = pluginInstance
+                classLoaders[createdLoader] = pluginInstance
+                loaderRegistered = true
             }
             synchronized(urlPlugins) {
                 urlPlugins[data.url ?: filePath] = pluginInstance
@@ -819,7 +843,6 @@ object PluginManager {
                 pluginInstance.load()
             }
             Log.i(TAG, "Loaded plugin ${data.internalName} successfully")
-            currentlyLoading = null
             true
         } catch (e: Throwable) {
             if (e is com.lagradost.desktop.isolate.Isolation.Blocked) {
@@ -834,8 +857,12 @@ object PluginManager {
                     Toast.LENGTH_LONG
                 )
             }
-            currentlyLoading = null
             false
+        } finally {
+            if (!loaderRegistered) {
+                runCatching { loader?.close() }
+            }
+            currentlyLoading = null
         }
     }
 
@@ -855,14 +882,16 @@ object PluginManager {
     suspend fun settingsOnlyInstanceResult(context: Context, file: File): SettingsOnlyResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val path = file.absolutePath
         synchronized(settingsOnly) { settingsOnly[path] }?.let { return@withContext SettingsOnlyResult.Loaded(it) }
+        var loader: PathClassLoader? = null
+        var loaderRegistered = false
         try {
-            val loader = PathClassLoader(path, context.classLoader)
-            val stream = loader.getResourceAsStream("manifest.json")
+            val manifest = readManifestFromArchive(file)
                 ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing manifest.json in $path"))
-            val manifest = stream.use { s -> parseJson<BasePlugin.Manifest>(InputStreamReader(s).readText()) }
             val className = manifest.pluginClassName
                 ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing pluginClassName in manifest.json of $path"))
-            val raw = loader.loadClass(className).getDeclaredConstructor().newInstance()
+            val createdLoader = pathClassLoaderFactory(path, context.classLoader)
+            loader = createdLoader
+            val raw = createdLoader.loadClass(className).getDeclaredConstructor().newInstance()
             if (raw is BasePlugin && raw !is Plugin) {
                 return@withContext SettingsOnlyResult.Skipped("BasePlugin does not support settings pages")
             }
@@ -875,7 +904,10 @@ object PluginManager {
                 @Suppress("DEPRECATION")
                 instance.resources = Resources(assets, context.resources.displayMetrics, context.resources.configuration)
             }
-            synchronized(classLoaders) { classLoaders[loader] = instance }
+            synchronized(classLoaders) {
+                classLoaders[createdLoader] = instance
+                loaderRegistered = true
+            }
             synchronized(settingsOnlyLock) {
                 val previousSuppressed = BasePlugin.registrationSuppressed
                 BasePlugin.registrationSuppressed = true
@@ -886,6 +918,10 @@ object PluginManager {
         } catch (t: Throwable) {
             Log.e(TAG, "settings page of $path: ${Log.getStackTraceString(t)}")
             SettingsOnlyResult.Failed(t)
+        } finally {
+            if (!loaderRegistered) {
+                runCatching { loader?.close() }
+            }
         }
     }
 

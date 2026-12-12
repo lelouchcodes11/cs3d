@@ -32,6 +32,7 @@ class RemoteInterceptor(private val api: RemoteMainAPI, private val link: Extrac
         val description = serializeRequest(request)
         val reply = runBlocking { api.callHost("interceptOpen", 180_000, "link" to IsolationSerde.write(link, ExtractorLink::class.java), "request" to description) }
         val id = reply.get("id").asLong()
+        IsolatedHost.onInterceptorOpened(id)
         try {
             val linkLoopbackOrigin = loopbackOriginOf(link.url)
             val finalUrlNode = reply.get("finalUrl")?.takeIf { !it.isNull }
@@ -80,6 +81,7 @@ class RemoteInterceptor(private val api: RemoteMainAPI, private val link: Extrac
                 .body(RemoteSource(api, id).buffer().asResponseBody(headers["Content-Type"]?.toMediaTypeOrNull(), length))
                 .build()
         } catch (t: Throwable) {
+            IsolatedHost.onInterceptorClosed(id)
             runCatching { runBlocking { api.callRaw("interceptClose", mapper.createObjectNode().put("id", id), 10_000) } }
             throw t
         }
@@ -156,6 +158,7 @@ class RemoteInterceptor(private val api: RemoteMainAPI, private val link: Extrac
         override fun close() {
             if (closed) return
             closed = true
+            IsolatedHost.onInterceptorClosed(id)
             runCatching { runBlocking { api.callRaw("interceptClose", mapper.createObjectNode().put("id", id), 10_000) } }
         }
 

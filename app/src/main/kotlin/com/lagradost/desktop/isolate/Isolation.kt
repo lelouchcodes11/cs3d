@@ -123,15 +123,32 @@ object Isolation {
     // three at a time, as extensions load (PluginLoadGate): the update check prepares all its updates at once, a CPU burst in both processes while the window is in use
     private val prepareGate = kotlinx.coroutines.sync.Semaphore(3)
 
+    @Volatile
+    internal var sandboxedPathLookup: (String) -> String? = ::sandboxedPathFor
+
+    @Volatile
+    internal var workerPrepareHook: suspend (String) -> Unit = { path -> IsolatedHost.prepare(path) }
+
+    @Volatile
+    internal var hostPrepareHook: (java.io.File) -> java.io.File = { file -> com.lagradost.desktop.dex.DexCache.jarFor(file) }
+
     suspend fun prepareUpdate(oldPath: String, newFile: java.io.File) = prepareGate.withPermit {
         val started = System.currentTimeMillis()
-        runCatching {
-            // the app converts it too (it reads the extension before handing it to the sandbox): both at the same time
-            val here = java.util.concurrent.CompletableFuture.supplyAsync { com.lagradost.desktop.dex.DexCache.jarFor(newFile) }
-            if (sandboxedPathFor(oldPath) != null) IsolatedHost.prepare(newFile.absolutePath)
-            here.get(120, java.util.concurrent.TimeUnit.SECONDS)
-        }.onFailure { Log.d(TAG, "${newFile.name} not prepared: $it") }
-            .onSuccess { Log.i(TAG, "${newFile.name} prepared before the swap in ${System.currentTimeMillis() - started} ms") }
+        IsolatedHost.beginPrepare()
+        try {
+            runCatching {
+                if (sandboxedPathLookup(oldPath) != null) {
+                    workerPrepareHook(newFile.absolutePath)
+                } else {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        hostPrepareHook(newFile)
+                    }
+                }
+            }.onFailure { Log.d(TAG, "${newFile.name} not prepared: $it") }
+                .onSuccess { Log.i(TAG, "${newFile.name} prepared before the swap in ${System.currentTimeMillis() - started} ms") }
+        } finally {
+            IsolatedHost.endPrepare()
+        }
     }
 
     private val settingsSessionLock = Any()
