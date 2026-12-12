@@ -67,7 +67,9 @@ import com.lagradost.desktop.ui.fluent.RichSectionHeader
 import com.lagradost.desktop.ui.fluent.scrollEdgeFade
 import com.lagradost.desktop.ui.fluent.Shelf
 import com.lagradost.desktop.ui.fluent.typeLabel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 private val gutter = 36.dp
 
@@ -168,7 +170,9 @@ internal var exploreHeroShownSince = System.currentTimeMillis()
 /** The first five of the first list, large, rotating: backdrop, title, score and a button to look for it */
 @Composable
 internal fun ExploreHero(first: ExploreRow) {
-    val items by produceState<List<TmdbCard>>(emptyList(), first) { value = runCatching { first.load() }.getOrDefault(emptyList()).filter { it.backdrop != null }.take(5) }
+    val items by produceState<List<TmdbCard>>(emptyList(), first) {
+        value = runCatching { withContext(Dispatchers.IO) { first.load() } }.getOrDefault(emptyList()).filter { it.backdrop != null }.take(5)
+    }
     if (items.isEmpty()) return
     var index by remember(items) { mutableStateOf(0) }
     val source = rememberInteraction()
@@ -240,7 +244,7 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
     // null while loading, an empty list when it failed
     val cards by produceState<List<TmdbCard>?>(null, row, attempt) {
         value = null
-        value = runCatching { row.load() }.getOrDefault(emptyList())
+        value = runCatching { withContext(Dispatchers.IO) { row.load() } }.getOrDefault(emptyList())
     }
     // "See all": the whole list in a grid, its next pages asked for as it is scrolled to the end (a shelf shows the first 20, a top 10 only ten)
     val seeAll: (() -> Unit)? = cards?.takeIf { it.isNotEmpty() }?.let { first ->
@@ -249,7 +253,7 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
             val all = first.toMutableList()
             val seen = first.mapTo(HashSet()) { it.url }
             val more: suspend () -> Pair<List<com.lagradost.cloudstream3.SearchResponse>, Boolean> = {
-                val next = runCatching { row.loadPage(page + 1) }.getOrDefault(emptyList())
+                val next = runCatching { withContext(Dispatchers.IO) { row.loadPage(page + 1) } }.getOrDefault(emptyList())
                 if (next.isNotEmpty()) { page++; all += next.filter { seen.add(it.url) } }
                 all.toList() to (next.isNotEmpty() && page < 25)
             }

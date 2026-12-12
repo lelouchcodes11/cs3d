@@ -34,7 +34,6 @@ import kotlinx.coroutines.withContext
 /** Settings > Stremio add-ons, TV playlists and torrents: the IPTV playlists, each a source of its own (see [IptvPlaylists]) */
 @Composable
 internal fun IptvCards() {
-    IptvPlaylists.load()
     AddPlaylistCard()
     for (p in IptvPlaylists.playlists.toList()) PlaylistCard(p)
 }

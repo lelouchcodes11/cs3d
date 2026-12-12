@@ -109,6 +109,13 @@ object TorrentEngine {
     var version by mutableStateOf<String?>(null)
         private set
 
+    /** An engine this app can drive is on the disk (one of the new "Silo" line, installed by 1.1.3 and earlier, is not: it is replaced) */
+    var installed by mutableStateOf(false)
+        private set
+
+    var sizeMb by mutableIntStateOf(0)
+        private set
+
     /** SHA-256 of the engine file as it was installed: checked before every start, so a program that was swapped in is never run */
     @Volatile private var binarySha: String? = null
 
@@ -140,7 +147,16 @@ object TorrentEngine {
                 version = p.getString(PREF + "version", null)?.takeIf { binary.isFile }
                 binarySha = p.getString(PREF + "sha256", null)
             }
+            refreshBinaryState()
         }
+    }
+
+    private fun refreshBinaryState() {
+        val f = binary
+        val len = if (f.isFile) f.length() else 0L
+        val v = version
+        installed = len > MIN_SIZE && (v == null || compatible(v))
+        sizeMb = (len / (1024 * 1024)).toInt()
     }
 
     internal fun reloadForTest() {
@@ -161,13 +177,10 @@ object TorrentEngine {
 
     // ------------------------------------------------------------------ files
 
-    private val dir: File get() = File(AndroidRuntime.dataDir, "torrserver").also { it.mkdirs() }
+    private val dir: File get() = File(AndroidRuntime.dataDir, "torrserver")
     val binary: File get() = File(dir, "TorrServer.exe")
-    /** An engine this app can drive is on the disk (one of the new "Silo" line, installed by 1.1.3 and earlier, is not: it is replaced) */
-    val installed: Boolean get() = binary.isFile && binary.length() > MIN_SIZE && (version == null || compatible(version))
-    val sizeMb: Int get() = (binary.length() / (1024 * 1024)).toInt()
-    private val dataDir: File get() = File(dir, "data").also { it.mkdirs() }
-    val cacheDir: File get() = File(dir, "cache").also { it.mkdirs() }
+    private val dataDir: File get() = File(dir, "data")
+    val cacheDir: File get() = File(dir, "cache")
     // inside the folder the engine may write to (see ProcessConfine): the engine itself and its folder stay as only this app can change them
     private val logFile: File get() = File(dataDir, "torrserver.log")
 
@@ -215,7 +228,10 @@ object TorrentEngine {
     }
 
     /** The size of the whole disk cache of the engine in MB (what Settings can clear) */
-    fun diskUseMb(): Long = runCatching { cacheDir.walkBottomUp().filter { it.isFile }.sumOf { it.length() } / (1024 * 1024) }.getOrDefault(0)
+    fun diskUseMb(): Long = runCatching {
+        val cache = cacheDir
+        if (!cache.isDirectory) 0L else cache.walkBottomUp().filter { it.isFile }.sumOf { it.length() } / (1024 * 1024)
+    }.getOrDefault(0)
 
     // the engine is stopped first and waited for: Windows does not delete files a running program holds open
     fun clearCache() {
@@ -315,13 +331,23 @@ object TorrentEngine {
     /** The newest release of the engine this app can use (its tag), or null when GitHub did not answer */
     suspend fun latestTag(): String? = withContext(Dispatchers.IO) { newestRelease()?.tag }
 
+    internal fun shouldPublishInstallProgress(
+        lastProgress: Float,
+        nextProgress: Float,
+        lastUpdateMs: Long,
+        nowMs: Long,
+    ): Boolean = nextProgress >= 1f || (nextProgress - lastProgress) >= 0.01f || (nowMs - lastUpdateMs) >= 100L
+
     private suspend fun downloadBinary() = withContext(Dispatchers.IO) {
         installProgress = 0f
+        var lastProgress = 0f
+        var lastProgressAt = System.currentTimeMillis()
         // the newest MatriX release names the file and states its SHA-256; when GitHub's API is out of reach the release this app knows is installed
         val release = newestRelease() ?: Release(PINNED_TAG, DOWNLOAD_PREFIX + PINNED_TAG + "/" + ASSET, PINNED_SHA256)
         val url = release.url
         val tag: String? = release.tag
         val expected: String? = release.sha256
+        dir.mkdirs()
         val tmp = File(dir, "TorrServer.exe.part")
         val client = app.baseClient.newBuilder().callTimeout(0, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
         client.newCall(Request.Builder().url(url).build()).execute().use { r ->
@@ -337,7 +363,15 @@ object TorrentEngine {
                         if (n < 0) break
                         out.write(buffer, 0, n)
                         done += n
-                        if (total > 0) installProgress = (done.toFloat() / total).coerceIn(0f, 1f)
+                        if (total > 0) {
+                            val p = (done.toFloat() / total).coerceIn(0f, 1f)
+                            val now = System.currentTimeMillis()
+                            if (p != lastProgress && shouldPublishInstallProgress(lastProgress, p, lastProgressAt, now)) {
+                                installProgress = p
+                                lastProgress = p
+                                lastProgressAt = now
+                            }
+                        }
                         if (!isActive) throw kotlinx.coroutines.CancellationException()
                     }
                 }
@@ -360,6 +394,7 @@ object TorrentEngine {
         version = tag ?: "unknown"
         binarySha = actual
         savePrefs()
+        refreshBinaryState()
         Log.i(TAG, "TorrServer ${version} installed (${sizeMb} MB)")
     }
 
@@ -371,6 +406,7 @@ object TorrentEngine {
             version = null
             binarySha = null
             savePrefs()
+            refreshBinaryState()
         }
     }
 
@@ -440,7 +476,7 @@ object TorrentEngine {
         val known = binarySha
         if (known != null && actual == known) return
         // installed by an earlier version of this app, which did not keep the checksum: accepted only when it is the release this app knows
-        if (known == null && (actual == LEGACY_SHA256 || actual == PINNED_SHA256)) { binarySha = actual; version = version ?: if (actual == LEGACY_SHA256) LEGACY_TAG else PINNED_TAG; savePrefs(); return }
+        if (known == null && (actual == LEGACY_SHA256 || actual == PINNED_SHA256)) { binarySha = actual; version = version ?: if (actual == LEGACY_SHA256) LEGACY_TAG else PINNED_TAG; savePrefs(); refreshBinaryState(); return }
         Log.w(TAG, "the torrent engine on the disk does not match what was installed (sha256 $actual)")
         throw TorrentException("The torrent engine file has changed since it was installed, so it was not started. Install it again in Settings > Stremio & torrents.")
     }
@@ -537,6 +573,9 @@ object TorrentEngine {
                 savePrefs()
             }
             verifyBinary()
+            dir.mkdirs()
+            dataDir.mkdirs()
+            cacheDir.mkdirs()
             val command = listOf(binary.absolutePath, "-p", port.toString(), "-i", "127.0.0.1", "-d", dataDir.absolutePath, "-l", logFile.absolutePath, "--dontkill")
             // twice at most: the engine writes its settings file at its first start, so a port can only be put in it from then on
             for (attempt in 0..1) {
@@ -605,6 +644,7 @@ object TorrentEngine {
     /** The settings this app wants: a disk buffer of its own that is deleted with the torrent, no discovery on the home network, a bigger swarm */
     private suspend fun applySettings() {
         if (settingsApplied) return
+        cacheDir.mkdirs()
         val current = post("/settings", JSONObject().put("action", "get"))?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
         current.put("CacheSize", cacheMb.toLong() * 1024 * 1024)
             .put("UseDisk", true).put("TorrentsSavePath", cacheDir.absolutePath).put("RemoveCacheOnDrop", true)
@@ -1593,6 +1633,7 @@ object TorrentEngine {
         dropReaperIntervalMs = 5_000L
         preparedTtlMs = PREPARED_MS
         lingerTtlMs = LINGER_MS
+        refreshBinaryState()
     }
 
     internal fun scheduleDropForTest(hash: String) = drop(hash)
