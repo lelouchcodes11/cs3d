@@ -115,4 +115,80 @@ class DownloadsLifecyclePolicyTest {
 
         assertFalse(latestLive.paused, "Resume state should update immediately from downloadStatusEvent")
     }
+
+    @Test
+    fun rememberLiveCoalescesActiveProgressBurstsToLatestValue() {
+        VideoDownloadManager.downloadStatus[testEpisodeId] = VideoDownloadManager.DownloadType.IsDownloading
+        var latestLive: Live? = null
+        val observedDone = mutableListOf<Long>()
+
+        compose.setContent {
+            FluentTheme {
+                val live = rememberLive(listOf(testEpisode()))
+                latestLive = live
+                if (observedDone.lastOrNull() != live.done) {
+                    observedDone.add(live.done)
+                }
+            }
+        }
+        compose.waitForIdle()
+        observedDone.clear()
+
+        // Hold the EDT while emitting a burst of active progress callbacks from worker threads
+        val edtEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseEdt = java.util.concurrent.CountDownLatch(1)
+        EventQueue.invokeLater {
+            edtEntered.countDown()
+            releaseEdt.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        assertTrue(edtEntered.await(5, java.util.concurrent.TimeUnit.SECONDS), "EDT should enter latch block")
+
+        for (i in 1..20) {
+            VideoDownloadManager.downloadProgressEvent.invoke(Triple(testEpisodeId, i * 50L, 1_000L))
+        }
+        releaseEdt.countDown()
+
+        EventQueue.invokeAndWait { }
+        compose.waitForIdle()
+
+        assertEquals(1_000L, latestLive?.done, "Latest progress value should be applied after coalesced flush")
+        assertEquals(1_000L, latestLive?.total)
+        assertEquals(1.0f, latestLive?.fraction)
+        assertEquals(listOf(1_000L), observedDone, "Burst of 20 active progress callbacks should coalesce into a single UI update")
+    }
+
+    @Test
+    fun rememberLiveClearsBufferedProgressOnTerminalStatus() {
+        VideoDownloadManager.downloadStatus[testEpisodeId] = VideoDownloadManager.DownloadType.IsDownloading
+        var latestLive: Live? = null
+
+        compose.setContent {
+            FluentTheme {
+                latestLive = rememberLive(listOf(testEpisode()))
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(listOf(testEpisodeId), latestLive?.running)
+
+        val edtEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseEdt = java.util.concurrent.CountDownLatch(1)
+        EventQueue.invokeLater {
+            edtEntered.countDown()
+            releaseEdt.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        assertTrue(edtEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        // Emit buffered progress followed by terminal IsDone status while EDT is busy
+        VideoDownloadManager.downloadProgressEvent.invoke(Triple(testEpisodeId, 600L, 1_000L))
+        VideoDownloadManager.downloadStatus[testEpisodeId] = VideoDownloadManager.DownloadType.IsDone
+        VideoDownloadManager.downloadStatusEvent.invoke(testEpisodeId to VideoDownloadManager.DownloadType.IsDone)
+        releaseEdt.countDown()
+
+        EventQueue.invokeAndWait { }
+        compose.waitForIdle()
+
+        val live = requireNotNull(latestLive)
+        assertTrue(live.running.isEmpty(), "Completed download should no longer be running")
+        assertEquals(0L, live.done, "Stale buffered progress must not overwrite completed download state")
+    }
 }

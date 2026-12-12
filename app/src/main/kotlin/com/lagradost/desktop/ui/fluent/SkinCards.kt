@@ -129,8 +129,12 @@ fun SkinPosterCard(
                     Box(Modifier.fillMaxSize().graphicsLayer { alpha = infoState.value }) {
                         Box(Modifier.fillMaxSize().background(SkinCardScrim))
                         InfoPanel(item, width, owned, saved, onPlay ?: onClick, onClick) {
-                            flipped = !saved
-                            toggleList(item, saved)
+                            val target = !saved
+                            flipped = target
+                            toggleList(item, saved) { changed ->
+                                if (changed) status = if (target) WatchType.PLANTOWATCH else WatchType.NONE
+                                if (flipped == target) flipped = null
+                            }
                         }
                     }
                 }
@@ -175,8 +179,8 @@ private fun InfoPanel(item: SearchResponse, width: Dp?, owned: Boolean, saved: B
     }
 }
 
-private fun toggleList(item: SearchResponse, saved: Boolean) {
-    runCatching { CardLibrary.setStatus(item, if (saved) WatchType.NONE else WatchType.PLANTOWATCH) }
+private fun toggleList(item: SearchResponse, saved: Boolean, onResult: ((Boolean) -> Unit)? = null) {
+    CardLibrary.setStatus(item, if (saved) WatchType.NONE else WatchType.PLANTOWATCH, onResult)
 }
 
 /** A round button on a card or on the artwork: outlined and dark, or filled white */

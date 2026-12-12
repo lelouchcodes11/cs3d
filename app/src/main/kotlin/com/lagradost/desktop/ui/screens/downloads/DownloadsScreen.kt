@@ -400,8 +400,12 @@ internal fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>)
     val samples = remember(ids) { java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() }
     val pendingStatus = remember(ids) { java.util.concurrent.ConcurrentHashMap<Int, VideoDownloadManager.DownloadType>() }
     val pendingProgress = remember(ids) { java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, Long>>() }
+    val progressFlushScheduled = remember(ids) { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     fun applyStatus(id: Int, type: VideoDownloadManager.DownloadType) {
+        if (type != VideoDownloadManager.DownloadType.IsDownloading) {
+            pendingProgress.remove(id)
+        }
         states[id] = evOf(id, type, states[id])
         // paused, ended or failed: the speed it had says nothing any more
         if (type != VideoDownloadManager.DownloadType.IsDownloading) {
@@ -411,7 +415,9 @@ internal fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>)
     }
 
     fun applyProgress(id: Int, done: Long, total: Long) {
-        if (total > 0) states[id]?.let { states[id] = it.copy(fraction = (done.toFloat() / total).coerceIn(0f, 1f), done = done, total = total) }
+        val current = states[id] ?: return
+        if (!current.running || current.paused) return
+        if (total > 0) states[id] = current.copy(fraction = (done.toFloat() / total).coerceIn(0f, 1f), done = done, total = total)
         val now = System.nanoTime()
         val last = samples[id]
         if (last == null || done < last.second) samples[id] = now to done
@@ -419,6 +425,13 @@ internal fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>)
             val bps = (done - last.second) * 1e9f / (now - last.first)
             rates[id] = rates[id]?.let { it * 0.6f + bps * 0.4f } ?: bps
             samples[id] = now to done
+        }
+    }
+
+    fun flushPendingProgress() {
+        if (pendingProgress.isEmpty()) return
+        for ((id, pair) in pendingProgress.entries.toList()) {
+            if (pendingProgress.remove(id, pair)) applyProgress(id, pair.first, pair.second)
         }
     }
 
@@ -430,19 +443,18 @@ internal fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>)
                 if (pendingStatus.remove(id, type)) applyStatus(id, type)
             }
         }
-        if (pendingProgress.isNotEmpty()) {
-            for ((id, pair) in pendingProgress.entries.toList()) {
-                if (pendingProgress.remove(id, pair)) applyProgress(id, pair.first, pair.second)
-            }
-        }
+        flushPendingProgress()
     }
 
     DisposableEffect(ids) {
         // the downloader calls these from its worker threads (one per download, at once): the read-modify-writes of the row's state are done on the
-        // UI thread, one after the other (a state or a speed could be lost between two of them). While the window is inactive, buffer the latest
-        // state/progress per episode so worker threads do not flood EventQueue.invokeLater.
+        // UI thread, one after the other (a state or a speed could be lost between two of them). Progress bursts are coalesced through
+        // pendingProgress so worker threads never flood EventQueue.invokeLater, while status transitions stay immediate when active.
         val status: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = { (id, type) ->
             if (id in idSet) {
+                if (type != VideoDownloadManager.DownloadType.IsDownloading) {
+                    pendingProgress.remove(id)
+                }
                 if (timersActiveRef.get()) {
                     java.awt.EventQueue.invokeLater { applyStatus(id, type) }
                 } else {
@@ -452,10 +464,12 @@ internal fun rememberLive(episodes: List<DownloadObjects.DownloadEpisodeCached>)
         }
         val progress: (Triple<Int, Long, Long>) -> Unit = { (id, done, total) ->
             if (id in idSet) {
-                if (timersActiveRef.get()) {
-                    java.awt.EventQueue.invokeLater { applyProgress(id, done, total) }
-                } else {
-                    pendingProgress[id] = done to total
+                pendingProgress[id] = done to total
+                if (timersActiveRef.get() && progressFlushScheduled.compareAndSet(false, true)) {
+                    java.awt.EventQueue.invokeLater {
+                        progressFlushScheduled.set(false)
+                        if (timersActiveRef.get()) flushPendingProgress()
+                    }
                 }
             }
         }

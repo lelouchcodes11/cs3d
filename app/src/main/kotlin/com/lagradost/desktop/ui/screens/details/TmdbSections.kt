@@ -333,6 +333,10 @@ fun TmdbReviews(reviews: List<TmdbReview>, pageWidth: Dp) {
     }
 }
 
+private val reviewMarkdownRegex = Regex("[*_#>]+")
+private val reviewRuleLineRegex = Regex("[-=~]{3,}")
+private val reviewBlankLinesRegex = Regex("\n{3,}")
+
 @Composable
 private fun ReviewCard(r: TmdbReview) {
     val c = Fluent.colors
@@ -340,7 +344,15 @@ private fun ReviewCard(r: TmdbReview) {
     val source = rememberInteraction()
     val shape = RoundedCornerShape(FluentShapes.card)
     // the review is Markdown: its marks, its "---" rules and its runs of empty lines are not shown as text
-    val text = org.jsoup.parser.Parser.unescapeEntities(r.text, false).replace(Regex("[*_#>]+"), "").lines().filterNot { it.trim().matches(Regex("[-=~]{3,}")) }.joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
+    val text = remember(r.text) {
+        org.jsoup.parser.Parser.unescapeEntities(r.text, false)
+            .replace(reviewMarkdownRegex, "")
+            .lines()
+            .filterNot { it.trim().matches(reviewRuleLineRegex) }
+            .joinToString("\n")
+            .replace(reviewBlankLinesRegex, "\n\n")
+            .trim()
+    }
     Column(
         Modifier.fillMaxWidth().clip(shape).background(c.card).hairBorder(c.stroke, shape)
             .fluentClickable(source, true, shape, Role.Button) { open = !open }.padding(20.dp),

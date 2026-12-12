@@ -10,8 +10,10 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import java.util.Locale
@@ -121,8 +123,10 @@ object Tmdb {
 
         private fun dir() = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache/tmdb")
 
+        private val API_KEY_REGEX = Regex("api_key=[^&]+&?")
+
         private fun file(url: String): java.io.File {
-            val noKey = url.replace(Regex("api_key=[^&]+&?"), "")
+            val noKey = url.replace(API_KEY_REGEX, "")
             val hash = java.security.MessageDigest.getInstance("SHA-1").digest(noKey.toByteArray()).joinToString("") { "%02x".format(it) }
             return java.io.File(dir(), "$hash.json")
         }
@@ -230,24 +234,31 @@ object Tmdb {
 
     /** A TMDB list such as "/movie/popular" or "/discover/tv"; [forceMovie] null for lists that mix both (trending/all) */
     suspend fun list(path: String, forceMovie: Boolean?, vararg params: Pair<String, String>): List<TmdbCard> =
-        cards(json(path, *params)?.optJSONArray("results"), forceMovie)
+        withContext(Dispatchers.IO) {
+            cards(json(path, *params)?.optJSONArray("results"), forceMovie)
+        }
 
-    suspend fun collection(id: Int): Pair<String, List<TmdbCard>>? {
-        val j = json("/collection/$id") ?: return null
-        return j.optString("name") to cards(j.optJSONArray("parts"), true).sortedBy { it.year ?: 9999 }
+    suspend fun collection(id: Int): Pair<String, List<TmdbCard>>? = withContext(Dispatchers.IO) {
+        val j = json("/collection/$id") ?: return@withContext null
+        j.optString("name") to cards(j.optJSONArray("parts"), true).sortedBy { it.year ?: 9999 }
     }
 
     // ------------------------------------------------------------------ one title
 
     private val imdbRegex = Regex("tt\\d{6,10}")
     private val tmdbRegex = Regex("tmdb\\W{1,6}(\\d{1,9})", RegexOption.IGNORE_CASE)
+    private val bracketRegex = Regex("[\\[(][^\\])]*[\\])]")
+    private val audioTagRegex = Regex("(?i)\\b(hindi|tamil|telugu|english|dubbed|dual audio|multi audio|sub|dub|uncut)\\b")
+    private val seasonSuffixRegex = Regex("(?i)\\s*[-:]?\\s*season\\s*\\d+.*$")
+    private val multiSpaceRegex = Regex("\\s+")
+    private val trailingYearRegex = Regex("""\b(19|20)\d{2}\s*$""")
 
     /** "Raw (Hindi) [Dub]" -> "Raw", "Naruto - Season 2" -> "Naruto" */
-    private fun cleanTitle(t: String): String = t
-        .replace(Regex("[\\[(][^\\])]*[\\])]"), " ")
-        .replace(Regex("(?i)\\b(hindi|tamil|telugu|english|dubbed|dual audio|multi audio|sub|dub|uncut)\\b"), " ")
-        .replace(Regex("(?i)\\s*[-:]?\\s*season\\s*\\d+.*$"), "")
-        .replace(Regex("\\s+"), " ").trim()
+    internal fun cleanTitle(t: String): String = t
+        .replace(bracketRegex, " ")
+        .replace(audioTagRegex, " ")
+        .replace(seasonSuffixRegex, "")
+        .replace(multiSpaceRegex, " ").trim()
 
     /**
      * Whether what TMDB answered is the title the extension showed. A search takes its first result when none is named alike, and a wrong
@@ -291,12 +302,12 @@ object Tmdb {
     }
 
     /** Films and series for the "Wrong match?" search, best first ("Title 2019" narrows by year) */
-    suspend fun searchCandidates(query: String): List<TmdbCard> {
-        val y = Regex("""\b(19|20)\d{2}\s*$""").find(query.trim())?.value?.trim()
+    suspend fun searchCandidates(query: String): List<TmdbCard> = withContext(Dispatchers.IO) {
+        val y = trailingYearRegex.find(query.trim())?.value?.trim()
         val q = if (y != null) query.trim().removeSuffix(y).trim() else query.trim()
-        if (q.isBlank()) return emptyList()
+        if (q.isBlank()) return@withContext emptyList()
         val all = cards(json("/search/multi", "query" to q)?.optJSONArray("results"), null)
-        return if (y != null) all.sortedBy { if (it.year == y.toInt()) 0 else 1 } else all
+        if (y != null) all.sortedBy { if (it.year == y.toInt()) 0 else 1 } else all
     }
 
     /**
@@ -324,9 +335,9 @@ object Tmdb {
         ))
     }
 
-    suspend fun info(title: String, year: Int?, isMovie: Boolean, hints: Collection<String>, anime: Boolean = false): TmdbInfo? {
+    suspend fun info(title: String, year: Int?, isMovie: Boolean, hints: Collection<String>, anime: Boolean = false): TmdbInfo? = withContext(Dispatchers.IO) {
         // the viewer said which entry it is ("Wrong match?" on the title page), or that none is
-        chosenMatch(title, isMovie)?.let { (m, chosen) -> return if (chosen > 0) load(chosen, m) else null }
+        chosenMatch(title, isMovie)?.let { (m, chosen) -> return@withContext if (chosen > 0) load(chosen, m) else null }
         val joined = hints.joinToString(" ")
         var id = tmdbRegex.find(joined)?.groupValues?.get(1)?.toIntOrNull()
         var movie = isMovie
@@ -372,8 +383,8 @@ object Tmdb {
             // none has the name (a translated title): TMDB's best guess, from a search not narrowed by year when there was one
             if (id == null) id = plainFirst ?: anyFirst
         }
-        val tid = id?.takeIf { it > 0 } ?: return null
-        return load(tid, movie)
+        val tid = id?.takeIf { it > 0 } ?: return@withContext null
+        load(tid, movie)
     }
 
     private fun names(arr: JSONArray?, field: String = "name"): List<String> =
@@ -415,12 +426,12 @@ object Tmdb {
     }
 
     /** A title by its TMDB id (the full cast page opens with the id of the title page it came from) */
-    suspend fun byId(id: Int, movie: Boolean): TmdbInfo? = load(id, movie)
+    suspend fun byId(id: Int, movie: Boolean): TmdbInfo? = withContext(Dispatchers.IO) { load(id, movie) }
 
     /** The cast and crew of one season of a series (season 0: the specials) */
-    suspend fun seasonCredits(tvId: Int, season: Int): Pair<List<TmdbPerson>, List<TmdbCrew>>? {
-        val j = json("/tv/$tvId/season/$season/credits") ?: return null
-        return parseCast(j.optJSONArray("cast"), 60) to parseCrew(j.optJSONArray("crew"))
+    suspend fun seasonCredits(tvId: Int, season: Int): Pair<List<TmdbPerson>, List<TmdbCrew>>? = withContext(Dispatchers.IO) {
+        val j = json("/tv/$tvId/season/$season/credits") ?: return@withContext null
+        parseCast(j.optJSONArray("cast"), 60) to parseCrew(j.optJSONArray("crew"))
     }
 
     private suspend fun load(id: Int, movie: Boolean): TmdbInfo? {
@@ -506,8 +517,8 @@ object Tmdb {
     class TmdbEpisode(val number: Int, val name: String?, val overview: String?, val still: String?, val rating: Double?, val runtime: Int?)
 
     /** The episodes of season [season] of series [tvId] by episode number; null when TMDB has no such season */
-    suspend fun season(tvId: Int, season: Int): Map<Int, TmdbEpisode>? {
-        val arr = json("/tv/$tvId/season/$season")?.optJSONArray("episodes") ?: return null
+    suspend fun season(tvId: Int, season: Int): Map<Int, TmdbEpisode>? = withContext(Dispatchers.IO) {
+        val arr = json("/tv/$tvId/season/$season")?.optJSONArray("episodes") ?: return@withContext null
         val out = LinkedHashMap<Int, TmdbEpisode>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -519,20 +530,20 @@ object Tmdb {
                 o.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 }, o.optInt("runtime").takeIf { it > 0 },
             )
         }
-        return out.takeIf { it.isNotEmpty() }
+        out.takeIf { it.isNotEmpty() }
     }
 
     // ------------------------------------------------------------------ people
 
-    suspend fun person(id: Int): TmdbPersonInfo? {
-        val j = json("/person/$id", "append_to_response" to "combined_credits") ?: return null
+    suspend fun person(id: Int): TmdbPersonInfo? = withContext(Dispatchers.IO) {
+        val j = json("/person/$id", "append_to_response" to "combined_credits") ?: return@withContext null
         val credits = j.optJSONObject("combined_credits")?.optJSONArray("cast")
         val all = if (credits == null) emptyList() else (0 until credits.length()).map { credits.getJSONObject(it) }
             .filter { it.optString("poster_path").isNotBlank() && it.optString("media_type") in listOf("movie", "tv") }
             .filter { it.optJSONArray("genre_ids")?.let { g -> (0 until g.length()).none { i -> g.getInt(i) in listOf(10767, 10763, 10764) } } != false }
         val known = all.sortedByDescending { it.optDouble("popularity", 0.0) }.mapNotNull { card(it, null) }.distinctBy { it.url }.take(20)
         val filmography = all.sortedByDescending { it.optString("release_date").ifBlank { it.optString("first_air_date") } }.mapNotNull { card(it, null) }.distinctBy { it.url }
-        return TmdbPersonInfo(
+        TmdbPersonInfo(
             id = id, name = j.optString("name"), bio = j.optString("biography").takeIf { it.isNotBlank() }, birthday = j.optString("birthday").takeIf { it.isNotBlank() && it != "null" },
             deathday = j.optString("deathday").takeIf { it.isNotBlank() && it != "null" }, place = j.optString("place_of_birth").takeIf { it.isNotBlank() && it != "null" },
             department = j.optString("known_for_department").takeIf { it.isNotBlank() }, image = poster(j.optString("profile_path"), "w500"),
