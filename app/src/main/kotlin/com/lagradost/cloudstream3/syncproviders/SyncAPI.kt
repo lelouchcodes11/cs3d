@@ -133,13 +133,18 @@ abstract class SyncAPI : AuthAPI() {
     data class Page(
         val title: UiText, var items: List<LibraryItem>
     ) {
-        fun sort(method: ListSorting?, query: String? = null) {
+        fun sort(method: ListSorting?, query: String? = null) = sortWithCancellation(method, query) {}
+
+        internal fun sortWithCancellation(method: ListSorting?, query: String?, checkActive: () -> Unit) {
             items = when (method) {
                 ListSorting.Query ->
                     if (query != null && items.size > 1) {
                         // Score each title once. Keep ties in input order, just like a stable sort.
                         val needle = query.lowercase()
-                        val byScore = items.groupBy { Levenshtein.partialRatio(needle, it.name.lowercase()) }
+                        val byScore = items.groupBy {
+                            checkActive()
+                            Levenshtein.partialRatio(needle, it.name.lowercase())
+                        }
                         buildList(items.size) {
                             for (score in byScore.keys.sortedDescending()) addAll(byScore.getValue(score))
                         }

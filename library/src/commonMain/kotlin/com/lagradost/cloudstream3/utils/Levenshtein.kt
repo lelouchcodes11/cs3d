@@ -51,463 +51,128 @@ object Levenshtein {
 
         if (shorter.isEmpty()) return if (longer.isEmpty()) 100 else 0
 
-        val matchingBlocks = getMatchingBlocks(shorter.length, longer.length, getEditOps(shorter, longer))
-        val scores = mutableListOf<Double>()
+        // The final block always aligns the two ends, even if no characters matched.
+        val endOffset = longer.length - shorter.length
+        var best = basicRatio(shorter, longer, endOffset)
+        if (best > .995) return 100
 
-        for (mb in matchingBlocks) {
-            val dist = mb.dpos - mb.spos
-            val longStart = if (dist > 0) dist else 0
-            var longEnd = longStart + shorter.length
-            if (longEnd > longer.length) longEnd = longer.length
-
-            val longSubstr = longer.substring(longStart, longEnd)
-            val ratio = basicRatio(shorter, longSubstr)
-
-            if (ratio > .995) return 100
-            scores.add(ratio)
+        var previous = endOffset
+        forEachMatchOffset(shorter, longer) { offset ->
+            val start = offset.coerceAtLeast(0)
+            if (start != previous && start != endOffset) {
+                previous = start
+                val end = minOf(start + shorter.length, longer.length)
+                val ratio = basicRatio(shorter, longer, start, end)
+                if (ratio > .995) return 100
+                if (ratio > best) best = ratio
+            }
         }
 
-        return round(100 * (scores.maxOrNull() ?: 0.0)).toInt()
+        return round(100 * best).toInt()
     }
 
-    private fun basicRatio(s1: String, s2: String): Double {
-        val lensum = s1.length + s2.length
-        if (lensum == 0) return 1.0
-        val editDistance = levEditDistance(s1, s2, 1)
-        return (lensum - editDistance) / lensum.toDouble()
-    }
-}
+    // With substitution cost two, the unchanged characters are the longest
+    // common subsequence. Score a window of b without copying its substring.
+    private fun basicRatio(a: String, b: String, start: Int = 0, end: Int = b.length): Double {
+        val total = a.length + (end - start)
+        if (total == 0) return 1.0
 
-private enum class EditType {
-    DELETE,
-    EQUAL,
-    INSERT,
-    REPLACE,
-    KEEP
-}
-
-private data class EditOp(
-    var type: EditType? = null,
-    var spos: Int = 0,
-    var dpos: Int = 0
-) {
-    override fun toString(): String = "${type?.name ?: "null"}($spos,$dpos)"
-}
-
-private data class MatchingBlock(
-    val spos: Int = 0,
-    val dpos: Int = 0,
-    val length: Int = 0
-) {
-    override fun toString(): String = "($spos,$dpos,$length)"
-}
-
-private fun getEditOps(s1: String, s2: String): Array<EditOp> {
-    var len1Copy = s1.length
-    var len2Copy = s2.length
-
-    var len1o = 0
-    var i = 0
-
-    val matrix: IntArray
-
-    val c1 = s1
-    val c2 = s2
-
-    var p1 = 0
-    var p2 = 0
-
-    while (len1Copy > 0 && len2Copy > 0 && c1[p1] == c2[p2]) {
-        len1Copy--
-        len2Copy--
-        p1++
-        p2++
-        len1o++
-    }
-
-    val len2o = len1o
-
-    while (len1Copy > 0 && len2Copy > 0 && c1[p1 + len1Copy - 1] == c2[p2 + len2Copy - 1]) {
-        len1Copy--
-        len2Copy--
-    }
-
-    len1Copy++
-    len2Copy++
-
-    matrix = IntArray(len2Copy * len1Copy)
-
-    while (i < len2Copy) {
-        matrix[i] = i
-        i++
-    }
-    i = 1
-    while (i < len1Copy) {
-        matrix[len2Copy * i] = i
-        i++
-    }
-
-    i = 1
-    while (i < len1Copy) {
-        var ptrPrev = (i - 1) * len2Copy
-        var ptrC = i * len2Copy
-        val ptrEnd = ptrC + len2Copy - 1
-
-        val char1 = c1[p1 + i - 1]
-        var ptrChar2 = p2
-
-        var x = i
-        ptrC++
-
-        while (ptrC <= ptrEnd) {
-            var c3 = matrix[ptrPrev++] + if (char1 != c2[ptrChar2++]) 1 else 0
-            x++
-            if (x > c3) x = c3
-            c3 = matrix[ptrPrev] + 1
-            if (x > c3) x = c3
-            matrix[ptrC++] = x
+        var prefix = 0
+        while (prefix < a.length && start + prefix < end && a[prefix] == b[start + prefix]) prefix++
+        var aEnd = a.length
+        var bEnd = end
+        while (aEnd > prefix && bEnd > start + prefix && a[aEnd - 1] == b[bEnd - 1]) {
+            aEnd--
+            bEnd--
         }
-        i++
-    }
-
-    return editOpsFromCostMatrix(len1Copy, c1, p1, len1o, len2Copy, c2, p2, len2o, matrix)
-}
-
-private fun editOpsFromCostMatrix(
-    len1: Int, c1: String, p1: Int, o1: Int,
-    len2: Int, c2: String, p2: Int, o2: Int,
-    matrix: IntArray
-): Array<EditOp> {
-    var i: Int = len1 - 1
-    var j: Int = len2 - 1
-    var pos: Int = matrix[len1 * len2 - 1]
-    var ptr: Int = len1 * len2 - 1
-    val ops: Array<EditOp?> = arrayOfNulls(pos)
-    var dir = 0
-
-    while (i > 0 || j > 0) {
-        if (dir < 0 && j != 0 && matrix[ptr] == matrix[ptr - 1] + 1) {
-            val eop = EditOp()
-            pos--
-            ops[pos] = eop
-            eop.type = EditType.INSERT
-            eop.spos = i + o1
-            eop.dpos = --j + o2
-            ptr--
-            continue
-        }
-
-        if (dir > 0 && i != 0 && matrix[ptr] == matrix[ptr - len2] + 1) {
-            val eop = EditOp()
-            pos--
-            ops[pos] = eop
-            eop.type = EditType.DELETE
-            eop.spos = --i + o1
-            eop.dpos = j + o2
-            ptr -= len2
-            continue
-        }
-
-        if (i != 0 && j != 0 && matrix[ptr] == matrix[ptr - len2 - 1] && c1[p1 + i - 1] == c2[p2 + j - 1]) {
-            i--
-            j--
-            ptr -= len2 + 1
-            dir = 0
-            continue
-        }
-
-        if (i != 0 && j != 0 && matrix[ptr] == matrix[ptr - len2 - 1] + 1) {
-            pos--
-            val eop = EditOp()
-            ops[pos] = eop
-            eop.type = EditType.REPLACE
-            eop.spos = --i + o1
-            eop.dpos = --j + o2
-            ptr -= len2 + 1
-            dir = 0
-            continue
-        }
-
-        if (dir == 0 && j != 0 && matrix[ptr] == matrix[ptr - 1] + 1) {
-            pos--
-            val eop = EditOp()
-            ops[pos] = eop
-            eop.type = EditType.INSERT
-            eop.spos = i + o1
-            eop.dpos = --j + o2
-            ptr--
-            dir = -1
-            continue
-        }
-
-        if (dir == 0 && i != 0 && matrix[ptr] == matrix[ptr - len2] + 1) {
-            pos--
-            val eop = EditOp()
-            ops[pos] = eop
-            eop.type = EditType.DELETE
-            eop.spos = --i + o1
-            eop.dpos = j + o2
-            ptr -= len2
-            dir = 1
-            continue
-        }
-    }
-
-    return ops.requireNoNulls()
-}
-
-private fun getMatchingBlocks(len1: Int, len2: Int, ops: Array<EditOp>): Array<MatchingBlock> {
-    val n = ops.size
-    var numberOfMatchingBlocks = 0
-    var i: Int
-    var spos: Int
-    var dpos: Int
-    var o = 0
-
-    dpos = 0
-    spos = dpos
-
-    i = n
-    while (i != 0) {
-        while (ops[o].type === EditType.KEEP && --i != 0) {
-            o++
-        }
-        if (i == 0) break
-        if (spos < ops[o].spos || dpos < ops[o].dpos) {
-            numberOfMatchingBlocks++
-            spos = ops[o].spos
-            dpos = ops[o].dpos
-        }
-        val type = ops[o].type!!
-        when (type) {
-            EditType.REPLACE -> do {
-                spos++
-                dpos++
-                i--
-                o++
-            } while (i != 0 && ops[o].type === type && spos == ops[o].spos && dpos == ops[o].dpos)
-
-            EditType.DELETE -> do {
-                spos++
-                i--
-                o++
-            } while (i != 0 && ops[o].type === type && spos == ops[o].spos && dpos == ops[o].dpos)
-
-            EditType.INSERT -> do {
-                dpos++
-                i--
-                o++
-            } while (i != 0 && ops[o].type === type && spos == ops[o].spos && dpos == ops[o].dpos)
-
-            else -> {}
-        }
-    }
-
-    if (spos < len1 || dpos < len2) numberOfMatchingBlocks++
-
-    val matchingBlocks = arrayOfNulls<MatchingBlock>(numberOfMatchingBlocks + 1)
-    o = 0
-    dpos = 0
-    spos = dpos
-    var mbIndex = 0
-
-    i = n
-    while (i != 0) {
-        while (ops[o].type === EditType.KEEP && --i != 0) o++
-        if (i == 0) break
-        if (spos < ops[o].spos || dpos < ops[o].dpos) {
-            val mb = MatchingBlock(
-                spos = spos,
-                dpos = dpos,
-                length = ops[o].spos - spos
-            )
-            spos = ops[o].spos
-            dpos = ops[o].dpos
-            matchingBlocks[mbIndex++] = mb
-        }
-        val type = ops[o].type!!
-        when (type) {
-            EditType.REPLACE -> do {
-                spos++
-                dpos++
-                i--
-                o++
-            } while (i != 0 && ops[o].type === type && spos == ops[o].spos && dpos == ops[o].dpos)
-
-            EditType.DELETE -> do {
-                spos++
-                i--
-                o++
-            } while (i != 0 && ops[o].type === type && spos == ops[o].spos && dpos == ops[o].dpos)
-
-            EditType.INSERT -> do {
-                dpos++
-                i--
-                o++
-            } while (i != 0 && ops[o].type === type && spos == ops[o].spos && dpos == ops[o].dpos)
-
-            else -> {}
-        }
-    }
-
-    if (spos < len1 || dpos < len2) {
-        val mb = MatchingBlock(
-            spos = spos,
-            dpos = dpos,
-            length = len1 - spos
-        )
-        matchingBlocks[mbIndex++] = mb
-    }
-
-    val finalBlock = MatchingBlock(
-        spos = len1,
-        dpos = len2,
-        length = 0
-    )
-    matchingBlocks[mbIndex] = finalBlock
-
-    return matchingBlocks.filterNotNull().toTypedArray()
-}
-
-private fun levEditDistance(s1: String, s2: String, xcost: Int): Int {
-    var i: Int
-    val half: Int
-
-    var c1 = s1
-    var c2 = s2
-
-    var str1 = 0
-    var str2 = 0
-
-    var len1 = s1.length
-    var len2 = s2.length
-
-    while (len1 > 0 && len2 > 0 && c1[str1] == c2[str2]) {
-        len1--
-        len2--
-        str1++
-        str2++
-    }
-
-    while (len1 > 0 && len2 > 0 && c1[str1 + len1 - 1] == c2[str2 + len2 - 1]) {
-        len1--
-        len2--
-    }
-
-    if (len1 == 0) return len2
-    if (len2 == 0) return len1
-
-    if (len1 > len2) {
-        val nx = len1
-        val temp = str1
-        len1 = len2
-        len2 = nx
-        str1 = str2
-        str2 = temp
-        val t = c2
-        c2 = c1
-        c1 = t
-    }
-
-    if (len1 == 1) {
-        return if (xcost != 0) {
-            len2 + 1 - 2 * memchr(c2, str2, c1[str1], len2)
+        val edges = prefix + (a.length - aEnd)
+        val middle = if (aEnd - prefix < bEnd - start - prefix) {
+            commonLength(b, start + prefix, bEnd, a, prefix, aEnd)
         } else {
-            len2 - memchr(c2, str2, c1[str1], len2)
+            commonLength(a, prefix, aEnd, b, start + prefix, bEnd)
         }
+        return 2.0 * (edges + middle) / total
     }
 
-    len1++
-    len2++
-    half = len1 shr 1
-
-    val row = IntArray(len2)
-    var end = len2 - 1
-
-    i = 0
-    while (i < len2 - if (xcost != 0) 0 else half) {
-        row[i] = i
-        i++
-    }
-
-    if (xcost != 0) {
-        i = 1
-        while (i < len1) {
-            var p = 1
-            val ch1 = c1[str1 + i - 1]
-            var c2p = str2
-            var D = i
-            var x = i
-            while (p <= end) {
-                if (ch1 == c2[c2p++]) {
-                    x = --D
-                } else {
-                    x++
-                }
-                D = row[p]
-                D++
-                if (x > D) x = D
-                row[p++] = x
-            }
-            i++
+    private fun commonLength(a: String, from: Int, to: Int, b: String, start: Int, end: Int): Int {
+        val size = end - start
+        if (size == 0) return 0
+        if (size == 1) {
+            for (i in from until to) if (a[i] == b[start]) return 1
+            return 0
         }
-    } else {
-        row[0] = len1 - half - 1
-        i = 1
-        while (i < len1) {
-            var p: Int
-            val ch1 = c1[str1 + i - 1]
-            var c2p: Int
-            var D: Int
-            var x: Int
-
-            if (i >= len1 - half) {
-                val offset = i - (len1 - half)
-                c2p = str2 + offset
-                p = offset
-                val c3 = row[p++] + if (ch1 != c2[c2p++]) 1 else 0
-                x = row[p]
-                x++
-                D = x
-                if (x > c3) x = c3
-                row[p++] = x
-            } else {
-                p = 1
-                c2p = str2
-                x = i
-                D = x
+        val row = IntArray(size + 1)
+        for (i in from until to) {
+            val ch = a[i]
+            var diagonal = 0
+            for (j in 1..size) {
+                val above = row[j]
+                row[j] = if (ch == b[start + j - 1]) diagonal + 1 else maxOf(above, row[j - 1])
+                diagonal = above
             }
-            if (i <= half + 1) end = len2 + i - half - 2
-            while (p <= end) {
-                val c3 = --D + if (ch1 != c2[c2p++]) 1 else 0
-                x++
-                if (x > c3) x = c3
-                D = row[p]
-                D++
-                if (x > D) x = D
-                row[p++] = x
-            }
-            if (i <= half) {
-                val c3 = --D + if (ch1 != c2[c2p]) 1 else 0
-                x++
-                if (x > c3) x = c3
-                row[p] = x
-            }
-            i++
         }
+        return row[size]
     }
-
-    return row[end]
 }
 
-private fun memchr(haystack: String, offset: Int, needle: Char, num: Int): Int {
-    var numCopy = num
-    if (numCopy != 0) {
-        var p = 0
-        do {
-            if (haystack[offset + p] == needle) return 1
-            p++
-        } while (--numCopy != 0)
+// Only the alignment of each matching run is needed for partialRatio. Visit
+// these directly during traceback instead of building edits and matching blocks.
+private inline fun forEachMatchOffset(a: String, b: String, visit: (Int) -> Unit) {
+    var prefix = 0
+    while (prefix < a.length && a[prefix] == b[prefix]) prefix++
+    if (prefix > 0) visit(0)
+
+    // The common suffix has the same offset as the final block, already scored.
+    var rows = a.length - prefix
+    var cols = b.length - prefix
+    while (rows > 0 && a[prefix + rows - 1] == b[prefix + cols - 1]) {
+        rows--
+        cols--
     }
-    return 0
+    if (rows == 0) return
+
+    val stride = cols + 1
+    val matrix = IntArray((rows + 1) * stride)
+    for (j in 1..cols) matrix[j] = j
+    for (i in 1..rows) {
+        val row = i * stride
+        matrix[row] = i
+        val ch = a[prefix + i - 1]
+        for (j in 1..cols) {
+            val index = row + j
+            val diagonal = matrix[index - stride - 1] + if (ch == b[prefix + j - 1]) 0 else 1
+            matrix[index] = minOf(diagonal, matrix[index - 1] + 1, matrix[index - stride] + 1)
+        }
+    }
+
+    // Preserve the original tie-breaks: continue an insertion/deletion first,
+    // then prefer a diagonal step, then insertion before deletion.
+    var i = rows
+    var j = cols
+    var direction = 0
+    while (i > 0 && j > 0) {
+        val index = i * stride + j
+        val cost = matrix[index]
+        val insert = cost == matrix[index - 1] + 1
+        val delete = cost == matrix[index - stride] + 1
+        val match = a[prefix + i - 1] == b[prefix + j - 1]
+        when {
+            direction < 0 && insert -> j--
+            direction > 0 && delete -> i--
+            cost == matrix[index - stride - 1] + (if (match) 0 else 1) -> {
+                if (match) visit(j - i)
+                i--
+                j--
+                direction = 0
+            }
+            insert -> {
+                j--
+                direction = -1
+            }
+            else -> {
+                i--
+                direction = 1
+            }
+        }
+    }
 }

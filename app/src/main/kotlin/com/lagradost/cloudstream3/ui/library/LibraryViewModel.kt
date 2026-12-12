@@ -77,6 +77,7 @@ class LibraryViewModel : ViewModel() {
     }
 
     private var sortJob: Job? = null
+    private var loadJob: Job? = null
 
     // LiveData.postValue is asynchronous. A keystroke after a source change must
     // see the new loading state even if the EDT still displays the previous list.
@@ -94,7 +95,7 @@ class LibraryViewModel : ViewModel() {
         return ioSafe {
             val sorted = (source ?: return@ioSafe).value.map { page ->
                 ensureActive()
-                page.copy().also { it.sort(method, query) }
+                page.copy().also { it.sortWithCancellation(method, query) { ensureActive() } }
             }
             // A new query, source switch or refresh invalidates a computation already in flight.
             synchronized(this@LibraryViewModel) {
@@ -122,17 +123,20 @@ class LibraryViewModel : ViewModel() {
 
     @Synchronized
     fun reloadPages(forceReload: Boolean) {
-        // Only skip loading if its not forced and pages is not empty
-        if (!forceReload && (pages.value as? Resource.Success)?.value?.isNotEmpty() == true &&
-            currentSyncApi?.requireLibraryRefresh != true
-        ) return
+        // Reopening the screen can reuse an in-flight fetch or the latest snapshot.
+        if (!forceReload) {
+            if (loadJob?.isActive == true) return
+            if ((latestPages as? Resource.Success)?.value?.isNotEmpty() == true &&
+                currentSyncApi?.requireLibraryRefresh != true
+            ) return
+        }
 
         val repo = currentSyncApi ?: return
         val generation = loadGeneration.incrementAndGet()
         sortJob?.cancel()
         _currentApiName.postValue(repo.name)
         postPages(Resource.Loading())
-        ioSafe {
+        loadJob = ioSafe {
             val result = repo.library()
             if (generation != loadGeneration.get()) return@ioSafe
             val library = result.getOrNull()
@@ -167,6 +171,7 @@ class LibraryViewModel : ViewModel() {
     @Synchronized
     override fun onCleared() {
         loadGeneration.incrementAndGet()
+        loadJob?.cancel()
         sortJob?.cancel()
         MainActivity.reloadLibraryEvent -= ::reloadPages
         super.onCleared()
