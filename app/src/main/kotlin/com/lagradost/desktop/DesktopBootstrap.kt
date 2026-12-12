@@ -73,6 +73,23 @@ object DesktopBootstrap {
         }
     }
 
+    private fun installBouncyCastle() {
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            Security.addProvider(BouncyCastleProvider())
+        }
+    }
+
+    // Loading and verifying the provider JAR can take a second. Only the desktop
+    // launch overlaps it with window setup. Headless and worker callers stay synchronous.
+    private val providerReady by lazy {
+        java.util.concurrent.CompletableFuture.runAsync { installBouncyCastle() }
+    }
+
+    internal fun prepareWindowProviders() {
+        installConscrypt()
+        providerReady
+    }
+
     private const val TAG = "DesktopBootstrap"
 
     @Volatile
@@ -127,7 +144,11 @@ object DesktopBootstrap {
     private val appInitialised = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** Initialise the runtime and the application object (no activity yet) */
-    fun initApplication(dataDir: File? = null) {
+    fun initApplication(dataDir: File? = null) = initApplication(dataDir, windowLaunch = false)
+
+    internal fun initWindowApplication() = initApplication(null, windowLaunch = true)
+
+    private fun initApplication(dataDir: File?, windowLaunch: Boolean) {
         if (!appInitialised.compareAndSet(false, true)) return
         installConscrypt() // before OkHttp is first used, see main()
         if (dataDir != null) AndroidRuntime.init(dataDir) else AndroidRuntime.init()
@@ -146,9 +167,7 @@ object DesktopBootstrap {
             // the answer needs a PowerShell run (0.5 to 3 s): asked first by the Accounts settings page on the UI thread, it froze the window
             runCatching { com.lagradost.desktop.WindowsHello.isAvailable() }
         }
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
+        if (!windowLaunch) installBouncyCastle()
         preloadResourceIndexAsync()
         ContextImpl.appResourceTable = com.lagradost.desktop.runtime.res.LazyResourceTable { resourceIndex() }
         AndroidRuntime.startApplication(CloudStreamApp())
@@ -174,9 +193,7 @@ object DesktopBootstrap {
         if (shouldStartJcefEarly()) com.lagradost.desktop.runtime.web.JcefRuntime.startAsync()
 
         // Android ships a Bouncy Castle based "BC" provider (e.g. AES/CBC/PKCS7Padding)
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
+        installBouncyCastle()
 
         ContextImpl.appResourceTable = resourceIndex()
         val application = CloudStreamApp()
@@ -211,6 +228,8 @@ object DesktopBootstrap {
 
     private fun finishEngineStartup(act: MainActivity) {
         try {
+            // No client or extension can start through this engine without the provider.
+            providerReady.join()
             onCreate(act, loadPlugins = true, activityLifecycle = false)
             // fragments of the engine activity (extension settings dialogs) run although the activity never started
             act.startFragmentHost()
@@ -256,9 +275,7 @@ object DesktopBootstrap {
         installConscrypt()
         AndroidRuntime.init(dataDir)
         TrustStore.installAsync(AndroidRuntime.dataDir)
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
+        installBouncyCastle()
 
         ContextImpl.appResourceTable = com.lagradost.desktop.runtime.res.LazyResourceTable { resourceIndex() }
         ContextImpl.invalidateResources()
@@ -509,11 +526,16 @@ object DesktopBootstrap {
             }
         } else if (lastError == null) {
             ioSafe {
-                DataStoreHelper.currentHomePage?.let { homeApi ->
-                    mainPluginsLoadedEvent.invoke(loadSinglePlugin(act, homeApi))
-                } ?: run {
-                    mainPluginsLoadedEvent.invoke(false)
+                val loadedHome = try {
+                    DataStoreHelper.currentHomePage?.let { loadSinglePlugin(act, it) } ?: false
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A broken preferred extension must not prevent the rest from loading.
+                    Log.w(TAG, "Could not preload Home extension: $e")
+                    false
                 }
+                mainPluginsLoadedEvent.invoke(loadedHome)
 
                 ioSafe {
                     // the first screen is built first: loading every extension at the same time took the CPU from it

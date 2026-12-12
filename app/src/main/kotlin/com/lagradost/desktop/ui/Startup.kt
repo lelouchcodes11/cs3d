@@ -48,13 +48,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The app's one loading screen. The native splash (only the logo, see src/main/splash) shows while Java starts; the window then
- * opens with the same logo in the same place and a thin line under it, and stays like that until the app has settled: the
- * extensions are loaded, their updates are checked and Home has its content (never longer than
- * [MAX_MS]). The app is composed underneath the whole time, so it is ready when it is revealed.
+ * opens with the same logo. Reveal Home when it has usable content, even if other extensions are still loading.
+ * The normal plugin signals and [MAX_MS] bound the wait when Home has no early result.
  */
 object Startup {
     /** The app is on screen (dialogs that wait for the start, such as the profile picker, come after this) */
     val revealed = CompletableDeferred<Unit>()
+    internal val homeReady = CompletableDeferred<Unit>()
 
     /** What the start is waiting for, shown under the line */
     var stage by mutableStateOf("")
@@ -88,7 +88,7 @@ private fun homeSettled(): Boolean = runCatching {
     val vm = com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.home.HomeViewModel>()
     val api = vm.apiName.value
     // no extension chosen for Home: nothing to wait for
-    if (api.isNullOrBlank() || api == "NONE") return@runCatching true
+    if (api.isNullOrBlank() || api == com.lagradost.cloudstream3.ui.APIRepository.noneApi.name) return@runCatching true
     val page = vm.page.value
     page is com.lagradost.cloudstream3.mvvm.Resource.Success || page is com.lagradost.cloudstream3.mvvm.Resource.Failure
 }.getOrDefault(true)
@@ -106,6 +106,7 @@ internal suspend fun awaitStartupReadiness(
     onlinePluginsReady: Deferred<Unit>,
     warmingFlow: MutableStateFlow<Boolean>,
     engineReady: Deferred<Unit> = CompletableDeferred(Unit),
+    homeReady: Deferred<Unit>? = null,
     maxMs: Long = Startup.MAX_MS,
     warmMs: Long = Startup.WARM_MS,
     onlineWaitMs: Long = Startup.ONLINE_WAIT_MS,
@@ -120,20 +121,29 @@ internal suspend fun awaitStartupReadiness(
     val started = clockMs()
     fun remaining(capMs: Long): Long = (capMs - (clockMs() - started)).coerceAtLeast(0L)
 
+    suspend fun waitForPlugin(signal: Deferred<Unit>, waitMs: Long) {
+        withTimeoutOrNull(waitMs) {
+            kotlinx.coroutines.selects.select<Unit> {
+                signal.onAwait { }
+                if (homeReady != null) homeReady.onAwait { }
+            }
+        }
+    }
+
     coroutineScope {
         val readiness = launch {
-            if (!isSafeMode && !localPluginsReady.isCompleted) {
+            if (!isSafeMode && homeReady?.isCompleted != true && !localPluginsReady.isCompleted) {
                 val waitMs = remaining(maxMs)
                 if (waitMs > 0L) {
                     onStage("Loading extensions")
-                    withTimeoutOrNull(waitMs) { localPluginsReady.await() }
+                    waitForPlugin(localPluginsReady, waitMs)
                 }
             }
-            if (!isSafeMode && !onlinePluginsReady.isCompleted) {
+            if (!isSafeMode && homeReady?.isCompleted != true && !onlinePluginsReady.isCompleted) {
                 val waitMs = minOf(remaining(onlineWaitMs), remaining(maxMs))
                 if (waitMs > 0L) {
                     onStage("Updating extensions")
-                    withTimeoutOrNull(waitMs) { onlinePluginsReady.await() }
+                    waitForPlugin(onlinePluginsReady, waitMs)
                 }
             }
             if (warmingFlow.value) {
@@ -217,6 +227,7 @@ fun StartupReveal(content: @Composable () -> Unit) {
             localPluginsReady = pm.localPluginsReady,
             onlinePluginsReady = pm.onlinePluginsReady,
             warmingFlow = Startup.warmingFlow,
+            homeReady = Startup.homeReady,
             engineReady = com.lagradost.desktop.DesktopBootstrap.engineReady,
             onStage = { stage ->
                 if (stage != Startup.stage) {
@@ -244,7 +255,7 @@ fun StartupReveal(content: @Composable () -> Unit) {
                 }
             }
         }
-        leave.animateTo(1f, tween(FluentMotion.ms(360).coerceAtLeast(1), easing = FluentMotion.standard))
+        leave.animateTo(1f, tween(FluentMotion.ms(180).coerceAtLeast(1), easing = FluentMotion.standard))
         gone = true
         android.util.Log.i("Startup", "loader: $frames frames, $pauseCount pauses over 50 ms: $pauses")
         com.lagradost.desktop.platform.StartupProfile.mark("Startup.revealed")

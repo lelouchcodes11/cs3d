@@ -86,7 +86,7 @@ fun main(args: Array<String>) {
     // Forwarded links exit above without loading the UI, TLS provider, JSON mappers or resource table.
     // Conscrypt must be the first TLS provider before OkHttp is touched for the first time: OkHttp picks its platform (and with it the way
     // HTTP/2 is negotiated) once. Otherwise every connection of the app stayed on HTTP/1.1 (also the DoH lookups: "Incorrect protocol: http/1.1")
-    DesktopBootstrap.installConscrypt()
+    DesktopBootstrap.prepareWindowProviders()
     com.lagradost.desktop.platform.AppIcon.setAppId()
     com.lagradost.desktop.platform.AppIcon.prepareAsync()
     // the engine's start (UI thread) would otherwise initialise this one after the other: the JSON mappers
@@ -166,7 +166,7 @@ fun main(args: Array<String>) {
     }
     val isLink = { arg: String -> arg.contains("://") || com.lagradost.desktop.platform.ShareLinks.isShareOrRedirect(arg) }
     com.lagradost.desktop.platform.StartupProfile.mark("instance checks done")
-    DesktopBootstrap.initApplication()
+    DesktopBootstrap.initWindowApplication()
     AndroidRuntime.host = DesktopUiHost()
     com.lagradost.desktop.platform.WindowGeometry.preload()
     com.lagradost.desktop.platform.StartupProfile.mark("android runtime ready")

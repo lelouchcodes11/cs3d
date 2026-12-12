@@ -184,6 +184,10 @@ fun HomeScreen() {
     }
     val page by vm.page.observeAsState()
     val preview by vm.preview.observeAsState()
+    val pendingHero by vm.pendingHero.observeAsState()
+    if (!warming && (pendingHero != null || page is Resource.Success)) {
+        androidx.compose.runtime.SideEffect { com.lagradost.desktop.ui.Startup.homeReady.complete(Unit) }
+    }
     val apiName by vm.apiName.observeAsState()
     val mixedSources = HomeLayout.mixed()
     val kidsVersion = com.lagradost.desktop.core.Kids.version
@@ -254,7 +258,7 @@ fun HomeScreen() {
                     if (skin != null) SkinHero(skin, items, heroHeight, maxWidth, heroScroll)
                     else HomeHero(items, heroHeight, compact = maxWidth < 900.dp, width = maxWidth, scroll = heroScroll)
                 } else if ((res == null || res is Resource.Loading) && page !is Resource.Failure) {
-                    HeroSkeleton(heroHeight)
+                    HeroSkeleton(heroHeight, pendingHero)
                 } else Box(Modifier.height(72.dp))
             }
             // the other looks keep their "Browse" header with the customise and reload buttons
@@ -510,9 +514,21 @@ private fun SkeletonRow(cardWidth: Dp) {
 // -------------------------------------------------------------------------------------------
 
 @Composable
-private fun HeroSkeleton(height: Dp) {
+private fun HeroSkeleton(height: Dp, pending: SearchResponse?) {
     // a dim lift of the page colour that fades out at the foot (a full-width shimmering slab was a big grey block on the black page), and the shapes of the text on it
     Box(Modifier.fillMaxWidth().height(height).background(Fluent.colors.card.copy(alpha = 0.4f))) {
+        // A row already supplied a poster. Let Coil fetch it with the provider's
+        // headers while the other rows and title details are still in flight.
+        if (pending != null) {
+            RemoteImage(
+                pending.posterUrl, pending.posterHeaders, null,
+                Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(0.56f).fadeIntoPage(0.65f),
+                ContentScale.Fit, inexact = true,
+            )
+            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
+                0.35f to Fluent.colors.bg, 0.7f to Color.Transparent,
+            )))
+        }
         Column(Modifier.align(Alignment.BottomStart).padding(start = gutter, bottom = 80.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Box(Modifier.size(90.dp, 22.dp).clip(RoundedCornerShape(50)).shimmer())
             Box(Modifier.size(420.dp, 52.dp).clip(RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.control)).shimmer())
@@ -555,21 +571,7 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
         index = (index + 1) % items.size
     }
     val current = items[index.coerceIn(0, items.lastIndex)]
-    // artwork TMDB has for slides the extension sent no backdrop or logo for: this slide and the next one are looked up
-    val art = remember(items) { androidx.compose.runtime.mutableStateMapOf<String, com.lagradost.desktop.tmdb.TmdbInfo>() }
-    LaunchedEffect(index, items) {
-        for (item in listOf(current, items[(index + 1) % items.size])) {
-            if (art.containsKey(item.url)) continue
-            val found = try {
-                com.lagradost.desktop.tmdb.Tmdb.info(item.name, item.year, item.type?.isMovieType() == true, item.syncData.values)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Throwable) { null }
-            ensureActive()
-            // only the title itself: a first search result that is another show would put the wrong picture on the billboard
-            if (found != null && com.lagradost.desktop.tmdb.Tmdb.sameTitle(item.name, found.title)) art[item.url] = found
-        }
-    }
+    val art = rememberHeroArt(items, index, width, height, active)
     com.lagradost.desktop.ui.shell.AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
         Crossfade(current, animationSpec = com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(900), label = "heroBackdrop") { item -> HeroBackdrop(item, art[item.url]?.backdrop, scroll) }
@@ -598,7 +600,11 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
                 // the next titles as a strip: the shown one is open, the rest are slices of their artwork
                 com.lagradost.desktop.ui.fluent.FeaturedStrip(
                     count = items.size, selected = index, progress = { if (hovered) 1f else progress.floatValue },
-                    image = { i -> val it = items[i]; (it.backgroundPosterUrl ?: art[it.url]?.backdrop ?: it.posterUrl) to it.posterHeaders },
+                    image = { i ->
+                        val slide = items[i]
+                        val extra = art[slide.url]?.backdrop.takeIf { slide.backgroundPosterUrl == null }
+                        if (extra != null) extra to null else (slide.backgroundPosterUrl ?: slide.posterUrl) to slide.posterHeaders
+                    },
                     onSelect = { i -> progress.floatValue = 0f; index = i },
                     label = { i -> items[i].name },
                     // the hero's text is at the left: the strip takes what is right of it
@@ -665,13 +671,23 @@ internal fun HeroBackdrop(item: LoadResponse, tmdbBackdrop: String? = null, scro
         var ownSize by remember(own) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
         val smear = own != null && tmdbBackdrop != null && ownSize.width > 0 && ownSize.height > 0 &&
             (ownSize.height > ownSize.width || maxOf(place.width.toFloat() / ownSize.width, place.height.toFloat() / ownSize.height) > 1.8f)
-        val backdrop = if (smear) tmdbBackdrop else (own ?: tmdbBackdrop)
+        var failed by remember(item.url, own, tmdbBackdrop) { mutableStateOf(emptySet<String>()) }
+        val preferred = if (smear) tmdbBackdrop else own
+        val backdrop = preferred?.takeUnless { it in failed }
+            ?: tmdbBackdrop?.takeUnless { it in failed }
+            ?: own?.takeUnless { it in failed }
         val sizeSeen: ((Int, Int) -> Unit)? = if (backdrop == own) { w, h -> ownSize = androidx.compose.ui.unit.IntSize(w, h) } else null
         // the picture trails the page a little (parallax): it is shifted down by a part of the scroll, under the fade at the bottom
         Box(Modifier.fillMaxSize().graphicsLayer { val s = zoom?.value ?: 1f; scaleX = s; scaleY = s; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.7f, 0.4f); translationY = scroll().coerceAtMost(size.height) * 0.3f }) {
             // colour at once, never a black page while the wide picture is on its way: the poster, decoded tiny
-            com.lagradost.desktop.ui.components.SoftImage(item.posterUrl, item.posterHeaders, Modifier.fillMaxSize(), alpha = 0.55f)
-            if (backdrop != null) RemoteImage(backdrop, if (backdrop == own) item.posterHeaders else null, null, Modifier.fillMaxSize(), ContentScale.Crop, onSize = sizeSeen, inexact = backdrop == own)
+            if (item.posterUrl != backdrop) {
+                com.lagradost.desktop.ui.components.SoftImage(item.posterUrl, item.posterHeaders, Modifier.fillMaxSize(), alpha = 0.55f)
+            }
+            if (backdrop != null) RemoteImage(
+                backdrop, if (backdrop == own) item.posterHeaders else null, null,
+                Modifier.fillMaxSize(), ContentScale.Crop, onSize = sizeSeen, inexact = backdrop == own,
+                onError = { failed = failed + backdrop },
+            )
         }
         if (backdrop == null) BoxWithConstraints(Modifier.fillMaxSize()) {
             // sharp poster on the right when the provider has no backdrop. It keeps to the right of the title and the buttons: in a narrow window
@@ -715,7 +731,7 @@ private fun HeroText(item: LoadResponse, compact: Boolean, height: Dp, tmdbLogo:
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             val logo = item.logoUrl ?: tmdbLogo
-            com.lagradost.desktop.ui.fluent.TitleMark(logo, item.posterHeaders, item.name, if (tight) 60.dp else if (compact) 76.dp else 104.dp, 460.dp) {
+            com.lagradost.desktop.ui.fluent.TitleMark(logo, item.posterHeaders.takeIf { item.logoUrl != null }, item.name, if (tight) 60.dp else if (compact) 76.dp else 104.dp, 460.dp) {
                 FText(item.name, style = (if (compact) Fluent.type.title else Fluent.type.titleLarge).copy(fontSize = if (compact) 30.sp else 46.sp, lineHeight = if (compact) 36.sp else 52.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Black, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), androidx.compose.ui.geometry.Offset(0f, 2f), 16f)), color = Color.White, maxLines = if (tight || !showPlot) 1 else 2)
             }
             // one line: score, age rating, what it is

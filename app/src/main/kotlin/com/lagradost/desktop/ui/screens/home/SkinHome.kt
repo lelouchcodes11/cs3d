@@ -26,7 +26,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,17 +36,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.LoadResponse
-import com.lagradost.cloudstream3.isMovieType
 import com.lagradost.cloudstream3.ui.result.START_ACTION_RESUME_LATEST
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
-import com.lagradost.desktop.ui.components.RemoteImage
 import com.lagradost.desktop.ui.fluent.ArtChip
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
@@ -102,14 +98,7 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
         index = (index + 1) % items.size
     }
     val current = items[index.coerceIn(0, items.lastIndex)]
-    // artwork TMDB has for titles the extension sent no backdrop or logo for: this one and the next are looked up
-    val art = remember(items) { mutableStateMapOf<String, com.lagradost.desktop.tmdb.TmdbInfo>() }
-    LaunchedEffect(index, items) {
-        for (item in listOf(current, items[(index + 1) % items.size])) {
-            if (art.containsKey(item.url) || (item.backgroundPosterUrl != null && item.logoUrl != null)) continue
-            runCatching { com.lagradost.desktop.tmdb.Tmdb.info(item.name, item.year, item.type?.isMovieType() == true, item.syncData.values) }.getOrNull()?.let { art[item.url] = it }
-        }
-    }
+    val art = rememberHeroArt(items, index, width, height, active)
     AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
         Crossfade(current, animationSpec = FluentMotion.tweenStd(800), label = "skinHeroBackdrop") { item ->
@@ -167,9 +156,9 @@ private fun SkinHeroText(spec: SkinSpec, item: LoadResponse, gutter: Dp, tmdbLog
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             val logo = item.logoUrl ?: tmdbLogo
-            if (logo != null) {
-                RemoteImage(logo, item.posterHeaders, item.name, Modifier.height(logoHeight).widthIn(max = 480.dp), ContentScale.Fit, alignment = Alignment.CenterStart)
-            } else {
+            com.lagradost.desktop.ui.fluent.TitleMark(
+                logo, item.posterHeaders.takeIf { item.logoUrl != null }, item.name, logoHeight, 480.dp,
+            ) {
                 val size = if (compact || room < 255.dp) 34 else 54
                 FText(
                     item.name, style = Fluent.type.titleLarge.copy(fontSize = size.sp, lineHeight = (size + 6).sp, fontWeight = FontWeight.Black, shadow = Shadow(Color(0x99000000), Offset(0f, 2f), 14f)),

@@ -11,6 +11,32 @@ import kotlin.test.assertTrue
 
 class StartupReadinessTest {
     @Test
+    fun visibleHomeCanRevealWhileUnrelatedPluginsKeepLoading() = runBlocking {
+        val ready = CompletableDeferred<Unit>()
+        val local = CompletableDeferred<Unit>()
+        val online = CompletableDeferred<Unit>()
+        val stages = mutableListOf<String>()
+        kotlinx.coroutines.withTimeout(2_000) {
+            awaitStartupReadiness(
+                isSafeMode = false,
+                isSetupNow = { false },
+                setupFlow = MutableStateFlow(false),
+                localPluginsReady = local,
+                onlinePluginsReady = online,
+                warmingFlow = MutableStateFlow(false),
+                homeReady = ready,
+                maxMs = 20_000,
+                onStage = {
+                    stages.add(it)
+                    ready.complete(Unit)
+                },
+            )
+        }
+        assertEquals(listOf("Loading extensions"), stages)
+        assertTrue(local.isActive && online.isActive)
+    }
+
+    @Test
     fun completesImmediatelyWithoutFixedSleepFloorsWhenSignalsAreReady() = runBlocking {
         val local = CompletableDeferred(Unit)
         val online = CompletableDeferred(Unit)

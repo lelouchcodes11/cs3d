@@ -116,6 +116,19 @@ const val PLUGIN_VERSION_NOT_SET = Int.MIN_VALUE
 // This always updates
 const val PLUGIN_VERSION_ALWAYS_UPDATE = -1
 
+internal fun findHomePlugin(
+    apiName: String, hint: Map<String, String>?, online: Array<PluginData>, local: () -> Array<PluginData>,
+): PluginData? {
+    // The hint only prioritizes a known installation. Never load a path from preferences directly.
+    val offline by lazy(local)
+    hint?.get(apiName)?.let { path ->
+        online.firstOrNull { it.filePath == path }?.let { return it }
+        offline.firstOrNull { it.filePath == path }?.let { return it }
+    }
+    fun matches(data: PluginData) = data.internalName.replace("provider", "", ignoreCase = true) == apiName
+    return online.firstOrNull(::matches) ?: offline.firstOrNull(::matches)
+}
+
 object PluginManager {
     // Prevent multiple writes at once
     val lock = Mutex()
@@ -349,21 +362,21 @@ object PluginManager {
 
     // var allCurrentOutDatedPlugins: Set<OnlinePluginData> = emptySet()
 
+    // A single extension can register several providers whose names bear no
+    // resemblance to its filename. Remember the last working Home selection.
+    private const val HOME_PLUGIN = "desktop_home_plugin"
+
+    internal fun rememberHomePlugin(api: MainAPI) {
+        val path = api.sourcePlugin?.takeIf { it.isNotBlank() } ?: return
+        if (api.name != com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage) return
+        val hint = mapOf(api.name to File(path).absolutePath)
+        if (getKey<Map<String, String>>(HOME_PLUGIN) != hint) setKey(HOME_PLUGIN, hint)
+    }
+
     suspend fun loadSinglePlugin(context: Context, apiName: String): Boolean {
-        return (getPluginsOnline().firstOrNull {
-            // Most of the time the provider ends with Provider which isn't part of the api name
-            it.internalName.replace("provider", "", ignoreCase = true) == apiName
-        }
-            ?: getPluginsLocal().firstOrNull {
-                it.internalName.replace("provider", "", ignoreCase = true) == apiName
-            })?.let { savedData ->
-            // OnlinePluginData(savedData, onlineData)
-            loadPlugin(
-                context,
-                File(savedData.filePath),
-                savedData
-            )
-        } ?: false
+        val saved = findHomePlugin(apiName, getKey(HOME_PLUGIN), getPluginsOnline(), ::getPluginsLocal)
+            ?: return false
+        return loadPlugin(context, File(saved.filePath), saved)
     }
 
     /**

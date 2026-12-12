@@ -154,18 +154,38 @@ class APIRepository(val api: MainAPI) {
         delay(delta)
     }
 
-    suspend fun getMainPage(page: Int, nameIndex: Int? = null): Resource<List<HomePageResponse?>> {
+    suspend fun getMainPage(page: Int, nameIndex: Int? = null): Resource<List<HomePageResponse?>> =
+        getMainPage(page, nameIndex, null)
+
+    // Home can display art from a completed row while siblings are still fetching.
+    // Keep the existing public JVM signature and return rows in provider order.
+    internal suspend fun getMainPage(
+        page: Int,
+        nameIndex: Int?,
+        onRow: ((HomePageResponse) -> Unit)?,
+    ): Resource<List<HomePageResponse?>> {
+        suspend fun fetch(data: com.lagradost.cloudstream3.MainPageData): HomePageResponse? {
+            val result = api.getMainPage(page, MainPageRequest(data.name, data.data, data.horizontalImages))
+            if (result != null && onRow != null) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                try {
+                    onRow(result)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A preview failure must never discard an otherwise usable shelf.
+                    logError(e)
+                }
+            }
+            return result
+        }
+
         return safeApiCall {
             withTimeout(getTimeout(api.getMainPageTimeoutMs)) {
                 api.lastHomepageRequest = unixTimeMS
 
                 nameIndex?.let { api.mainPage.getOrNull(it) }?.let { data ->
-                    listOf(
-                        api.getMainPage(
-                            page,
-                            MainPageRequest(data.name, data.data, data.horizontalImages)
-                        )
-                    )
+                    listOf(fetch(data))
                 } ?: run {
                     if (api.sequentialMainPage) {
                         var first = true
@@ -177,10 +197,7 @@ class APIRepository(val api: MainAPI) {
                             first = false
 
                             try {
-                                api.getMainPage(
-                                    page,
-                                    MainPageRequest(data.name, data.data, data.horizontalImages)
-                                )
+                                fetch(data)
                             } catch (e: kotlinx.coroutines.CancellationException) {
                                 throw e
                             } catch (e: Throwable) {
@@ -199,10 +216,7 @@ class APIRepository(val api: MainAPI) {
                             val firstRow = kotlinx.coroutines.CompletableDeferred<Unit>()
                             val rows = api.mainPage.map { data ->
                                 async {
-                                    api.getMainPage(
-                                        page,
-                                        MainPageRequest(data.name, data.data, data.horizontalImages)
-                                    ).also { firstRow.complete(Unit) }
+                                    fetch(data).also { firstRow.complete(Unit) }
                                 }
                             }
                             val cutOff = launch {
