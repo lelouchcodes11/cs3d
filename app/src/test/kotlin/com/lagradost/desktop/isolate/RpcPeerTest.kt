@@ -96,6 +96,34 @@ class RpcPeerTest {
     fun tearDown() = peers.forEach { it.close("test over") }
 
     @Test
+    fun splitUnicodeFramesRoundTripAndDoNotCorruptFollowingEvents() = runBlocking {
+        val text = "東京🎬\n".repeat(60_000)
+        val caller = connect { incoming ->
+            incoming.emit("title", incoming.body)
+            incoming.emit("next", "é")
+            incoming.body
+        }
+        val events = mutableListOf<String>()
+        val reply = caller.call("echo", text, 10_000) { _, body -> events += body.asText() }
+        assertEquals(listOf(text, "é"), events)
+        assertEquals(text, reply.asText())
+        assertEquals("short", caller.call("echo", "short", 10_000).asText())
+    }
+
+    @Test
+    fun rejectsOversizeLineEvenWhenNewlineIsInTheSameRead() = runBlocking {
+        val closed = CompletableDeferred<String>()
+        val payload = """{"k":"q","i":1,"o":"echo"}""" + "\n"
+        val rpc = RpcPeer("limit", payload.byteInputStream(), ByteArrayOutputStream(), maxLine = 20) {
+            error("Oversized request reached handler")
+        }
+        peers += rpc
+        rpc.onClosed = { closed.complete(it) }
+        rpc.start()
+        assertTrue(withTimeout(5_000) { closed.await() }.contains("longer than 20"))
+    }
+
+    @Test
     fun aNotImplementedExtensionFailsAsOneInTheApp() = runBlocking {
         val caller = connect { throw NotImplementedError("An operation is not implemented.") }
         val failure = assertFailsWith<NotImplementedError> { caller.call("search", null, 10_000) }

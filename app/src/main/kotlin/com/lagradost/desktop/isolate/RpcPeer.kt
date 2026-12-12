@@ -85,25 +85,36 @@ class RpcPeer(
         Thread({ readLoop() }, "rpc-$label").apply { isDaemon = true }.start()
     }
 
+    /** Only split messages need storage beyond the pipe's read buffer. Parsing consumes the bytes synchronously. */
+    private class PartialLine : ByteArrayOutputStream() {
+        val bytes: ByteArray get() = buf
+    }
+
     private fun readLoop() {
         var reason = "the other side closed the pipe"
         try {
-            val buffer = ByteArrayOutputStream()
+            var partial = PartialLine()
             val chunk = ByteArray(64 * 1024)
             while (true) {
                 val n = input.read(chunk)
                 if (n < 0) break
                 var from = 0
                 for (i in 0 until n) {
-                    if (chunk[i] == '\n'.code.toByte()) {
-                        buffer.write(chunk, from, i - from)
-                        handleLine(buffer.toByteArray())
-                        buffer.reset()
-                        from = i + 1
+                    if (chunk[i] != '\n'.code.toByte()) continue
+                    val length = i - from
+                    require(length <= maxLine - partial.size()) { "a message is longer than $maxLine bytes" }
+                    if (partial.size() == 0) {
+                        handleLine(chunk, from, length)
+                    } else {
+                        partial.write(chunk, from, length)
+                        handleLine(partial.bytes, 0, partial.size())
+                        // Do not retain a multi-megabyte browser response for the lifetime of the worker.
+                        if (partial.bytes.size > 256 * 1024) partial = PartialLine() else partial.reset()
                     }
+                    from = i + 1
                 }
-                buffer.write(chunk, from, n - from)
-                if (buffer.size() > maxLine) { reason = "a message is longer than $maxLine bytes"; break }
+                require(n - from <= maxLine - partial.size()) { "a message is longer than $maxLine bytes" }
+                if (from < n) partial.write(chunk, from, n - from)
             }
         } catch (t: Throwable) {
             reason = t.toString()
@@ -111,9 +122,9 @@ class RpcPeer(
         close(reason)
     }
 
-    private fun handleLine(bytes: ByteArray) {
-        if (bytes.isEmpty()) return
-        val node = runCatching { mapper.readTree(bytes) }.getOrNull() as? ObjectNode ?: return
+    private fun handleLine(bytes: ByteArray, offset: Int, length: Int) {
+        if (length == 0) return
+        val node = runCatching { mapper.readTree(bytes, offset, length) }.getOrNull() as? ObjectNode ?: return
         val kind = node.get("k")?.asText() ?: return
         val id = node.get("i")?.asLong() ?: return
         when (kind) {
@@ -209,9 +220,14 @@ class RpcPeer(
         if (error != null) node.put("m", error)
         if (failure != null) describe(failure, node)
         if (body != null) node.set<JsonNode>("b", if (body is JsonNode) body else mapper.valueToTree(body))
-        val line = (mapper.writeValueAsString(node) + "\n").toByteArray(Charsets.UTF_8)
+        // Encode UTF-8 directly and keep each complete frame in a single pipe write.
+        val line = ByteArrayOutputStream(256)
+        mapper.factory.createGenerator(line).use { generator ->
+            mapper.writeValue(generator, node)
+            generator.writeRaw('\n')
+        }
         try {
-            synchronized(writeLock) { output.write(line); output.flush() }
+            synchronized(writeLock) { line.writeTo(output); output.flush() }
         } catch (t: Throwable) {
             close("write failed: $t")
         }

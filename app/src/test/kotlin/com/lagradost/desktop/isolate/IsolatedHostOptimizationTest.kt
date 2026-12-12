@@ -50,6 +50,35 @@ class IsolatedHostOptimizationTest {
     }
 
     @Test
+    fun settingsCheckHandlesHashCollisionsAndInvalidationDuringSend() = runBlocking {
+        var now = 0L
+        val sync = IsolatedHost.SettingsSync { now }
+        var value = "Aa"
+        var snapshots = 0
+        val received = mutableListOf<String>()
+        suspend fun check() = sync.sync({
+            snapshots++
+            mapper.createObjectNode().apply { putObject("store").put("theme", value) }
+        }) { delta ->
+            received += delta.path("store").path("theme").asText()
+            if (value == "BB") sync.invalidate()
+        }
+        check()
+        check()
+        assertEquals(1, snapshots)
+        now += 2_000_000_000L
+        check()
+        assertEquals(listOf("Aa"), received)
+        // Aa and BB have identical Java String hashes, including when embedded in the same JSON.
+        value = "BB"
+        now += 2_000_000_000L
+        check()
+        value = "changed while sending"
+        check()
+        assertEquals(listOf("Aa", "BB", value), received)
+    }
+
+    @Test
     fun nativeStagingSkipsUnchangedFilesAndRecopiesChangedOrMissingFiles() {
         val nativeDir = File(tempDir, "native")
         val openCounts = LinkedHashMap<String, AtomicInteger>()

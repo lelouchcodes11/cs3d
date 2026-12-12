@@ -95,10 +95,13 @@ object IsolatedHost {
     }
 
     @Volatile private var process: AppContainerLauncher.Isolated? = null
-    @Volatile private var peer: RpcPeer? = null
+    private class Connection(val rpc: RpcPeer, val settings: SettingsSync = SettingsSync())
+    @Volatile private var connection: Connection? = null
+    private var peer: RpcPeer?
+        get() = connection?.rpc
+        set(value) { connection = value?.let { Connection(it) } }
     // only published after ping, settings sync, and extension reload finish so concurrent callers wait on starting instead of using a half-started sandbox
     @Volatile private var ready: RpcPeer? = null
-    @Volatile private var settingsHash = 0
     @Volatile var lastError: String? = null
         private set
 
@@ -366,8 +369,6 @@ object IsolatedHost {
                     RemoteBrowserHost.closeFor(null)
                 }
                 peer = rpc
-                settingsHash = 0
-                lastSentSettings = null
                 sentCooldownEpoch = cooldownEpoch.get()
                 rpc
             } else {
@@ -438,8 +439,6 @@ object IsolatedHost {
             reportEnd(child, reason)
         }
         peer = rpc
-        settingsHash = 0
-        lastSentSettings = null
         sentCooldownEpoch = cooldownEpoch.get()
         try {
             rpc.call("ping", null, 60_000)
@@ -809,6 +808,7 @@ object IsolatedHost {
 
     // ---- the app's settings that extensions read ------------------------------------------------------------------------------------------------
 
+    private val preferenceFileName = Regex("[A-Za-z0-9._-]{1,120}")
     private val sensitive = Regex("token|secret|password|passwd|credential|cookie|session|pin\\b|auth", RegexOption.IGNORE_CASE)
 
     private val appStoreKey = Regex("^(\\d+/|data_store_helper|BACKUP_|download|auth_|subs_|seen_providers|result_|mal_|anilist_|simkl_|kitsu_|oauth)|token|secret|password|passwd|credential|cookie|session|account|\\bpin\\b", RegexOption.IGNORE_CASE)
@@ -839,17 +839,19 @@ object IsolatedHost {
     internal fun settingsSnapshot(): JsonNode {
         val ctx = AndroidRuntime.context
         val defaultStore = androidx.preference.PreferenceManager.getDefaultSharedPreferencesName(ctx)
+        val defaultKeys = ExtensionKeyRegistry.registeredKeys(defaultStore)
+        val storeKeys = ExtensionKeyRegistry.registeredKeys(ExtensionKeyRegistry.DATA_STORE)
         val root = mapper.createObjectNode()
         root.set<JsonNode>("default", typed(androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx).all) {
-            ExtensionKeyRegistry.isAllowed(defaultStore, it) || (!it.startsWith("desktop_", ignoreCase = true) && !sensitive.containsMatchIn(it))
+            (it in defaultKeys && !ExtensionKeyRegistry.isAppReserved(it)) || (!it.startsWith("desktop_", ignoreCase = true) && !sensitive.containsMatchIn(it))
         })
         root.set<JsonNode>("store", typed(ctx.getSharedPreferences("rebuild_preference", 0).all) {
-            ExtensionKeyRegistry.isAllowed("rebuild_preference", it) || (!ExtensionKeyRegistry.isAppReserved(it) && !appStoreKey.containsMatchIn(it))
+            !ExtensionKeyRegistry.isAppReserved(it) && (it in storeKeys || !appStoreKey.containsMatchIn(it))
         })
         val files = mapper.createObjectNode()
         AndroidRuntime.sharedPrefsDir().listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }?.forEach { f ->
             val name = f.name.dropLast(4)
-            if (!com.lagradost.desktop.runtime.SharedPreferencesImpl.isHostPreferenceName(name) && Regex("[A-Za-z0-9._-]{1,120}").matches(name)) {
+            if (!com.lagradost.desktop.runtime.SharedPreferencesImpl.isHostPreferenceName(name) && preferenceFileName.matches(name)) {
                 files.set<JsonNode>(name, typed(ctx.getSharedPreferences(name, 0).all) { true })
             }
         }
@@ -857,10 +859,6 @@ object IsolatedHost {
         root.put("userAgent", runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull())
         return root
     }
-
-    @Volatile private var lastSettingsCheck = 0L
-    /** The settings the running sandbox was last sent (null: it has none yet, the next copy is the whole one) */
-    @Volatile private var lastSentSettings: JsonNode? = null
 
     internal fun settingsDelta(old: JsonNode?, new: JsonNode): JsonNode {
         if (old == null) return new
@@ -885,33 +883,47 @@ object IsolatedHost {
         return out
     }
 
-    private val settingsLock = Mutex()
+    /** A restarted worker needs its own full snapshot even if the previous RPC is still returning. */
+    internal class SettingsSync(private val nanoTime: () -> Long = System::nanoTime) {
+        private val lock = Mutex()
+        private val revision = java.util.concurrent.atomic.AtomicLong()
+        @Volatile private var checkedRevision = -1L
+        @Volatile private var checkedAt = 0L
+        private var sent: JsonNode? = null
 
-    /** Tells the sandbox to pick up changed settings (such as a new DNS choice) right away, without waiting for the next poll window */
+        fun invalidate() { revision.incrementAndGet() }
+
+        private fun fresh() = checkedRevision == revision.get() && nanoTime() - checkedAt < 1_500_000_000L
+
+        suspend fun sync(snapshot: () -> JsonNode, send: suspend (JsonNode) -> Unit) {
+            if (fresh()) return
+            lock.withLock {
+                if (fresh()) return
+                val current = revision.get()
+                val next = snapshot()
+                // Compare the trees directly. A serialized hash can miss changes and allocates the whole payload.
+                if (current != checkedRevision || next != sent) {
+                    send(settingsDelta(sent, next))
+                    sent = next
+                }
+                checkedAt = nanoTime()
+                checkedRevision = current
+            }
+        }
+    }
+
     fun notifySettingsChanged() {
-        lastSettingsCheck = 0L
-        settingsHash = 0
-        val rpc = rpcOrNull() ?: return
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { runCatching { syncSettings(rpc) } }
+        val current = connection ?: return
+        current.settings.invalidate()
+        startScope.launch { runCatching { syncSettings(current.rpc) } }
     }
 
     private suspend fun syncSettings(rpc: RpcPeer) {
-        // looked at most every second and a half: a call for each piece of a video would otherwise build the snapshot each time
-        val now = System.currentTimeMillis()
-        if (settingsHash != 0 && now - lastSettingsCheck < 1_500) return
-        settingsLock.withLock {
-            val t = System.currentTimeMillis()
-            if (settingsHash != 0 && t - lastSettingsCheck < 1_500) return
-            lastSettingsCheck = t
-            val snapshot = settingsSnapshot()
-            val hash = snapshot.toString().hashCode()
-            if (hash == settingsHash) return
-            // only what changed since the last copy, and what was removed: the whole copy each time put back keys the user had cleared and wrote the
-            // app's older value over one the extension had changed in the sandbox
-            val reply = rpc.call("settings", settingsDelta(lastSentSettings, snapshot), 30_000)
-            lastSentSettings = snapshot
-            settingsHash = hash
-            applyProviderMainPages(reply)
+        val current = connection ?: return
+        if (rpc !== current.rpc || rpc.isClosed) return
+        current.settings.sync(::settingsSnapshot) { delta ->
+            val reply = rpc.call("settings", delta, 30_000)
+            if (rpc === peer) applyProviderMainPages(reply)
         }
     }
 
