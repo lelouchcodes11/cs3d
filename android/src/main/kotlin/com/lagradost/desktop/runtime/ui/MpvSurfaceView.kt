@@ -39,7 +39,7 @@ open class MpvSurfaceView @JvmOverloads constructor(
     var renderer: VideoFrameRenderer? = null
         set(value) {
             field = value
-            if (value == null) clearFrame() else requestRender()
+            if (value == null) clearFrame() else if (!disposed.get()) requestRender()
         }
 
     val stats = VideoFrameStats()
@@ -111,6 +111,14 @@ open class MpvSurfaceView @JvmOverloads constructor(
     @Volatile
     private var targetHeight = 0
     private val pending = AtomicBoolean(false)
+    private val disposed = AtomicBoolean(false)
+
+    internal val freeBufferCount: Int get() = freeBuffers.size
+    internal val recentFrameCount: Int get() = recent.size
+    internal val isDisposed: Boolean get() = disposed.get()
+    internal val isExecutorShutdown: Boolean get() = executor.isShutdown
+    internal fun awaitExecutorTermination(timeoutMs: Long): Boolean =
+        executor.awaitTermination(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
 
     /**
      * Frame memory the player renders into. A frame's image is made over its buffer without a copy; the buffer comes back here when the UI is done with
@@ -142,9 +150,23 @@ open class MpvSurfaceView @JvmOverloads constructor(
         return Data.makeUninitialized(bytes)
     }
 
+    private fun drainFreeBuffers() {
+        while (true) (freeBuffers.poll() ?: break).close()
+    }
+
+    private fun closeStamped(s: Stamped) {
+        s.image.close()
+        s.buffer?.close()
+    }
+
     /** A buffer the UI no longer draws from: kept for the next frame unless the size changed or enough are kept already */
     private fun giveBack(buffer: Data) {
-        if (buffer.size == bufferBytes && freeBuffers.size < KEPT_BUFFERS) freeBuffers.add(buffer) else buffer.close()
+        if (!disposed.get() && buffer.size == bufferBytes && freeBuffers.size < KEPT_BUFFERS) {
+            freeBuffers.add(buffer)
+            if (disposed.get()) drainFreeBuffers()
+        } else {
+            buffer.close()
+        }
     }
 
     /** UI thread: a frame the UI will not draw again */
@@ -159,18 +181,29 @@ open class MpvSurfaceView @JvmOverloads constructor(
 
     /** A new frame is available (called from any thread); rendering is coalesced */
     fun requestRender() {
+        if (disposed.get()) return
         if (!pending.compareAndSet(false, true)) return
-        executor.execute {
+        if (disposed.get()) {
             pending.set(false)
-            try {
-                renderNow()
-            } catch (t: Throwable) {
-                android.util.Log.e("MpvSurfaceView", "render failed", t)
+            return
+        }
+        try {
+            executor.execute {
+                pending.set(false)
+                if (disposed.get()) return@execute
+                try {
+                    renderNow()
+                } catch (t: Throwable) {
+                    android.util.Log.e("MpvSurfaceView", "render failed", t)
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            pending.set(false)
         }
     }
 
     private fun renderNow() {
+        if (disposed.get()) return
         val r = renderer ?: return
         val w = targetWidth
         val h = targetHeight
@@ -188,7 +221,7 @@ open class MpvSurfaceView @JvmOverloads constructor(
         val stride = rw * 4
         val buffer = takeBuffer(stride * rh)
         val image = try {
-            if (!r.renderFrame(rw, rh, stride, buffer.writableData())) null
+            if (disposed.get() || !r.renderFrame(rw, rh, stride, buffer.writableData())) null
             // the image shares the buffer (no copy: copying a 1080p frame into a new image took 2.5 ms of this thread for every frame)
             else Image.makeRaster(ImageInfo.makeN32(rw, rh, ColorAlphaType.OPAQUE), buffer, stride)
         } catch (t: Throwable) {
@@ -196,9 +229,21 @@ open class MpvSurfaceView @JvmOverloads constructor(
             throw t
         }
         if (image == null) { giveBack(buffer); return }
+        if (disposed.get()) {
+            image.close()
+            buffer.close()
+            drainFreeBuffers()
+            return
+        }
         stats.frame(System.nanoTime() - started, threadBean.currentThreadCpuTime - cpu, rw, rh)
         val target = lastTargetNs
         EventQueue.invokeLater {
+            if (disposed.get()) {
+                image.close()
+                buffer.close()
+                drainFreeBuffers()
+                return@invokeLater
+            }
             frame = image
             recent.addLast(Stamped(image, target, buffer))
             // normally only the newest frame is kept; smooth motion mixes two neighbours and keeps one more in reserve
@@ -275,11 +320,29 @@ open class MpvSurfaceView @JvmOverloads constructor(
     }
 
     fun clearFrame() {
-        EventQueue.invokeLater {
-            while (recent.isNotEmpty()) release(recent.removeFirst())
+        drainFreeBuffers()
+        val clearUi: () -> Unit = {
+            while (recent.isNotEmpty()) closeStamped(recent.removeFirst())
+            drainFreeBuffers()
             frame = null
             frameVersion.intValue++
         }
+        if (EventQueue.isDispatchThread()) clearUi() else EventQueue.invokeLater(clearUi)
+    }
+
+    /** Permanently stops rendering and releases all Skia frame buffers and the render thread. Idempotent. */
+    fun dispose() {
+        if (!disposed.compareAndSet(false, true)) return
+        renderer = null
+        try {
+            executor.execute {
+                offScreenBuffer?.close()
+                offScreenBuffer = null
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+        executor.shutdown()
+        clearFrame()
     }
 
     companion object {
