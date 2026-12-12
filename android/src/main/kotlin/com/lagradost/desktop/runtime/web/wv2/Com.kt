@@ -119,8 +119,9 @@ internal object Com {
         val buffer = Memory(65536)
         val read = IntByReference()
         while (out.size() < limit) {
+            val toRead = minOf(65536, limit - out.size())
             read.value = 0
-            val hr = call(stream, 3, buffer, 65536, read)
+            val hr = call(stream, 3, buffer, toRead, read)
             if (hr < 0 || read.value <= 0) break
             out.write(buffer.getByteArray(0, read.value))
             if (hr == 1) break // S_FALSE: end of the stream

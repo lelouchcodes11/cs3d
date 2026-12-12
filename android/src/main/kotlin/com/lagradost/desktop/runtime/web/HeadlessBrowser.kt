@@ -6,6 +6,9 @@ import com.lagradost.desktop.runtime.web.wv2.WebView2Runtime
 import com.lagradost.desktop.runtime.web.wv2.Wv2Browser
 import com.sun.jna.Pointer
 import com.sun.jna.WString
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Minimal hidden browser used by WebViewResolver and CloudflareKiller: every request of the page goes through [onRequest], which can block it.
@@ -32,8 +35,53 @@ class HeadlessBrowser(
         class Respond(
             val status: Int,
             val reason: String,
-            val headers: Map<String, String>,
+            val headerList: List<Pair<String, String>>,
             val body: ByteArray,
+        ) : Decision() {
+            val headers: Map<String, String> = LinkedHashMap<String, String>().apply {
+                for ((name, value) in headerList) {
+                    put(name, value)
+                }
+            }
+
+            constructor(
+                status: Int,
+                reason: String,
+                headers: Map<String, String>,
+                body: ByteArray,
+            ) : this(
+                status = status,
+                reason = reason,
+                headerList = headers.entries.map { it.key to it.value },
+                body = body,
+            )
+        }
+
+        class CancelToken {
+            private val cancelled = AtomicBoolean(false)
+            private val onCancelActions = CopyOnWriteArrayList<() -> Unit>()
+
+            val isCancelled: Boolean get() = cancelled.get()
+
+            fun onCancel(action: () -> Unit) {
+                onCancelActions.add(action)
+                if (cancelled.get()) {
+                    runCatching { action() }
+                }
+            }
+
+            fun cancel() {
+                if (cancelled.compareAndSet(false, true)) {
+                    for (action in onCancelActions) {
+                        runCatching { action() }
+                    }
+                    onCancelActions.clear()
+                }
+            }
+        }
+
+        class RespondAsync(
+            val execute: (CancelToken) -> Decision,
         ) : Decision()
 
         companion object {
@@ -92,6 +140,7 @@ internal class Wv2Headless(
     companion object {
         private const val TAG = "HeadlessBrowser"
         private const val CERT_ERROR_ACTION_CANCEL = 1
+        internal const val MAX_REQUEST_BODY_BYTES = 1_048_576
         private val interceptExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
             Thread(r, "wv2-headless-intercept").apply { isDaemon = true }
         }
@@ -100,11 +149,29 @@ internal class Wv2Headless(
             "Manifest", "SignedExchange", "Ping", "CSPViolationReport", "Other",
         )
 
+        internal fun readRequestBody(request: Pointer): ByteArray? {
+            val stream = Com.getPtr(request, 7) ?: return null
+            return try {
+                val bytes = Com.readStream(stream, MAX_REQUEST_BODY_BYTES + 1)
+                if (bytes.size > MAX_REQUEST_BODY_BYTES) null else bytes
+            } finally {
+                runCatching { Com.call(stream, 5, 0L, 0, Pointer.NULL) }
+                Com.release(stream)
+            }
+        }
+
         internal fun evaluateRequest(
             request: HeadlessBrowser.Request,
+            cancelToken: HeadlessBrowser.Decision.CancelToken = HeadlessBrowser.Decision.CancelToken(),
             onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
         ): HeadlessBrowser.Decision = try {
-            onRequest(request)
+            when (val decision = onRequest(request)) {
+                is HeadlessBrowser.Decision.RespondAsync -> {
+                    if (cancelToken.isCancelled) HeadlessBrowser.Decision.Block
+                    else decision.execute(cancelToken)
+                }
+                else -> decision
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "onRequest failed for ${request.url.take(120)}: ${t.message ?: t.javaClass.simpleName}", t)
             HeadlessBrowser.Decision.Block
@@ -120,6 +187,16 @@ internal class Wv2Headless(
     @Volatile private var url: String? = null
     private var mobileMetricsApplied = false
     @Volatile private var mainFrameUrl: String? = null
+    private val activeCancels: MutableSet<HeadlessBrowser.Decision.CancelToken>? = ConcurrentHashMap.newKeySet()
+
+    private fun cancelActiveRequests() {
+        val set = activeCancels ?: return
+        val tokens = set.toList()
+        set.clear()
+        for (token in tokens) {
+            token.cancel()
+        }
+    }
 
     internal fun applyUserAgentNow(core: Pointer, ua: String) {
         Com.getPtr(core, 3)?.let { settings ->
@@ -174,6 +251,7 @@ internal class Wv2Headless(
                     context == CONTEXT_DOCUMENT,
                     context == CONTEXT_DOCUMENT,
                     contexts.getOrNull(context),
+                    readRequestBody(request),
                 )
             } finally {
                 Com.release(request)
@@ -183,7 +261,14 @@ internal class Wv2Headless(
                 Com.addRef(a)
                 val dispatched = runCatching {
                     interceptExecutor.execute {
-                        val decision = evaluateRequest(r, onRequest)
+                        val cancelToken = HeadlessBrowser.Decision.CancelToken()
+                        activeCancels?.add(cancelToken)
+                        if (destroyed) cancelToken.cancel()
+                        val decision = try {
+                            evaluateRequest(r, cancelToken, onRequest)
+                        } finally {
+                            activeCancels?.remove(cancelToken)
+                        }
                         rt.post {
                             try {
                                 applyDecision(a, decision)
@@ -201,7 +286,7 @@ internal class Wv2Headless(
                     Com.release(a)
                 }
             } else {
-                applyDecision(a, evaluateRequest(r, onRequest))
+                applyDecision(a, evaluateRequest(r, onRequest = onRequest))
             }
         }
         core2?.let { c2 ->
@@ -254,8 +339,9 @@ internal class Wv2Headless(
     private fun applyDecision(a: Pointer, decision: HeadlessBrowser.Decision) {
         when (decision) {
             is HeadlessBrowser.Decision.Continue -> {}
-            is HeadlessBrowser.Decision.Block -> respond(a, 403, "Blocked", emptyMap(), null)
-            is HeadlessBrowser.Decision.Respond -> respond(a, decision.status, decision.reason, decision.headers, decision.body)
+            is HeadlessBrowser.Decision.Block -> respond(a, 403, "Blocked", emptyList(), null)
+            is HeadlessBrowser.Decision.Respond -> respond(a, decision.status, decision.reason, decision.headerList, decision.body)
+            is HeadlessBrowser.Decision.RespondAsync -> respond(a, 403, "Blocked", emptyList(), null)
         }
     }
 
@@ -284,6 +370,7 @@ internal class Wv2Headless(
 
     override fun dropAfterCrash() {
         destroyed = true
+        cancelActiveRequests()
         super.dropAfterCrash()
         state = State.CLOSED
         rt.unregister(this)
@@ -292,6 +379,7 @@ internal class Wv2Headless(
     override fun destroy() {
         if (destroyed) return
         destroyed = true
+        cancelActiveRequests()
         close()
     }
 }

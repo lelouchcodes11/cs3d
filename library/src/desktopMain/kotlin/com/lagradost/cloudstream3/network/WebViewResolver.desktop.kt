@@ -242,7 +242,9 @@ actual class WebViewResolver actual constructor(
                     if (useOkhttp && !isBypassed && (reqMethod == "GET" || reqMethod == "POST") &&
                         (webViewUrl.startsWith("http://", ignoreCase = true) || webViewUrl.startsWith("https://", ignoreCase = true))
                     ) {
-                        return@browserFactory proxyWithOkHttp(r, reqMethod)
+                        return@browserFactory HeadlessBrowser.Decision.RespondAsync { cancelToken ->
+                            proxyWithOkHttp(r, reqMethod, cancelToken)
+                        }
                     }
                     HeadlessBrowser.Decision.Continue
                 },
@@ -300,7 +302,12 @@ actual class WebViewResolver actual constructor(
         }.getOrNull()
     }
 
-    private fun proxyWithOkHttp(r: HeadlessBrowser.Request, method: String): HeadlessBrowser.Decision {
+    private fun proxyWithOkHttp(
+        r: HeadlessBrowser.Request,
+        method: String,
+        cancelToken: HeadlessBrowser.Decision.CancelToken = HeadlessBrowser.Decision.CancelToken(),
+    ): HeadlessBrowser.Decision {
+        if (cancelToken.isCancelled) return HeadlessBrowser.Decision.Block
         val client = (okHttpClientProvider ?: defaultOkHttpClientProvider).invoke()
         val builder = Request.Builder().url(r.url)
         var hasUserAgent = false
@@ -323,8 +330,14 @@ actual class WebViewResolver actual constructor(
             null
         }
         builder.method(method, reqBody)
+        val call = client.newCall(builder.build())
+        cancelToken.onCancel { call.cancel() }
+        if (cancelToken.isCancelled) {
+            call.cancel()
+            return HeadlessBrowser.Decision.Block
+        }
         return try {
-            client.newCall(builder.build()).execute().use { resp ->
+            call.execute().use { resp ->
                 val finalUrl = resp.request.url.toString()
                 if (urlGuard?.invoke(finalUrl) == false) {
                     Log.w(TAG, "useOkhttp refused redirected URL: ${finalUrl.take(120)}")
@@ -345,22 +358,23 @@ actual class WebViewResolver actual constructor(
                     }
                     src.readByteArray()
                 }
-                val responseHeaders = LinkedHashMap<String, String>()
+                val responseHeaders = ArrayList<Pair<String, String>>(resp.headers.size)
                 for (i in 0 until resp.headers.size) {
                     val name = resp.headers.name(i)
                     if (name.lowercase(Locale.ROOT) in skippedResponseHeaders) continue
-                    val value = resp.headers.value(i)
-                    val existing = responseHeaders[name]
-                    responseHeaders[name] = if (existing == null) value else "$existing, $value"
+                    responseHeaders.add(name to resp.headers.value(i))
                 }
                 HeadlessBrowser.Decision.Respond(
                     status = resp.code.takeIf { it in 100..599 } ?: 200,
                     reason = resp.message.ifBlank { "OK" },
-                    headers = responseHeaders,
+                    headerList = responseHeaders,
                     body = bodyBytes,
                 )
             }
         } catch (t: Throwable) {
+            if (cancelToken.isCancelled || call.isCanceled()) {
+                return HeadlessBrowser.Decision.Block
+            }
             Log.w(TAG, "useOkhttp proxy failed for ${r.url.take(120)}: ${t.message ?: t.javaClass.simpleName}")
             val refused = t.message?.contains("Refused", ignoreCase = true) == true
             if (urlGuard != null || refused) HeadlessBrowser.Decision.Block else HeadlessBrowser.Decision.Continue

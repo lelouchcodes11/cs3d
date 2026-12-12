@@ -42,6 +42,9 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         const val CONTEXT_DOCUMENT = 1
         const val CONTEXT_IMAGE = 3
         const val ERROR_OPERATION_CANCELED = 14
+
+        internal fun formatResponseHeaders(headers: List<Pair<String, String>>): String =
+            headers.joinToString("\r\n") { "${it.first}: ${it.second}" }
     }
 
     protected val debug = System.getProperty("cloudstream.webdebug") == "true"
@@ -366,9 +369,14 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
 
     /** Answers a WebResourceRequested event ([args] is ICoreWebView2WebResourceRequestedEventArgs) */
     protected fun respond(args: Pointer, status: Int, reason: String, headers: Map<String, String>, body: ByteArray?) {
+        respond(args, status, reason, headers.entries.map { it.key to it.value }, body)
+    }
+
+    /** Answers a WebResourceRequested event ([args] is ICoreWebView2WebResourceRequestedEventArgs) preserving duplicate header names. */
+    protected fun respond(args: Pointer, status: Int, reason: String, headers: List<Pair<String, String>>, body: ByteArray?) {
         val env = rt.environment ?: return
         val stream = body?.let { Com.memStream(it) }
-        val headerText = headers.entries.joinToString("\r\n") { "${it.key}: ${it.value}" }
+        val headerText = formatResponseHeaders(headers)
         val response = Com.getPtr(env, 4, stream, status, WString(reason), WString(headerText))
         Com.release(stream)
         if (response != null) {

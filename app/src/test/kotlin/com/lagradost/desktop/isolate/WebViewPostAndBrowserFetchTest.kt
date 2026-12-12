@@ -273,9 +273,17 @@ class WebViewPostAndBrowserFetchTest {
         resolver.okHttpClientProvider = { guardedClient }
         resolver.resolveUsingWebView("http://origin-public.test:${http.address.port}/start")
 
-        assertEquals(HeadlessBrowser.Decision.Block, decisions["rfc1918"], "RFC 1918 DNS target must fail closed")
-        assertEquals(HeadlessBrowser.Decision.Block, decisions["redirect-private"], "3xx redirect to RFC 1918 must fail closed")
-        val okResp = decisions["redirect-public"]
+        assertEquals(HeadlessBrowser.Decision.Block, decisions["rfc1918"], "RFC 1918 DNS target must fail closed synchronously")
+        val redirectPrivate = decisions["redirect-private"]
+        assertTrue(redirectPrivate is HeadlessBrowser.Decision.RespondAsync, "useOkhttp must defer proxy via RespondAsync")
+        assertEquals(
+            HeadlessBrowser.Decision.Block,
+            redirectPrivate.execute(HeadlessBrowser.Decision.CancelToken()),
+            "3xx redirect to RFC 1918 must fail closed under RespondAsync",
+        )
+        val okAsync = decisions["redirect-public"]
+        assertTrue(okAsync is HeadlessBrowser.Decision.RespondAsync, "Safe public redirect must defer via RespondAsync")
+        val okResp = okAsync.execute(HeadlessBrowser.Decision.CancelToken())
         assertTrue(okResp is HeadlessBrowser.Decision.Respond, "Safe public redirect must succeed")
         assertEquals(200, okResp.status)
         assertEquals("ok-target", okResp.body.toString(Charsets.UTF_8))

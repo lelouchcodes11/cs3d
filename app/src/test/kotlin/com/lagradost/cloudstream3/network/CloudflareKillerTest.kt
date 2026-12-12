@@ -254,4 +254,19 @@ class CloudflareKillerTest {
             "Genuine uncancelled CloudflareKiller failure must still record 10-minute failedHosts lockout",
         )
     }
+
+    @Test
+    fun parseCookieMapPreservesEqualsCharactersInCookieValues() {
+        val parsed = CloudflareKiller.parseCookieMap(
+            "cf_clearance=eyJ0eXAiOiJKV1Qi==; session=a=b=c==; plain=ok; malformed; empty=; =noname"
+        )
+        assertEquals(
+            mapOf(
+                "cf_clearance" to "eyJ0eXAiOiJKV1Qi==",
+                "session" to "a=b=c==",
+                "plain" to "ok",
+            ),
+            parsed,
+        )
+    }
 }
