@@ -447,6 +447,20 @@ open class MpvPlayer internal constructor(
     var native = false
         private set
 
+    /** This core transiently fell back to software rendering (vo=libmpv) without permanently disabling NativeVideo */
+    var softwareFallback by androidx.compose.runtime.mutableStateOf(false)
+        private set
+
+    private val initExecutor = idlePool(1, "MpvPlayer-Init")
+    private val initInFlightCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** True while an asynchronous libmpv core initialization is queued or running on [initExecutor] */
+    val isInitializing: Boolean get() = initInFlightCount.get() > 0
+
+    private val pendingPropsLock = Any()
+    private val pendingProperties = LinkedHashMap<String, String>()
+    @Volatile private var pendingSubtitleStyle: SaveCaptionStyle? = null
+
     // Video goes through libmpv's software render API into the view's bitmap (vo=libmpv), so the
     // player controls are drawn over it like on Android
     private val renderLock = Any()
@@ -623,8 +637,8 @@ open class MpvPlayer internal constructor(
     @Volatile private var currentOnDemandSessionAddress: String? = null
     @Volatile private var currentOnDemandAudioMeta: Map<String, OnDemandDash.AudioTrack> = emptyMap()
 
-    /** Counts loads: a manifest read ahead for an older load does not start it any more */
-    private var loadGeneration = 0
+    /** Counts loads: a manifest read ahead or async init for an older load does not start it any more */
+    private val loadGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private var rangeTried = false
     @Volatile
     private var lastHttpStatus = 0
@@ -758,25 +772,51 @@ open class MpvPlayer internal constructor(
     }
 
     @Synchronized
-    internal fun initMpvIfNeeded() {
+    internal fun initMpvIfNeeded(
+        expectedGeneration: Int? = null,
+        lifecycleFuture: java.util.concurrent.CompletableFuture<Unit>? = null,
+    ): Boolean {
         // like CS3IPlayer, a released player makes a new core on the next load
-        if (hasActiveCore) return
+        if (hasActiveCore) {
+            if (lifecycleFuture != null && destroyed !== lifecycleFuture) {
+                lifecycleFuture.complete(Unit)
+            }
+            return true
+        }
+        fun isAborted(): Boolean = isReleased || (expectedGeneration != null && loadGeneration.get() != expectedGeneration)
+        if (expectedGeneration == null) {
+            isReleased = false
+        } else if (isAborted()) {
+            lifecycleFuture?.complete(Unit)
+            return false
+        }
         active = this
-        isReleased = false
         fileLoaded = false
-        val ctx = mpv.mpv_create() ?: throw RuntimeException("Failed to create mpv context")
         val gpuVideoAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
         val wid = if (headless || !gpuVideoAllowed) 0L else runCatching { nativeWindow?.invoke() ?: 0L }.getOrDefault(0L)
+        if (isAborted()) {
+            lifecycleFuture?.complete(Unit)
+            return false
+        }
+        val ctx = mpv.mpv_create() ?: throw RuntimeException("Failed to create mpv context")
         val isNativeCore = wid != 0L
         native = isNativeCore
+        val fellBackToSoftware = !headless && !isNativeCore && nativeWindow != null && gpuVideoAllowed
+        softwareFallback = fellBackToSoftware
         // a future of its own for this core: the first release (before any core, when the page asks for its sources) completed the shared one and
         // leaving a GPU-player page no longer waited for the core to close
-        val core = CoreLease(ctx, isNativeCore)
+        val core = CoreLease(ctx, isNativeCore, lifecycleFuture ?: java.util.concurrent.CompletableFuture())
+        fun destroyUnpublishedCore() {
+            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
+            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
+            if (isNativeCore) runCatching { mpv.mpv_set_property_string(ctx, "wid", "0") }
+            runCatching { mpv.mpv_terminate_destroy(ctx) }
+            core.destroyed.complete(Unit)
+        }
         try {
-            if (!headless && !isNativeCore && nativeWindow != null && gpuVideoAllowed) {
-                // the page asked for the native player but its window is not there: the standard player takes over (the page switches to it)
-                Log.w(TAG, "native video window not ready: using the standard player")
-                com.lagradost.desktop.ui.screens.player.NativeVideo.broken = true
+            if (fellBackToSoftware) {
+                // transient canvas readiness miss: fall back to software rendering for this core without permanently disabling NativeVideo
+                Log.w(TAG, "native video window not ready: falling back to software rendering (vo=libmpv) for this load")
             }
             val hwdec = resolveHwdec(com.lagradost.desktop.ui.fluent.Appearance.videoDecoder, isNativeCore)
             if (isNativeCore) {
@@ -861,27 +901,33 @@ open class MpvPlayer internal constructor(
             mpv.mpv_observe_property(ctx, 13, "seeking", Mpv.MPV_FORMAT_FLAG)
             mpv.mpv_observe_property(ctx, 14, "seekable", Mpv.MPV_FORMAT_FLAG)
         } catch (t: Throwable) {
-            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
-            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
-            runCatching { mpv.mpv_terminate_destroy(ctx) }
-            core.destroyed.complete(Unit)
+            destroyUnpublishedCore()
             throw t
         }
-        if (isReleased) {
-            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
-            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
-            runCatching { mpv.mpv_terminate_destroy(ctx) }
-            core.destroyed.complete(Unit)
-            return
+        val queuedProps: List<Pair<String, String>>
+        val queuedStyle: SaveCaptionStyle?
+        synchronized(pendingPropsLock) {
+            if (isAborted()) {
+                destroyUnpublishedCore()
+                return false
+            }
+            destroyed = core.destroyed
+            activeCore.set(core)
+            queuedProps = pendingProperties.entries.map { it.key to it.value }
+            pendingProperties.clear()
+            queuedStyle = pendingSubtitleStyle
+            pendingSubtitleStyle = null
         }
-        destroyed = core.destroyed
-        activeCore.set(core)
         com.lagradost.desktop.runtime.DesktopAudio.addListener(volumeListener)
         startEventLoop(core)
+        for ((k, v) in queuedProps) {
+            setMpvPropertyAsync(k, v)
+        }
         postEvent(PlayerAttachedEvent(exoPlayer))
         // the saved subtitle look (settings, Player, Subtitles), and later changes of it
-        runCatching { updateSubtitleStyle(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
+        runCatching { SubtitleStyler.apply(this, queuedStyle ?: com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
         com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent += styleListener
+        return true
     }
 
     private val styleListener: (SaveCaptionStyle) -> Unit = { style -> updateSubtitleStyle(style) }
@@ -1253,7 +1299,15 @@ open class MpvPlayer internal constructor(
     /** A new upscaling mode (scaling filters and shader chain) while a video plays: the picture is redrawn with it at once, the position stays */
     fun applyUpscaler() {
         if (!native || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) return
-        for ((k, v) in Upscaling.settings(com.lagradost.desktop.ui.fluent.Appearance.upscaler)) setMpvProperty(k, v)
+        val mode = com.lagradost.desktop.ui.fluent.Appearance.upscaler
+        if (java.awt.EventQueue.isDispatchThread()) {
+            controlExecutor.execute {
+                if (!native || isReleased || !hasActiveCore) return@execute
+                for ((k, v) in Upscaling.settings(mode)) setMpvProperty(k, v)
+            }
+            return
+        }
+        for ((k, v) in Upscaling.settings(mode)) setMpvProperty(k, v)
     }
 
     /** The picture on screen as a PNG file, at the video's own size, without subtitles and controls (for reading the writing on it); false when mpv has none */
@@ -1295,8 +1349,27 @@ open class MpvPlayer internal constructor(
      * The same without waiting for mpv: the opening of a video (loadPlayer) runs on the window's thread, and a core still busy with the video before it (a
      * stalled stream being dropped) held each call there, once 1.4 s of frozen window. mpv runs one client's requests in the order they were sent, so the
      * "set"s before a "loadfile" still apply to it. For calls whose result is not needed.
+     * When the core is still initializing asynchronously, property updates are queued and flushed once the core publishes.
      */
-    fun setMpvPropertyAsync(name: String, value: String) = mpvCommandAsync("set", name, value)
+    fun setMpvPropertyAsync(name: String, value: String) {
+        val sent = withCoreLease { ctx ->
+            mpv.mpv_command_async(ctx, 0L, arrayOf("set", name, value, null))
+        }
+        if (sent != null) return
+        synchronized(pendingPropsLock) {
+            if (isReleased) return
+            val core = activeCore.get()
+            if (core != null && core.tryAcquire()) {
+                try {
+                    mpv.mpv_command_async(core.handle, 0L, arrayOf("set", name, value, null))
+                } finally {
+                    core.releaseLease()
+                }
+                return
+            }
+            pendingProperties[name] = value
+        }
+    }
 
     private fun mpvCommandAsync(vararg args: String) {
         withCoreLease { ctx ->
@@ -1625,8 +1698,14 @@ open class MpvPlayer internal constructor(
         return true
     }
 
-    // property checks triggered by timers run here so synchronous mpv calls never block the UI thread or wait behind subtitle downloads
+    // property checks and off-EDT style/upscaler writes run here so synchronous mpv calls never block the UI thread or wait behind subtitle downloads
     private val controlExecutor = idlePool(1, "MpvPlayer-Control")
+
+    internal fun runOffUi(task: () -> Unit) {
+        controlExecutor.execute {
+            if (!isReleased) runCatching(task).onFailure { Log.w(TAG, "off-UI task failed: ${it.message}") }
+        }
+    }
 
     /** Not paused by the user, the file is open and mpv is paused anyway: play */
     private fun ensurePlaying() {
@@ -1662,7 +1741,16 @@ open class MpvPlayer internal constructor(
     }
 
     override fun updateSubtitleStyle(style: SaveCaptionStyle) {
-        if (!hasActiveCore) return
+        if (isReleased) return
+        if (!hasActiveCore) {
+            synchronized(pendingPropsLock) {
+                if (isReleased) return
+                if (!hasActiveCore) {
+                    pendingSubtitleStyle = style
+                    return
+                }
+            }
+        }
         SubtitleStyler.apply(this, style)
     }
 
@@ -1702,11 +1790,50 @@ open class MpvPlayer internal constructor(
                 return
             }
         }
+        if (!hasActiveCore && !headless) {
+            currentContext = context
+            currentLink = link
+            currentUri = data
+            startPositionMs = startPosition
+            activeSubtitles = subtitles.toMutableSet()
+            preferredSubtitle = subtitle
+            val generation = loadGeneration.incrementAndGet()
+            val initFuture = java.util.concurrent.CompletableFuture<Unit>()
+            synchronized(pendingPropsLock) {
+                isReleased = false
+                destroyed = initFuture
+            }
+            initInFlightCount.incrementAndGet()
+            initExecutor.execute {
+                var published = false
+                try {
+                    published = initMpvIfNeeded(expectedGeneration = generation, lifecycleFuture = initFuture)
+                    if (published && generation == loadGeneration.get() && !isReleased) {
+                        mainHandler.post {
+                            if (generation == loadGeneration.get() && !isReleased) {
+                                loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Async mpv initialization failed: ${t.message}", t)
+                    if (generation == loadGeneration.get() && !isReleased) {
+                        postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Failed to initialize player: ${t.message}", t, androidx.media3.common.PlaybackException.ERROR_CODE_UNSPECIFIED)))
+                    }
+                } finally {
+                    if (!published) {
+                        initFuture.complete(Unit)
+                    }
+                    initInFlightCount.decrementAndGet()
+                }
+            }
+            return
+        }
         initMpvIfNeeded()
         currentContext = context
         // a DASH manifest is looked at first, off this thread: an on-demand one (one file per quality) is played as its files, which
         // can be seeked; ffmpeg's DASH reader cannot seek in them (OnDemandDash)
-        val generation = ++loadGeneration
+        val generation = loadGeneration.incrementAndGet()
         // count this load right away so a stale END_FILE from the previous file cannot fail the new source while a DASH probe or license fetch runs
         if (link != null || data != null) loadsRequested.incrementAndGet()
         if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
@@ -1720,7 +1847,7 @@ open class MpvPlayer internal constructor(
                     .onFailure { Log.w(TAG, "DASH manifest not read ahead: ${it.message}") }.getOrNull()
                 onDemand[link.url] = files ?: NO_FILES
                 mainHandler.post {
-                    if (generation == loadGeneration && !isReleased) {
+                    if (generation == loadGeneration.get() && !isReleased) {
                         loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
                     } else if (files != null) {
                         onDemand.remove(link.url, files)
@@ -1801,7 +1928,7 @@ open class MpvPlayer internal constructor(
                     Log.i(TAG, "license server ${licenseUrl.substringBefore('?').takeLast(40)}: ${keys.size} key(s)")
                     ClearKeyLicense.remember(cacheKey, keys)
                     mainHandler.post {
-                        if (generation == loadGeneration && !isReleased) {
+                        if (generation == loadGeneration.get() && !isReleased) {
                             if (keys.isEmpty()) postEvent(ErrorEvent(androidx.media3.common.PlaybackException("The license server gave no key (a channel can be blocked on this network)", null, androidx.media3.common.PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED)))
                             else loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
                         }
@@ -2665,7 +2792,12 @@ open class MpvPlayer internal constructor(
     override fun onResume(context: Context) {}
 
     override fun release() {
-        isReleased = true
+        synchronized(pendingPropsLock) {
+            isReleased = true
+            pendingProperties.clear()
+            pendingSubtitleStyle = null
+        }
+        loadGeneration.incrementAndGet()
         eventGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent -= styleListener

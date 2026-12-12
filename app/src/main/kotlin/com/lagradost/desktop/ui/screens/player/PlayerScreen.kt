@@ -324,7 +324,7 @@ private fun PlayerContent(s: PlayerSession) {
     // the native video player (beta) is decided when the page opens (the setting applies to the next video: a core that is already playing
     // has no native window); it is given up for the standard player when it can not start
     val nativeRequested = remember { NativeVideo.available() }
-    val native = nativeRequested && !NativeVideo.broken
+    val native = nativeRequested && !NativeVideo.broken && !s.player.softwareFallback
     // a native video that fills the window (maximised or full screen): the window's own picture is behind it, so the trim for whole pixels would
     // only leave a one pixel strip at the right and bottom edge that no window covers (see EvenPixels.hold)
     val fillsWindow = native && (fullscreen || com.lagradost.desktop.platform.WinChrome.maximized)
