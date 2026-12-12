@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.core.Navigator
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.notify.AiringSchedule
 import com.lagradost.desktop.ui.components.RemoteImage
 import com.lagradost.desktop.ui.fluent.Badge
@@ -105,6 +106,7 @@ internal class TimetableState(val first: LocalDate, val zone: ZoneId) {
     var selected by mutableStateOf(0)
     internal var show by mutableStateOf<Show?>(null)
     var refresh by mutableStateOf(0)
+    var loadedRefresh = -1
     var loaded by mutableStateOf<Result<List<AiringSchedule.Airing>>?>(null)
     var nowMs by mutableLongStateOf(System.currentTimeMillis())
     /** The episodes that aired earlier today: shown or folded by the user; null = folded while more are to come today, shown when none are (late at night the page was empty) */
@@ -127,24 +129,36 @@ internal fun rememberTimetable(active: Boolean = true): TimetableState {
     val zone = remember { ZoneId.systemDefault() }
     // the page left open past midnight moves on to the new day (it kept calling yesterday "Today", every episode of it aired, and the new
     // day's episodes stood under "Tomorrow")
-    var today by remember { mutableStateOf(LocalDate.now(zone)) }
-    val state = remember(today) { TimetableState(today, zone) }
-    var activated by remember { mutableStateOf(active) }
+    var today by rememberEntryState("timetable:today") { mutableStateOf(LocalDate.now(zone)) }
+    var state by rememberEntryState("timetable:state") { mutableStateOf(TimetableState(today, zone)) }
+    var activated by rememberEntryState("timetable:activated") { mutableStateOf(active) }
     if (active && !activated) activated = true
     LaunchedEffect(state, state.refresh, activated) {
         if (!activated) return@LaunchedEffect
+        if (state.loaded != null && state.loadedRefresh == state.refresh) return@LaunchedEffect
         state.loaded = null
         // a load stopped by Reload (or by leaving) is not stored as a failure: it flashed "could not be loaded" before the new one came in
         val result = runCatching { AiringSchedule.timetable(state.first, 7, force = state.refresh > 0) }
         if (!kotlinx.coroutines.currentCoroutineContext().let { it[kotlinx.coroutines.Job]?.isActive != false }) return@LaunchedEffect
         state.loaded = result
+        state.loadedRefresh = state.refresh
     }
     // the clock moves: "in 12 min" and the now line stay right while the page is open
     LaunchedEffect(state) {
+        state.nowMs = System.currentTimeMillis()
+        LocalDate.now(zone).takeIf { it != state.first }?.let { newDay ->
+            today = newDay
+            state = TimetableState(newDay, zone)
+            return@LaunchedEffect
+        }
         while (true) {
             delay(30_000)
             state.nowMs = System.currentTimeMillis()
-            LocalDate.now(zone).takeIf { it != state.first }?.let { today = it }
+            LocalDate.now(zone).takeIf { it != state.first }?.let { newDay ->
+                today = newDay
+                state = TimetableState(newDay, zone)
+                return@LaunchedEffect
+            }
         }
     }
     return state

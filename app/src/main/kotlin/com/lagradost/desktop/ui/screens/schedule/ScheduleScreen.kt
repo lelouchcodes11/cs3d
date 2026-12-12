@@ -12,10 +12,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.notify.UpdateNotices
 import com.lagradost.desktop.ui.fluent.Button
 import com.lagradost.desktop.ui.fluent.ButtonKind
@@ -39,7 +39,7 @@ private const val NOTICES = 2
 fun ScheduleScreen() {
     LaunchedEffect(Unit) { UpdateNotices.start() }
     // new episodes of what you follow come first when there are any you have not seen, else the timetable
-    var tab by remember { mutableStateOf(if (UpdateNotices.unread > 0) NOTICES else TIMETABLE) }
+    var tab by rememberEntryState("schedule:tab") { mutableStateOf(if (UpdateNotices.unread > 0) NOTICES else TIMETABLE) }
     val state = rememberLazyListState()
     val tt = rememberTimetable(active = tab == TIMETABLE)
     BoxWithConstraints(Modifier.fillMaxSize()) {
