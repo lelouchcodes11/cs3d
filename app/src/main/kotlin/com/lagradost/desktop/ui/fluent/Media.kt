@@ -374,7 +374,7 @@ fun <T> Shelf(
     val scope = rememberCoroutineScope()
     // a repeated key (two cards with the same address from one source) throws while measuring and blanks the window
     val shown = androidx.compose.runtime.remember(items, key) {
-        if (key == null) items else HashSet<Any>().let { seen -> items.filter { seen.add(key(it)) } }
+        if (key == null) items else distinctForDisplay(items, key)
     }
     val keyedFallback = androidx.compose.runtime.remember(shown, key) {
         if (key != null) emptyList() else withUniqueKeys(shown) { it?.toString() ?: "" }
@@ -488,3 +488,18 @@ fun tvTypeName(t: TvType): String = when (t) {
 
 /** A score worth showing: none for 0 (sites and TMDB give 0 for a title nobody has rated yet; "★ 0" read as a terrible film) */
 fun com.lagradost.cloudstream3.Score?.shown(): com.lagradost.cloudstream3.Score? = this?.takeIf { it.toInt(10000) > 0 }
+
+/** Reuse the input for the common case of unique shelf/grid keys. */
+internal inline fun <T> distinctForDisplay(items: List<T>, key: (T) -> Any): List<T> {
+    if (items.size < 2) return items
+    val seen = HashSet<Any>(items.size)
+    var result: ArrayList<T>? = null
+    for ((index, item) in items.withIndex()) {
+        if (seen.add(key(item))) {
+            result?.add(item)
+        } else if (result == null) {
+            result = ArrayList<T>(items.size - 1).apply { addAll(items.subList(0, index)) }
+        }
+    }
+    return result ?: items
+}

@@ -65,14 +65,14 @@ class HomeViewModel : ViewModel() {
         /** desktop: how many titles the banner of Home rotates through (the Android app has three) */
         const val BANNER_TITLES = 8
 
-        suspend fun getResumeWatching(): List<DataStoreHelper.ResumeWatchingResult>? {
-            val resumeWatching = withContext(Dispatchers.IO) {
-                getAllResumeStateIds()?.mapNotNull { id ->
+        suspend fun getResumeWatching(): List<DataStoreHelper.ResumeWatchingResult>? =
+            withContext(Dispatchers.IO) {
+                val resumeWatching = getAllResumeStateIds()?.mapNotNull { id ->
+                    ensureActive()
                     getLastWatched(id)
-                }?.sortedBy { -it.updateTime }
-            }
-            val resumeWatchingResult = withContext(Dispatchers.IO) {
+                }?.sortedByDescending { it.updateTime }
                 resumeWatching?.mapNotNull { resume ->
+                    ensureActive()
                     val headerCache = getKey<DownloadObjects.DownloadHeaderCached>(
                         DOWNLOAD_HEADER_CACHE,
                         resume.parentId.toString()
@@ -111,8 +111,6 @@ class HomeViewModel : ViewModel() {
                     )
                 }
             }
-            return resumeWatchingResult
-        }
     }
 
     fun deleteResumeWatching() {
@@ -154,16 +152,24 @@ class HomeViewModel : ViewModel() {
     val resumeWatching: LiveData<List<SearchResponse>> = _resumeWatching
     val preview: LiveData<Resource<Pair<Boolean, List<LoadResponse>>>> = _preview
 
-    private fun loadResumeWatching() = viewModelScope.launchSafe {
-        val resumeWatchingResult = getResumeWatching()
-        if (isLayout(TV) && resumeWatchingResult != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ioSafe {
-                // this WILL crash on non tvs, so keep this inside a try catch
-                activity?.addProgramsToContinueWatching(resumeWatchingResult)
+    private var resumeJob: Job? = null
+
+    @Synchronized
+    internal fun loadResumeWatching() {
+        resumeJob?.cancel()
+        val account = DataStoreHelper.currentAccount
+        resumeJob = viewModelScope.launchSafe {
+            val resumeWatchingResult = getResumeWatching()
+            if (!isActive || account != DataStoreHelper.currentAccount) return@launchSafe
+            if (isLayout(TV) && resumeWatchingResult != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ioSafe {
+                    // this WILL crash on non tvs, so keep this inside a try catch
+                    activity?.addProgramsToContinueWatching(resumeWatchingResult)
+                }
             }
-        }
-        resumeWatchingResult?.let {
-            _resumeWatching.postValue(it)
+            resumeWatchingResult?.let {
+                _resumeWatching.postValue(it)
+            }
         }
     }
 

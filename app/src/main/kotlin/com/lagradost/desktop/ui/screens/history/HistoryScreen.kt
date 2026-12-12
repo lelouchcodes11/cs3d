@@ -39,7 +39,7 @@ import com.lagradost.desktop.ui.screens.home.openCard
 @Composable
 fun HistoryScreen() {
     val vm = appVm<HomeViewModel>()
-    LaunchedEffect(Unit) { vm.reloadStored() }
+    LaunchedEffect(Unit) { vm.loadResumeWatching() }
     val list by vm.resumeWatching.observeAsState()
     val all = list.orEmpty()
     var query by com.lagradost.desktop.core.rememberEntryState("history:query") { mutableStateOf("") }
@@ -56,7 +56,7 @@ fun HistoryScreen() {
                 MenuItem("Resume", Icons.Play) { openCard(card) },
                 MenuItem("Open title page", Icons.Info) { Navigator.openDetails(card) },
                 MenuItem("Remove from history", Icons.Delete, destructive = true) {
-                    r?.let { DataStoreHelper.removeLastWatched(it.parentId); vm.reloadStored() }
+                    r?.let { DataStoreHelper.removeLastWatched(it.parentId); vm.loadResumeWatching() }
                 },
             )
         },
@@ -77,7 +77,7 @@ fun HistoryScreen() {
                                 Overlays.message("Clear the history?", "Every title is taken off this list and off Continue watching. Your library and favourites stay.", primary = "Clear", onPrimary = {
                                     DataStoreHelper.deleteAllResumeStateIds()
                                     query = ""
-                                    vm.reloadStored()
+                                    vm.loadResumeWatching()
                                 })
                             }, kind = ButtonKind.Standard, icon = Icons.Delete)
                         },

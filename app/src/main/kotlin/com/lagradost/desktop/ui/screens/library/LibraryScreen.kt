@@ -57,7 +57,7 @@ import com.lagradost.desktop.ui.screens.home.openCard
 import com.lagradost.desktop.ui.shell.TopBarHeight
 
 /** What the library shows: everything, or only films, only series, or only anime (the filter button in the toolbar) */
-private enum class Kind(val label: String, val glyph: String) { All("All titles", Icons.Library), Movies("Movies", Icons.Video), Shows("TV shows", Icons.List), Anime("Anime", Icons.Star) }
+internal enum class Kind(val label: String, val glyph: String) { All("All titles", Icons.Library), Movies("Movies", Icons.Video), Shows("TV shows", Icons.List), Anime("Anime", Icons.Star) }
 
 private const val KIND_KEY = "desktop_library_kind"
 
@@ -80,21 +80,29 @@ private fun readableError(raw: String): String {
     }
 }
 
-private fun SearchResponse.isAnimeTitle() = type == TvType.Anime || type == TvType.AnimeMovie || type == TvType.OVA
-
-// a film is a film of any kind but anime; whatever is neither a film nor anime (series, cartoons, dramas, documentaries, live) is a TV show
-private fun SearchResponse.isMovieTitle() = !isAnimeTitle() && type == TvType.Movie
-
-private fun SearchResponse.isShowTitle() = !isAnimeTitle() && type != TvType.Movie
-
-private fun SearchResponse.isOfKind(kind: Kind) = when (kind) {
-    Kind.All -> true
-    Kind.Movies -> isMovieTitle()
-    Kind.Shows -> isShowTitle()
-    Kind.Anime -> isAnimeTitle()
+internal fun libraryKind(type: TvType?): Kind = when (type) {
+    TvType.Anime, TvType.AnimeMovie, TvType.OVA -> Kind.Anime
+    TvType.Movie -> Kind.Movies
+    else -> Kind.Shows
 }
 
-private fun List<SearchResponse>.ofKind(kind: Kind) = if (kind == Kind.All) this else filter { it.isOfKind(kind) }
+/** Count every kind together, once per library snapshot, only when a filter is used. */
+internal class LibraryCounts(pages: List<List<SearchResponse>>) {
+    private val totals = IntArray(Kind.entries.size)
+    private val tabs = pages.map { items ->
+        val counts = IntArray(Kind.entries.size)
+        counts[Kind.All.ordinal] = items.size
+        for (item in items) counts[libraryKind(item.type).ordinal]++
+        for (i in counts.indices) totals[i] += counts[i]
+        counts
+    }
+
+    fun total(kind: Kind) = totals[kind.ordinal]
+    fun perTab(kind: Kind) = tabs.map { it[kind.ordinal] }
+}
+
+private fun List<SearchResponse>.ofKind(kind: Kind) =
+    if (kind == Kind.All) this else filter { libraryKind(it.type) == kind }
 
 /**
  * A title of an AniList / MyAnimeList / Simkl list is no extension's page. It used to open only when some installed extension happened to claim
@@ -152,10 +160,9 @@ fun LibraryScreen() {
     // how many titles of each kind the whole list has (the switch shows them; one without any anime hides the switch's Anime count as 0)
     val total = remember(titles) { titles.orEmpty().sumOf { it.items.size } }
     val tabTitles = remember(titles, ctx) { titles?.map { it.title.asStringNull(ctx) ?: "" }.orEmpty() }
+    val counts = remember(titles) { lazy { LibraryCounts(titles.orEmpty().map { it.items }) } }
     val tabCounts = remember(titles, kind) {
-        titles.orEmpty().map { page ->
-            if (kind == Kind.All) page.items.size else page.items.count { it.isOfKind(kind) }
-        }
+        if (kind == Kind.All) titles.orEmpty().map { it.items.size } else counts.value.perTab(kind)
     }
     val kindTotal = tabCounts.sum()
     // the page opened on Watching, empty ("Nothing here yet"), with every title under Plan to Watch: once per visit, when the list comes in, an empty
@@ -240,7 +247,7 @@ fun LibraryScreen() {
                                 Box {
                                     IconButton(Icons.Filter, { filterOpen = true }, tooltip = "Show: ${kind.label}", kind = if (kind == Kind.All) ButtonKind.Standard else ButtonKind.Accent)
                                     if (filterOpen) com.lagradost.desktop.ui.fluent.MenuFlyout(
-                                        Kind.entries.map { k -> MenuItem(k.label + "   " + titles.orEmpty().sumOf { page -> page.items.count { it.isOfKind(k) } }, k.glyph, checked = k == kind) { kind = k; saveKind(k) } },
+                                        Kind.entries.map { k -> MenuItem(k.label + "   " + counts.value.total(k), k.glyph, checked = k == kind) { kind = k; saveKind(k) } },
                                         onDismiss = { filterOpen = false },
                                     )
                                 }

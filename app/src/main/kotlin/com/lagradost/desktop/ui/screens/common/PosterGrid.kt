@@ -15,12 +15,14 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import com.lagradost.desktop.ui.fluent.distinctForDisplay
 import com.lagradost.desktop.ui.fluent.reveal
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
@@ -35,6 +37,10 @@ import com.lagradost.desktop.ui.fluent.MenuEntry
 import com.lagradost.desktop.ui.fluent.PosterCard
 import com.lagradost.desktop.ui.screens.home.openCard
 import com.lagradost.desktop.ui.shell.TopBarHeight
+
+// Concatenated strings can collide across extensions and copy long URLs on every update.
+internal data class PosterKey(val url: String, val provider: String)
+internal fun SearchResponse.posterKey() = PosterKey(url, apiName)
 
 /** Responsive poster grid: columns fill the width, cards keep a 2:3 poster */
 @Composable
@@ -54,14 +60,19 @@ fun PosterGrid(
     subtitle: ((SearchResponse) -> String?)? = null,
 ) {
     if (onEnd != null) {
-        LaunchedEffect(state, items.size) {
-            snapshotFlow { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { last ->
-                if (last >= state.layoutInfo.totalItemsCount - 6) onEnd()
-            }
+        val requestMore by rememberUpdatedState(onEnd)
+        LaunchedEffect(state) {
+            // Wait for a measured grid. A new page may still fit in the viewport,
+            // so emit again when its item count changes even without scrolling.
+            snapshotFlow {
+                val layout = state.layoutInfo
+                val last = layout.visibleItemsInfo.lastOrNull()?.index
+                if (last != null && last >= layout.totalItemsCount - 6) layout.totalItemsCount else null
+            }.collect { if (it != null) requestMore() }
         }
     }
     // a repeated key throws while measuring and blanks the window: show each card once
-    val unique = androidx.compose.runtime.remember(items) { items.distinctBy { it.url + it.apiName } }
+    val unique = androidx.compose.runtime.remember(items) { distinctForDisplay(items) { it.posterKey() } }
     androidx.compose.foundation.layout.Box(modifier.fillMaxSize()) {
     FluentScrollbar(state, TopBarHeight)
     LazyVerticalGrid(
@@ -73,9 +84,9 @@ fun PosterGrid(
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         header?.invoke(this)
-        itemsIndexed(unique, key = { _, it -> it.url + it.apiName }) { i, card ->
+        itemsIndexed(unique, key = { _, it -> it.posterKey() }) { i, card ->
             // the first posters of a page arrive one after the other (once per poster and run of the app)
-            Box(Modifier.reveal("grid/" + card.url + card.apiName, (i % 8) * 40 + (i / 8).coerceAtMost(3) * 40, rise = 18.dp)) {
+            Box(Modifier.reveal(card.posterKey(), (i % 8) * 40 + (i / 8).coerceAtMost(3) * 40, rise = 18.dp)) {
                 PosterCard(card, { if (onOpen != null) onOpen(card) else openCard(card) }, width = null, subtitle = subtitle?.invoke(card), showType = showType, menu = menu?.let { m -> { m(card) } })
             }
         }
@@ -100,11 +111,21 @@ fun SectionPage(route: Route.Section) {
             loading = true
             scope.launch {
                 try {
-                    val (list, next) = more()
-                    val known = items.mapTo(HashSet()) { it.url + it.apiName }
-                    val grew = list.any { (it.url + it.apiName) !in known }
-                    if (grew) { items = list; empty = 0 } else { empty++; kotlinx.coroutines.delay(600) }
-                    if (!next || empty >= 3) hasMore = false
+                    val known = items.mapTo(HashSet()) { it.posterKey() }
+                    // An unchanged item count will not fire onEnd again. Handle
+                    // repeated pages here so the spinner cannot stall forever.
+                    while (hasMore) {
+                        val (list, next) = more()
+                        if (list.any { it.posterKey() !in known }) {
+                            items = list
+                            empty = 0
+                            hasMore = next
+                            break
+                        }
+                        empty++
+                        hasMore = next && empty < 3
+                        if (hasMore) kotlinx.coroutines.delay(600)
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (_: Throwable) {

@@ -284,7 +284,7 @@ fun HomeScreen() {
                             val r = card as? DataStoreHelper.ResumeWatchingResult
                             ResumeCard(
                                 card, resumeWidth, resumeSubtitle(card),
-                                remove = { if (r != null) { removeResumeOfTitle(card, resume); vm.reloadStored() } },
+                                remove = { if (r != null) { removeResumeOfTitle(card, resume); vm.loadResumeWatching() } },
                                 menu = {
                                     listOf(
                                         MenuItem("Resume", Icons.Play) { openCard(card) },
@@ -292,7 +292,7 @@ fun HomeScreen() {
                                         MenuItem("Remove from list", Icons.Delete, destructive = true) {
                                             if (r != null) {
                                                 removeResumeOfTitle(card, resume)
-                                                vm.reloadStored()
+                                                vm.loadResumeWatching()
                                             }
                                         },
                                     )
