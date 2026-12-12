@@ -2660,6 +2660,7 @@ class PlayerSession(
         runCatching { player.release() }
         runCatching { player.releaseCallbacks() }
         runCatching { player.setVideoSurface(null) }
+        runCatching { surface.dispose() }
         // the title page shows the new watch position
         runCatching { ResultFragment.updateUI() }
     }

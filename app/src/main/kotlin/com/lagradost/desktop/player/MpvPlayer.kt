@@ -114,9 +114,38 @@ open class MpvPlayer internal constructor(
         @Volatile
         var nativeWindow: (() -> Long)? = null
 
+        private val activeRef = java.util.concurrent.atomic.AtomicReference<MpvPlayer?>(null)
+
         /** The player that was started last (dev tools) */
-        @Volatile
-        var active: MpvPlayer? = null
+        var active: MpvPlayer?
+            get() = activeRef.get()
+            set(value) { activeRef.set(value) }
+
+        internal data class DemuxerCacheOptions(
+            val cacheSecs: String,
+            val readaheadSecs: String,
+            val maxBytes: String,
+            val maxBackBytes: String,
+        )
+
+        /** Resolves demuxer cache limits, scaling down in Low-end PC mode ([Appearance.light]). */
+        internal fun resolveDemuxerCache(
+            light: Boolean = com.lagradost.desktop.ui.fluent.Appearance.light,
+        ): DemuxerCacheOptions = if (light) {
+            DemuxerCacheOptions(
+                cacheSecs = "30",
+                readaheadSecs = "30",
+                maxBytes = "48MiB",
+                maxBackBytes = "12MiB",
+            )
+        } else {
+            DemuxerCacheOptions(
+                cacheSecs = "60",
+                readaheadSecs = "60",
+                maxBytes = "150MiB",
+                maxBackBytes = "32MiB",
+            )
+        }
 
         /** Resolves the effective mpv `hwdec` option through the centralized runtime graphics capability policy */
         internal fun resolveHwdec(
@@ -472,7 +501,22 @@ open class MpvPlayer internal constructor(
     private val swStride = com.sun.jna.Memory(8)
     // mpv_render_frame_info {uint64 flags; int64 target_time}: when mpv wants the frame it renders on screen (mpv's clock, in NANOseconds although mpv_get_time_us reads microseconds)
     private val frameInfo = com.sun.jna.Memory(16)
+    private val nextFrameInfoParam = Mpv.RenderParam().apply {
+        type = Mpv.MPV_RENDER_PARAM_NEXT_FRAME_INFO
+        data = frameInfo
+    }
     private val noBlock = com.sun.jna.Memory(8).apply { setInt(0, 0) }
+    // mpv_render_param[6]: up to 5 entries (SW_SIZE, SW_FORMAT, SW_STRIDE, SW_POINTER, optional BLOCK_FOR_TARGET_TIME) + zero terminator (6 * 16 = 96 bytes)
+    private val swRenderParams = com.sun.jna.Memory(96).apply {
+        clear()
+        setInt(0L, Mpv.MPV_RENDER_PARAM_SW_SIZE)
+        setPointer(8L, swSize)
+        setInt(16L, Mpv.MPV_RENDER_PARAM_SW_FORMAT)
+        setPointer(24L, swFormat)
+        setInt(32L, Mpv.MPV_RENDER_PARAM_SW_STRIDE)
+        setPointer(40L, swStride)
+        setInt(48L, Mpv.MPV_RENDER_PARAM_SW_POINTER)
+    }
     @Volatile private var frameInfoWorks = true
     /**
      * Threads mpv's software renderer converts (colours, size) each frame with. mpv's default is one per logical processor: on a 16-thread PC
@@ -485,7 +529,7 @@ open class MpvPlayer internal constructor(
     private fun zimgThreadsFor(pixels: Long): String = System.getProperty("cloudstream.zimgthreads")
         ?: minOf(if (pixels > 2_200_000L) 4 else 2, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)).toString()
 
-    private val frameRenderer = com.lagradost.desktop.runtime.ui.VideoFrameRenderer { w, h, stride, address ->
+    internal val frameRenderer = com.lagradost.desktop.runtime.ui.VideoFrameRenderer { w, h, stride, address ->
         zimgThreadsFor(w.toLong() * h).let { want ->
             // queued without waiting: posting setMpvProperty to mainHandler ran a synchronous mpv call on the UI thread
             if (want != zimgThreads) { zimgThreads = want; setMpvPropertyAsync("zimg-threads", want) }
@@ -501,7 +545,7 @@ open class MpvPlayer internal constructor(
                 // for the frame the render call below draws: when mpv wants it on screen (mpv's clock -> System.nanoTime(): the same instant read on both)
                 if (FramePacer.enabled && frameInfoWorks) {
                     frameInfo.clear()
-                    val got = runCatching { mpv.mpv_render_context_get_info(rc, Mpv.RenderParam().also { it.type = Mpv.MPV_RENDER_PARAM_NEXT_FRAME_INFO; it.data = frameInfo }) }
+                    val got = runCatching { mpv.mpv_render_context_get_info(rc, nextFrameInfoParam) }
                     val targetMpvNs = frameInfo.getLong(8)
                     if (got.isFailure) { frameInfoWorks = false; Log.w(TAG, "no frame timing from mpv: ${got.exceptionOrNull()?.message}") }
                     else if (targetMpvNs > 0) {
@@ -511,15 +555,18 @@ open class MpvPlayer internal constructor(
                         if (Math.abs(t - now) < 2_000_000_000L) targetNs = t
                     }
                 }
-                val params = renderParams(
-                    Mpv.MPV_RENDER_PARAM_SW_SIZE to swSize,
-                    Mpv.MPV_RENDER_PARAM_SW_FORMAT to swFormat,
-                    Mpv.MPV_RENDER_PARAM_SW_STRIDE to swStride,
-                    Mpv.MPV_RENDER_PARAM_SW_POINTER to Pointer(address),
+                swRenderParams.setPointer(56L, Pointer(address))
+                if (targetNs != 0L) {
                     // paced: mpv hands the frame over about a frame interval before its target time and FramePacer holds it for its refresh (mpv would block instead)
-                    *(if (targetNs != 0L) arrayOf(Mpv.MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME to noBlock) else emptyArray()),
-                )
-                mpv.mpv_render_context_render(rc, params) >= 0
+                    swRenderParams.setInt(64L, Mpv.MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME)
+                    swRenderParams.setPointer(72L, noBlock)
+                    swRenderParams.setInt(80L, Mpv.MPV_RENDER_PARAM_INVALID)
+                    swRenderParams.setPointer(88L, null)
+                } else {
+                    swRenderParams.setInt(64L, Mpv.MPV_RENDER_PARAM_INVALID)
+                    swRenderParams.setPointer(72L, null)
+                }
+                mpv.mpv_render_context_render(rc, swRenderParams) >= 0
             }
         } ?: false
         // shown at the refresh this frame's target time belongs to (an even 2-3 rhythm for 24 fps on 60 Hz), not at whichever one the render jitter lands before
@@ -792,7 +839,6 @@ open class MpvPlayer internal constructor(
             lifecycleFuture?.complete(Unit)
             return false
         }
-        active = this
         fileLoaded = false
         val gpuVideoAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
         val wid = if (headless || !gpuVideoAllowed) 0L else runCatching { nativeWindow?.invoke() ?: 0L }.getOrDefault(0L)
@@ -867,11 +913,12 @@ open class MpvPlayer internal constructor(
             // like ExoPlayer: Android's default user agent unless the link names its own
             mpv.mpv_set_option_string(ctx, "user-agent", com.lagradost.cloudstream3.USER_AGENT)
             mpv.mpv_set_option_string(ctx, "cache", "yes")
-            // read ahead one minute, not more (mpv's default cache-secs is unlimited, which preloaded ~10 minutes); keep little behind
-            mpv.mpv_set_option_string(ctx, "cache-secs", "60")
-            mpv.mpv_set_option_string(ctx, "demuxer-readahead-secs", "60")
-            mpv.mpv_set_option_string(ctx, "demuxer-max-bytes", "150MiB")
-            mpv.mpv_set_option_string(ctx, "demuxer-max-back-bytes", "32MiB")
+            val demuxerCache = resolveDemuxerCache()
+            // read ahead one minute (30s in low-end mode), not more (mpv's default cache-secs is unlimited, which preloaded ~10 minutes); keep little behind
+            mpv.mpv_set_option_string(ctx, "cache-secs", demuxerCache.cacheSecs)
+            mpv.mpv_set_option_string(ctx, "demuxer-readahead-secs", demuxerCache.readaheadSecs)
+            mpv.mpv_set_option_string(ctx, "demuxer-max-bytes", demuxerCache.maxBytes)
+            mpv.mpv_set_option_string(ctx, "demuxer-max-back-bytes", demuxerCache.maxBackBytes)
 
             // the viewer's subtitle encoding, for the files mpv opens itself (local ones; downloaded ones are converted before mpv sees them)
             SubtitleEncoding.value().takeIf { it.isNotEmpty() }?.let { mpv.mpv_set_option_string(ctx, "sub-codepage", it) }
@@ -919,6 +966,7 @@ open class MpvPlayer internal constructor(
             pendingSubtitleStyle = null
             destroyed = core.destroyed
             activeCore.set(core)
+            activeRef.set(this)
             com.lagradost.desktop.runtime.DesktopAudio.addListener(volumeListener)
             com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent += styleListener
         }
@@ -945,14 +993,20 @@ open class MpvPlayer internal constructor(
     private fun createRenderContext(core: CoreLease) {
         synchronized(renderLock) {
             val apiType = com.sun.jna.Memory(8).apply { setString(0, "sw") }
-            val out = com.sun.jna.ptr.PointerByReference()
-            val res = mpv.mpv_render_context_create(out, core.handle, renderParams(Mpv.MPV_RENDER_PARAM_API_TYPE to apiType))
-            if (res < 0) {
-                Log.e(TAG, "Failed to create the render context: ${mpv.mpv_error_string(res)}")
-                return
+            val params = renderParams(Mpv.MPV_RENDER_PARAM_API_TYPE to apiType)
+            try {
+                val out = com.sun.jna.ptr.PointerByReference()
+                val res = mpv.mpv_render_context_create(out, core.handle, params)
+                if (res < 0) {
+                    Log.e(TAG, "Failed to create the render context: ${mpv.mpv_error_string(res)}")
+                    return
+                }
+                core.renderContext = out.value
+                mpv.mpv_render_context_set_update_callback(out.value, renderUpdateCallback, null)
+            } finally {
+                params.close()
+                apiType.close()
             }
-            core.renderContext = out.value
-            mpv.mpv_render_context_set_update_callback(out.value, renderUpdateCallback, null)
         }
         surface?.requestRender()
     }
@@ -2888,6 +2942,7 @@ open class MpvPlayer internal constructor(
             loadGeneration.incrementAndGet()
             pendingProperties.clear()
             pendingSubtitleStyle = null
+            activeRef.compareAndSet(this, null)
             activeCore.getAndSet(null)
         }
         eventGeneration.incrementAndGet()
