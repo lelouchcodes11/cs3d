@@ -3,6 +3,8 @@ package com.lagradost.desktop.ui.screens.player
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -14,10 +16,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.ui.player.CSPlayerLoading
 import com.lagradost.desktop.player.ScreenText
 import com.lagradost.desktop.ui.fluent.Appearance
@@ -954,5 +967,186 @@ class PlayerPositionRecompositionTest {
         assertEquals(10, pillCompositions - compositionsBehindStart, "LivePill should recompose at 1 Hz when behind live")
         compose.onNodeWithText("LIVE  −25 s").assertIsDisplayed()
         assertTrue(lastTooltip.contains("25 s behind live"), "LivePill tooltip should reflect bucketed behind time: $lastTooltip")
+    }
+
+    @Test
+    fun classicSeekBarClampsPreviewAt150And200Density() {
+        for (scale in listOf(1.5f, 2.0f)) {
+            var density by mutableStateOf(Density(scale))
+            var setHover: ((Float?) -> Unit)? = null
+            var barBounds: Rect? = null
+            var showStill by mutableStateOf(true)
+            val still = ImageBitmap(320, 180)
+
+            compose.setContent {
+                CompositionLocalProvider(LocalDensity provides density) {
+                    FluentTheme {
+                        Box(Modifier.padding(top = 240.dp, start = 40.dp).width(400.dp).onGloballyPositioned { barBounds = it.boundsInRoot() }) {
+                            ClassicSeekBar(
+                                live = { false },
+                                durationMs = { 120_000L },
+                                barFraction = { 0.5f },
+                                barBuffered = { 0.75f },
+                                barLabelAt = { "01:00" },
+                                stillAt = { if (showStill) still else null },
+                                pointerInputModifier = { _, onHoverX, _, _ ->
+                                    setHover = onHoverX
+                                    Modifier
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            compose.waitForIdle()
+            val bar = requireNotNull(barBounds) { "Bar bounds should be measured at density=$scale" }
+            val expectedGapPx = kotlin.math.round(12f * scale)
+
+            for (withStill in listOf(true, false)) {
+                showStill = withStill
+                // Left edge clamp
+                compose.runOnUiThread { setHover?.invoke(0f) }
+                compose.waitForIdle()
+                val leftBubble = compose.onNodeWithTag("classic-seek-preview").fetchSemanticsNode().boundsInRoot
+                assertTrue(leftBubble.left >= bar.left - 1f, "density=$scale still=$withStill left=${leftBubble.left} < bar.left=${bar.left}")
+                assertTrue(leftBubble.right <= bar.right + 1f, "density=$scale still=$withStill right=${leftBubble.right} > bar.right=${bar.right}")
+                assertEquals(bar.top - expectedGapPx, leftBubble.bottom, 2f, "density=$scale still=$withStill vertical gap mismatch")
+
+                // Right edge clamp
+                compose.runOnUiThread { setHover?.invoke(bar.width) }
+                compose.waitForIdle()
+                val rightBubble = compose.onNodeWithTag("classic-seek-preview").fetchSemanticsNode().boundsInRoot
+                assertTrue(rightBubble.left >= bar.left - 1f, "density=$scale still=$withStill right-edge left=${rightBubble.left} < bar.left=${bar.left}")
+                assertTrue(rightBubble.right <= bar.right + 1f, "density=$scale still=$withStill right-edge right=${rightBubble.right} > bar.right=${bar.right}")
+                assertEquals(bar.right, rightBubble.right, 2f, "density=$scale still=$withStill should clamp flush to bar right")
+                assertEquals(bar.top - expectedGapPx, rightBubble.bottom, 2f, "density=$scale still=$withStill right-edge vertical gap mismatch")
+
+                // Center alignment
+                compose.runOnUiThread { setHover?.invoke(bar.width / 2f) }
+                compose.waitForIdle()
+                val centerBubble = compose.onNodeWithTag("classic-seek-preview").fetchSemanticsNode().boundsInRoot
+                assertEquals(bar.left + bar.width / 2f, centerBubble.center.x, 2f, "density=$scale still=$withStill should center on hoverX")
+            }
+        }
+    }
+
+    @Test
+    fun classicSeekBarCropsLetterboxStillAndHandlesDegenerateCrop() {
+        val letterboxed = resolveClassicStillCrop(320, 180, intArrayOf(0, 30, 320, 150))
+        assertEquals(IntOffset(0, 30), letterboxed.srcOffset)
+        assertEquals(IntSize(320, 120), letterboxed.srcSize)
+        assertEquals(2.45f, letterboxed.aspectRatio, 0.001f)
+
+        val moderateCrop = resolveClassicStillCrop(320, 180, intArrayOf(0, 10, 320, 170))
+        assertEquals(IntOffset(0, 10), moderateCrop.srcOffset)
+        assertEquals(IntSize(320, 160), moderateCrop.srcSize)
+        assertEquals(2.0f, moderateCrop.aspectRatio, 0.001f)
+
+        val nullCrop = resolveClassicStillCrop(320, 180, null)
+        assertEquals(IntOffset.Zero, nullCrop.srcOffset)
+        assertEquals(IntSize(320, 180), nullCrop.srcSize)
+        assertEquals(16f / 9f, nullCrop.aspectRatio, 0.001f)
+
+        // Degenerate crops must safely fall back to full bitmap dimensions
+        for (bad in listOf(intArrayOf(200, 100, 100, 50), intArrayOf(10, 10, 10, 100), intArrayOf(400, 400, 500, 500), intArrayOf(1, 2))) {
+            val fallback = resolveClassicStillCrop(320, 180, bad)
+            assertEquals(IntOffset.Zero, fallback.srcOffset)
+            assertEquals(IntSize(320, 180), fallback.srcSize)
+            assertEquals(16f / 9f, fallback.aspectRatio, 0.001f)
+        }
+
+        // Portrait bitmap clamps aspect ratio to minimum 1.2f
+        val portrait = resolveClassicStillCrop(100, 200, null)
+        assertEquals(1.2f, portrait.aspectRatio, 0.001f)
+
+        // Verify ClassicSeekBar applies stillCrop aspect ratio to the rendered preview canvas
+        var setHover: ((Float?) -> Unit)? = null
+        val still = ImageBitmap(320, 180)
+        compose.setContent {
+            FluentTheme {
+                Box(Modifier.padding(top = 240.dp).width(400.dp)) {
+                    ClassicSeekBar(
+                        live = { false },
+                        durationMs = { 120_000L },
+                        barFraction = { 0.5f },
+                        barBuffered = { 0.75f },
+                        barLabelAt = { "01:00" },
+                        stillAt = { still },
+                        stillCrop = { intArrayOf(0, 30, 320, 150) },
+                        pointerInputModifier = { _, onHoverX, _, _ ->
+                            setHover = onHoverX
+                            Modifier
+                        },
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnUiThread { setHover?.invoke(200f) }
+        compose.waitForIdle()
+        val canvasBounds = compose.onNodeWithTag("classic-seek-preview-still").fetchSemanticsNode().boundsInRoot
+        assertEquals(2.45f, canvasBounds.width / canvasBounds.height, 0.05f, "Cropped still canvas should match letterbox-cropped aspect ratio")
+    }
+
+    @Test
+    fun touchHoldCoordinateFallbackScalesHiDpiAndHitsControls() {
+        val topBounds = Rect(0f, 0f, 1920f, 120f)
+        val bottomBounds = Rect(0f, 920f, 1920f, 1080f)
+
+        // 150% DPI: logical window origin (100, 50), insets (8, 32) -> physical client origin (162, 123)
+        val onTop150 = touchScreenToClientFallback(
+            screenX = 362,
+            screenY = 183,
+            windowOriginX = 100,
+            windowOriginY = 50,
+            insetLeft = 8,
+            insetTop = 32,
+            scaleX = 1.5,
+            scaleY = 1.5,
+        )
+        assertEquals(Offset(200f, 60f), onTop150)
+        assertTrue(isTouchPointOnControls(onTop150, topBounds, bottomBounds))
+
+        // 200% DPI: logical window origin (120, 40), insets (0, 30) -> physical client origin (240, 140)
+        val onBottom200 = touchScreenToClientFallback(
+            screenX = 640,
+            screenY = 1140,
+            windowOriginX = 120,
+            windowOriginY = 40,
+            insetLeft = 0,
+            insetTop = 30,
+            scaleX = 2.0,
+            scaleY = 2.0,
+        )
+        assertEquals(Offset(400f, 1000f), onBottom200)
+        assertTrue(isTouchPointOnControls(onBottom200, topBounds, bottomBounds))
+
+        // Center of video area should NOT be considered on controls
+        val onVideo200 = touchScreenToClientFallback(
+            screenX = 640,
+            screenY = 640,
+            windowOriginX = 120,
+            windowOriginY = 40,
+            insetLeft = 0,
+            insetTop = 30,
+            scaleX = 2.0,
+            scaleY = 2.0,
+        )
+        assertEquals(Offset(400f, 500f), onVideo200)
+        assertEquals(false, isTouchPointOnControls(onVideo200, topBounds, bottomBounds))
+
+        // Invalid or non-positive scale safely falls back to 1.0
+        val fallbackScale = touchScreenToClientFallback(
+            screenX = 300,
+            screenY = 200,
+            windowOriginX = 100,
+            windowOriginY = 50,
+            insetLeft = 10,
+            insetTop = 20,
+            scaleX = 0.0,
+            scaleY = Double.NaN,
+        )
+        assertEquals(Offset(190f, 130f), fallbackScale)
+        assertEquals(false, isTouchPointOnControls(null, topBounds, bottomBounds))
     }
 }

@@ -23,6 +23,7 @@ class SeekThumbs(
     private val durationMs: Long,
     /** True while the main player is buffering or low on cache: pause background seeks so playback keeps full bandwidth */
     private val shouldPause: () -> Boolean = { false },
+    private val dispatchUi: (Runnable) -> Unit = { java.awt.EventQueue.invokeLater(it) },
 ) {
     /** What the player opened: the final address (the local proxy for HLS/DASH) and the headers that go with it */
     class Source(val url: String, val userAgent: String?, val referer: String?, val headers: Map<String, String>)
@@ -115,6 +116,14 @@ class SeekThumbs(
         return null
     }
 
+    internal fun publishFrame(index: Int, bitmap: ImageBitmap) {
+        if (closed) return
+        frames[index] = bitmap
+        dispatchUi(Runnable {
+            if (!closed) ready++
+        })
+    }
+
     private fun cleanup() {
         runCatching { dir.deleteRecursively() }
     }
@@ -202,8 +211,7 @@ class SeekThumbs(
                     runCatching { noteContent(bytes) }
                     runCatching { org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()?.let {
                         if (!closed) {
-                            frames[i] = it
-                            ready++
+                            publishFrame(i, it)
                             if (frames.size % 8 == 1) Log.i(TAG, "${frames.size} of $count previews")
                         }
                     }
