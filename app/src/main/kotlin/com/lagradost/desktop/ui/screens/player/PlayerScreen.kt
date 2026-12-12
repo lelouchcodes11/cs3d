@@ -1,6 +1,7 @@
 package com.lagradost.desktop.ui.screens.player
 
 
+import com.lagradost.desktop.platform.WinProbe
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -389,22 +390,32 @@ private fun PlayerContent(s: PlayerSession) {
         var pokesAtMove = 0
         var warnedDeaf = false
         var deaf = 0
-        class Look(val sample: ControlsGuard.Sample?, val overlay: Long, val overlayVisible: Boolean, val overlayRect: IntArray?, val away: Boolean)
+        class Look(val sample: ControlsGuard.Sample?, val overlay: Long, val overlayVisible: Boolean, val overlayRect: IntArray?)
         while (true) {
             delay(100)
             if (s.closing || s.isReleased) continue
-            // everything that asks Windows is done off the UI thread
-            val look = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val frame = com.lagradost.desktop.ui.DesktopUiHost.window
-                val main = com.lagradost.desktop.platform.WinProbe.handleOf(frame)
-                val overlayWindow = NativeVideo.overlayWindow
-                val overlay = com.lagradost.desktop.platform.WinProbe.handleOf(overlayWindow)
-                val away = frame == null || !frame.isShowing || (frame.extendedState and java.awt.Frame.ICONIFIED) != 0
-                Look(ControlsGuard.sample(main, overlay), overlay, com.lagradost.desktop.platform.WinProbe.isVisible(overlay), com.lagradost.desktop.platform.WinProbe.rect(overlay), away)
+            val frame = com.lagradost.desktop.ui.DesktopUiHost.window
+            if (isOverlayOwnerPaused(frame)) {
+                health.clear()
+                moveAt = 0L
+                continue
             }
-            if (look.away) { health.clear(); moveAt = 0L; continue }
+            val look = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val overlay = if (native) WinProbe.handleOf(NativeVideo.overlayWindow) else 0L
+                val sample = ControlsGuard.sample(watch, WinProbe.cursor()) { x, y ->
+                    val root = WinProbe.rootAt(x, y)
+                    when {
+                        root == 0L -> ControlsGuard.Hit.Other
+                        root == overlay -> ControlsGuard.Hit.Overlay
+                        root == WinProbe.handleOf(frame) -> ControlsGuard.Hit.Main
+                        else -> ControlsGuard.Hit.Other
+                    }
+                }
+                val rect = if (sample?.moved == true && native) WinProbe.rect(overlay) else null
+                Look(sample, overlay, WinProbe.isVisible(overlay), rect)
+            }
             val sample = look.sample ?: continue
-            val moved = watch.moved(sample.x, sample.y)
+            val moved = sample.moved
             val now = System.currentTimeMillis()
             if (moved && sample.hit != ControlsGuard.Hit.Other && moveAt == 0L) { moveAt = now; pokesAtMove = PlayerDev.pokes }
             // Compose gets its pointer events first; only a movement it did not see within 0.2 s is covered here

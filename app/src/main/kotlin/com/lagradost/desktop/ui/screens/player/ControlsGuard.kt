@@ -36,7 +36,7 @@ object ControlsGuard {
         "controls window re-raised ${healed.get()}, GPU player given up ${fellBack.get()}; last: $lastNote"
 
     /** Where the pointer is, by Windows, and which window of ours (if any) is under it */
-    class Sample(val x: Int, val y: Int, val hit: Hit)
+    class Sample(val x: Int, val y: Int, val hit: Hit, val moved: Boolean)
 
     enum class Hit {
         /** the controls window (or a child of it) */
@@ -49,15 +49,11 @@ object ControlsGuard {
         Other,
     }
 
-    fun sample(main: Long, overlay: Long): Sample? {
-        val p = WinProbe.cursor() ?: return null
-        val root = WinProbe.rootAt(p[0], p[1])
-        val hit = when {
-            overlay != 0L && root == overlay -> Hit.Overlay
-            main != 0L && root == main -> Hit.Main
-            else -> Hit.Other
-        }
-        return Sample(p[0], p[1], hit)
+    /** Only movement is used for hit testing. Keep checking overlay visibility even with a stationary pointer. */
+    internal inline fun sample(watch: PointerWatch, cursor: IntArray?, hitTest: (Int, Int) -> Hit): Sample? {
+        val p = cursor ?: return null
+        val moved = watch.moved(p[0], p[1])
+        return Sample(p[0], p[1], if (moved) hitTest(p[0], p[1]) else Hit.Other, moved)
     }
 
     /** Remembers the last pointer position and says when the pointer moved */

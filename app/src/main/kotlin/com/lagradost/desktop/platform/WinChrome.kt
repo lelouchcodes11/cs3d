@@ -434,7 +434,7 @@ object WinChrome {
     // ---------------------------------------------------------------------------------------------
 
     private interface User32Ex : StdCallLibrary {
-        fun SetWindowLongPtrW(hwnd: WinDef.HWND, index: Int, proc: Callback): Pointer
+        fun SetWindowLongPtrW(hwnd: WinDef.HWND, index: Int, proc: Callback): Pointer?
         fun SetWindowLongPtrW(hwnd: WinDef.HWND, index: Int, value: Long): Long
         fun GetWindowLongPtrW(hwnd: WinDef.HWND, index: Int): Long
         fun CallWindowProcW(prev: Pointer, hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Long
@@ -519,9 +519,9 @@ object WinChrome {
     private const val TME_LEAVE = 0x2
     private const val TME_NONCLIENT = 0x10
 
-    /** keeps the callbacks reachable for native code */
-    private val procs = ArrayList<WndProc>()
-    private val subclassed = HashSet<Long>()
+    // Keep native callbacks alive only until WM_NCDESTROY. Windows can recycle a canvas handle.
+    private const val WM_NCDESTROY = 0x0082
+    private val procs = ConcurrentHashMap<Long, WndProc>()
     private var topHwnd: WinDef.HWND? = null
 
     private const val BUTTON_WIDTH_DP = 46
@@ -539,9 +539,7 @@ object WinChrome {
         return runCatching {
             val hwnd = hwndOf(window)
             topHwnd = hwnd
-            subclass(api, hwnd) { prev -> object : WndProc {
-                override fun callback(hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Long = handle(api, prev(), hwnd, msg, wParam, lParam)
-            } }
+            subclass(api, hwnd) { prev, target, msg, wp, lp -> handle(api, prev, target, msg, wp, lp) }
             refreshChildren(window)
             // recalculate the client area now: the caption disappears
             api.SetWindowPos(hwnd, null, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_FRAMECHANGED)
@@ -552,16 +550,42 @@ object WinChrome {
         }.getOrDefault(false)
     }
 
-    /** Puts the proc made by [make] in front of the window's own one; `prev()` is the proc it replaced */
-    private fun subclass(api: User32Ex, hwnd: WinDef.HWND, make: (() -> Pointer) -> WndProc) {
-        val prev = arrayOfNulls<Pointer>(1)
-        // the proc in place now, known before ours goes in: Windows calls ours on its own thread from the moment it is set, and a message that came
-        // before the line below had stored the old one found prev[0] null (a NullPointerException out of a native callback)
-        api.GetWindowLongPtrW(hwnd, GWLP_WNDPROC).takeIf { it != 0L }?.let { prev[0] = Pointer(it) }
-        val proc = make { prev[0]!! }
-        procs += proc
-        api.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc)?.let { prev[0] = it }
-        subclassed += Pointer.nativeValue(hwnd.pointer)
+    private inline fun subclass(
+        api: User32Ex,
+        hwnd: WinDef.HWND,
+        crossinline dispatch: (Pointer, WinDef.HWND, Int, Long, Long) -> Long,
+    ) {
+        val id = Pointer.nativeValue(hwnd.pointer)
+        installProcedure(id, api.GetWindowLongPtrW(hwnd, GWLP_WNDPROC), {
+            api.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, it)
+        }, dispatch)
+    }
+
+    internal inline fun installProcedure(
+        id: Long,
+        initial: Long,
+        replace: (WndProc) -> Pointer?,
+        crossinline dispatch: (Pointer, WinDef.HWND, Int, Long, Long) -> Long,
+    ) {
+        // A message can arrive as soon as SetWindowLongPtrW installs the callback.
+        check(initial != 0L)
+        val proc = object : WndProc {
+            @Volatile var previous = Pointer(initial)
+            override fun callback(hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Long {
+                try {
+                    return dispatch(previous, hwnd, msg, wParam, lParam)
+                } finally {
+                    if (msg == WM_NCDESTROY) procs.remove(id, this)
+                }
+            }
+        }
+        if (procs.putIfAbsent(id, proc) != null) return
+        try {
+            proc.previous = checkNotNull(replace(proc))
+        } catch (t: Throwable) {
+            procs.remove(id, proc)
+            throw t
+        }
     }
 
     /**
@@ -577,14 +601,12 @@ object WinChrome {
                 val buf = CharArray(128)
                 val n = api.GetClassNameW(h, buf, buf.size)
                 if (n > 0 && String(buf, 0, n) == "SunAwtCanvas" &&
-                    Pointer.nativeValue(h.pointer) !in subclassed &&
+                    !procs.containsKey(Pointer.nativeValue(h.pointer)) &&
                     !com.lagradost.desktop.ui.screens.player.NativeVideo.isNativeCanvas(h)) found += h
                 true
             }, null)
             for (child in found) {
-                subclass(api, child) { prev -> object : WndProc {
-                    override fun callback(hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Long = handleChild(api, prev(), top, hwnd, msg, wParam, lParam)
-                } }
+                subclass(api, child) { prev, target, msg, wp, lp -> handleChild(api, prev, top, target, msg, wp, lp) }
             }
         }
     }

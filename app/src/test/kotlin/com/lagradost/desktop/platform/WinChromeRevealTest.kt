@@ -1,6 +1,9 @@
 package com.lagradost.desktop.platform
 
+import com.sun.jna.Pointer
+import com.sun.jna.platform.win32.WinDef
 import kotlin.test.AfterTest
+import kotlin.test.assertFailsWith
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -8,6 +11,32 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class WinChromeRevealTest {
+
+    @Test
+    fun recreatedCanvasCanReuseHandleAndMessagesUseTheReplacedProcedure() {
+        val handle = 0xFEDCBA98L
+        val hwnd = WinDef.HWND(Pointer(handle))
+        val installed = mutableListOf<WinChrome.WndProc>()
+        fun install(fail: Boolean = false) {
+            WinChrome.installProcedure(handle, 10L, { proc ->
+                if (fail) return@installProcedure null
+                installed.add(proc)
+                assertEquals(10L, proc.callback(hwnd, 0, 0, 0))
+                Pointer(20L)
+            }) { previous, _, _, _, _ -> Pointer.nativeValue(previous) }
+        }
+        try {
+            assertFailsWith<IllegalStateException> { install(fail = true) }
+            install()
+            install()
+            assertEquals(1, installed.size)
+            assertEquals(20L, installed.single().callback(hwnd, 0x0082, 0, 0))
+            install()
+            assertEquals(2, installed.size)
+        } finally {
+            installed.lastOrNull()?.callback(hwnd, 0x0082, 0, 0)
+        }
+    }
 
     @BeforeTest
     fun setUp() {

@@ -157,11 +157,19 @@ fun ApplicationScope.NativeWindow() {
                     delay(100)
                 }
             }
-            // finger input: Windows marks the mouse events it makes from touches; the window procedures are only observed, nothing is consumed or made
-            // (the canvas can be recreated: installing again is harmless)
+            // Compose can recreate its canvas. Refresh both hooks together, without waiting for the
+            // touch worker on the UI thread or enumerating hidden windows every two seconds.
             LaunchedEffect(window) {
+                if (!DesktopPlatform.isWindows) return@LaunchedEffect
+                var first = true
                 while (true) {
-                    if (window.isDisplayable) com.lagradost.desktop.platform.WindowsTouch.install(window)
+                    if (window.isShowing && !state.isMinimized) {
+                        if (!first && com.lagradost.desktop.platform.WinChrome.enabled) {
+                            com.lagradost.desktop.platform.WinChrome.refreshChildren(window)
+                        }
+                        com.lagradost.desktop.platform.WindowsTouch.installAsync(window)
+                        first = false
+                    }
                     delay(2000)
                 }
             }
@@ -169,13 +177,6 @@ fun ApplicationScope.NativeWindow() {
             LaunchedEffect(Unit) {
                 delay(60_000)
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.core.SyncRetry.resume() }
-            }
-            // Compose's canvas window can be recreated; it must keep letting the frame decide over the caption area
-            LaunchedEffect(window) {
-                while (true) {
-                    delay(2000)
-                    if (com.lagradost.desktop.platform.WinChrome.enabled) com.lagradost.desktop.platform.WinChrome.refreshChildren(window)
-                }
             }
             // Android widgets (extension screens, engine dialogs) follow the same colours
             SideEffect {

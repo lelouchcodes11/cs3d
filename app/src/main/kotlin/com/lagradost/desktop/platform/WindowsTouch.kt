@@ -1,5 +1,6 @@
 package com.lagradost.desktop.platform
 
+import com.lagradost.desktop.DesktopPlatform
 import com.sun.jna.Callback
 import com.sun.jna.Native
 import com.sun.jna.Pointer
@@ -52,6 +53,7 @@ object WindowsTouch {
     private val installed = java.util.concurrent.ConcurrentHashMap<Long, Proc>()
 
     private val timer by lazy { Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "touch-hold").also { it.isDaemon = true } } }
+    private val pendingInstalls = java.util.concurrent.ConcurrentHashMap.newKeySet<Window>()
     private val win32Worker by lazy {
         Executors.newSingleThreadExecutor { r -> Thread(r, "touch-win32-worker").also { it.isDaemon = true } }
     }
@@ -106,8 +108,14 @@ object WindowsTouch {
 
     /** Schedules [install] on the off-EDT Win32 worker without blocking the caller (e.g. AWT listeners on the EDT). */
     fun installAsync(window: Window) {
-        if (api == null || !window.isDisplayable) return
-        win32Worker.execute { installNow(window) }
+        if (!window.isDisplayable || !DesktopPlatform.isWindows || !pendingInstalls.add(window)) return
+        win32Worker.execute {
+            try {
+                installNow(window)
+            } finally {
+                pendingInstalls.remove(window)
+            }
+        }
     }
 
     private fun installNow(window: Window): Boolean {

@@ -22,6 +22,22 @@ class ControlsGuardTest {
         assertTrue(w.moved(104, 106))
     }
 
+    @Test
+    fun idlePointerSkipsNativeHitTestsButMovementStillChecksTheOverlay() {
+        val watch = PointerWatch()
+        var probes = 0
+        fun sample(x: Int) = ControlsGuard.sample(watch, intArrayOf(x, 50)) { _, _ ->
+            probes++
+            Hit.Overlay
+        }!!
+        repeat(100) { assertFalse(sample(30 + it % 2).moved) }
+        assertEquals(0, probes)
+        assertEquals(Hit.Overlay, sample(40).hit)
+        assertEquals(1, probes)
+        assertFalse(sample(40).moved)
+        assertEquals(1, probes)
+    }
+
     private class Clock { var t = 0L; fun now() = t }
 
     private fun health(c: Clock) = OverlayHealth(c::now)
