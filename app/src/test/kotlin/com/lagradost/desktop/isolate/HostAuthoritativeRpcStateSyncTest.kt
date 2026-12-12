@@ -503,4 +503,90 @@ class HostAuthoritativeRpcStateSyncTest {
             com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = prevAllowed
         }
     }
+
+    @Test
+    fun isolatedHostWebviewReturnsChangedRedirectCookiesAndExcludesUnchangedPreExistingCookies() = runBlocking {
+        val initialHost = "login-start.example.com"
+        val redirectHost = "login-mirror.example.net"
+        val unrelatedHost = "unrelated-bank.example.org"
+        val prevAllowed = com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts
+        val prevRemote = WebViewResolver.remote
+        val future = System.currentTimeMillis() + 3_600_000L
+
+        val hostToWorkerIn = PipedInputStream(64 * 1024)
+        val hostToWorkerOut = PipedOutputStream(hostToWorkerIn)
+        val workerToHostIn = PipedInputStream(64 * 1024)
+        val workerToHostOut = PipedOutputStream(workerToHostIn)
+
+        com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = prevAllowed + initialHost + redirectHost
+
+        // Pre-existing host cookies before webview opens
+        WebCookies.put(WebCookie("init_sid", "init-1", initialHost, "/", future))
+        WebCookies.put(WebCookie("preexisting_unchanged", "secret-old", redirectHost, "/", future))
+        WebCookies.put(WebCookie("preexisting_updated", "v1", redirectHost, "/", future))
+        WebCookies.put(WebCookie("preexisting_attr", "same-val", redirectHost, "/", future, sameSite = "LAX"))
+        WebCookies.put(WebCookie("unrelated_secret", "do-not-leak", unrelatedHost, "/", future))
+
+        WebViewResolver.remote = object : WebViewResolver.Remote {
+            override suspend fun resolve(
+                resolver: WebViewResolver,
+                request: Request,
+                requestCallBack: (Request) -> Boolean,
+            ): Pair<Request?, List<Request>> {
+                resolver.onAllowedNavigation?.invoke("https://$redirectHost/auth")
+                // Session creates a new non-Cloudflare cookie, rotates one value, updates one attribute, and touches an unvisited host
+                WebCookies.put(WebCookie("mirror_session", "fresh-token", redirectHost, "/", future, secure = true, httpOnly = true, sameSite = "NONE"))
+                WebCookies.put(WebCookie("preexisting_updated", "v2", redirectHost, "/", future))
+                WebCookies.put(WebCookie("preexisting_attr", "same-val", redirectHost, "/", future, sameSite = "STRICT"))
+                WebCookies.put(WebCookie("unvisited_new", "not-visited", unrelatedHost, "/", future))
+                return Request.Builder().url("https://$redirectHost/done").build() to emptyList()
+            }
+        }
+
+        val hostPeer = RpcPeer("test-host", workerToHostIn, hostToWorkerOut) { req ->
+            when (req.op) {
+                "webview" -> IsolatedHost.webview(req)
+                else -> error("unexpected op ${req.op}")
+            }
+        }
+        val workerPeer = RpcPeer("test-worker", hostToWorkerIn, workerToHostOut) { null }
+        hostPeer.start()
+        workerPeer.start()
+        try {
+            val body = mapper.createObjectNode()
+                .put("url", "https://$initialHost/login")
+                .put("intercept", ".*/done")
+                .put("method", "GET")
+            val reply = workerPeer.call("webview", body, 10_000)
+
+            val hosts = reply.get("hosts").map { it.asText() }
+            assertEquals(listOf(initialHost), hosts, "hosts must remain scoped to listOf(host)")
+
+            val returned = reply.get("cookies").map { mapper.treeToValue(it, WebCookie::class.java) }.associateBy { it.name }
+            assertEquals("init-1", returned["init_sid"]?.value)
+            assertEquals("fresh-token", returned["mirror_session"]?.value)
+            assertEquals("NONE", returned["mirror_session"]?.sameSite)
+            assertEquals("v2", returned["preexisting_updated"]?.value)
+            assertEquals("STRICT", returned["preexisting_attr"]?.sameSite)
+            assertFalse("preexisting_unchanged" in returned, "Unchanged pre-existing cookie on redirect host must not leak")
+            assertFalse("unrelated_secret" in returned, "Unvisited host cookie must not leak")
+            assertFalse("unvisited_new" in returned, "New cookie on unvisited host must not leak")
+
+            // Verify worker-side reconcileHosts inserts redirect cookies without evicting unrelated worker cookies on redirectHost
+            WebCookies.removeAll()
+            WebCookies.put(WebCookie("stale_init", "evict-me", initialHost, "/", future))
+            WebCookies.put(WebCookie("worker_mirror_keep", "keep-me", redirectHost, "/", future))
+            WebCookies.reconcileHosts(hosts, returned.values.toList())
+            val afterReconcile = WebCookies.all().associateBy { it.name }
+            assertFalse("stale_init" in afterReconcile, "Stale cookie on initial host should be reconciled away")
+            assertEquals("keep-me", afterReconcile["worker_mirror_keep"]?.value, "Existing worker cookie on redirect host must not be evicted")
+            assertEquals("fresh-token", afterReconcile["mirror_session"]?.value)
+            assertEquals("v2", afterReconcile["preexisting_updated"]?.value)
+        } finally {
+            hostPeer.close("done")
+            workerPeer.close("done")
+            WebViewResolver.remote = prevRemote
+            com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = prevAllowed
+        }
+    }
 }
