@@ -211,7 +211,7 @@ object CheckWindow {
                     page.dialog?.passed = true
                     CloudflareGate.markCompleting(host)
                     delay(700)
-                    onMain { page.hide() }
+                    onMain { page.close() }
                     // Stay in COMPLETING until supervise() finishes teardown in finally, so CloudflareSolveBar does not slide back in.
                     delay(5_000)
                     return
@@ -247,16 +247,18 @@ object CheckWindow {
         }
 
     /** The page of one check (made, shown and closed on the main thread; its title is read from anywhere) */
-    private class Page(url: String, private val host: String, userAgent: String?) {
+    internal class Page private constructor(
+        private val host: String,
+        val view: WebView,
+    ) {
         @Volatile var title: String? = null
         @Volatile var finished = false
         @Volatile var finishedAt = 0L
         @Volatile var cancelled = false
         @Volatile var dialog: CheckDialog? = null
             private set
-        val view: WebView = WebView(DesktopBootstrap.activity)
 
-        init {
+        constructor(url: String, host: String, userAgent: String?) : this(host, WebView(DesktopBootstrap.activity)) {
             // (no pass is deleted here: this page opens 8 s into a hidden solve, often just as that solve earned a new pass, and deleting "the pass of
             // the site" here deleted the new one; a pass Cloudflare refused is dropped where it was refused, see CloudflarePass.dropRejected)
             view.getSettings().apply {
@@ -281,6 +283,10 @@ object CheckWindow {
                 }
             })
             view.loadUrl(url)
+        }
+
+        companion object {
+            internal fun forTest(host: String, view: WebView): Page = Page(host, view)
         }
 
         suspend fun isVisiblyBlank(): Boolean {
@@ -330,8 +336,8 @@ object CheckWindow {
         }
 
         fun close() {
-            hide()
             runCatching { view.destroy() }
+            hide()
         }
     }
 }

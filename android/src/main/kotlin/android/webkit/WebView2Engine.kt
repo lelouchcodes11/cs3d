@@ -746,11 +746,13 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     }
 
     override fun layoutChanged() {
-        if (screenParent != null) return
+        if (destroyed || screenParent != null) return
         rt.post {
+            if (destroyed || screenParent != null) return@post
             val window = host ?: return@post
+            if (!rt.isWindow(window)) return@post
             val (w, h) = hiddenSize()
-            User32.INSTANCE.MoveWindow(window, 0, 0, max(1, w), max(1, h), false)
+            rt.moveWindow(window, 0, 0, max(1, w), max(1, h), false)
         }
     }
 
@@ -813,6 +815,35 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         rt.postDelayed(150) { if (!destroyed && screenParent == parent) fitInto(parent) }
     }
 
+    /** Moves [window] back to the hidden parking window on the WebView2 STA thread, or recovers if the parent Canvas already destroyed it */
+    internal fun detachHost(window: WinDef.HWND) {
+        if (destroyed || screenParent != null || host !== window) return
+        if (rt.park(window)) {
+            val (w, h) = hiddenSize()
+            rt.moveWindow(window, 0, 0, max(1, w), max(1, h), false)
+            return
+        }
+        if (!destroyed && !rt.isWindow(window)) {
+            Log.i(TAG, "$id host window destroyed during detach; will reopen on next use")
+            resumeUrl = loadedUrl ?: lastUrl
+            resuming = false
+            bridgeScriptId = null
+            mobileMetricsApplied = false
+            rt.forgetHost(window)
+            host = null
+            park()
+        }
+    }
+
+    internal fun setHostForTest(hwnd: WinDef.HWND?) { host = hwnd }
+    internal fun hostForTest(): WinDef.HWND? = host
+    internal fun setScreenParentForTest(parent: WinDef.HWND?) { screenParent = parent }
+    internal fun setUrlsForTest(loaded: String?, last: String?) { loadedUrl = loaded; lastUrl = last }
+    internal fun resumeUrlForTest(): String? = resumeUrl
+    internal fun setPageFlagsForTest(bridgeId: String?, mobileMetrics: Boolean) { bridgeScriptId = bridgeId; mobileMetricsApplied = mobileMetrics }
+    internal fun bridgeScriptIdForTest(): String? = bridgeScriptId
+    internal fun mobileMetricsAppliedForTest(): Boolean = mobileMetricsApplied
+
     /** The AWT component that shows the page: a heavyweight canvas whose window becomes the parent of the page's window */
     private inner class Canvas : java.awt.Canvas() {
         init {
@@ -831,9 +862,12 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         override fun removeNotify() {
             screenParent = null
             visibilityResetFor = null
-            // back into the hidden window before this canvas' window is destroyed (that would destroy the page's window with it)
-            if (!destroyed) host?.let { rt.park(it) }
-            layoutChanged()
+            // Never call SetParent synchronously on the AWT EDT (can deadlock with the webview2 STA):
+            // park asynchronously on the webview2 thread and recover via resumeUrl if Windows destroyed the host first.
+            val window = host
+            if (!destroyed && window != null) {
+                rt.post { detachHost(window) }
+            }
             super.removeNotify()
         }
 
