@@ -31,6 +31,34 @@ class HlsSegmentStreamTest {
     private fun ts(packets: Int) = ByteArray(packets * 188).also { b -> for (p in 0 until packets) { b[p * 188] = 0x47; b[p * 188 + 1] = (p and 0x1F).toByte() } }
 
     @Test
+    fun growingProbeHandlesFragmentationAndTheLastAllowedSyncOffset() {
+        for (prefix in listOf(0, 1, 8191, 192 * 1024, 256 * 1024, 256 * 1024 + 1)) {
+            val data = ByteArray(prefix) + ts(5)
+            val probe = HlsProxy.SegmentProbe()
+            val expected = if (prefix <= 256 * 1024) prefix else 0
+            val needed = minOf(prefix, 256 * 1024) + 4 * 188 + 1
+            for (n in 0 until needed step 8192) assertNull(probe.scan(data.copyOf(n), n, false))
+            assertNull(probe.scan(data, needed - 1, false))
+            assertEquals(expected, probe.scan(data, needed, false))
+        }
+    }
+
+    @Test
+    fun probeKeepsEarlierTransportSyncAndChecksShortMp4TailAtEof() {
+        val data = png + ts(6)
+        "moof".encodeToByteArray().copyInto(data, png.size + 24)
+        val probe = HlsProxy.SegmentProbe()
+        assertNull(probe.scan(data, png.size + 100, false))
+        assertEquals(png.size, probe.scan(data, data.size, false))
+        for (box in listOf("ftyp", "styp", "moof", "sidx")) {
+            val short = ByteArray(1004) + box.encodeToByteArray()
+            val fragmented = HlsProxy.SegmentProbe()
+            for (n in 1..short.size) assertNull(fragmented.scan(short, n, false))
+            assertEquals(1000, fragmented.scan(short, short.size, true))
+        }
+    }
+
+    @Test
     fun fakeHeaderIsFoundFromTheFirstBytes() {
         val body = png + ts(20)
         assertNull(HlsProxy.videoStart(body, 300, false), "too few bytes to tell")

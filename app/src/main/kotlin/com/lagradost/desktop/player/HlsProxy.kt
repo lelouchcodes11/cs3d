@@ -557,7 +557,8 @@ object HlsProxy {
             }
             // where the video starts (behind a fake file header): known from its first bytes
             var snap = incoming.await(-1, 0)
-            var start = videoStart(snap.buf, snap.size, snap.done)
+            val probe = SegmentProbe()
+            var start = probe.scan(snap.buf, snap.size, snap.done)
             while (start == null) {
                 if (snap.overflowed || incoming.overflowed) {
                     incoming.cancel()
@@ -572,7 +573,7 @@ object HlsProxy {
                 }
                 if (more.size == snap.size && !more.done) { ex.sendResponseHeaders(504, -1); ex.close(); return }
                 snap = more
-                start = videoStart(snap.buf, snap.size, snap.done)
+                start = probe.scan(snap.buf, snap.size, snap.done)
             }
             if (incoming.overflowed) {
                 incoming.cancel()
@@ -640,6 +641,7 @@ object HlsProxy {
                         return
                     }
                     val src = r.body.byteStream()
+                    val probe = SegmentProbe()
                     val probeCap = 256 * 1024 + 4 * 188 + 16
                     var probeBuf = ByteArray(minOf(64 * 1024, probeCap))
                     var probeSize = 0
@@ -655,7 +657,7 @@ object HlsProxy {
                         } else if (n > 0) {
                             probeSize += n
                         }
-                        start = videoStart(probeBuf, probeSize, eof)
+                        start = probe.scan(probeBuf, probeSize, eof)
                     }
                     val offset = start ?: 0
                     if (offset > 0) Log.i(TAG, "segment behind a fake $offset-byte header: cut off (pass-through)")
@@ -675,12 +677,12 @@ object HlsProxy {
                             out.flush()
                         }
                         if (!eof) {
-                            val chunk = ByteArray(64 * 1024)
+                            // The probed bytes have been written. Reuse the buffer for the remaining stream.
                             while (true) {
-                                val n = src.read(chunk)
+                                val n = src.read(probeBuf, 0, 64 * 1024)
                                 if (n < 0) break
                                 if (n > 0) {
-                                    out.write(chunk, 0, n)
+                                    out.write(probeBuf, 0, n)
                                     out.flush()
                                 }
                             }
@@ -804,19 +806,37 @@ object HlsProxy {
      * null = [n] bytes are too few to tell and more are coming ([complete] = there are no more). Five packets must be there: a body shorter than that
      * (a 16-byte key of an extension's stream) is never cut, before it lost its first bytes when one of them was 0x47.
      */
-    internal fun videoStart(b: ByteArray, n: Int, complete: Boolean): Int? {
-        if (n >= 3 && b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte()) return 0
-        fun box(at: Int) = MP4_BOXES.any { t -> (0 until 4).all { i -> b[at + 4 + i] == t[i].code.toByte() } }
-        for (at in 0..256 * 1024) {
-            if (at >= n) return if (complete) 0 else null
-            if (at + 4 * 188 >= n) {
-                if (!complete) return null
-                if (at + 8 <= n && box(at)) return at
-                continue
+    internal fun videoStart(b: ByteArray, n: Int, complete: Boolean): Int? =
+        SegmentProbe().scan(b, n, complete)
+
+    /** One per incoming segment. The prefix can grow into a new array between reads.
+     * Leave undecidable positions for the next chunk so an earlier TS sync wins over a later MP4 box.
+     */
+    internal class SegmentProbe {
+        private var next = 0
+
+        fun scan(b: ByteArray, n: Int, complete: Boolean): Int? {
+            if (n >= 3 && b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte()) return 0
+            val last = minOf(256 * 1024, n - if (complete) 8 else (4 * 188 + 1))
+            while (next <= last) {
+                val at = next++
+                if (b[at] == 0x47.toByte() && at + 4 * 188 < n &&
+                    (1..4).all { b[at + it * 188] == 0x47.toByte() }
+                ) return at
+                if (isBox(b, at + 4)) return at
             }
-            if ((b[at] == 0x47.toByte() && (1 until 5).all { i -> b[at + i * 188] == 0x47.toByte() }) || box(at)) return at
+            return if (complete || next > 256 * 1024) 0 else null
         }
-        return 0
+
+        private fun isBox(b: ByteArray, i: Int): Boolean = when (b[i].toInt()) {
+            'f'.code -> matches(b, i, "ftyp")
+            's'.code -> matches(b, i, "styp") || matches(b, i, "sidx")
+            'm'.code -> matches(b, i, "moof")
+            else -> false
+        }
+
+        private fun matches(b: ByteArray, i: Int, box: String): Boolean =
+            (1..3).all { b[i + it] == box[it].code.toByte() }
     }
 
     /** The bytes of a whole segment without a fake header in front (see [videoStart]) */
@@ -824,8 +844,6 @@ object HlsProxy {
         val start = videoStart(body, body.size, true) ?: 0
         return if (start > 0) body.copyOfRange(start, body.size) else body
     }
-
-    private val MP4_BOXES = listOf("ftyp", "styp", "moof", "sidx")
 
     /** Live playlists whose start segment was fetched ahead already (id|address) */
     private val liveFirstRead: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -873,6 +891,7 @@ object HlsProxy {
 
     // the length (s) of the newest live media playlist of a stream (by id): how far back a viewer can go. Only read, nothing served is changed.
     private val liveWindows = ConcurrentHashMap<String, Double>()
+    private val uriAttribute = Regex("""URI="([^"]*)"""")
     private val extInf = Regex("""#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""")
 
     /**
@@ -1104,7 +1123,6 @@ object HlsProxy {
     }
 
     private fun rewriteGenerated(playlist: String, id: String): String {
-        val uriAttribute = Regex("""URI="([^"]*)"""")
         val viaProxy = { absolute: String ->
             val validated = PrivateNetworkHttp.requireAllowedHttpUrl(absolute).toString()
             allowSegment(id, validated)
@@ -1390,13 +1408,16 @@ object HlsProxy {
         }
     }
 
-    internal fun resolve(base: String, ref: String): String {
+    private fun playlistBase(base: String): HttpUrl? = base.trim().let { raw ->
+        raw.toHttpUrlOrNull()
+            ?: escapeBarePercents(raw).toHttpUrlOrNull()
+            ?: runCatching { toUri(raw).toString().toHttpUrlOrNull() }.getOrNull()
+    }
+
+    internal fun resolve(base: String, ref: String): String = resolve(base, ref, playlistBase(base))
+
+    private fun resolve(base: String, ref: String, baseUrl: HttpUrl?): String {
         val cleanRef = escapeBarePercents(ref.trim())
-        val baseUrl = base.trim().let { raw ->
-            raw.toHttpUrlOrNull()
-                ?: escapeBarePercents(raw).toHttpUrlOrNull()
-                ?: runCatching { toUri(raw).toString().toHttpUrlOrNull() }.getOrNull()
-        }
         if (baseUrl != null) {
             baseUrl.resolve(cleanRef)?.toString()?.let { return it }
             runCatching { baseUrl.resolve(toUri(cleanRef).toString())?.toString() }.getOrNull()?.let { return it }
@@ -1414,6 +1435,8 @@ object HlsProxy {
         }.getOrNull()
 
     private fun rewrite(text: String, playlistUrl: String, id: String, headers: Map<String, String>): String {
+        val base = playlistBase(playlistUrl)
+        fun checkedAddress(ref: String) = requireAllowedUrl(resolve(playlistUrl, ref, base))
         val master = text.contains("#EXT-X-STREAM-INF")
         // subtitle renditions that are one whole file: left out of the master, the player adds them as subtitle files (streamSubtitles)
         val wholeFile = HashMap<String, StreamSubtitle>()
@@ -1424,7 +1447,7 @@ object HlsProxy {
             val checks = subtitleLines
                 .mapNotNull { line ->
                     attr(line, "URI")?.let { uri ->
-                        val resolved = requireAllowedUrl(resolve(playlistUrl, uri))
+                        val resolved = checkedAddress(uri)
                         line to java.util.concurrent.CompletableFuture.supplyAsync({ singleSubtitleFile(resolved, headers, id) }, sidePool)
                     }
                 }
@@ -1451,7 +1474,6 @@ object HlsProxy {
         // the variants name the subtitle group; with all of its renditions left out the reference goes too
         val allSubtitlesOut = wholeFile.isNotEmpty() && text.lineSequence().count { it.startsWith("#EXT-X-MEDIA") && it.contains("TYPE=SUBTITLES") } == wholeFile.size
         val embedded = embeddedAddress(playlistUrl)
-        val uriAttribute = Regex("""URI="([^"]*)"""")
         val out = StringBuilder(text.length + 256)
         var nextIsVariant = false
         // a recorded media playlist: its first segment is fetched now (see firstSegments); byte ranges are left alone
@@ -1479,8 +1501,8 @@ object HlsProxy {
         val intercepted = interceptorsById.containsKey(id)
         val hasSessionCookies = cookiesById[id]?.isNotEmpty() == true
         val proxyMedia = id in proxyMediaIds
-        val viaProxy = { absolute: String ->
-            val validated = requireAllowedUrl(absolute)
+        // Every caller passes the normalized result of checkedAddress.
+        val viaProxy = { validated: String ->
             allowSegment(id, validated)
             "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(validated, "UTF-8")}"
         }
@@ -1490,8 +1512,8 @@ object HlsProxy {
         val subtitles = ArrayList<String>()
         for (raw in text.lineSequence()) {
             var line = raw.trimEnd('\r')
-            if (line in wholeFile) continue
-            if (audioOut.containsKey(line.trim())) line = audioOut[line.trim()] ?: continue
+            if (wholeFile.isNotEmpty() && line in wholeFile) continue
+            if (audioOut.isNotEmpty() && audioOut.containsKey(line.trim())) line = audioOut[line.trim()] ?: continue
             when {
                 line.isBlank() -> out.append(line)
                 line.startsWith("#") -> {
@@ -1499,8 +1521,9 @@ object HlsProxy {
                     out.append(
                         when {
                             line.startsWith("#EXT-X-STREAM-INF") && allSubtitlesOut -> line.replace(Regex(""",SUBTITLES="[^"]*""""), "")
+                            "URI=\"" !in line -> line
                             (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY")) && (intercepted || hasSessionCookies || proxyMedia) ->
-                                uriAttribute.replace(line) { m -> if (m.groupValues[1].isBlank() || m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(requireAllowedUrl(resolve(playlistUrl, m.groupValues[1]))) + "\"" }
+                                uriAttribute.replace(line) { m -> if (m.groupValues[1].isBlank() || m.groupValues[1].startsWith("data:", true)) m.value else "URI=\"" + viaProxy(checkedAddress(m.groupValues[1])) + "\"" }
                             line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY") ->
                                 uriAttribute.replace(line) { m -> "URI=\"" + keyAddress(m.groupValues[1], playlistUrl, embedded, headers) + "\"" }
                             line.startsWith("#EXT-X-MAP") ->
@@ -1509,7 +1532,7 @@ object HlsProxy {
                                     if (rawUri.isBlank() || rawUri.startsWith("data:", true)) {
                                         m.value
                                     } else {
-                                        val resolved = requireAllowedUrl(resolve(playlistUrl, rawUri))
+                                        val resolved = checkedAddress(rawUri)
                                         val initDisguised = DISGUISED.containsMatchIn(resolved.substringBefore('?').substringBefore('#'))
                                         val target = if (intercepted || hasSessionCookies || proxyMedia || disguised || initDisguised) viaProxy(resolved) else resolved
                                         "URI=\"$target\""
@@ -1518,7 +1541,7 @@ object HlsProxy {
                             // renditions (audio, subtitles) are playlists of their own: through here, keys get repaired there
                             line.startsWith("#EXT-X-MEDIA") && master ->
                                 uriAttribute.replace(line) { m ->
-                                    val absolute = requireAllowedUrl(resolve(playlistUrl, m.groupValues[1]))
+                                    val absolute = checkedAddress(m.groupValues[1])
                                     (if (line.contains("TYPE=SUBTITLES") || line.contains("TYPE=CLOSED-CAPTIONS")) subtitles else audio).add(absolute)
                                     "URI=\"" + playlistAddress(absolute, id) + "\""
                                 }
@@ -1526,13 +1549,13 @@ object HlsProxy {
                             else -> uriAttribute.replace(line) { m ->
                                 val rawUri = m.groupValues[1]
                                 if (rawUri.isBlank() || rawUri.startsWith("data:", true)) m.value
-                                else "URI=\"" + requireAllowedUrl(resolve(playlistUrl, rawUri)) + "\""
+                                else "URI=\"" + checkedAddress(rawUri) + "\""
                             }
                         },
                     )
                 }
                 else -> {
-                    val absolute = requireAllowedUrl(resolve(playlistUrl, line.trim()))
+                    val absolute = checkedAddress(line.trim())
                     val isLiveStart = !master && segmentIndex++ == liveStart
                     // variants are playlists (through here); media segments stay on their server unless disguised, intercepted, carrying session cookies, or explicitly proxied
                     if (master && nextIsVariant) variants.add(absolute)
