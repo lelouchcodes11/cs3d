@@ -76,14 +76,16 @@ internal object WorkerInterceptors {
         synchronized(cache) {
             cache.keys.removeIf { it.plugin == path }
         }
-        for ((id, o) in open.entries.toList()) {
-            if (o.plugin == path) close(id)
-        }
+        val toClose = ArrayList<Long>()
+        open.forEach { (id, o) -> if (o.plugin == path) toClose.add(id) }
+        for (id in toClose) close(id)
     }
 
     internal fun clearAll() {
         synchronized(cache) { cache.clear() }
-        for (id in open.keys.toList()) close(id)
+        val toClose = ArrayList<Long>()
+        open.forEachKey(Long.MAX_VALUE) { id -> toClose.add(id) }
+        for (id in toClose) close(id)
     }
 
     internal fun cacheSize(): Int = synchronized(cache) { cache.size }
