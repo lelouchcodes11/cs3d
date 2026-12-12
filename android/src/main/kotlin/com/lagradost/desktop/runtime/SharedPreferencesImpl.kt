@@ -101,6 +101,12 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         private const val TYPE_STRING_SET: Byte = 6
 
         const val SIDECAR_DIR_NAME = "shared_prefs_runtime"
+        const val HOST_PREFS_DIR_NAME = "shared_prefs_host"
+
+        private val HOST_STORE_NAMES = setOf(
+            "com.lagradost.cloudstream3_preferences",
+            "rebuild_preference",
+        )
 
         internal const val COMPACT_MAX_BYTES = 64L * 1024L
         internal const val COMPACT_MAX_RECORDS = 200
@@ -143,12 +149,23 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
 
         private fun fileLockFor(key: String): ReentrantLock = fileLocks.computeIfAbsent(key) { ReentrantLock() }
 
-        /** Dedicated internal runtime directory for `.wal` and `.lock` sidecars, keeping `shared_prefs/` restricted to XML files */
+        /** True for host-owned preference stores (matched case-insensitively, with or without `.xml`) stored in [HOST_PREFS_DIR_NAME]. */
+        @JvmStatic
+        fun isHostPreferenceName(name: String): Boolean {
+            val lower = name.lowercase(java.util.Locale.ROOT)
+            val base = if (lower.endsWith(".xml")) lower.dropLast(4) else lower
+            return base in HOST_STORE_NAMES
+        }
+
+        /** Dedicated internal runtime directory for `.wal` and `.lock` sidecars, keeping `shared_prefs/` and `shared_prefs_host/` restricted to XML files */
         @JvmStatic
         fun sidecarDirFor(file: File): File {
             val parent = file.parentFile
             return when {
-                parent != null && parent.name.equals("shared_prefs", ignoreCase = true) && parent.parentFile != null ->
+                parent != null &&
+                    (parent.name.equals("shared_prefs", ignoreCase = true) ||
+                        parent.name.equals(HOST_PREFS_DIR_NAME, ignoreCase = true)) &&
+                    parent.parentFile != null ->
                     File(parent.parentFile, SIDECAR_DIR_NAME)
                 parent != null -> File(parent, SIDECAR_DIR_NAME)
                 else -> File(SIDECAR_DIR_NAME)
@@ -202,6 +219,80 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                 java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING,
             )
+        }
+
+        /**
+         * Moves legacy host preference XML files (`com.lagradost.cloudstream3_preferences.xml`, `rebuild_preference.xml`)
+         * out of [sharedPrefsDir] into [hostPrefsDir] so `shared_prefs/` contains only extension preference files.
+         * If both a legacy file and a migrated file already exist, the [hostPrefsDir] copy is kept and the legacy copy is removed.
+         */
+        @JvmStatic
+        fun migrateLegacyHostPrefs(sharedPrefsDir: File, hostPrefsDir: File) {
+            if (!sharedPrefsDir.isDirectory) return
+            com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+                val entries = sharedPrefsDir.listFiles() ?: return@Supplier
+                for (entry in entries) {
+                    if (!entry.isFile) continue
+                    val name = entry.name
+                    when {
+                        name.endsWith(".xml", ignoreCase = true) && isHostPreferenceName(name) -> {
+                            val targetXml = File(hostPrefsDir, name.lowercase(java.util.Locale.ROOT))
+                            withFileLock(targetXml) {
+                                if (!entry.isFile) return@withFileLock
+                                if (targetXml.isFile) {
+                                    java.nio.file.Files.deleteIfExists(entry.toPath())
+                                } else {
+                                    java.nio.file.Files.createDirectories(hostPrefsDir.toPath())
+                                    try {
+                                        java.nio.file.Files.move(
+                                            entry.toPath(),
+                                            targetXml.toPath(),
+                                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                        )
+                                    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                                        java.nio.file.Files.move(
+                                            entry.toPath(),
+                                            targetXml.toPath(),
+                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        name.endsWith(".xml.bak", ignoreCase = true) && isHostPreferenceName(name.dropLast(".bak".length)) -> {
+                            val xmlName = name.dropLast(".bak".length).lowercase(java.util.Locale.ROOT)
+                            val targetXml = File(hostPrefsDir, xmlName)
+                            withFileLock(targetXml) {
+                                if (!entry.isFile) return@withFileLock
+                                if (targetXml.isFile || File(sharedPrefsDir, name.dropLast(".bak".length)).isFile) {
+                                    java.nio.file.Files.deleteIfExists(entry.toPath())
+                                } else {
+                                    java.nio.file.Files.createDirectories(hostPrefsDir.toPath())
+                                    val targetBak = File(hostPrefsDir, "$xmlName.bak")
+                                    try {
+                                        java.nio.file.Files.move(
+                                            entry.toPath(),
+                                            targetBak.toPath(),
+                                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                        )
+                                    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                                        java.nio.file.Files.move(
+                                            entry.toPath(),
+                                            targetBak.toPath(),
+                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        name.endsWith(".xml.tmp", ignoreCase = true) && isHostPreferenceName(name.dropLast(".tmp".length)) -> {
+                            runCatching { java.nio.file.Files.deleteIfExists(entry.toPath()) }
+                        }
+                    }
+                }
+            })
         }
 
         private fun lockKeyFor(file: File): String =

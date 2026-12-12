@@ -34,7 +34,9 @@ object ResetApp {
         if (!d.isDirectory || d.parentFile == null || d.toPath().nameCount < 2) return false
         val home = File(System.getProperty("user.home") ?: return false).absoluteFile.normalize()
         if (d == home || home.startsWith(d)) return false
-        return File(d, "shared_prefs").isDirectory || File(d, "files").isDirectory
+        return File(d, "shared_prefs").isDirectory ||
+            File(d, SharedPreferencesImpl.HOST_PREFS_DIR_NAME).isDirectory ||
+            File(d, "files").isDirectory
     }
 
     /** True while no other window of the app uses the data folder (a reset needs it to itself) */
@@ -78,12 +80,16 @@ object ResetApp {
 
     private fun resetSettings(dir: File): Int {
         var left = 0
-        val settingsXml = File(dir, "shared_prefs/$SETTINGS_FILE")
+        val hostSettingsXml = File(dir, "${SharedPreferencesImpl.HOST_PREFS_DIR_NAME}/$SETTINGS_FILE")
+        val legacySettingsXml = File(dir, "shared_prefs/$SETTINGS_FILE")
         val settingsLock = SETTINGS_FILE.removeSuffix(".xml") + ".lock"
         for (f in listOf(
-            settingsXml,
-            SharedPreferencesImpl.walFileFor(settingsXml),
-            SharedPreferencesImpl.lockFileFor(settingsXml),
+            hostSettingsXml,
+            legacySettingsXml,
+            SharedPreferencesImpl.walFileFor(hostSettingsXml),
+            SharedPreferencesImpl.lockFileFor(hostSettingsXml),
+            File(dir, "${SharedPreferencesImpl.HOST_PREFS_DIR_NAME}/$SETTINGS_FILE.wal"),
+            File(dir, "${SharedPreferencesImpl.HOST_PREFS_DIR_NAME}/$settingsLock"),
             File(dir, "shared_prefs/$SETTINGS_FILE.wal"),
             File(dir, "shared_prefs/$settingsLock"),
             File(dir, "window.properties"),
