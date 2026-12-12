@@ -56,7 +56,12 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.ui.Toasts
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * What the right-click menu of a title in a catalog does to the library without opening the title page: the same calls the title page's
@@ -64,6 +69,7 @@ import kotlinx.coroutines.delay
  */
 object CardLibrary {
     private val viewModel by lazy { ResultViewModel2() }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     internal fun yearOf(card: SearchResponse): Int? = when (card) {
         is MovieSearchResponse -> card.year
@@ -86,35 +92,50 @@ object CardLibrary {
     /** The same for a title whose page data is loaded already (the banner of Home): the list it is on, and putting it on one or taking it off */
     fun statusOf(load: com.lagradost.cloudstream3.LoadResponse): WatchType = DataStoreHelper.getResultWatchState(load.getId())
 
-    fun setStatus(load: com.lagradost.cloudstream3.LoadResponse, status: WatchType) {
-        val ctx = DesktopBootstrap.activity
+    fun setStatus(load: com.lagradost.cloudstream3.LoadResponse, status: WatchType, onResult: ((Boolean) -> Unit)? = null) {
+        val ctx = runCatching { DesktopBootstrap.activity }.getOrNull()
         val name = load.name
         viewModel.updateWatchStatus(status, ctx, load) { changed ->
-            if (changed) Toasts.show(if (status == WatchType.NONE) "Removed “$name” from your library" else "“$name” is now in ${ctx.getString(status.stringRes)}", false)
+            if (changed && ctx != null) Toasts.show(if (status == WatchType.NONE) "Removed “$name” from your library" else "“$name” is now in ${ctx.getString(status.stringRes)}", false)
+            onResult?.invoke(changed)
         }
     }
 
     /** [WatchType.NONE] takes the title off the library */
-    fun setStatus(card: SearchResponse, status: WatchType) {
-        val ctx = DesktopBootstrap.activity
+    fun setStatus(card: SearchResponse, status: WatchType, onResult: ((Boolean) -> Unit)? = null) {
+        val ctx = runCatching { DesktopBootstrap.activity }.getOrNull()
         val name = card.name
         viewModel.updateWatchStatus(status, ctx, response(card)) { changed ->
-            if (changed) Toasts.show(if (status == WatchType.NONE) "Removed “$name” from your library" else "“$name” is now in ${ctx.getString(status.stringRes)}", false)
+            if (changed && ctx != null) Toasts.show(if (status == WatchType.NONE) "Removed “$name” from your library" else "“$name” is now in ${ctx.getString(status.stringRes)}", false)
+            onResult?.invoke(changed)
         }
     }
 
-    fun toggleFavourite(card: SearchResponse) {
-        val r = response(card)
-        val id = r.getId()
-        if (DataStoreHelper.getFavoritesData(id) != null) {
-            DataStoreHelper.removeFavoritesData(id)
-            Toasts.show("Removed “${card.name}” from your favourites", false)
-        } else {
-            val now = System.currentTimeMillis()
-            DataStoreHelper.setFavoritesData(id, DataStoreHelper.FavoritesData(now, id, now, r.name, r.url, r.apiName, r.type, r.posterUrl, r.year, r.syncData, plot = r.plot, score = r.score, tags = r.tags))
-            Toasts.show("Added “${card.name}” to your favourites", false)
+    fun toggleFavourite(card: SearchResponse, onResult: ((Boolean) -> Unit)? = null) {
+        ioScope.launch {
+            val result = runCatching {
+                val r = response(card)
+                val id = r.getId()
+                val added = if (DataStoreHelper.getFavoritesData(id) != null) {
+                    DataStoreHelper.removeFavoritesData(id)
+                    false
+                } else {
+                    val now = System.currentTimeMillis()
+                    DataStoreHelper.setFavoritesData(id, DataStoreHelper.FavoritesData(now, id, now, r.name, r.url, r.apiName, r.type, r.posterUrl, r.year, r.syncData, plot = r.plot, score = r.score, tags = r.tags))
+                    true
+                }
+                MainActivity.reloadLibraryEvent(true)
+                added
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { added ->
+                    Toasts.show(if (added) "Added “${card.name}” to your favourites" else "Removed “${card.name}” from your favourites", false)
+                    onResult?.invoke(true)
+                }.onFailure {
+                    onResult?.invoke(false)
+                }
+            }
         }
-        MainActivity.reloadLibraryEvent(true)
     }
 }
 
@@ -124,29 +145,46 @@ object CardLibrary {
  */
 @Composable
 fun CatalogCardMenu(card: SearchResponse, content: @Composable () -> Unit) {
-    ContextMenuArea({ cardEntries(card) }) { content() }
+    var point by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
+    var libraryState by remember(card.url) { mutableStateOf<Pair<WatchType, Boolean>?>(null) }
+    LaunchedEffect(point, card.url) {
+        if (point == null) {
+            libraryState = null
+            return@LaunchedEffect
+        }
+        libraryState = withContext(Dispatchers.IO) {
+            runCatching { CardLibrary.status(card) to CardLibrary.isFavourite(card) }.getOrNull()
+        }
+    }
+    Box(Modifier.onSecondaryClick { point = it }) {
+        content()
+        point?.let { p ->
+            MenuFlyout(cardEntries(card, libraryState), { point = null }, AtPoint(p))
+        }
+    }
 }
 
-/** Read when the menu opens: what the title is in the library now */
-private fun cardEntries(card: SearchResponse): List<MenuEntry> {
+/** Built for the open context menu; Play and Open title page are immediately available while library status loads off the EDT */
+private fun cardEntries(card: SearchResponse, libraryState: Pair<WatchType, Boolean>?): List<MenuEntry> {
     val ctx = DesktopBootstrap.activity
-    val status = CardLibrary.status(card)
-    val favourite = CardLibrary.isFavourite(card)
     return buildList {
         add(MenuItem("Play", Icons.Play) { Navigator.openDetails(card, START_ACTION_RESUME_LATEST, null) })
         add(MenuItem("Open title page", Icons.Info) { Navigator.openDetails(card) })
-        add(MenuSeparator)
-        // the library: one row, its lists open beside it (the one the title is on is ticked; clicking it again takes the title off)
-        val lists = WatchType.entries.filter { it != WatchType.NONE }
-        add(MenuSub(if (status != WatchType.NONE) "In ${ctx.getString(status.stringRes)}" else "Add to library", Icons.Library, buildList {
-            for (t in lists) add(MenuItem(ctx.getString(t.stringRes), Icons.Library, checked = t == status) { CardLibrary.setStatus(card, if (t == status) WatchType.NONE else t) })
-            if (status != WatchType.NONE) { add(MenuSeparator); add(MenuItem("Remove from library", Icons.Delete, destructive = true) { CardLibrary.setStatus(card, WatchType.NONE) }) }
-        }))
-        add(
-            MenuItem(
-                if (favourite) "Remove from favourites" else "Add to favourites",
-                if (favourite) Icons.FavoriteFilled else Icons.Favorite,
-            ) { CardLibrary.toggleFavourite(card) },
-        )
+        if (libraryState != null) {
+            val (status, favourite) = libraryState
+            add(MenuSeparator)
+            // the library: one row, its lists open beside it (the one the title is on is ticked; clicking it again takes the title off)
+            val lists = WatchType.entries.filter { it != WatchType.NONE }
+            add(MenuSub(if (status != WatchType.NONE) "In ${ctx.getString(status.stringRes)}" else "Add to library", Icons.Library, buildList {
+                for (t in lists) add(MenuItem(ctx.getString(t.stringRes), Icons.Library, checked = t == status) { CardLibrary.setStatus(card, if (t == status) WatchType.NONE else t) })
+                if (status != WatchType.NONE) { add(MenuSeparator); add(MenuItem("Remove from library", Icons.Delete, destructive = true) { CardLibrary.setStatus(card, WatchType.NONE) }) }
+            }))
+            add(
+                MenuItem(
+                    if (favourite) "Remove from favourites" else "Add to favourites",
+                    if (favourite) Icons.FavoriteFilled else Icons.Favorite,
+                ) { CardLibrary.toggleFavourite(card) },
+            )
+        }
     }
 }

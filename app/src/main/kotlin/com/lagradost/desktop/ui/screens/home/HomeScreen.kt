@@ -113,9 +113,12 @@ import kotlinx.coroutines.ensureActive
 private val gutter: Dp
     @Composable get() = 36.dp + com.lagradost.desktop.ui.shell.LocalDockStart.current
 
+private val titleYearRegex = Regex("""\((19|20)\d\d\)""")
+private val titleNonAlphaNumRegex = Regex("""[^\p{L}\p{N}]+""")
+
 /** The same title from any source: its name without the year and punctuation, and whether it is a film (null: no name to go by) */
 private fun titleKey(card: SearchResponse): String? {
-    val name = card.name.lowercase().replace(Regex("""\((19|20)\d\d\)"""), "").replace(Regex("""[^\p{L}\p{N}]+"""), "")
+    val name = card.name.lowercase().replace(titleYearRegex, "").replace(titleNonAlphaNumRegex, "")
     return if (name.isEmpty()) null else name + "|" + (card.type?.isMovieType() ?: "?")
 }
 
@@ -239,6 +242,7 @@ fun HomeScreen() {
         FluentScrollbar(listState, com.lagradost.desktop.ui.shell.TopBarHeight)
         // the rows of the next screenful are composed while the page is idle (see composeAhead), not in the frames of the first scroll
         val ahead = com.lagradost.desktop.ui.fluent.rememberComposeAhead()
+        val resumeList = remember(resume) { oneCardPerTitle(resume.orEmpty()) }
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize().followKeyboardFocus(listState).composeAhead(ahead).smoothWheel(listState), contentPadding = com.lagradost.desktop.ui.fluent.lazyPadding(ahead, bottom = com.lagradost.desktop.ui.shell.LocalDockInset.current)) {
             item(key = "hero") {
                 val res = preview
@@ -257,7 +261,6 @@ fun HomeScreen() {
             if (skin == null && com.lagradost.desktop.ui.fluent.Appearance.navPosition.let { it != com.lagradost.desktop.ui.fluent.NavPosition.Floating && it != com.lagradost.desktop.ui.fluent.NavPosition.Dock }) item(key = "header") {
                 HomeHeader(vm, apiName, rowNames)
             }
-            val resumeList = oneCardPerTitle(resume.orEmpty())
             val resumeShown = resumeList.isNotEmpty() && com.lagradost.desktop.ui.fluent.Appearance.homeContinue
             val bookmarksShown = bookmarks?.second?.isNotEmpty() == true
             if (resumeShown) {
@@ -747,18 +750,31 @@ private fun HeroText(item: LoadResponse, compact: Boolean, height: Dp, tmdbLogo:
                 chips.forEach { com.lagradost.desktop.ui.fluent.ArtChip(it) }
                 if (tags.isNotEmpty()) FText(tags.joinToString("  •  "), style = Fluent.type.bodyStrong, color = Color(0xE6FFFFFF), maxLines = 1)
             }
-            if (showPlot) item.plot?.takeIf { it.isNotBlank() }?.let { FText(stripHtml(it).replace("[more]", "").trim(), style = Fluent.type.bodyLarge.copy(lineHeight = 26.sp), color = Color(0xCCFFFFFF), maxLines = 2) }
+            if (showPlot) item.plot?.takeIf { it.isNotBlank() }?.let { rawPlot ->
+                val cleanedPlot = remember(rawPlot) { stripHtml(rawPlot).replace("[more]", "").trim() }
+                FText(cleanedPlot, style = Fluent.type.bodyLarge.copy(lineHeight = 26.sp), color = Color(0xCCFFFFFF), maxLines = 2)
+            }
             Box(Modifier.height(2.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 com.lagradost.desktop.ui.fluent.PillButton("Watch now", Icons.Play, primary = true, onArt = true, onClick = { Navigator.go(Route.Details(item.url, item.apiName, item.name, item.posterUrl, START_ACTION_RESUME_LATEST)) }, height = 50.dp)
                 // add to / take off the library without leaving the page (the mark follows a click at once, the library answers a moment later)
-                var saved by remember(item.url) { mutableStateOf(runCatching { com.lagradost.desktop.ui.fluent.CardLibrary.statusOf(item) != com.lagradost.cloudstream3.ui.WatchType.NONE }.getOrDefault(false)) }
+                var savedInLibrary by remember(item.url) { mutableStateOf(false) }
+                LaunchedEffect(item.url) {
+                    savedInLibrary = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching { com.lagradost.desktop.ui.fluent.CardLibrary.statusOf(item) != com.lagradost.cloudstream3.ui.WatchType.NONE }.getOrDefault(false)
+                    }
+                }
+                var flipped by remember(item.url) { mutableStateOf<Boolean?>(null) }
+                val saved = flipped ?: savedInLibrary
                 com.lagradost.desktop.ui.fluent.GlassCircleButton(
                     if (saved) Icons.Check else Icons.Add, if (saved) "Remove from your library" else "Add to your library",
                     {
-                        val now = !saved
-                        saved = now
-                        runCatching { com.lagradost.desktop.ui.fluent.CardLibrary.setStatus(item, if (now) com.lagradost.cloudstream3.ui.WatchType.PLANTOWATCH else com.lagradost.cloudstream3.ui.WatchType.NONE) }
+                        val target = !saved
+                        flipped = target
+                        com.lagradost.desktop.ui.fluent.CardLibrary.setStatus(item, if (target) com.lagradost.cloudstream3.ui.WatchType.PLANTOWATCH else com.lagradost.cloudstream3.ui.WatchType.NONE) { changed ->
+                            if (changed) savedInLibrary = target
+                            if (flipped == target) flipped = null
+                        }
                     },
                     size = 50.dp,
                 )
@@ -768,8 +784,11 @@ private fun HeroText(item: LoadResponse, compact: Boolean, height: Dp, tmdbLogo:
     }
 }
 
+private val htmlBrRegex = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+private val htmlTagRegex = Regex("<[^>]+>")
+
 internal fun stripHtml(html: String): String =
-    html.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n").replace(Regex("<[^>]+>"), "")
+    html.replace(htmlBrRegex, "\n").replace(htmlTagRegex, "")
         .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").trim()
 
 // -------------------------------------------------------------------------------------------

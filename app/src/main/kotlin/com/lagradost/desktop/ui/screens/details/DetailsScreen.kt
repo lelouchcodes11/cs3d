@@ -962,7 +962,8 @@ private fun Header(
             var expanded by remember { mutableStateOf(false) }
             // the engine's stand-in for a missing plot ("No Plot Found") is not shown: an empty line says the same more quietly
             val noPlot = remember { listOf(R.string.normal_no_plot, R.string.torrent_no_plot).map { DesktopBootstrap.activity.getString(it) } }
-            val plot = stripHtml(d.plotText.str().orEmpty()).takeIf { it !in noPlot }.orEmpty()
+            val rawPlot = d.plotText.str().orEmpty()
+            val plot = remember(rawPlot, noPlot) { stripHtml(rawPlot).takeIf { it !in noPlot }.orEmpty() }
             if (plot.isNotBlank()) {
                 FText(plot, style = Fluent.type.bodyLarge.copy(lineHeight = 26.sp), color = Color(0xD9FFFFFF), maxLines = if (expanded) 40 else 3, modifier = Modifier.widthIn(max = 620.dp).fluentClickable(rememberInteraction(), true, RoundedCornerShape(4.dp), Role.Button) { expanded = !expanded })
             }
@@ -1236,6 +1237,7 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
                     }
                     .clip(shape).background(c.card),
             ) {
+                val epStillHeaders = remember(ep.poster, fallback, fallbackHeaders) { stillHeaders(ep.poster, fallback, fallbackHeaders) }
                 if (pack) {
                     // an archive, not a picture: the folder, and what it is (quality, size) in big letters
                     Column(Modifier.align(Alignment.Center).padding(horizontal = 16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1249,8 +1251,8 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
                     FText(ep.episode.toString(), Modifier.align(Alignment.Center), style = Fluent.type.display.copy(fontSize = 56.sp, lineHeight = 60.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Black), color = Color(0xCCFFFFFF), maxLines = 1)
                 } else if (covered) {
                     // the still of an episode you have not reached, as a soft smear (decoded tiny and stretched: a real blur filter on every covered card is redrawn on each frame)
-                    com.lagradost.desktop.ui.components.SoftImage(ep.poster, stillHeaders(ep.poster, fallback, fallbackHeaders), Modifier.fillMaxSize(), tiny = true)
-                } else RemoteImage(ep.poster, stillHeaders(ep.poster, fallback, fallbackHeaders), ep.name, Modifier.fillMaxSize(), ContentScale.Crop)
+                    com.lagradost.desktop.ui.components.SoftImage(ep.poster, epStillHeaders, Modifier.fillMaxSize(), tiny = true)
+                } else RemoteImage(ep.poster, epStillHeaders, ep.name, Modifier.fillMaxSize(), ContentScale.Crop)
                 if (covered) {
                     Box(Modifier.matchParentSize().background(Color(0x66000000)))
                     Row(
@@ -1302,8 +1304,9 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
                 }
             }
             // an episode not reached yet (spoilers hidden) shows no line at all: "Description hidden to avoid spoilers" under every card of the grid was noise
-            if (!covered) ep.description?.takeIf { it.isNotBlank() }?.let {
-                FText(stripHtml(it), style = Fluent.type.caption.copy(lineHeight = 18.sp), color = c.textSecondary, maxLines = 2, modifier = Modifier.padding(top = 3.dp))
+            if (!covered) ep.description?.takeIf { it.isNotBlank() }?.let { rawDesc ->
+                val desc = remember(rawDesc) { stripHtml(rawDesc) }
+                FText(desc, style = Fluent.type.caption.copy(lineHeight = 18.sp), color = c.textSecondary, maxLines = 2, modifier = Modifier.padding(top = 3.dp))
             }
         }
     }

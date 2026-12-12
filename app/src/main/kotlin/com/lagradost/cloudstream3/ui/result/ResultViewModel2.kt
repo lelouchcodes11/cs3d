@@ -139,12 +139,14 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.txt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 /** This starts at 1 */
@@ -756,70 +758,105 @@ class ResultViewModel2 : ViewModel() {
             (load to load.getId())
         } ?: ((currentResponse ?: return) to (currentId ?: return))
 
-        val currentStatus = getResultWatchState(currentId)
+        viewModelScope.launch(Dispatchers.IO) {
+            val readResult = runCatching {
+                val currentStatus = getResultWatchState(currentId)
+                // If the current status is "NONE" and the new status is not "NONE",
+                // fetch the bookmarked data to check for duplicates, otherwise set this
+                // to an empty list, so that we don't show the duplicate warning dialog,
+                // but we still want to update the current bookmark and refresh the data anyway.
+                val bookmarkedData = if (currentStatus == WatchType.NONE && status != WatchType.NONE) {
+                    getAllBookmarkedData()
+                } else emptyList()
+                currentStatus to bookmarkedData
+            }
+            if (readResult.isFailure) {
+                logError(readResult.exceptionOrNull()!!)
+                if (statusChangedCallback != null) {
+                    withContext(Dispatchers.Main) { statusChangedCallback.invoke(false) }
+                }
+                return@launch
+            }
+            val (currentStatus, bookmarkedData) = readResult.getOrThrow()
 
-        // If the current status is "NONE" and the new status is not "NONE",
-        // fetch the bookmarked data to check for duplicates, otherwise set this
-        // to an empty list, so that we don't show the duplicate warning dialog,
-        // but we still want to update the current bookmark and refresh the data anyway.
-        val bookmarkedData = if (currentStatus == WatchType.NONE && status != WatchType.NONE) {
-            getAllBookmarkedData()
-        } else emptyList()
+            suspend fun persistWatchStatus(duplicateIds: List<Int?>) {
+                val writeResult = runCatching {
+                    if (duplicateIds.isNotEmpty()) {
+                        duplicateIds.forEach { duplicateId ->
+                            deleteBookmarkedData(duplicateId)
+                        }
+                    }
 
-        checkAndWarnDuplicates(
-            context,
-            LibraryListType.BOOKMARKS,
-            CheckDuplicateData(
-                name = response.name,
-                year = response.year,
-                syncData = response.syncData,
-            ),
-            bookmarkedData
-        ) { shouldContinue: Boolean, duplicateIds: List<Int?> ->
-            if (!shouldContinue) return@checkAndWarnDuplicates
+                    setResultWatchState(currentId, status.internalId)
 
-            if (duplicateIds.isNotEmpty()) {
-                duplicateIds.forEach { duplicateId ->
-                    deleteBookmarkedData(duplicateId)
+                    // We don't need to store if WatchType.NONE.
+                    // The key is removed in setResultWatchState, we don't want to
+                    // re-add it again here if it was just removed.
+                    if (status != WatchType.NONE) {
+                        val current = getBookmarkedData(currentId)
+
+                        setBookmarkedData(
+                            currentId,
+                            DataStoreHelper.BookmarkedData(
+                                current?.bookmarkedTime ?: unixTimeMS,
+                                currentId,
+                                unixTimeMS,
+                                response.name,
+                                response.url,
+                                response.apiName,
+                                response.type,
+                                response.posterUrl,
+                                response.year,
+                                response.syncData,
+                                plot = response.plot,
+                                tags = response.tags,
+                                score = response.score
+                            )
+                        )
+                    }
+
+                    if (currentStatus != status) {
+                        MainActivity.bookmarksUpdatedEvent(true)
+                        MainActivity.reloadLibraryEvent(true)
+                    }
+
+                    _watchStatus.postValue(status)
+                }
+                if (writeResult.isFailure) {
+                    logError(writeResult.exceptionOrNull()!!)
+                }
+                if (statusChangedCallback != null) {
+                    withContext(Dispatchers.Main) {
+                        statusChangedCallback.invoke(writeResult.isSuccess)
+                    }
                 }
             }
 
-            setResultWatchState(currentId, status.internalId)
-
-            // We don't need to store if WatchType.NONE.
-            // The key is removed in setResultWatchState, we don't want to
-            // re-add it again here if it was just removed.
-            if (status != WatchType.NONE) {
-                val current = getBookmarkedData(currentId)
-
-                setBookmarkedData(
-                    currentId,
-                    DataStoreHelper.BookmarkedData(
-                        current?.bookmarkedTime ?: unixTimeMS,
-                        currentId,
-                        unixTimeMS,
-                        response.name,
-                        response.url,
-                        response.apiName,
-                        response.type,
-                        response.posterUrl,
-                        response.year,
-                        response.syncData,
-                        plot = response.plot,
-                        tags = response.tags,
-                        score = response.score
-                    )
-                )
+            if (bookmarkedData.isEmpty() || context == null) {
+                persistWatchStatus(emptyList())
+                return@launch
             }
 
-            if (currentStatus != status) {
-                MainActivity.bookmarksUpdatedEvent(true)
-                MainActivity.reloadLibraryEvent(true)
+            withContext(Dispatchers.Main) {
+                checkAndWarnDuplicates(
+                    context,
+                    LibraryListType.BOOKMARKS,
+                    CheckDuplicateData(
+                        name = response.name,
+                        year = response.year,
+                        syncData = response.syncData,
+                    ),
+                    bookmarkedData
+                ) { shouldContinue: Boolean, duplicateIds: List<Int?> ->
+                    if (!shouldContinue) {
+                        statusChangedCallback?.invoke(false)
+                        return@checkAndWarnDuplicates
+                    }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        persistWatchStatus(duplicateIds)
+                    }
+                }
             }
-
-            _watchStatus.postValue(status)
-
-            statusChangedCallback?.invoke(true)
         }
     }
 

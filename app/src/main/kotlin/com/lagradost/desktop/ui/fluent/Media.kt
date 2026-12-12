@@ -266,8 +266,12 @@ fun PosterCard(
                     Box(Modifier.fillMaxSize().graphicsLayer { alpha = infoState.value }) {
                         Box(Modifier.fillMaxSize().background(CardInfoScrim))
                         CardInfoPanel(item, width, subtitle, owned, saved, onPlay ?: onClick, onClick) {
-                            flipped = !saved
-                            runCatching { CardLibrary.setStatus(item, if (saved) com.lagradost.cloudstream3.ui.WatchType.NONE else com.lagradost.cloudstream3.ui.WatchType.PLANTOWATCH) }
+                            val target = !saved
+                            flipped = target
+                            CardLibrary.setStatus(item, if (target) com.lagradost.cloudstream3.ui.WatchType.PLANTOWATCH else com.lagradost.cloudstream3.ui.WatchType.NONE) { changed ->
+                                if (changed) savedInLibrary = target
+                                if (flipped == target) flipped = null
+                            }
                         }
                     }
                 }
