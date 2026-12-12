@@ -149,7 +149,7 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
                 .put("override", overridden("shouldOverrideUrlLoading", WebView::class.java, WebResourceRequest::class.java) || overridden("shouldOverrideUrlLoading", WebView::class.java, String::class.java))
                 .put("loadResource", overridden("onLoadResource", WebView::class.java, String::class.java))
                 .put("httpError", overridden("onReceivedHttpError", WebView::class.java, WebResourceRequest::class.java, WebResourceResponse::class.java))
-                .put("console", chromeOverridden("onConsoleMessage", ConsoleMessage::class.java))
+                .put("console", WebChromeClientCompat.overridesConsoleMessage(chrome))
                 .put("alert", chromeOverridden("onJsAlert", WebView::class.java, String::class.java, String::class.java, JsResult::class.java))
                 .put("confirm", chromeOverridden("onJsConfirm", WebView::class.java, String::class.java, String::class.java, JsResult::class.java))
                 .put("prompt", chromeOverridden("onJsPrompt", WebView::class.java, String::class.java, String::class.java, String::class.java, JsPromptResult::class.java))

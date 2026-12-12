@@ -222,20 +222,15 @@ object RemoteBrowserHost {
         }
     }
 
+    @Volatile internal var viewFactory: () -> WebView = { WebView(DesktopBootstrap.activity) }
+
     private suspend fun open(id: String, path: String): JsonNode {
         val ok = owns(path) && pages.size < MAX_PAGES && pages.values.count { it.path == path } < MAX_PER_EXTENSION && !pages.containsKey(id)
         if (!ok) return mapper.createObjectNode().put("ok", false)
-        // the page of a sandboxed extension is only safe on the engine whose requests the app can all look at (WebView2)
-        if (!com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) {
-            val label = runCatching { APIHolder.allProviders.toList().firstOrNull { it.sourcePlugin == path }?.name }.getOrNull()
-                ?: File(path).nameWithoutExtension.ifBlank { "extension" }
-            CloudflareGate.publishNotice(label, CloudflareGate.NoticeReason.WEBVIEW2_MISSING)
-            return mapper.createObjectNode().put("ok", false)
-        }
         val page = Page(id, path)
         val made = runCatching {
             onMain {
-                page.view = WebView(DesktopBootstrap.activity).also { v ->
+                page.view = viewFactory().also { v ->
                     v.getSettings().setAllowFileAccess(false)
                     v.networkGuard = PrivateNetworkGuard::isAllowed
                     v.setBackgroundColor(com.lagradost.desktop.net.CheckWindow.pageColor())
@@ -247,7 +242,15 @@ object RemoteBrowserHost {
                 }
             }
         }.onFailure { Log.w(TAG, "no page could be made for ${File(path).name}: $it") }.isSuccess
-        if (made) { pages[id] = page; startSweep() } else page.shutdown()
+        if (made) {
+            pages[id] = page
+            startSweep()
+        } else {
+            page.shutdown()
+            val label = runCatching { APIHolder.allProviders.toList().firstOrNull { it.sourcePlugin == path }?.name }.getOrNull()
+                ?: File(path).nameWithoutExtension.ifBlank { "extension" }
+            CloudflareGate.publishNotice(label, CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED)
+        }
         return mapper.createObjectNode().put("ok", made)
     }
 

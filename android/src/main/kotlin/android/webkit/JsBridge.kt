@@ -17,7 +17,7 @@ internal object JsBridge {
         else obj.javaClass.methods.filter { it.isAnnotationPresent(JavascriptInterface::class.java) }.map { it.name }.distinct()
 
     /** The document-creation script for [interfaces] of the browser [browserId], null when there are none */
-    fun script(browserId: Any, interfaces: Map<String, Any>, inlineHostSuffix: String? = null): String? {
+    fun script(browserId: Any, interfaces: Map<String, Any>, inlineHostSuffix: String? = InlineHtmlPage.HOST_SUFFIX): String? {
         if (interfaces.isEmpty()) return null
         val sb = StringBuilder("(function(){function __csCall(n,m,a){var x=new XMLHttpRequest();")
         val origin = inlineHostSuffix?.let {

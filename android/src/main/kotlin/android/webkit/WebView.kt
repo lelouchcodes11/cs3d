@@ -189,10 +189,7 @@ open class WebView : AbsoluteLayout {
     open fun postUrl(url: String, postData: ByteArray?) = engine.load(url, emptyMap(), postData ?: ByteArray(0))
 
     open fun loadData(data: String, mimeType: String?, encoding: String?) {
-        val mime = mimeType ?: "text/html"
-        val url = if ("base64".equals(encoding, ignoreCase = true)) "data:$mime;base64,$data"
-        else "data:$mime;charset=utf-8;base64," + java.util.Base64.getEncoder().encodeToString(data.toByteArray(Charsets.UTF_8))
-        engine.load(url, emptyMap(), null)
+        engine.load(WebViewDataPayload.toDataUrl(data, mimeType, encoding), emptyMap(), null)
     }
 
     open fun loadDataWithBaseURL(baseUrl: String?, data: String, mimeType: String?, encoding: String?, historyUrl: String?) {
@@ -206,7 +203,7 @@ open class WebView : AbsoluteLayout {
             return
         }
         if (baseUrl == null || baseUrl.startsWith("data:") || !(baseUrl.startsWith("http://") || baseUrl.startsWith("https://"))) {
-            loadData(data, mimeType, null)
+            loadData(data, mimeType, encoding)
             return
         }
         engine.loadDataAt(baseUrl, data, mimeType ?: "text/html", encoding ?: "utf-8")

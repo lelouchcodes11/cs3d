@@ -103,22 +103,58 @@ class BrowserFetchFastFailTest {
     }
 
     @Test
-    fun remoteBrowserHostOpenPublishesWebView2MissingNoticeWhenUnavailable() = runBlocking {
+    fun remoteBrowserHostOpenAllowsJcefWithNetworkGuardAndNoFileAccess() = runBlocking {
         if (WebRuntime.usesWebView2) return@runBlocking
         RemoteBrowserHost.owns = { it == "/plugins/TestExt.cs3" }
+        var createdView: android.webkit.WebView? = null
+        val previousFactory = RemoteBrowserHost.viewFactory
+        RemoteBrowserHost.viewFactory = {
+            android.webkit.WebView(android.content.ContextWrapper(null)).also { createdView = it }
+        }
+        try {
+            val req = mapper.createObjectNode()
+                .put("id", "r1")
+                .put("op", "open")
+                .put("path", "/plugins/TestExt.cs3")
 
-        val req = mapper.createObjectNode()
-            .put("id", "r1")
-            .put("op", "open")
-            .put("path", "/plugins/TestExt.cs3")
+            val res = RemoteBrowserHost.serve(req)
+            assertNotNull(res)
+            assertTrue(res.get("ok").asBoolean(), "RemoteBrowserHost.open must succeed on JCEF when WebView2 is unavailable")
 
-        val res = RemoteBrowserHost.serve(req)
-        assertNotNull(res)
-        assertFalse(res.get("ok").asBoolean())
+            val view = assertNotNull(createdView)
+            assertFalse(view.getSettings().getAllowFileAccess(), "Remote WebView must disable file access")
+            val guard = assertNotNull(view.networkGuard, "Remote WebView must attach PrivateNetworkGuard")
+            assertFalse(guard("http://127.0.0.1:8080/secret"), "PrivateNetworkGuard must block loopback addresses")
+            assertFalse(guard("file:///etc/passwd"), "PrivateNetworkGuard must block file:// URLs")
+            assertEquals(null, CloudflareGate.activeNotice, "No failure notice should be published when creation succeeds")
+        } finally {
+            RemoteBrowserHost.closeFor(null)
+            RemoteBrowserHost.viewFactory = previousFactory
+        }
+    }
 
-        val notice = CloudflareGate.activeNotice
-        assertNotNull(notice, "WEBVIEW2_MISSING notice must be published when WebView2 is unavailable")
-        assertEquals(CloudflareGate.NoticeReason.WEBVIEW2_MISSING, notice.reason)
-        assertEquals(CloudflareGate.Phase.FAILED, CloudflareGate.phaseOf(notice.host))
+    @Test
+    fun remoteBrowserHostOpenPublishesFailureNoticeOnlyWhenBrowserCreationFails() = runBlocking {
+        RemoteBrowserHost.owns = { it == "/plugins/TestExt.cs3" }
+        val previousFactory = RemoteBrowserHost.viewFactory
+        RemoteBrowserHost.viewFactory = { error("simulated browser creation failure") }
+        try {
+            val req = mapper.createObjectNode()
+                .put("id", "r2")
+                .put("op", "open")
+                .put("path", "/plugins/TestExt.cs3")
+
+            val res = RemoteBrowserHost.serve(req)
+            assertNotNull(res)
+            assertFalse(res.get("ok").asBoolean())
+
+            val notice = CloudflareGate.activeNotice
+            assertNotNull(notice, "Failure notice must be published when browser creation fails")
+            assertEquals(CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED, notice.reason)
+            assertEquals(CloudflareGate.Phase.FAILED, CloudflareGate.phaseOf(notice.host))
+        } finally {
+            RemoteBrowserHost.closeFor(null)
+            RemoteBrowserHost.viewFactory = previousFactory
+        }
     }
 }
