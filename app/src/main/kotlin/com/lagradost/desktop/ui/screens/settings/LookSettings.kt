@@ -125,6 +125,67 @@ private fun GroupBuilder.lowEndCard(
     }
 }
 
+// Shared by the overview and the full pages. Build only the requested rows.
+internal fun GroupBuilder.motionItems() {
+    lowEndCard(
+        title = "Animations",
+        about = "Page transitions and hover effects.",
+        keywords = "motion transitions reduce",
+        isOverridden = { LowEndOverridePolicy.current().animationsOverridden },
+        badgeText = "Reduced (Low-end PC)",
+        noteText = "Low-end PC mode is active: animations are reduced even while Full is selected.",
+    ) {
+        ComboBox(Motion.entries.toList(), Appearance.motionChoice, { it.label }, { Appearance.motion = it; Appearance.save() }, minWidth = 230.dp)
+    }
+    lowEndCard(
+        title = "Zoom on hover",
+        about = "Posters and dock items grow a little under the pointer.",
+        keywords = "hover",
+        isOverridden = { LowEndOverridePolicy.current().hoverZoomOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: zoom on hover is paused while this preference stays saved.",
+    ) {
+        ToggleSwitch(Appearance.hoverZoom, { Appearance.hoverZoom = it; Appearance.save() })
+    }
+}
+
+internal fun GroupBuilder.posterSizeItem() {
+    card("Poster size", "Size of the posters in shelves and grids.", "cards thumbnails") {
+        ComboBox(PosterSize.entries.toList(), Appearance.posterSize, { it.label }, { Appearance.posterSize = it; Appearance.save() }, minWidth = 230.dp)
+    }
+}
+
+internal fun GroupBuilder.smoothMotionItem() {
+    lowEndCard(
+        title = "Smooth motion",
+        about = "Stops 24 and 25 fps video from juddering on a 60 Hz screen",
+        keywords = "interpolation judder fps",
+        isOverridden = { LowEndOverridePolicy.current().smoothMotionOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: smooth motion is paused while this preference stays saved.",
+    ) {
+        ToggleSwitch(Appearance.smoothMotion, { Appearance.smoothMotion = it; Appearance.save() })
+    }
+}
+
+internal fun GroupBuilder.spoilerItem() {
+    card("Hide spoilers in episode lists", "Blurs episodes you have not reached yet", "blur episode thumbnails description") {
+        ToggleSwitch(Appearance.hideSpoilers, { Appearance.hideSpoilers = it; Appearance.save() })
+    }
+}
+
+internal fun GroupBuilder.appModeItem() {
+    card("App mode", "Follow Windows, or always use light or dark surfaces.") {
+        ComboBox(
+            ThemeMode.entries.toList(),
+            FluentSettings.themeMode,
+            { when (it) { ThemeMode.System -> "Use system setting"; ThemeMode.Light -> "Light"; ThemeMode.Dark -> "Dark" } },
+            { FluentSettings.chooseMode(it) },
+            minWidth = 230.dp,
+        )
+    }
+}
+
 /** Settings > Appearance > Layout: where the navigation sits, corners, sizes, motion */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -198,26 +259,7 @@ fun GroupBuilder.layoutItems() {
     card("Touchscreen swipes", "Auto detects a touchscreen. Choose On if yours is not detected.", "touch finger swipe tablet scroll") {
         ComboBox(com.lagradost.desktop.ui.fluent.TouchSwipes.entries.toList(), Appearance.touchSwipes, { it.label }, { Appearance.touchSwipes = it; changed() }, minWidth = 230.dp)
     }
-    lowEndCard(
-        title = "Animations",
-        about = "Page transitions and hover effects.",
-        keywords = "motion transitions reduce",
-        isOverridden = { LowEndOverridePolicy.current().animationsOverridden },
-        badgeText = "Reduced (Low-end PC)",
-        noteText = "Low-end PC mode is active: animations are reduced even while Full is selected.",
-    ) {
-        ComboBox(Motion.entries.toList(), Appearance.motionChoice, { it.label }, { Appearance.motion = it; changed() }, minWidth = 230.dp)
-    }
-    lowEndCard(
-        title = "Zoom on hover",
-        about = "Posters and dock items grow a little under the pointer.",
-        keywords = "hover",
-        isOverridden = { LowEndOverridePolicy.current().hoverZoomOverridden },
-        badgeText = "Off (Low-end PC)",
-        noteText = "Low-end PC mode is active: zoom on hover is paused while this preference stays saved.",
-    ) {
-        ToggleSwitch(Appearance.hoverZoom, { Appearance.hoverZoom = it; changed() })
-    }
+    motionItems()
 }
 
 /** Settings > Appearance > Background: what is behind the pages */
@@ -257,9 +299,7 @@ fun GroupBuilder.homeItems() {
     card("Continue watching on Home", "The row of titles you started (the full list is under See all, in History).", "resume history") {
         ToggleSwitch(Appearance.homeContinue, { Appearance.homeContinue = it; changed() })
     }
-    card("Poster size", "Size of the posters in shelves and grids.", "cards thumbnails") {
-        ComboBox(PosterSize.entries.toList(), Appearance.posterSize, { it.label }, { Appearance.posterSize = it; changed() }, minWidth = 230.dp)
-    }
+    posterSizeItem()
 }
 
 /** Settings > General > Window: the title bar and several windows */
@@ -366,16 +406,7 @@ fun GroupBuilder.videoItems() {
             com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyVideoDecoder() }
         }, minWidth = 230.dp)
     }
-    lowEndCard(
-        title = "Smooth motion",
-        about = "Stops 24 and 25 fps video from juddering on a 60 Hz screen",
-        keywords = "interpolation judder fps",
-        isOverridden = { LowEndOverridePolicy.current().smoothMotionOverridden },
-        badgeText = "Off (Low-end PC)",
-        noteText = "Low-end PC mode is active: smooth motion is paused while this preference stays saved.",
-    ) {
-        ToggleSwitch(Appearance.smoothMotion, { Appearance.smoothMotion = it; changed() })
-    }
+    smoothMotionItem()
 }
 
 /** Settings > Player > Sources: how the sources of a title are ordered */
@@ -518,9 +549,7 @@ fun GroupBuilder.titleInfoItems() {
 @Composable
 fun GroupBuilder.spoilerItems() {
     fun changed() = Appearance.save()
-    card("Hide spoilers in episode lists", "Blurs episodes you have not reached yet", "blur episode thumbnails description") {
-        ToggleSwitch(Appearance.hideSpoilers, { Appearance.hideSpoilers = it; changed() })
-    }
+    spoilerItem()
     if (Appearance.hideSpoilers) card("Hide the titles as well", "A covered episode is called just \"Episode 12\" until you reach it.", "episode names") {
         ToggleSwitch(Appearance.hideSpoilerTitles, { Appearance.hideSpoilerTitles = it; changed() })
     }
@@ -577,15 +606,7 @@ private fun pickTheme(p: com.lagradost.desktop.ui.fluent.ThemePreset) {
 fun GroupBuilder.themeItems() {
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.card)
-    card("App mode", "Follow Windows, or always use light or dark surfaces.") {
-        ComboBox(
-            ThemeMode.entries.toList(),
-            FluentSettings.themeMode,
-            { when (it) { ThemeMode.System -> "Use system setting"; ThemeMode.Light -> "Light"; ThemeMode.Dark -> "Dark" } },
-            { FluentSettings.chooseMode(it) },
-            minWidth = 230.dp,
-        )
-    }
+    appModeItem()
 
     block("Themes", "The app's own look, or Netflix's layout. Every feature stays.", "default netflix streaming interface layout red special profile billboard my list") {
         Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(16.dp)) {

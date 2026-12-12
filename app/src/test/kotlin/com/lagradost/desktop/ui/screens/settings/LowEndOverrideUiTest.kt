@@ -231,6 +231,11 @@ class LowEndOverrideUiTest {
                 FluentTheme {
                     Box(Modifier.fillMaxWidth().background(Fluent.colors.bg).padding(20.dp)) {
                         val quick = quickItems()
+                        assertEquals(
+                            listOf("App mode", "Animations", "Zoom on hover", "Poster size",
+                                "Hide spoilers in episode lists", "Autoplay next episode", "Smooth motion"),
+                            quick.map { it.title },
+                        )
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             quick.forEach { it.content() }
                         }

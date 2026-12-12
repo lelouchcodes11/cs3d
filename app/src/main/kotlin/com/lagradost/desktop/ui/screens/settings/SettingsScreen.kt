@@ -310,12 +310,14 @@ private fun SectionCaption(title: String) {
 /** The settings people reach for most, pulled from their own pages (the same rows, so they work and are found by the search exactly alike) */
 @Composable
 internal fun quickItems(): List<SettingItem> {
-    val wanted = listOf("App mode", "Animations", "Zoom on hover", "Poster size", "Hide spoilers in episode lists", "Autoplay next episode", "Smooth motion")
-    val bundle = SettingsUpstreamBundle(
-        player = Upstream(com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen.getPreferences()),
-    )
-    val all = listOf(Page.Appearance, Page.Player, Page.PlayerAdvanced).flatMap { groupsOf(it, bundle) }.flatMap { it.items }.filter { it.row }
-    return wanted.mapNotNull { title -> all.firstOrNull { it.title == title } }
+    val rows = GroupBuilder()
+    rows.appModeItem()
+    rows.motionItems()
+    rows.posterSizeItem()
+    rows.spoilerItem()
+    rows.pref(com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen.autoplayPreference(), "next episode continue")
+    rows.smoothMotionItem()
+    return rows.items
 }
 
 @Composable
