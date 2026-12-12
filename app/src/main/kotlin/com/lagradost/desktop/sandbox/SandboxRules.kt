@@ -169,6 +169,8 @@ internal object SandboxRules {
         if (path.endsWith("\\backups") || path.contains("\\backups\\")) return true
         val sidecarDir = "\\${com.lagradost.desktop.runtime.SharedPreferencesImpl.SIDECAR_DIR_NAME}"
         if (path.endsWith(sidecarDir) || path.contains("$sidecarDir\\")) return true
+        val hostPrefsDir = "\\${com.lagradost.desktop.runtime.SharedPreferencesImpl.HOST_PREFS_DIR_NAME}"
+        if (path.endsWith(hostPrefsDir) || path.contains("$hostPrefsDir\\")) return true
         val prefIdx = path.lastIndexOf("\\shared_prefs\\")
         if (prefIdx >= 0) {
             val prefName = path.substring(prefIdx + "\\shared_prefs\\".length)

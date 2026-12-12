@@ -41,14 +41,31 @@ object DataKeep {
             runCatching {
                 if (explicit) return@runCatching
                 val prefs = File(dataDir, "shared_prefs")
-                if (File(prefs, MARKER).exists() || File(prefs, MAIN_PREFS).exists()) return@runCatching
+                val hostPrefs = File(dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                if (File(hostPrefs, MARKER).exists() || File(hostPrefs, MAIN_PREFS).exists() ||
+                    File(prefs, MARKER).exists() || File(prefs, MAIN_PREFS).exists()
+                ) return@runCatching
                 val keep = folder ?: return@runCatching
-                val saved = File(keep, "shared_prefs").listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return@runCatching
+                val savedByName = LinkedHashMap<String, File>()
+                File(keep, "shared_prefs")
+                    .listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { savedByName[it.name.lowercase(Locale.ROOT)] = it }
+                File(keep, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                    .listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { savedByName[it.name.lowercase(Locale.ROOT)] = it }
+                val saved = savedByName.values.toList()
                 if (saved.isEmpty()) return@runCatching
                 val from = versionOf(keep)
                 if (from == null || from == AppInfo.version) return@runCatching
-                prefs.mkdirs()
-                for (f in saved) f.copyTo(File(prefs, f.name), overwrite = false)
+                for (f in saved) {
+                    if (SharedPreferencesImpl.isHostPreferenceName(f.name)) {
+                        hostPrefs.mkdirs()
+                        f.copyTo(File(hostPrefs, f.name.lowercase(Locale.ROOT)), overwrite = false)
+                    } else {
+                        prefs.mkdirs()
+                        f.copyTo(File(prefs, f.name), overwrite = false)
+                    }
+                }
                 Log.i(TAG, "a new data folder: ${saved.size} settings files of version $from put back from ${keep.absolutePath}")
             }.onFailure { Log.w(TAG, "restore failed: ${it.message}") }
         })
@@ -66,19 +83,36 @@ object DataKeep {
         com.lagradost.desktop.sandbox.SandboxGate.run(Runnable {
             runCatching {
                 if (explicit || !AndroidRuntime.isInitialized) return@runCatching
-                val source = File(AndroidRuntime.dataDir, "shared_prefs")
-                val files = source.listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return@runCatching
+                val hostSource = File(AndroidRuntime.dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                val extSource = File(AndroidRuntime.dataDir, "shared_prefs")
+                val filesByName = LinkedHashMap<String, File>()
+                extSource.listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { filesByName[it.name.lowercase(Locale.ROOT)] = it }
+                hostSource.listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { filesByName[it.name.lowercase(Locale.ROOT)] = it }
+                val files = filesByName.values.toList()
+                if (files.isEmpty()) return@runCatching
                 // nothing worth keeping yet (a first start that has not been set up): the copy of an earlier run stays
-                val main = File(source, MARKER)
+                val main = File(hostSource, MARKER).takeIf { it.exists() } ?: File(extSource, MARKER)
                 val hasMarkerKeys = main.exists() && SharedPreferencesImpl.withFileLock(main) {
                     main.exists() && runCatching { main.readText().let { "REPOSITORIES_KEY" in it || "PLUGINS_KEY" in it } }.getOrDefault(false)
                 }
                 if (!hasMarkerKeys) return@runCatching
                 val keep = folder ?: return@runCatching
-                val target = File(keep, "shared_prefs").apply { mkdirs() }
+                val keepHost = File(keep, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                val keepExt = File(keep, "shared_prefs")
                 for (f in files) {
                     SharedPreferencesImpl.withFileLock(f) {
-                        if (f.isFile) f.copyTo(File(target, f.name), overwrite = true)
+                        if (!f.isFile) return@withFileLock
+                        if (SharedPreferencesImpl.isHostPreferenceName(f.name)) {
+                            keepHost.mkdirs()
+                            val canonicalName = f.name.lowercase(Locale.ROOT)
+                            f.copyTo(File(keepHost, canonicalName), overwrite = true)
+                            runCatching { File(keepExt, canonicalName).delete() }
+                        } else {
+                            keepExt.mkdirs()
+                            f.copyTo(File(keepExt, f.name), overwrite = true)
+                        }
                     }
                 }
                 File(keep, "version.txt").writeText(AppInfo.version)

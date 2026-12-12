@@ -38,7 +38,8 @@ class DataKeepTest {
         keepSettings("0.0.1")
         val data = File(root, "data").also { it.mkdirs() }
         DataKeep.restoreIfFresh(data)
-        assertTrue(File(data, "shared_prefs/rebuild_preference.xml").exists())
+        assertTrue(File(data, "shared_prefs_host/rebuild_preference.xml").exists(), "legacy host prefs must restore into shared_prefs_host/")
+        assertFalse(File(data, "shared_prefs/rebuild_preference.xml").exists(), "host prefs must not restore into shared_prefs/")
         assertTrue(File(data, "shared_prefs/Other.xml").exists())
     }
 
@@ -47,6 +48,7 @@ class DataKeepTest {
         keepSettings(com.lagradost.desktop.AppInfo.version)
         val data = File(root, "data").also { it.mkdirs() }
         DataKeep.restoreIfFresh(data)
+        assertFalse(File(data, "shared_prefs_host/rebuild_preference.xml").exists())
         assertFalse(File(data, "shared_prefs/rebuild_preference.xml").exists())
     }
 
@@ -62,10 +64,22 @@ class DataKeepTest {
     }
 
     @Test
+    fun existingHostPrefsInSharedPrefsHostAreNeverTouched() {
+        keepSettings("0.0.1")
+        val data = File(root, "data").also { it.mkdirs() }
+        File(data, "shared_prefs_host").mkdirs()
+        File(data, "shared_prefs_host/rebuild_preference.xml").writeText("mine-host")
+        DataKeep.restoreIfFresh(data)
+        assertEquals("mine-host", File(data, "shared_prefs_host/rebuild_preference.xml").readText())
+        assertFalse(File(data, "shared_prefs/Other.xml").exists())
+    }
+
+    @Test
     fun nothingKeptMeansNothingRestored() {
         val data = File(root, "data").also { it.mkdirs() }
         DataKeep.restoreIfFresh(data)
         assertFalse(File(data, "shared_prefs").exists())
+        assertFalse(File(data, "shared_prefs_host").exists())
     }
 
     @Test
@@ -76,7 +90,7 @@ class DataKeepTest {
         try {
             val data = File(root, "data").also { it.mkdirs() }
             com.lagradost.desktop.runtime.AndroidRuntime.init(data)
-            val prefsFile = File(data, "shared_prefs/rebuild_preference.xml")
+            val prefsFile = File(data, "shared_prefs_host/rebuild_preference.xml")
             val prefs = com.lagradost.desktop.runtime.SharedPreferencesImpl(prefsFile)
             prefs.edit()
                 .putString("PLUGINS_KEY", "[{\"name\":\"demo\"}]")
@@ -86,7 +100,13 @@ class DataKeepTest {
             prefs.edit().putLong("0/VIDEO_POS_DUR/42", 98765L).commit()
             val wal = com.lagradost.desktop.runtime.SharedPreferencesImpl.walFileFor(prefsFile)
             assertFalse(File(data, "shared_prefs/rebuild_preference.xml.wal").exists(), "WAL must not live in shared_prefs/")
+            assertFalse(File(data, "shared_prefs_host/rebuild_preference.xml.wal").exists(), "WAL must not live in shared_prefs_host/")
             assertTrue(wal.isFile && wal.length() > 0L, "Expected latest commit to be in WAL before backup")
+
+            // Also create an extension preference file in shared_prefs/
+            val extFile = File(data, "shared_prefs/ext_plugin.xml")
+            val extPrefs = com.lagradost.desktop.runtime.SharedPreferencesImpl(extFile)
+            extPrefs.edit().putString("token", "ext-val").commit()
 
             PrefsBackup.snapshotNow("wal-backup-test")
 
@@ -96,10 +116,16 @@ class DataKeepTest {
             val snapXml = File(backupDir, "rebuild_preference.xml")
             assertTrue(snapXml.isFile, "Expected rebuild_preference.xml in PrefsBackup snapshot")
             assertEquals(98765L, com.lagradost.desktop.runtime.SharedPreferencesImpl(snapXml).getLong("0/VIDEO_POS_DUR/42", -1L))
+            val snapExtXml = File(backupDir, "ext_plugin.xml")
+            assertTrue(snapExtXml.isFile, "Expected ext_plugin.xml in PrefsBackup snapshot")
+            assertEquals("ext-val", com.lagradost.desktop.runtime.SharedPreferencesImpl(snapExtXml).getString("token", null))
 
-            val mirrorXml = File(keep, "shared_prefs/rebuild_preference.xml")
-            assertTrue(mirrorXml.isFile, "Expected rebuild_preference.xml in DataKeep mirror")
+            val mirrorXml = File(keep, "shared_prefs_host/rebuild_preference.xml")
+            assertTrue(mirrorXml.isFile, "Expected rebuild_preference.xml in DataKeep shared_prefs_host mirror")
             assertEquals(98765L, com.lagradost.desktop.runtime.SharedPreferencesImpl(mirrorXml).getLong("0/VIDEO_POS_DUR/42", -1L))
+            val mirrorExtXml = File(keep, "shared_prefs/ext_plugin.xml")
+            assertTrue(mirrorExtXml.isFile, "Expected ext_plugin.xml in DataKeep shared_prefs mirror")
+            assertEquals("ext-val", com.lagradost.desktop.runtime.SharedPreferencesImpl(mirrorExtXml).getString("token", null))
         } finally {
             if (prevDataProp != null) System.setProperty("cloudstream.data", prevDataProp)
             prevDataDir?.let { com.lagradost.desktop.runtime.AndroidRuntime.init(it) }
