@@ -240,7 +240,10 @@ object IptvPlaylists {
         }
     }
 
-    fun start() = ioSafe { syncProviders() }
+    fun start() = ioSafe {
+        com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame()
+        syncProviders()
+    }
 }
 
 /** The channels of each playlist (read once per run, again after 6 hours) and their guides */

@@ -41,4 +41,9 @@ public interface ResourceTable {
     default String[] listAssets(String path) {
         return new String[0];
     }
+
+    /** Returns the underlying resource table when wrapped by a lazy delegate. */
+    default ResourceTable unwrap() {
+        return this;
+    }
 }

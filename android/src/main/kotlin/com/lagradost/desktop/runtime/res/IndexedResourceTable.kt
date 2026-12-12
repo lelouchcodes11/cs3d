@@ -63,7 +63,7 @@ class IndexedResourceTable(
     private val qualifierCache = ConcurrentHashMap<String, Any>()
 
     private fun qualifiers(folder: String): Qualifiers? {
-        val cached = qualifierCache.getOrPut(folder) { parseQualifiers(folder) ?: Unit }
+        val cached = qualifierCache.computeIfAbsent(folder) { parseQualifiers(it) ?: Unit }
         return cached as? Qualifiers
     }
 
@@ -137,7 +137,7 @@ class IndexedResourceTable(
     /** The values folders matching [config], best first (Android's qualifier precedence) */
     private fun foldersFor(config: Configuration): List<String> {
         val key = "${config.locale?.toLanguageTag()}|${config.isNightModeActive()}|${config.orientation}|${config.smallestScreenWidthDp}|${config.screenWidthDp}|${config.screenHeightDp}"
-        return orderCache.getOrPut(key) {
+        return orderCache.computeIfAbsent(key) {
             valueFolders.mapNotNull { f -> qualifiers(f)?.takeIf { matches(it, config) }?.let { f to it } }
                 .sortedWith(
                     compareByDescending<Pair<String, Qualifiers>> { if (it.second.language != null) 1 else 0 }
@@ -157,7 +157,10 @@ class IndexedResourceTable(
         for (f in foldersFor(config)) folder(f)
     }
 
-    private fun folder(name: String): Map<String, Element> = folders.getOrPut(name) {
+    internal val folderParseCountsForTest = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+
+    private fun folder(name: String): Map<String, Element> = folders.computeIfAbsent(name) {
+        folderParseCountsForTest.computeIfAbsent(name) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
         val map = HashMap<String, Element>()
         val dbf = DocumentBuilderFactory.newInstance()
         dbf.isNamespaceAware = true
@@ -221,28 +224,43 @@ class IndexedResourceTable(
             return ResValue.file(e.path)
         }
         return when (e.type) {
-            "string" -> element("string", e.name, config)?.let { ResValue.string(resolveText(textOf(it), config)) }
+            "string" -> element("string", e.name, config)?.let { el -> ResValue.string(resolveText(withDom(el) { textOf(it) }, config)) }
             "plurals" -> element("plurals", e.name, config)?.let { el ->
-                val map = LinkedHashMap<String, CharSequence>()
-                val items = el.getElementsByTagName("item")
-                for (i in 0 until items.length) {
-                    val item = items.item(i) as Element
-                    map[item.getAttribute("quantity")] = resolveText(textOf(item), config)
+                val raw = withDom(el) {
+                    val map = LinkedHashMap<String, String>()
+                    val items = it.getElementsByTagName("item")
+                    for (i in 0 until items.length) {
+                        val item = items.item(i) as Element
+                        map[item.getAttribute("quantity")] = textOf(item)
+                    }
+                    map
                 }
+                val map = LinkedHashMap<String, CharSequence>(raw.size)
+                for ((k, v) in raw) map[k] = resolveText(v, config)
                 ResValue(ResValue.Kind.PLURALS, map)
             }
             "array" -> element("array", e.name, config)?.let { el ->
-                val items = el.getElementsByTagName("item")
-                val values = (0 until items.length).map { resolveText(textOf(items.item(it) as Element), config) }
-                if (el.tagName == "integer-array") ResValue(ResValue.Kind.INT_ARRAY, values.map { it.toString().trim().toIntOrNull() ?: 0 }.toIntArray())
+                val (tagName, rawValues) = withDom(el) {
+                    val items = it.getElementsByTagName("item")
+                    it.tagName to (0 until items.length).map { idx -> textOf(items.item(idx) as Element) }
+                }
+                val values = rawValues.map { resolveText(it, config) }
+                if (tagName == "integer-array") ResValue(ResValue.Kind.INT_ARRAY, values.map { it.toString().trim().toIntOrNull() ?: 0 }.toIntArray())
                 else ResValue(ResValue.Kind.STRING_ARRAY, values.map { it as CharSequence }.toTypedArray())
             }
-            "color", "dimen", "integer", "fraction", "drawable" -> element(e.type, e.name, config)?.let { parseValue(it.textContent.trim()) }
-            "bool" -> element("bool", e.name, config)?.let { parseValue(it.textContent.trim()).let { v -> if (v.kind == ResValue.Kind.REFERENCE) v else ResValue.bool(it.textContent.trim() == "true") } }
+            "color", "dimen", "integer", "fraction", "drawable" -> element(e.type, e.name, config)?.let { el -> parseValue(withDom(el) { it.textContent.trim() }) }
+            "bool" -> element("bool", e.name, config)?.let { el ->
+                val raw = withDom(el) { it.textContent.trim() }
+                parseValue(raw).let { v -> if (v.kind == ResValue.Kind.REFERENCE) v else ResValue.bool(raw == "true") }
+            }
             "id", "attr", "style" -> ResValue(ResValue.Kind.ID, ids["${e.type}/${e.name}"] ?: 0)
             else -> null
         }
     }
+
+    /** Xerces DOM nodes mutate internal NodeListCache during reads; synchronize per-Document on cache misses. */
+    private inline fun <T> withDom(el: Element, block: (Element) -> T): T =
+        synchronized(el.ownerDocument ?: el) { block(el) }
 
     /** A value written in XML: references (also to the framework), theme attributes, colors, dimensions */
     fun parseValue(raw: String): ResValue {
@@ -286,26 +304,33 @@ class IndexedResourceTable(
         val e = entries[styleId] ?: return emptyMap()
         if (e.type != "style") return emptyMap()
         val key = (styleId.toLong() shl 20) xor configKey(config)
-        return styleCache.getOrPut(key) { styleItems(e.name, config, HashSet()) }
+        return styleCache.computeIfAbsent(key) { styleItems(e.name, config, HashSet()) }
     }
 
     private fun styleItems(name: String, config: Configuration, seen: MutableSet<String>): Map<Int, ResValue> {
         if (!seen.add(name)) return emptyMap()
         val el = element("style", name, config) ?: return emptyMap()
         val result = LinkedHashMap<Int, ResValue>()
-        val parent = when {
-            el.hasAttribute("parent") -> el.getAttribute("parent").takeIf { it.isNotEmpty() }
-                ?.removePrefix("@style/")?.removePrefix("@android:style/")?.removePrefix("android:")?.takeIf { !el.getAttribute("parent").contains("android:") }
-            el.getAttribute("name").contains('.') -> el.getAttribute("name").substringBeforeLast('.')
-            else -> null
+        val (parent, itemPairs) = withDom(el) {
+            val p = when {
+                it.hasAttribute("parent") -> it.getAttribute("parent").takeIf { s -> s.isNotEmpty() }
+                    ?.removePrefix("@style/")?.removePrefix("@android:style/")?.removePrefix("android:")?.takeIf { _ -> !it.getAttribute("parent").contains("android:") }
+                it.getAttribute("name").contains('.') -> it.getAttribute("name").substringBeforeLast('.')
+                else -> null
+            }
+            val items = it.getElementsByTagName("item")
+            val pairs = ArrayList<Pair<String, String>>(items.length)
+            for (i in 0 until items.length) {
+                val item = items.item(i) as Element
+                pairs.add(item.getAttribute("name") to item.textContent.trim())
+            }
+            p to pairs
         }
         if (parent != null) result.putAll(styleItems(parent.replace('.', '_'), config, seen))
-        val items = el.getElementsByTagName("item")
-        for (i in 0 until items.length) {
-            val item = items.item(i) as Element
-            val attr = attrIdOf(item.getAttribute("name"))
+        for ((itemName, itemText) in itemPairs) {
+            val attr = attrIdOf(itemName)
             if (attr == 0) continue
-            result[attr] = parseValue(item.textContent.trim())
+            result[attr] = parseValue(itemText)
         }
         return result
     }
@@ -350,7 +375,7 @@ class IndexedResourceTable(
     private fun resolveText(text: String, config: Configuration): String {
         if (text.startsWith("@string/")) {
             val name = text.removePrefix("@string/")
-            return element("string", name, config)?.let { resolveText(textOf(it), config) } ?: text
+            return element("string", name, config)?.let { el -> resolveText(withDom(el) { textOf(it) }, config) } ?: text
         }
         return text
     }

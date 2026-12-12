@@ -58,6 +58,10 @@ class ContextImpl private constructor(
 
         @Volatile
         var appResourceTable: ResourceTable? = null
+            set(value) {
+                field = value
+                cachedResources = null
+            }
 
         @Volatile
         private var cachedResources: Resources? = null

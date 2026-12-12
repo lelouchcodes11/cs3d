@@ -194,6 +194,8 @@ fun ApplicationScope.NativeWindow() {
                 }
             }
             LaunchedEffect(Unit) {
+                com.lagradost.desktop.DesktopBootstrap.engineReady.await()
+                NativeLinks.drainPending()
                 // first run wizard, then the profile picker when there are several profiles
                 if (!com.lagradost.desktop.ui.screens.setup.setupDone()) Navigator.go(com.lagradost.desktop.core.Route.Setup)
                 else runCatching {
@@ -418,7 +420,47 @@ object NativeKeys {
 
 /** Deep links (`cloudstreamapp://`, `cloudstreamrepo://`, `cloudstreamsearch://`, `https://cs.repo/`, `csshare:`) */
 object NativeLinks {
+    private val pendingLock = Any()
+    private val pendingLinks = ArrayDeque<String>()
+    @Volatile
+    private var readyForLinks = false
+
+    internal var isEngineReadyForTest: (() -> Boolean)? = null
+
     fun open(link: String) {
+        val dispatchNow = synchronized(pendingLock) {
+            val engineReady = isEngineReadyForTest?.invoke() ?: DesktopBootstrap.engineReady.isCompleted
+            if (readyForLinks || engineReady) {
+                true
+            } else {
+                pendingLinks.addLast(link)
+                false
+            }
+        }
+        if (dispatchNow) openNow(link)
+    }
+
+    /** Dispatches any deep links queued before [DesktopBootstrap.engineReady] completed. */
+    fun drainPending() {
+        val queued = synchronized(pendingLock) {
+            readyForLinks = true
+            if (pendingLinks.isEmpty()) emptyList()
+            else pendingLinks.toList().also { pendingLinks.clear() }
+        }
+        queued.forEach(::openNow)
+    }
+
+    internal fun resetForTest() {
+        synchronized(pendingLock) {
+            readyForLinks = false
+            pendingLinks.clear()
+        }
+    }
+
+    internal var openHandlerForTest: ((String) -> Unit)? = null
+
+    private fun openNow(link: String) {
+        openHandlerForTest?.let { it(link); return }
         val activity = DesktopBootstrap.activityOrNull() ?: return
         try {
             MainActivity.handleAppIntentUrl(activity, link, false, null)

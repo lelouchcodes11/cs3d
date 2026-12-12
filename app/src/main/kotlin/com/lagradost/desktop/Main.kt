@@ -72,7 +72,7 @@ fun main(args: Array<String>) {
     Thread({
         runCatching { Class.forName("com.lagradost.cloudstream3.MainAPIKt") }
     }, "warm-up").apply { isDaemon = true }.start()
-    Thread({ runCatching { DesktopBootstrap.resourceIndex() } }, "resource-index").apply { isDaemon = true }.start()
+    DesktopBootstrap.preloadResourceIndexAsync()
     val startedAt = System.currentTimeMillis()
     com.lagradost.desktop.platform.StartupProfile.mark("main() entered")
     // a restarted instance waits for the previous process to exit (lock, data directory, ports)
@@ -182,10 +182,11 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.StartupProfile.mark("application initialised")
     // upstream CloudStreamApp is the SingletonImageLoader.Factory, so the loader exists before any activity
     SingletonImageLoader.setSafe { buildImageLoader(AndroidRuntime.context) }
-    // The engine starts without any Android UI off the EDT; outbound client init synchronizes on TrustStore's shared future off the EDT
-    DesktopBootstrap.startEngine()
+    // Attach MainActivity synchronously so DesktopBootstrap.activity is non-null before NativeWindow() composes,
+    // and run engine startup (outbound clients, TrustStore await, themes/locale, cache, downloads, OAuth) on a background thread.
+    DesktopBootstrap.startEngineAsync()
     com.lagradost.desktop.core.NativeUi.active = true
-    com.lagradost.desktop.platform.StartupProfile.mark("engine started")
+    com.lagradost.desktop.platform.StartupProfile.mark("engine start launched")
     System.getProperty("cloudstream.devport")?.toIntOrNull()?.let { DevServer.start(it) }
 
     // Register URL protocol associations (WP11) off the pre-window critical path

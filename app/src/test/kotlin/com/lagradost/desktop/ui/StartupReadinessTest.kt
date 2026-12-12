@@ -118,4 +118,52 @@ class StartupReadinessTest {
 
         assertTrue(elapsed in 60L..450L, "Expected onlineWaitMs cap (~80 ms) to bound wait, took $elapsed ms")
     }
+
+    @Test
+    fun waitsForEngineReadyBeforePluginAndWarmingChecks() = runBlocking {
+        val engine = CompletableDeferred<Unit>()
+        val local = CompletableDeferred<Unit>()
+        val online = CompletableDeferred(Unit)
+        val warming = MutableStateFlow(false)
+        val setup = MutableStateFlow(false)
+        val stages = mutableListOf<String>()
+
+        val driver = launch {
+            delay(40)
+            engine.complete(Unit)
+            delay(30)
+            local.complete(Unit)
+        }
+
+        val started = System.currentTimeMillis()
+        awaitStartupReadiness(
+            isSafeMode = false,
+            isSetupNow = { false },
+            setupFlow = setup,
+            localPluginsReady = local,
+            onlinePluginsReady = online,
+            warmingFlow = warming,
+            engineReady = engine,
+            onStage = { stages += it },
+        )
+        driver.join()
+        val elapsed = System.currentTimeMillis() - started
+
+        assertEquals(listOf("Starting", "Loading extensions"), stages)
+        assertTrue(elapsed >= 60L, "Expected awaitStartupReadiness to wait for engineReady and localPluginsReady, took $elapsed ms")
+    }
+
+    @Test
+    fun awaitRevealedCompletesPromptlyAndHonorsTimeoutFallback() = runBlocking {
+        val immediate = CompletableDeferred(Unit)
+        val t0 = System.currentTimeMillis()
+        Startup.awaitRevealed(timeoutMs = 500L, signal = immediate)
+        assertTrue(System.currentTimeMillis() - t0 < 100L, "Completed signal must return immediately")
+
+        val never = CompletableDeferred<Unit>()
+        val t1 = System.currentTimeMillis()
+        Startup.awaitRevealed(timeoutMs = 80L, signal = never)
+        val elapsed = System.currentTimeMillis() - t1
+        assertTrue(elapsed in 60L..400L, "Incomplete signal must fall back after bounded timeout (~80 ms), took $elapsed ms")
+    }
 }
