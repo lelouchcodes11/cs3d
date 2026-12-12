@@ -773,17 +773,24 @@ private fun SeekBubble(thumb: androidx.compose.ui.graphics.ImageBitmap?, crop: I
 
 /** "Skip intro", "Skip recap", "Next episode": a white pill; with a countdown it fills as the time runs out */
 @Composable
-internal fun SkipPill(label: String, progress: Float?, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun SkipPill(
+    label: String,
+    progress: Float?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.96f else if (hovered) 1.04f else 1f, glide(200))
-    val fill by animateFloatAsState(progress ?: 0f, tween(if (progress == null) 0 else 1000, easing = LinearEasing))
+    val scaleState = animateFloatAsState(if (pressed) 0.96f else if (hovered) 1.04f else 1f, glide(200))
+    val fillState = animateFloatAsState(progress ?: 0f, tween(if (progress == null) 0 else 1000, easing = LinearEasing))
     val accent = Fluent.colors.accent
     val shape = RoundedCornerShape(50)
     Row(
-        modifier.height(46.dp).graphicsLayer { scaleX = scale; scaleY = scale }.clip(shape).background(Color(0xF5FFFFFF), shape)
-            .drawBehind { if (progress != null) drawRect(accent.copy(alpha = 0.32f), Offset.Zero, Size(size.width * fill, size.height)) }
+        modifier.height(46.dp).graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }.clip(shape).background(Color(0xF5FFFFFF), shape)
+            .drawBehind { if (progress != null) drawRect(accent.copy(alpha = 0.32f), Offset.Zero, Size(size.width * fillState.value, size.height)) }
             .fluentClickable(source, true, shape, Role.Button, onClick).padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {

@@ -352,7 +352,7 @@ private fun ContentArea(shape: Shape, topNav: Boolean = false, edge: Boolean = f
  * on it; Icons: never opens; Labels: always open, the page leaves room for it.
  */
 @Composable
-private fun SideRail(modifier: Modifier, end: Boolean) {
+internal fun SideRail(modifier: Modifier, end: Boolean) {
     val c = Fluent.colors
     val style = Appearance.navStyle
     var hovered by remember { mutableStateOf(false) }
@@ -393,7 +393,7 @@ private fun SideRail(modifier: Modifier, end: Boolean) {
                     }
                 }
             }
-            .shadow(if (floating) 24.dp else 0.dp, shape, clip = false)
+            .let { if (floating && !Appearance.light) it.shadow(24.dp, shape, clip = false) else it }
             .background(if (floating) c.flyout else Color.Transparent, shape)
             .then(if (floating) Modifier.hairBorder(c.stroke, shape) else Modifier),
     )
@@ -650,11 +650,12 @@ private fun titleOf(route: Route): String? = when (route) {
  * page tabs; with the dock at the bottom it carries Back and the profile.
  */
 @Composable
-private fun TopBar(topNav: Boolean) {
+internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
     val solid = ShellState.topBarSolid
     val glass = Appearance.glass
-    val bg by androidx.compose.animation.animateColorAsState(
+    val bgState = androidx.compose.animation.animateColorAsState(
         if (solid) (if (glass && Appearance.navPosition != NavPosition.Floating) c.layer.copy(alpha = 0.86f) else (if (Appearance.navPosition == NavPosition.Floating) c.bg else c.layer).copy(alpha = 0.96f)) else Color.Transparent,
         FluentMotion.tweenStd(220), label = "topbar",
     )
@@ -664,7 +665,7 @@ private fun TopBar(topNav: Boolean) {
         Modifier
             .fillMaxWidth()
             .height(TopBarHeight)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .padding(horizontal = 12.dp),
     ) {
         val onHome = Navigator.current.route is Route.Home
@@ -758,7 +759,7 @@ private fun TopTab(item: NavItem, iconOnly: Boolean = false) {
  * runs under it; the selected page has a thin accent bar at the pill's edge and a white icon.
  */
 @Composable
-private fun FloatingDock(modifier: Modifier) {
+internal fun FloatingDock(modifier: Modifier) {
     val c = Fluent.colors
     val light = !c.dark
     val isClassic = Appearance.theme == "classic" && !light
@@ -766,7 +767,10 @@ private fun FloatingDock(modifier: Modifier) {
     Column(
         modifier
             .width(56.dp)
-            .shadow(if (light) 12.dp else 18.dp, shape, clip = false, ambientColor = if (light) Color(0x40000000) else Color.Black, spotColor = if (light) Color(0x40000000) else Color.Black)
+            .let {
+                if (Appearance.light) it
+                else it.shadow(if (light) 12.dp else 18.dp, shape, clip = false, ambientColor = if (light) Color(0x40000000) else Color.Black, spotColor = if (light) Color(0x40000000) else Color.Black)
+            }
             .clip(shape)
             .background(if (isClassic) Color(0xD90B0B10) else if (Appearance.glass) c.flyout.copy(alpha = 0.90f) else c.flyout, shape)
             .hairBorder(if (isClassic) Color(0x2BFFFFFF) else if (light) c.stroke else c.strokeStrong.copy(alpha = 0.5f), shape)
@@ -806,7 +810,7 @@ private fun FloatingDockItem(item: NavItem) {
 
 /** The floating dock at the bottom: a glass pill with every page, the selected one on a quiet neutral pill */
 @Composable
-private fun BottomDock(modifier: Modifier) {
+internal fun BottomDock(modifier: Modifier) {
     val c = Fluent.colors
     // 1 = the bottom dock is shown, 0 = it has slid away (only when "Hide the dock while scrolling" is on in Settings)
     val shownState = animateFloatAsState(if (Appearance.dockAutoHide && ShellState.dockHidden && !com.lagradost.desktop.ui.fluent.InputMode.touchUi) 0f else 1f, FluentMotion.tweenIn(220), label = "dockShown")
@@ -818,15 +822,18 @@ private fun BottomDock(modifier: Modifier) {
             // slides down and fades while it is hidden (read inside the layer: no recomposition per frame)
             .graphicsLayer { val s = shownState.value; translationY = (1f - s) * (size.height + 40.dp.toPx()); alpha = s }
             // a soft shadow drawn by hand: Modifier.shadow with a large elevation drew a hard dark shape around the dock on some windows
-            .drawBehind {
-                val r = corner.toPx()
-                for (i in 1..5) {
-                    val grow = i * 3.5f
-                    drawRoundRect(
-                        Color.Black.copy(alpha = 0.07f), topLeft = androidx.compose.ui.geometry.Offset(-grow, -grow * 0.4f + 5f),
-                        size = androidx.compose.ui.geometry.Size(size.width + grow * 2, size.height + grow * 2 * 0.8f),
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(r + grow),
-                    )
+            .let {
+                if (Appearance.light) it
+                else it.drawBehind {
+                    val r = corner.toPx()
+                    for (i in 1..5) {
+                        val grow = i * 3.5f
+                        drawRoundRect(
+                            Color.Black.copy(alpha = 0.07f), topLeft = androidx.compose.ui.geometry.Offset(-grow, -grow * 0.4f + 5f),
+                            size = androidx.compose.ui.geometry.Size(size.width + grow * 2, size.height + grow * 2 * 0.8f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r + grow),
+                        )
+                    }
                 }
             }
             .clip(shape)
@@ -923,7 +930,7 @@ private fun AccountButton(expanded: Boolean) {
  * (Refresh, Stats, Update all): a toast over them hid the very button that had just been pressed.
  */
 @Composable
-private fun ToastLayer() {
+internal fun ToastLayer() {
     val c = Fluent.colors
     val dockRoom = if (Appearance.navPosition == NavPosition.Bottom) 84.dp else 0.dp
     Box(Modifier.fillMaxSize().padding(horizontal = 28.dp).padding(bottom = 28.dp + dockRoom), contentAlignment = Alignment.BottomCenter) {
@@ -940,7 +947,7 @@ private fun ToastLayer() {
                         Row(
                             Modifier
                                 .widthIn(max = 420.dp)
-                                .shadow(18.dp, shape, clip = false)
+                                .let { if (Appearance.light) it else it.shadow(18.dp, shape, clip = false) }
                                 .background(c.flyout, shape)
                                 .hairBorder(c.strokeStrong.copy(alpha = 0.4f), shape)
                                 .padding(horizontal = 16.dp, vertical = 12.dp),

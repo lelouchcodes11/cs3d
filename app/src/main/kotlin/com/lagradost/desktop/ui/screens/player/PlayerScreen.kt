@@ -60,6 +60,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -1307,6 +1308,10 @@ private fun VideoSurface(s: PlayerSession, modifier: Modifier) {
             surface.drawTick.intValue++
         }
     }
+    val drawCache = remember { VideoDrawCache() }
+    androidx.compose.runtime.DisposableEffect(drawCache) {
+        onDispose { drawCache.close() }
+    }
     Box(
         modifier
             .onSizeChanged { surface.setRenderSize(it.width, it.height) }
@@ -1329,8 +1334,18 @@ private fun VideoSurface(s: PlayerSession, modifier: Modifier) {
                         alpha = pick.alpha
                     }
                 }
-                drawVideoImage(first, 1f)
-                when (blendDebug) { "off" -> {} ; "alpha1" -> mixed?.let { drawVideoImage(it, 1f) } ; else -> mixed?.let { drawVideoImage(it, alpha) } }
+                val qualityCapPixels = surface.qualityCapPixels
+                drawVideoImage(first, 1f, drawCache, secondary = false, qualityCapPixels = qualityCapPixels)
+                val second = when (blendDebug) {
+                    "off" -> null
+                    "alpha1" -> mixed?.let { it to 1f }
+                    else -> mixed?.let { it to alpha }
+                }
+                if (second != null) {
+                    drawVideoImage(second.first, second.second, drawCache, secondary = true, qualityCapPixels = qualityCapPixels)
+                } else {
+                    drawCache.clearSecondary()
+                }
             },
     )
 }
@@ -1338,27 +1353,178 @@ private fun VideoSurface(s: PlayerSession, modifier: Modifier) {
 /** Dev: "off" draws no second frame, "alpha1" draws it fully, anything else is the normal mix (set with /look?blend=) */
 @Volatile var blendDebug = ""
 
+internal fun videoSamplingMode(
+    imageWidth: Int,
+    imageHeight: Int,
+    dstWidth: Int,
+    dstHeight: Int,
+    lightMode: Boolean = com.lagradost.desktop.ui.fluent.Appearance.light,
+    gpuVideoAllowed: Boolean = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed,
+    qualityCapPixels: Long = 0L,
+): org.jetbrains.skia.SamplingMode {
+    if (imageWidth == dstWidth && imageHeight == dstHeight) {
+        return org.jetbrains.skia.SamplingMode.DEFAULT
+    }
+    return if (lightMode || !gpuVideoAllowed || qualityCapPixels > 0L) {
+        org.jetbrains.skia.SamplingMode.LINEAR
+    } else {
+        org.jetbrains.skia.SamplingMode.CATMULL_ROM
+    }
+}
+
+internal class VideoDrawCache : AutoCloseable {
+    val paint: org.jetbrains.skia.Paint = org.jetbrains.skia.Paint()
+
+    private var rectW = Float.NaN
+    private var rectH = Float.NaN
+    private var cachedRect: org.jetbrains.skia.Rect = org.jetbrains.skia.Rect.makeWH(0f, 0f)
+
+    private var matrixSx = Float.NaN
+    private var matrixSy = Float.NaN
+    private var cachedMatrix: org.jetbrains.skia.Matrix33 = org.jetbrains.skia.Matrix33.IDENTITY
+
+    private class ShaderSlot {
+        var image: org.jetbrains.skia.Image? = null
+        var samplingMode: org.jetbrains.skia.SamplingMode? = null
+        var scaleX: Float = Float.NaN
+        var scaleY: Float = Float.NaN
+        var shader: org.jetbrains.skia.Shader? = null
+
+        fun obtain(
+            image: org.jetbrains.skia.Image,
+            samplingMode: org.jetbrains.skia.SamplingMode,
+            scaleX: Float,
+            scaleY: Float,
+            matrix: org.jetbrains.skia.Matrix33,
+        ): org.jetbrains.skia.Shader {
+            val existing = shader
+            if (existing != null && !existing.isClosed &&
+                this.image === image &&
+                this.samplingMode == samplingMode &&
+                this.scaleX == scaleX &&
+                this.scaleY == scaleY
+            ) {
+                return existing
+            }
+            clear()
+            val created = image.makeShader(
+                org.jetbrains.skia.FilterTileMode.CLAMP,
+                org.jetbrains.skia.FilterTileMode.CLAMP,
+                samplingMode,
+                matrix,
+            )
+            this.image = image
+            this.samplingMode = samplingMode
+            this.scaleX = scaleX
+            this.scaleY = scaleY
+            this.shader = created
+            return created
+        }
+
+        fun clear() {
+            shader?.let { if (!it.isClosed) it.close() }
+            shader = null
+            image = null
+            samplingMode = null
+            scaleX = Float.NaN
+            scaleY = Float.NaN
+        }
+    }
+
+    private val primary = ShaderSlot()
+    private val secondary = ShaderSlot()
+
+    fun dstRect(width: Float, height: Float): org.jetbrains.skia.Rect {
+        if (width != rectW || height != rectH) {
+            cachedRect = org.jetbrains.skia.Rect.makeWH(width, height)
+            rectW = width
+            rectH = height
+        }
+        return cachedRect
+    }
+
+    fun scaleMatrix(sx: Float, sy: Float): org.jetbrains.skia.Matrix33 {
+        if (sx != matrixSx || sy != matrixSy) {
+            cachedMatrix = org.jetbrains.skia.Matrix33.makeScale(sx, sy)
+            matrixSx = sx
+            matrixSy = sy
+        }
+        return cachedMatrix
+    }
+
+    fun shaderFor(
+        image: org.jetbrains.skia.Image,
+        samplingMode: org.jetbrains.skia.SamplingMode,
+        scaleX: Float,
+        scaleY: Float,
+        secondary: Boolean = false,
+    ): org.jetbrains.skia.Shader {
+        val matrix = scaleMatrix(scaleX, scaleY)
+        val slot = if (secondary) this.secondary else this.primary
+        return slot.obtain(image, samplingMode, scaleX, scaleY, matrix)
+    }
+
+    fun clearSlot(secondary: Boolean) {
+        if (secondary) this.secondary.clear() else this.primary.clear()
+    }
+
+    fun clearSecondary() {
+        secondary.clear()
+    }
+
+    override fun close() {
+        if (!paint.isClosed) {
+            paint.shader = null
+        }
+        primary.clear()
+        secondary.clear()
+        if (!paint.isClosed) {
+            paint.close()
+        }
+    }
+}
+
 /** One video frame over the whole of the draw area; [alpha] below 1 lays it over what is already drawn (the mix of two frames) */
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVideoImage(image: org.jetbrains.skia.Image, alpha: Float) {
-    if (alpha >= 1f && image.width == size.width.roundToInt() && image.height == size.height.roundToInt()) {
-        drawIntoCanvas { c -> c.nativeCanvas.drawImageRect(image, org.jetbrains.skia.Rect.makeWH(size.width, size.height)) }
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVideoImage(
+    image: org.jetbrains.skia.Image,
+    alpha: Float,
+    cache: VideoDrawCache,
+    secondary: Boolean = false,
+    qualityCapPixels: Long = 0L,
+) {
+    val dstW = size.width.roundToInt()
+    val dstH = size.height.roundToInt()
+    val dstRect = cache.dstRect(size.width, size.height)
+    if (alpha >= 1f && image.width == dstW && image.height == dstH) {
+        cache.clearSlot(secondary)
+        drawIntoCanvas { c -> c.nativeCanvas.drawImageRect(image, dstRect) }
         return
     }
     // a mix, or rendered smaller than the view (enlarged by the graphics card with a smooth filter): a shader, because the image overloads
     // with a sampling mode or a paint draw nothing in a layer
-    // the shader is closed here: it holds the frame (8 MB at 1080p) and, left to the garbage collector, 60 of them a second piled up to ~800 MB
+    // shaders are cached strictly by active Image identity and closed immediately when swapped or disposed so frame memory never accumulates
+    val sampling = videoSamplingMode(
+        imageWidth = image.width,
+        imageHeight = image.height,
+        dstWidth = dstW,
+        dstHeight = dstH,
+        qualityCapPixels = qualityCapPixels,
+    )
+    val sx = size.width / image.width
+    val sy = size.height / image.height
+    val shader = cache.shaderFor(
+        image = image,
+        samplingMode = sampling,
+        scaleX = sx,
+        scaleY = sy,
+        secondary = secondary,
+    )
     drawIntoCanvas { c ->
-        org.jetbrains.skia.Paint().use { paint ->
-            image.makeShader(
-                org.jetbrains.skia.FilterTileMode.CLAMP, org.jetbrains.skia.FilterTileMode.CLAMP,
-                if (image.width == size.width.roundToInt() && image.height == size.height.roundToInt()) org.jetbrains.skia.SamplingMode.DEFAULT else org.jetbrains.skia.SamplingMode.CATMULL_ROM,
-                org.jetbrains.skia.Matrix33.makeScale(size.width / image.width, size.height / image.height),
-            ).use { shader ->
-                paint.shader = shader
-                paint.setAlphaf(alpha)
-                c.nativeCanvas.drawRect(org.jetbrains.skia.Rect.makeWH(size.width, size.height), paint)
-            }
-        }
+        val paint = cache.paint
+        paint.shader = shader
+        paint.setAlphaf(alpha)
+        c.nativeCanvas.drawRect(dstRect, paint)
+        paint.shader = null
     }
 }
 
@@ -1367,7 +1533,13 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVideoImage(imag
  * a tall picture stretched over a wide window would be a smear), shaded in the middle where the words are.
  */
 @Composable
-private fun ScreenArt(s: PlayerSession, response: com.lagradost.cloudstream3.LoadResponse?, appear: Float) {
+internal fun ScreenArt(
+    s: PlayerSession,
+    response: com.lagradost.cloudstream3.LoadResponse?,
+    appear: () -> Float,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val headers = response?.posterHeaders
     // a still that must be enlarged a lot to cover the window (Netflix sends 150-200 px stills, and its tall poster as the backdrop) was a blocky close-up:
     // TMDB's wide picture of the title is shown instead, or the still blurred like a poster; it stays unseen until its size is known
@@ -1377,7 +1549,7 @@ private fun ScreenArt(s: PlayerSession, response: com.lagradost.cloudstream3.Loa
             com.lagradost.desktop.tmdb.Tmdb.info(response.name, response.year, response.type?.isMovieType() == true, response.syncData.values)
         }.getOrNull()?.backdrop
     }
-    Box(Modifier.fillMaxSize().onSizeChanged { place = it }.graphicsLayer { alpha = appear }) {
+    Box(Modifier.fillMaxSize().onSizeChanged { place = it }.graphicsLayer { alpha = appear() }) {
         val still = s.episodePoster ?: response?.backgroundPosterUrl?.takeIf { it.isNotBlank() && it != response.posterUrl }
         var stillSize by remember(still) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
         val known = stillSize.width > 0 && stillSize.height > 0
@@ -1389,10 +1561,19 @@ private fun ScreenArt(s: PlayerSession, response: com.lagradost.cloudstream3.Loa
         if ((still == null || soft) && wideArt != null) RemoteImage(wideArt, null, null, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.6f)
         else if (still == null || soft) (if (soft) still else response?.posterUrl)?.let { com.lagradost.desktop.ui.components.SoftImage(it, headers, Modifier.fillMaxSize(), alpha = 0.34f) }
         Box(
-            Modifier.fillMaxSize().drawBehind {
-                drawRect(Color(0x66000000))
-                drawRect(Brush.radialGradient(0f to Color(0xB3000000), 1f to Color.Transparent, center = center, radius = size.maxDimension * 0.6f))
-                drawRect(Brush.verticalGradient(0.6f to Color.Transparent, 1f to Color(0x99000000)))
+            Modifier.fillMaxSize().drawWithCache {
+                val radial = Brush.radialGradient(
+                    0f to Color(0xB3000000),
+                    1f to Color.Transparent,
+                    center = Offset(size.width / 2f, size.height / 2f),
+                    radius = (size.maxDimension * 0.6f).coerceAtLeast(1f),
+                )
+                val vertical = Brush.verticalGradient(0.6f to Color.Transparent, 1f to Color(0x99000000))
+                onDrawBehind {
+                    drawRect(Color(0x66000000))
+                    drawRect(radial)
+                    drawRect(vertical)
+                }
             },
         )
     }
@@ -1424,7 +1605,12 @@ private fun SteadySplit(modifier: Modifier, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun LoadingOverlay(s: PlayerSession) {
+internal fun LoadingOverlay(
+    s: PlayerSession,
+    onCompose: (() -> Unit)? = null,
+    onArtCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     var listOpen by remember { mutableStateOf(false) }
     // what the title looks like: the extension's own artwork, TMDB's logo when it sent none (the same lookup the pause screen does)
     val response = remember(s.title, s.episodeVersion) { s.titleResponse }
@@ -1456,7 +1642,7 @@ private fun LoadingOverlay(s: PlayerSession) {
         // the page colour of the theme, as every other page (a blue-grey gradient used to show here)
         Modifier.fillMaxSize().background(playerPageColor()).pointerInput(Unit) { detectTapGestures { } },
     ) {
-        ScreenArt(s, response, appear.value)
+        ScreenArt(s, response, { appear.value }, onCompose = onArtCompose)
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
         // The title and the line keep their place whatever comes and goes under them (the source's name, the count, the countdown, the buttons): in one
@@ -1562,14 +1748,19 @@ private fun PausedBadge(s: PlayerSession, modifier: Modifier) {
 }
 
 @Composable
-private fun FailureOverlay(s: PlayerSession) {
+internal fun FailureOverlay(
+    s: PlayerSession,
+    onCompose: (() -> Unit)? = null,
+    onArtCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     var listOpen by remember { mutableStateOf(false) }
     // the same picture as the loading screen, so a failure is not a different, bare page
     val response = remember(s.title, s.episodeVersion) { s.titleResponse }
     val appear = remember { androidx.compose.animation.core.Animatable(0f) }
     LaunchedEffect(Unit) { appear.animateTo(1f, tween(com.lagradost.desktop.ui.fluent.FluentMotion.ms(300), easing = androidx.compose.animation.core.FastOutSlowInEasing)) }
     Box(Modifier.fillMaxSize().background(playerPageColor()).pointerInput(Unit) { detectTapGestures { } }) {
-        ScreenArt(s, response, appear.value)
+        ScreenArt(s, response, { appear.value }, onCompose = onArtCompose)
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
         Column(

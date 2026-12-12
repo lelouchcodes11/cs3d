@@ -3,7 +3,7 @@ package com.lagradost.desktop.ui.fluent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -11,28 +11,51 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 
+internal data class PageFadeSpec(
+    val useSolidOverlay: Boolean,
+    val surfaceColor: Color,
+)
+
+internal fun resolvePageFadeSpec(
+    colors: FluentColors,
+    backdrop: Backdrop = Appearance.backdrop,
+    wallpaper: String = Appearance.wallpaper,
+    navPosition: NavPosition = Appearance.navPosition,
+    hasSkin: Boolean = Skins.spec != null,
+): PageFadeSpec {
+    val useSolidOverlay = backdrop != Backdrop.Ambient && wallpaper.isBlank()
+    val edge = hasSkin || navPosition == NavPosition.Floating || navPosition == NavPosition.Dock
+    val surfaceColor = if (edge) colors.bg else colors.layer
+    return PageFadeSpec(useSolidOverlay = useSolidOverlay, surfaceColor = surfaceColor)
+}
+
 /**
  * The bottom of a full-bleed header (the banner of Home, the head of a title page) fades into the page. Where the page behind it is one plain
- * colour (the floating bar and dock looks, no artwork tint, no wallpaper) that is a gradient of the page colour drawn over the header: nothing
- * else to do. Over a tinted page the picture itself has to fade out, which draws the whole header into an off-screen layer of its own first and
+ * colour (no artwork tint, no wallpaper) that is a gradient of the page's exact surface colour drawn over the header: nothing
+ * else to do. Over a tinted or wallpapered page the picture itself has to fade out, which draws the whole header into an off-screen layer of its own first and
  * blends a mask into it, on every frame the header is on screen (a lot for a weak graphics chip).
  */
 @Composable
 fun Modifier.fadeIntoPage(start: Float = 0.6f): Modifier {
     val c = Fluent.colors
-    val plain = Appearance.backdrop != Backdrop.Ambient && Appearance.wallpaper.isBlank() &&
-        (Appearance.navPosition == NavPosition.Floating || Appearance.navPosition == NavPosition.Dock)
-    val page = c.bg
-    return if (plain) {
+    val spec = resolvePageFadeSpec(c)
+    return if (spec.useSolidOverlay) {
+        val page = spec.surfaceColor
         // clipped to the header: a picture that is shifted for the parallax would show below it, over what comes next
-        this.clipToBounds().drawWithContent {
-            drawContent()
-            drawRect(Brush.verticalGradient(start to Color.Transparent, 1f to page))
+        this.clipToBounds().drawWithCache {
+            val brush = Brush.verticalGradient(start to Color.Transparent, 1f to page)
+            onDrawWithContent {
+                drawContent()
+                drawRect(brush)
+            }
         }
     } else {
-        this.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithContent {
-            drawContent()
-            drawRect(Brush.verticalGradient(start to Color.Black, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
+        this.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithCache {
+            val brush = Brush.verticalGradient(start to Color.Black, 1f to Color.Transparent)
+            onDrawWithContent {
+                drawContent()
+                drawRect(brush, blendMode = BlendMode.DstIn)
+            }
         }
     }
 }
