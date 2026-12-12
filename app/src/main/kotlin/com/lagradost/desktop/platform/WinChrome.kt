@@ -104,20 +104,106 @@ object WinChrome {
         }
     }
 
-    private const val REVEAL_DWELL_MS = 140L
-    private const val NEAR_DWELL_MS = 450L
+    internal const val REVEAL_DWELL_MS = 140L
+    internal const val NEAR_DWELL_MS = 450L
+    private const val REVEAL_POLL_FAST_MS = 20L
+    private const val REVEAL_POLL_ACTIVE_MS = 60L
+    private const val REVEAL_POLL_INACTIVE_MS = 120L
+
+    private val revealLock = Any()
     private var hotSince = 0L
     private var nearTopSince = 0L
     private var lastRevealLog = 0L
+
+    @Volatile
+    private var geometryDirty = true
+    private var cachedOriginX = 0
+    private var cachedOriginY = 0
+    private var cachedClientWidth = 0
+    private var cachedDpi = 96
+    private var cachedMonitorTop: Int? = null
+
+    private val revealCursorBuf = IntArray(2)
+    private val revealOriginBuf = IntArray(2)
+    private val revealClientBuf = IntArray(4)
+    private val revealMonitorInfoBuf: Memory by lazy { Memory(40).apply { setInt(0, 40) } }
+
+    @JvmInline
+    internal value class RevealEvaluation(val bits: Int) {
+        val desiredRevealed: Boolean get() = (bits and 1) != 0
+        val nearTop: Boolean get() = (bits and 2) != 0
+        val debugActive: Boolean get() = (bits and 4) != 0
+
+        companion object {
+            fun of(desiredRevealed: Boolean, nearTop: Boolean, debugActive: Boolean = false): RevealEvaluation =
+                RevealEvaluation(
+                    (if (desiredRevealed) 1 else 0) or
+                        (if (nearTop) 2 else 0) or
+                        (if (debugActive) 4 else 0),
+                )
+        }
+    }
+
+    internal interface RevealGeometrySource {
+        fun readOrigin(out: IntArray): Boolean
+        fun readClientRect(out: IntArray): Boolean
+        fun readDpi(): Int
+        fun readMonitorTop(): Int?
+    }
 
     /** The caption buttons are hidden (maximized window, pointer away from the top): the hit test then reports the band as a drag area only */
     @Volatile
     var captionHidden = false
         private set
 
+    private val revealedState = mutableStateOf(false)
+    @Volatile
+    private var revealedShadow = false
+
     /** Compose: the hidden caption bar is shown now (the pointer is at the top edge of the maximized window) */
-    var revealed by mutableStateOf(false)
-        private set
+    var revealed: Boolean
+        get() = revealedState.value
+        private set(value) {
+            revealedShadow = value
+            revealedState.value = value
+        }
+
+    internal fun revealedSnapshot(): Boolean = revealedShadow
+
+    internal fun applyRevealed(value: Boolean) {
+        if (value && !autoHides) return
+        if (revealed != value) revealed = value
+    }
+
+    internal fun resetReveal() {
+        if (revealed) revealed = false
+        synchronized(revealLock) {
+            captionHidden = false
+            hotSince = 0L
+            nearTopSince = 0L
+            geometryDirty = true
+        }
+    }
+
+    internal fun invalidateGeometry() {
+        geometryDirty = true
+    }
+
+    internal fun isGeometryInvalidatingMessage(msg: Int): Boolean = when (msg) {
+        WM_SIZE, WM_MOVE, WM_WINDOWPOSCHANGED, WM_DPICHANGED, WM_DISPLAYCHANGE -> true
+        else -> false
+    }
+
+    internal fun revealPollDelayMs(
+        revealed: Boolean,
+        nearTop: Boolean,
+        debugActive: Boolean,
+        windowActive: Boolean,
+    ): Long = when {
+        revealed || nearTop || debugActive -> REVEAL_POLL_FAST_MS
+        windowActive -> REVEAL_POLL_ACTIVE_MS
+        else -> REVEAL_POLL_INACTIVE_MS
+    }
 
     /**
      * The video page keeps the title bar as a row of its own whatever the window state: a bar that slides over the app when the pointer
@@ -136,45 +222,85 @@ object WinChrome {
     @Volatile
     var debugPointer: IntArray? = null
 
-    /**
-     * Called ~25 times a second: reveals the bar when the pointer touches the top edge of the maximized window and hides it again
-     * a moment after the pointer left the bar.
-     */
-    fun pollReveal() {
-        val api = user ?: return
-        val hwnd = topHwnd ?: return
-        if (!autoHides) {
-            if (revealed) revealed = false
-            captionHidden = false
-            return
+    internal fun ensureGeometryCached(source: RevealGeometrySource) {
+        synchronized(revealLock) {
+            if (!geometryDirty && cachedClientWidth > 0) return
+            geometryDirty = false
+            revealOriginBuf[0] = 0
+            revealOriginBuf[1] = 0
+            source.readOrigin(revealOriginBuf)
+            revealClientBuf[0] = 0
+            revealClientBuf[1] = 0
+            revealClientBuf[2] = 0
+            revealClientBuf[3] = 0
+            source.readClientRect(revealClientBuf)
+            cachedOriginX = revealOriginBuf[0]
+            cachedOriginY = revealOriginBuf[1]
+            cachedClientWidth = (revealClientBuf[2] - revealClientBuf[0]).coerceAtLeast(0)
+            cachedDpi = source.readDpi().takeIf { it > 0 } ?: 96
+            cachedMonitorTop = source.readMonitorTop()
         }
+    }
+
+    private fun refreshGeometryLocked(api: User32Ex, hwnd: WinDef.HWND) {
+        if (!geometryDirty && cachedClientWidth > 0) return
+        geometryDirty = false
+        revealOriginBuf[0] = 0
+        revealOriginBuf[1] = 0
+        api.ClientToScreen(hwnd, revealOriginBuf)
+        revealClientBuf[0] = 0
+        revealClientBuf[1] = 0
+        revealClientBuf[2] = 0
+        revealClientBuf[3] = 0
+        api.GetClientRect(hwnd, revealClientBuf)
+        cachedOriginX = revealOriginBuf[0]
+        cachedOriginY = revealOriginBuf[1]
+        cachedClientWidth = (revealClientBuf[2] - revealClientBuf[0]).coerceAtLeast(0)
+        val dpi = try { api.GetDpiForWindow(hwnd) } catch (_: Throwable) { 96 }
+        cachedDpi = if (dpi > 0) dpi else 96
+        cachedMonitorTop = try {
+            val mon = api.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            if (mon != null) {
+                val info = revealMonitorInfoBuf
+                info.setInt(0, 40)
+                if (api.GetMonitorInfoW(mon, info)) info.getInt(8) else null
+            } else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal fun evaluateRevealAt(
+        nowMs: Long,
+        inside: Boolean,
+        cursorX: Int,
+        cursorY: Int,
+        originX: Int,
+        originY: Int,
+        clientWidth: Int,
+        dpi: Int,
+        monitorTop: Int?,
+        currentRevealed: Boolean,
+        fake: IntArray? = debugPointer,
+        moveArmedNow: Boolean = moveArmed,
+        onAnomalyLog: ((String) -> Unit)? = null,
+    ): RevealEvaluation = synchronized(revealLock) {
+        val debugActive = fake != null
         // the bar stays while it is being dragged (the window moves under the pointer)
-        if (moveArmed && revealed) return
-        val p = IntArray(2)
-        val inside = runCatching { api.GetCursorPos(p) }.getOrDefault(false)
-        val origin = intArrayOf(0, 0)
-        api.ClientToScreen(hwnd, origin)
-        val client = IntArray(4)
-        api.GetClientRect(hwnd, client)
-        val dpi = runCatching { api.GetDpiForWindow(hwnd) }.getOrDefault(96).takeIf { it > 0 } ?: 96
-        val scale = dpi / 96.0
-        val x = debugPointer?.get(0) ?: (p[0] - origin[0])
-        val y = debugPointer?.get(1) ?: (p[1] - origin[1])
-        val fake = debugPointer
-        val over = if (fake != null) true else inside && x >= 0 && x < client[2] - client[0] && y >= -2
-        val now = System.currentTimeMillis()
+        if (moveArmedNow && currentRevealed) {
+            captionHidden = false
+            return RevealEvaluation.of(desiredRevealed = true, nearTop = true, debugActive = debugActive)
+        }
+        val scale = (if (dpi > 0) dpi else 96) / 96.0
+        val x = if (fake != null) fake[0] else (cursorX - originX)
+        val y = if (fake != null) fake[1] else (cursorY - originY)
+        val over = if (fake != null) true else inside && x >= 0 && x < clientWidth && y >= -2
         // a thin strip at the very edge, and the pointer has to stay there a moment (a flick past the edge does not show the bar)
         val hot = (2 * scale).toInt().coerceAtLeast(2)
         val keep = (BUTTON_HEIGHT_DP * scale).toInt() + 2
         // also the top edge of the SCREEN the window fills: the owner saw the bar stay hidden after making a profile with a PIN (2026-11-09), which points at
         // the window's measured top being a few pixels off the screen's; the pointer at the very top of the monitor always counts
-        val monitorTop = runCatching {
-            val u = com.sun.jna.platform.win32.User32.INSTANCE
-            val mon = u.MonitorFromWindow(com.sun.jna.platform.win32.WinDef.HWND(hwnd.pointer), 2) // MONITOR_DEFAULTTONEAREST
-            val info = com.sun.jna.platform.win32.WinUser.MONITORINFO()
-            if (u.GetMonitorInfo(mon, info).booleanValue()) info.rcMonitor.top else null
-        }.getOrNull()
-        val atScreenTop = fake == null && inside && monitorTop != null && p[1] <= monitorTop + hot && x >= 0 && x < client[2] - client[0]
+        val atScreenTop = fake == null && inside && monitorTop != null && cursorY <= monitorTop + hot && x >= 0 && x < clientWidth
         // shown at the top edge; hidden at once when the pointer is off the bar (or off the window)
         // a little lower than the edge, the pointer has to rest a bit longer: the owner's log (2026-11-20) had it 10 px under the edge of the maximised
         // window, next to where the window buttons are, for seconds, and the 3 px strip never showed the bar (passing over the dock does not show it)
@@ -184,22 +310,99 @@ object WinChrome {
             over && y <= near -> NEAR_DWELL_MS
             else -> -1L
         }
+        var desiredRevealed = currentRevealed
         if (dwell >= 0) {
-            if (hotSince == 0L) hotSince = now
-            if (now - hotSince >= dwell) revealed = true
-        } else hotSince = 0L
-        val inBarOnScreen = fake == null && inside && monitorTop != null && p[1] <= monitorTop + keep && x >= 0 && x < client[2] - client[0]
-        if (revealed && !(over && y <= keep) && !inBarOnScreen) revealed = false
-        captionHidden = !revealed
+            if (hotSince == 0L) hotSince = nowMs
+            if (nowMs - hotSince >= dwell) desiredRevealed = true
+        } else {
+            hotSince = 0L
+        }
+        val inBarOnScreen = fake == null && inside && monitorTop != null && cursorY <= monitorTop + keep && x >= 0 && x < clientWidth
+        if (desiredRevealed && !(over && y <= keep) && !inBarOnScreen) desiredRevealed = false
+        captionHidden = !desiredRevealed
+        val nearTop = (over && y <= keep) || atScreenTop || inBarOnScreen
         // the owner (2026-11-09) saw the bar not come at the top edge of the maximized window and it could not be reproduced: when the pointer is near the
         // top of the window and the bar stays hidden for a while, what was measured is written to the log (once a minute at most)
-        if (!revealed && fake == null && inside && y in -12..12 && x in 0 until (client[2] - client[0])) {
-            if (nearTopSince == 0L) nearTopSince = now
-            if (now - nearTopSince > 1_500 && now - lastRevealLog > 60_000) {
-                lastRevealLog = now
-                android.util.Log.w("WinChrome", "pointer at the top edge but no title bar: inside=$inside pointer=${p[0]},${p[1]} origin=${origin[0]},${origin[1]} client=${client.joinToString()} dpi=$dpi hot=$hot y=$y hotSince=$hotSince autoHides=$autoHides maximized=$maximized fullscreen=$fullscreen")
+        if (!desiredRevealed && fake == null && inside && y in -12..12 && x in 0 until clientWidth) {
+            if (nearTopSince == 0L) nearTopSince = nowMs
+            if (nowMs - nearTopSince > 1_500 && nowMs - lastRevealLog > 60_000) {
+                lastRevealLog = nowMs
+                val msg = "pointer at the top edge but no title bar: inside=$inside pointer=$cursorX,$cursorY origin=$originX,$originY clientWidth=$clientWidth dpi=$dpi hot=$hot y=$y hotSince=$hotSince"
+                if (onAnomalyLog != null) onAnomalyLog(msg) else android.util.Log.w("WinChrome", msg)
             }
-        } else nearTopSince = 0L
+        } else {
+            nearTopSince = 0L
+        }
+        RevealEvaluation.of(desiredRevealed = desiredRevealed, nearTop = nearTop, debugActive = debugActive)
+    }
+
+    /**
+     * Background-safe reveal evaluation: refreshes cached window geometry only when invalidated,
+     * reads the cursor into a reusable buffer, updates [captionHidden], and returns whether the
+     * bar should be revealed plus whether the pointer is near the top edge.
+     */
+    internal fun evaluateReveal(): RevealEvaluation {
+        val api = user ?: return RevealEvaluation.of(desiredRevealed = false, nearTop = false, debugActive = debugPointer != null)
+        val hwnd = topHwnd ?: return RevealEvaluation.of(desiredRevealed = false, nearTop = false, debugActive = debugPointer != null)
+        synchronized(revealLock) {
+            val currentRevealed = revealedShadow
+            val fake = debugPointer
+            if (moveArmed && currentRevealed) {
+                captionHidden = false
+                return RevealEvaluation.of(desiredRevealed = true, nearTop = true, debugActive = fake != null)
+            }
+            refreshGeometryLocked(api, hwnd)
+            val inside = if (fake != null) {
+                false
+            } else {
+                try { api.GetCursorPos(revealCursorBuf) } catch (_: Throwable) { false }
+            }
+            return evaluateRevealAt(
+                nowMs = System.currentTimeMillis(),
+                inside = inside,
+                cursorX = revealCursorBuf[0],
+                cursorY = revealCursorBuf[1],
+                originX = cachedOriginX,
+                originY = cachedOriginY,
+                clientWidth = cachedClientWidth,
+                dpi = cachedDpi,
+                monitorTop = cachedMonitorTop,
+                currentRevealed = currentRevealed,
+                fake = fake,
+                moveArmedNow = moveArmed,
+            )
+        }
+    }
+
+    internal fun resetRevealForTest() {
+        synchronized(revealLock) {
+            hotSince = 0L
+            nearTopSince = 0L
+            lastRevealLog = 0L
+            captionHidden = false
+            geometryDirty = true
+            cachedOriginX = 0
+            cachedOriginY = 0
+            cachedClientWidth = 0
+            cachedDpi = 96
+            cachedMonitorTop = null
+            debugPointer = null
+            moveArmed = false
+        }
+        revealed = false
+    }
+
+    /**
+     * Called on the UI thread when synchronous polling is desired; normal polling runs [evaluateReveal]
+     * on a background dispatcher and only hops to the UI thread when [revealed] changes.
+     */
+    fun pollReveal() {
+        if (!autoHides) {
+            resetReveal()
+            return
+        }
+        val eval = evaluateReveal()
+        if (eval.desiredRevealed != revealed) revealed = eval.desiredRevealed
     }
 
     /** Areas of the band that are controls (search box, avatar, back button, ...): window coordinates, px */
@@ -256,7 +459,11 @@ object WinChrome {
     private const val GWL_STYLE = -16
     private const val WS_CAPTION = 0xC00000L
     private const val WS_THICKFRAME = 0x40000L
-    private const val WM_SIZE = 0x0005
+    internal const val WM_MOVE = 0x0003
+    internal const val WM_SIZE = 0x0005
+    internal const val WM_WINDOWPOSCHANGED = 0x0047
+    internal const val WM_DISPLAYCHANGE = 0x007E
+    internal const val WM_DPICHANGED = 0x02E0
     private const val WM_SIZING = 0x0214
     private const val WM_NCACTIVATE = 0x0086
     private const val WM_NCCALCSIZE = 0x0083
@@ -324,6 +531,7 @@ object WinChrome {
             // recalculate the client area now: the caption disappears
             api.SetWindowPos(hwnd, null, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_FRAMECHANGED)
             maximized = api.IsZoomed(hwnd)
+            invalidateGeometry()
             enabled = true
             true
         }.getOrDefault(false)
@@ -435,6 +643,10 @@ object WinChrome {
                 }
                 WM_SIZE -> {
                     maximized = api.IsZoomed(hwnd)
+                    invalidateGeometry()
+                }
+                WM_MOVE, WM_WINDOWPOSCHANGED, WM_DPICHANGED, WM_DISPLAYCHANGE -> {
+                    invalidateGeometry()
                 }
                 // the small window keeps the video's shape while an edge or a corner is dragged
                 WM_SIZING -> if (pip && pipAspect > 0f) {
@@ -550,6 +762,7 @@ object WinChrome {
                 if (savedZoomed) api.ShowWindow(hwnd, SW_MAXIMIZE)
                 maximized = api.IsZoomed(hwnd)
             }
+            invalidateGeometry()
             true
         }.getOrDefault(false)
     }
@@ -633,6 +846,7 @@ object WinChrome {
                 if (pipSavedZoomed) api.ShowWindow(hwnd, SW_MAXIMIZE)
                 maximized = api.IsZoomed(hwnd)
             }
+            invalidateGeometry()
             true
         }.getOrDefault(false)
     }
@@ -1038,5 +1252,6 @@ object WinChrome {
         val hwnd = topHwnd ?: return
         api.ShowWindow(hwnd, if (on) 3 else 9)
         maximized = api.IsZoomed(hwnd)
+        invalidateGeometry()
     }
 }
