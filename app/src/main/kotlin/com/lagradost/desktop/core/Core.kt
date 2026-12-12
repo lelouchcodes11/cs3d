@@ -201,9 +201,11 @@ object PlayerExit {
 
 object Navigator {
     class BackInterceptor(val enabled: () -> Boolean, val onBack: () -> Boolean)
+    class RetryHandler(val route: Route, val onRetry: () -> Unit)
 
     val stack = mutableStateListOf(Entry(Route.Home))
     private val backInterceptors = mutableStateListOf<BackInterceptor>()
+    private val retryHandlers = mutableStateListOf<RetryHandler>()
     val current: Entry get() = stack.last()
     // the first-run set-up sits on top of Home but is not a page to go back from: its own "Skip setup" is the way out (the Back buttons stay dim)
     val canGoBack: Boolean
@@ -218,6 +220,23 @@ object Navigator {
 
     internal fun clearBackInterceptors() {
         backInterceptors.clear()
+    }
+
+    fun registerRetryHandler(route: Route, onRetry: () -> Unit): () -> Unit {
+        val handler = RetryHandler(route, onRetry)
+        retryHandlers.add(handler)
+        return { retryHandlers.remove(handler) }
+    }
+
+    fun retryCurrent(): Boolean {
+        val activeRoute = stack.lastOrNull()?.route ?: return false
+        val handler = retryHandlers.asReversed().firstOrNull { it.route == activeRoute } ?: return false
+        handler.onRetry()
+        return true
+    }
+
+    internal fun clearRetryHandlers() {
+        retryHandlers.clear()
     }
 
     /** The nav pane item that stays selected: the last top level page in the stack */

@@ -14,8 +14,18 @@ object CaptchaQuiet {
 
     private val file: File get() = File(AndroidRuntime.dataDir, "captcha_shown.properties")
     private var props: Properties? = null
+    private var propsFile: File? = null
 
-    private fun props(): Properties = props ?: Properties().also { p -> runCatching { if (file.isFile) file.inputStream().use { p.load(it) } }; props = p }
+    private fun props(): Properties {
+        val currentFile = runCatching { file }.getOrNull()
+        val cached = props
+        if (cached != null && currentFile == propsFile) return cached
+        return Properties().also { p ->
+            runCatching { if (currentFile != null && currentFile.isFile) currentFile.inputStream().use { p.load(it) } }
+            props = p
+            propsFile = currentFile
+        }
+    }
 
     /** "GoTaku.2137779647.cs3" and a class name of that extension's window both come down to a stable name */
     fun keyOf(name: String): String = name.substringAfterLast('/').substringAfterLast('\\').substringBefore('.').ifBlank { name }
@@ -44,8 +54,10 @@ object CaptchaQuiet {
     @Synchronized
     fun clearAll() {
         val p = props()
-        if (p.isNotEmpty()) {
-            p.clear()
+        val hadEntries = p.isNotEmpty()
+        p.clear()
+        val existsOnDisk = runCatching { file.isFile }.getOrDefault(false)
+        if (hadEntries || existsOnDisk) {
             runCatching { file.outputStream().use { p.store(it, "check windows shown (milliseconds)") } }
         }
     }
