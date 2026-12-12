@@ -28,8 +28,6 @@ class IndexedResourceTable(
     private val folders = ConcurrentHashMap<String, Map<String, Element>>()
     private val valueFiles = HashMap<String, List<String>>()
     private val valueFolders: List<String>
-    private val cache = ConcurrentHashMap<Long, ResValue>()
-    private val styleCache = ConcurrentHashMap<Long, Map<Int, ResValue>>()
 
     init {
         val index = loader.getResourceAsStream("$root/index.txt") ?: throw FileNotFoundException("$root/index.txt")
@@ -59,13 +57,6 @@ class IndexedResourceTable(
         val language: String?, val region: String?, val night: Boolean?, val version: Int,
         val orientation: Int, val sw: Int, val w: Int, val h: Int,
     )
-
-    private val qualifierCache = ConcurrentHashMap<String, Any>()
-
-    private fun qualifiers(folder: String): Qualifiers? {
-        val cached = qualifierCache.computeIfAbsent(folder) { parseQualifiers(it) ?: Unit }
-        return cached as? Qualifiers
-    }
 
     private fun parseQualifiers(folder: String): Qualifiers? {
         var language: String? = null
@@ -110,7 +101,32 @@ class IndexedResourceTable(
         return Qualifiers(language, region, night, version, orientation, sw, w, h)
     }
 
-    private fun matches(q: Qualifiers, config: Configuration): Boolean {
+    private data class SelectionKey(
+        val locale: Locale?, val night: Boolean, val orientation: Int,
+        val sw: Int, val w: Int, val h: Int,
+    )
+
+    private class Selection(val folders: List<String>) {
+        val values = ConcurrentHashMap<Int, ResValue>()
+        val styles = ConcurrentHashMap<Int, Map<Int, ResValue>>()
+    }
+
+    private val candidates by lazy {
+        valueFolders.mapNotNull { name -> parseQualifiers(name)?.let { name to it } }
+    }
+
+    // Two widths between the same resource breakpoints always select the same folders.
+    // Avoid retaining a separate set of strings and styles for every pixel of a resize.
+    private val smallestWidths by lazy { candidates.map { it.second.sw }.distinct().sorted().toIntArray() }
+    private val widths by lazy { candidates.map { it.second.w }.distinct().sorted().toIntArray() }
+    private val heights by lazy { candidates.map { it.second.h }.distinct().sorted().toIntArray() }
+
+    private fun IntArray.threshold(size: Int): Int {
+        for (i in lastIndex downTo 0) if (this[i] <= size) return this[i]
+        return 0
+    }
+
+    private fun matches(q: Qualifiers, config: SelectionKey): Boolean {
         val locale = config.locale
         if (q.language != null) {
             val lang = locale?.language ?: return false
@@ -123,22 +139,26 @@ class IndexedResourceTable(
             if (q.language !in aliases) return false
             if (q.region != null && q.region != locale.country) return false
         }
-        if (q.night != null && q.night != config.isNightModeActive()) return false
+        if (q.night != null && q.night != config.night) return false
         if (q.version > 34) return false
         if (q.orientation != 0 && q.orientation != config.orientation) return false
-        if (q.sw > 0 && config.smallestScreenWidthDp < q.sw) return false
-        if (q.w > 0 && config.screenWidthDp < q.w) return false
-        if (q.h > 0 && config.screenHeightDp < q.h) return false
+        if (q.sw > 0 && config.sw < q.sw) return false
+        if (q.w > 0 && config.w < q.w) return false
+        if (q.h > 0 && config.h < q.h) return false
         return true
     }
 
-    private val orderCache = ConcurrentHashMap<String, List<String>>()
+    private val selections = ConcurrentHashMap<SelectionKey, Selection>()
 
-    /** The values folders matching [config], best first (Android's qualifier precedence) */
-    private fun foldersFor(config: Configuration): List<String> {
-        val key = "${config.locale?.toLanguageTag()}|${config.isNightModeActive()}|${config.orientation}|${config.smallestScreenWidthDp}|${config.screenWidthDp}|${config.screenHeightDp}"
-        return orderCache.computeIfAbsent(key) {
-            valueFolders.mapNotNull { f -> qualifiers(f)?.takeIf { matches(it, config) }?.let { f to it } }
+    private fun selectionFor(config: Configuration): Selection {
+        val key = SelectionKey(
+            config.locale, config.isNightModeActive(), config.orientation,
+            smallestWidths.threshold(config.smallestScreenWidthDp),
+            widths.threshold(config.screenWidthDp),
+            heights.threshold(config.screenHeightDp),
+        )
+        return selections.computeIfAbsent(key) { snapshot ->
+            val ordered = candidates.filter { matches(it.second, snapshot) }
                 .sortedWith(
                     compareByDescending<Pair<String, Qualifiers>> { if (it.second.language != null) 1 else 0 }
                         .thenByDescending { if (it.second.region != null) 1 else 0 }
@@ -149,12 +169,13 @@ class IndexedResourceTable(
                         .thenByDescending { if (it.second.night != null) 1 else 0 }
                         .thenByDescending { it.second.version }
                 ).map { it.first }
+            Selection(ordered)
         }
     }
 
     /** Parses the values files that [config] needs now (a page's first string used to wait for them on the UI thread) */
     fun warm(config: Configuration) {
-        for (f in foldersFor(config)) folder(f)
+        for (f in selectionFor(config).folders) folder(f)
     }
 
     internal val folderParseCountsForTest = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
@@ -164,12 +185,13 @@ class IndexedResourceTable(
         val map = HashMap<String, Element>()
         val dbf = DocumentBuilderFactory.newInstance()
         dbf.isNamespaceAware = true
+        val builder = dbf.newDocumentBuilder()
         val list = valueFiles[name] ?: listOf("strings.xml", "arrays.xml", "colors.xml", "dimens.xml", "styles.xml", "attrs.xml")
         // later files override earlier ones: the libraries are listed before the app
         for (file in list) {
             val stream = loader.getResourceAsStream("$root/$name/$file") ?: continue
             try {
-                val doc = stream.use { dbf.newDocumentBuilder().parse(it) }
+                val doc = stream.use { builder.parse(it) }
                 val nodes = doc.documentElement.childNodes
                 for (i in 0 until nodes.length) {
                     val e = nodes.item(i) as? Element ?: continue
@@ -196,9 +218,10 @@ class IndexedResourceTable(
         map
     }
 
-    private fun element(type: String, name: String, config: Configuration): Element? {
-        for (f in foldersFor(config)) {
-            folder(f)["$type/$name"]?.let { return it }
+    private fun element(type: String, name: String, config: Selection): Element? {
+        val path = "$type/$name"
+        for (f in config.folders) {
+            folder(f)[path]?.let { return it }
         }
         return null
     }
@@ -207,18 +230,13 @@ class IndexedResourceTable(
 
     override fun get(id: Int, config: Configuration): ResValue? {
         val e = entries[id] ?: return null
-        val key = (id.toLong() shl 20) xor configKey(config)
-        cache[key]?.let { return it }
-        val v = resolve(e, config) ?: return null
-        cache[key] = v
-        return v
+        val selection = selectionFor(config)
+        selection.values[id]?.let { return it }
+        val value = resolve(e, selection) ?: return null
+        return selection.values.putIfAbsent(id, value) ?: value
     }
 
-    private fun configKey(config: Configuration): Long =
-        ((config.locale?.toLanguageTag()?.hashCode()?.toLong() ?: 0L) * 31 + (if (config.isNightModeActive()) 1 else 0)) * 31 +
-            config.orientation * 7 + config.smallestScreenWidthDp * 131L + config.screenWidthDp * 17L
-
-    private fun resolve(e: Entry, config: Configuration): ResValue? {
+    private fun resolve(e: Entry, config: Selection): ResValue? {
         if (e.path != null && e.type != "string") {
             // a values item can shadow a file of the same name only in the libraries (colors, drawables)
             return ResValue.file(e.path)
@@ -303,11 +321,11 @@ class IndexedResourceTable(
     override fun getStyle(styleId: Int, config: Configuration): Map<Int, ResValue> {
         val e = entries[styleId] ?: return emptyMap()
         if (e.type != "style") return emptyMap()
-        val key = (styleId.toLong() shl 20) xor configKey(config)
-        return styleCache.computeIfAbsent(key) { styleItems(e.name, config, HashSet()) }
+        val selection = selectionFor(config)
+        return selection.styles.computeIfAbsent(styleId) { styleItems(e.name, selection, HashSet()) }
     }
 
-    private fun styleItems(name: String, config: Configuration, seen: MutableSet<String>): Map<Int, ResValue> {
+    private fun styleItems(name: String, config: Selection, seen: MutableSet<String>): Map<Int, ResValue> {
         if (!seen.add(name)) return emptyMap()
         val el = element("style", name, config) ?: return emptyMap()
         val result = LinkedHashMap<Int, ResValue>()
@@ -342,10 +360,11 @@ class IndexedResourceTable(
         val result = HashMap<String, Map<String, Int>>()
         val dbf = DocumentBuilderFactory.newInstance()
         dbf.isNamespaceAware = true
+        val builder = dbf.newDocumentBuilder()
         for (file in valueFiles["values"] ?: emptyList()) {
             val stream = loader.getResourceAsStream("$root/values/$file") ?: continue
             try {
-                val doc = stream.use { dbf.newDocumentBuilder().parse(it) }
+                val doc = stream.use { builder.parse(it) }
                 val attrs = doc.getElementsByTagName("attr")
                 for (i in 0 until attrs.length) {
                     val a = attrs.item(i) as Element
@@ -372,7 +391,7 @@ class IndexedResourceTable(
     // ------------------------------------------------------------------ strings
 
     /** "@string/x" references inside string/array items */
-    private fun resolveText(text: String, config: Configuration): String {
+    private fun resolveText(text: String, config: Selection): String {
         if (text.startsWith("@string/")) {
             val name = text.removePrefix("@string/")
             return element("string", name, config)?.let { el -> resolveText(withDom(el) { textOf(it) }, config) } ?: text

@@ -63,6 +63,45 @@ class IndexedResourceTableConcurrencyTest {
     )
 
     @Test
+    fun resizeSharesValuesWithinBreakpointsAndRefreshesStylesAndTextOnHeightChange() {
+        val files = testResources().toMutableMap()
+        files["android-res/index.txt"] = files.getValue("android-res/index.txt") + "\n" + """
+            #values values-h600dp tall.xml
+            7f030001 attr padding
+            7f040001 style Card
+        """.trimIndent()
+        files["android-res/values-h600dp/tall.xml"] = """
+            <resources>
+                <string name="greeting">Tall</string>
+                <style name="Card"><item name="padding">12</item></style>
+            </resources>
+        """.trimIndent()
+        val table = IndexedResourceTable(SlowTestResourceLoader(files, 0))
+        val config = Configuration().apply {
+            locale = Locale.ENGLISH
+            screenHeightDp = 599
+            screenWidthDp = 900
+        }
+        val short = assertNotNull(table.get(0x7f010002, config))
+        assertEquals("Hello", short.value)
+        assertTrue(table.getStyle(0x7f040001, config).isEmpty())
+        config.screenHeightDp = 600
+        val tall = assertNotNull(table.get(0x7f010002, config))
+        assertEquals("Tall", tall.value)
+        val style = table.getStyle(0x7f040001, config)
+        assertTrue(0x7f030001 in style)
+        for (size in 601..1200) {
+            config.screenWidthDp = size + 300
+            config.screenHeightDp = size
+            assertSame(tall, table.get(0x7f010002, config))
+            assertSame(style, table.getStyle(0x7f040001, config))
+        }
+        config.screenHeightDp = 599
+        assertSame(short, table.get(0x7f010002, config))
+        assertTrue(table.getStyle(0x7f040001, config).isEmpty())
+    }
+
+    @Test
     fun concurrentWarmAndGetParsesEachXmlFolderExactlyOnce() {
         val loader = SlowTestResourceLoader(testResources(), parseDelayMs = 25L)
         val table = IndexedResourceTable(loader)
