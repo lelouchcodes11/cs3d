@@ -123,7 +123,8 @@ internal object Com {
             read.value = 0
             val hr = call(stream, 3, buffer, toRead, read)
             if (hr < 0 || read.value <= 0) break
-            out.write(buffer.getByteArray(0, read.value))
+            val count = minOf(read.value, toRead)
+            out.write(buffer.getByteArray(0, count))
             if (hr == 1) break // S_FALSE: end of the stream
         }
         return out.toByteArray()

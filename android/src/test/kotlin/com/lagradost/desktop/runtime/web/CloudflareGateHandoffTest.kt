@@ -138,6 +138,9 @@ class CloudflareGateHandoffTest {
 
     @Test
     fun clearRetryCooldownsClearsCaptchaQuietInMemoryAndOnDisk() {
+        val prevDataDir = if (com.lagradost.desktop.runtime.AndroidRuntime.isInitialized) {
+            com.lagradost.desktop.runtime.AndroidRuntime.dataDir
+        } else null
         val tempDir = java.nio.file.Files.createTempDirectory("captcha-quiet-test").toFile()
         try {
             com.lagradost.desktop.runtime.AndroidRuntime.init(tempDir)
@@ -156,6 +159,9 @@ class CloudflareGateHandoffTest {
             val after = java.util.Properties().apply { propsFile.inputStream().use { load(it) } }
             assertTrue(after.isEmpty, "captcha_shown.properties on disk must be empty after clearRetryCooldowns")
         } finally {
+            if (prevDataDir != null) {
+                com.lagradost.desktop.runtime.AndroidRuntime.init(prevDataDir)
+            }
             tempDir.deleteRecursively()
         }
     }

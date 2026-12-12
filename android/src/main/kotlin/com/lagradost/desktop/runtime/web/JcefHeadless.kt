@@ -154,6 +154,7 @@ internal class JcefHeadless(
             pendingHeaders: ConcurrentHashMap<String, Map<String, String>>,
             asyncExecutor: Executor = executor,
             activeCancels: MutableSet<HeadlessBrowser.Decision.CancelToken> = ConcurrentHashMap.newKeySet(),
+            isDestroyed: () -> Boolean = { false },
             onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
         ): CefRequestHandlerAdapter = object : CefRequestHandlerAdapter() {
             override fun getResourceRequestHandler(
@@ -207,7 +208,7 @@ internal class JcefHeadless(
 
                     override fun getResourceHandler(b: CefBrowser?, frame: CefFrame?, req: CefRequest): CefResourceHandler? {
                         injectedResponse?.let { return InjectedResourceHandler(it) }
-                        asyncDecision?.let { return AsyncResourceHandler(it, asyncExecutor, activeCancels) }
+                        asyncDecision?.let { return AsyncResourceHandler(it, asyncExecutor, activeCancels, isDestroyed) }
                         return null
                     }
                 }
@@ -252,6 +253,7 @@ internal class JcefHeadless(
         private val asyncDecision: HeadlessBrowser.Decision.RespondAsync,
         private val asyncExecutor: Executor,
         private val activeCancels: MutableSet<HeadlessBrowser.Decision.CancelToken>,
+        private val isDestroyed: () -> Boolean = { false },
     ) : CefResourceHandlerAdapter() {
         private val cancelToken = HeadlessBrowser.Decision.CancelToken()
         @Volatile
@@ -259,22 +261,35 @@ internal class JcefHeadless(
         private var offset = 0
 
         override fun processRequest(request: CefRequest?, callback: CefCallback): Boolean {
-            if (cancelToken.isCancelled) {
+            if (cancelToken.isCancelled || isDestroyed()) {
+                cancelToken.cancel()
                 callback.cancel()
                 return false
             }
             activeCancels.add(cancelToken)
+            if (isDestroyed()) {
+                activeCancels.remove(cancelToken)
+                cancelToken.cancel()
+                callback.cancel()
+                return false
+            }
             val dispatched = runCatching {
                 asyncExecutor.execute {
                     try {
-                        if (cancelToken.isCancelled) return@execute
+                        if (cancelToken.isCancelled || isDestroyed()) {
+                            callback.cancel()
+                            return@execute
+                        }
                         val resolved = try {
                             asyncDecision.execute(cancelToken)
                         } catch (t: Throwable) {
                             Log.w(TAG, "async request proxy failed: ${t.message ?: t.javaClass.simpleName}", t)
                             HeadlessBrowser.Decision.Block
                         }
-                        if (cancelToken.isCancelled) return@execute
+                        if (cancelToken.isCancelled || isDestroyed()) {
+                            callback.cancel()
+                            return@execute
+                        }
                         when (resolved) {
                             is HeadlessBrowser.Decision.Respond -> {
                                 resolvedResponse = resolved
@@ -346,7 +361,7 @@ internal class JcefHeadless(
                     override fun onBeforePopup(b: CefBrowser?, frame: CefFrame?, targetUrl: String?, targetFrameName: String?): Boolean = true
                 })
                 c.addLoadHandler(createLoadHandler({ browser }, { status -> lastHttpStatusCode = status }, onPageFinished))
-                c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, executor, activeCancels ?: ConcurrentHashMap.newKeySet(), onRequest))
+                c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, executor, activeCancels ?: ConcurrentHashMap.newKeySet(), { destroyed }, onRequest))
                 val b = CefBrowserHeadlessOsr(c, "about:blank")
                 browser = b
                 b.createImmediately()

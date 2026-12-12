@@ -900,6 +900,21 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
             )
         }
 
+        override fun onResourceRedirect(
+            b: CefBrowser?,
+            frame: CefFrame?,
+            request: CefRequest?,
+            response: CefResponse?,
+            newUrl: org.cef.misc.StringRef?,
+        ) {
+            val target = newUrl?.get() ?: return
+            val isInlineDoc = inlinePage?.documentUrl == target
+            val isBridge = isOwnBridgeUrl(b, target)
+            if (!isInlineDoc && !isBridge && isBlockedByNetworkGuard(target, "redirect")) {
+                newUrl.set("")
+            }
+        }
+
         override fun onResourceResponse(b: CefBrowser?, frame: CefFrame?, request: CefRequest, response: CefResponse): Boolean {
             if (overridesHttpError && response.status >= 400) {
                 val headers = HashMap<String, String>()

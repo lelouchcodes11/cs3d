@@ -179,13 +179,19 @@ object CloudflareGate {
 
     /** Records a 10-minute failure cooldown for [solve]'s host unless the solve was user-cancelled or superseded by [clearRetryCooldowns]. */
     fun markFailed(solve: Solve) {
-        synchronized(this) {
+        val shouldMark = synchronized(this) {
             val currentEpoch = clearEpoch.get()
             if (solve.cancelled || solve.epoch < currentEpoch) {
                 Log.i(TAG, "ignoring stale failure for ${solve.host} (cancelled=${solve.cancelled}, epoch=${solve.epoch}, clearEpoch=$currentEpoch)")
-                return
+                false
+            } else {
+                failedHosts[normalizeHost(solve.host)] = System.currentTimeMillis()
+                true
             }
-            markFailed(solve.host)
+        }
+        if (shouldMark) {
+            Log.i(TAG, "no clearance came for ${solve.host}: it is left alone for ${FAILED_MS / 60_000} minutes")
+            if (inUseHost(solve.host)) publishNotice(solve.host, NoticeReason.FAILED_COOLDOWN)
         }
     }
 

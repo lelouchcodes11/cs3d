@@ -65,7 +65,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     private val jsInterfaces = ConcurrentHashMap<String, Any>()
     private var bridgeScriptId: String? = null
     private var mobileMetricsApplied = false
-    private var consoleListeningCore: Pointer? = null
+    @Volatile private var consoleListeningCore: Pointer? = null
     internal var consoleListenerInstallerForTest: ((Pointer) -> Unit)? = null
 
     @Volatile private var overridesIntercept = false
@@ -827,8 +827,10 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             Log.i(TAG, "$id host window destroyed during detach; will reopen on next use")
             resumeUrl = loadedUrl ?: lastUrl
             resuming = false
+            afterResume.clear()
             bridgeScriptId = null
             mobileMetricsApplied = false
+            consoleListeningCore = null
             rt.forgetHost(window)
             host = null
             park()

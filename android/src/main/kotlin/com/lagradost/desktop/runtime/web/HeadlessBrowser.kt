@@ -58,24 +58,36 @@ class HeadlessBrowser(
         }
 
         class CancelToken {
-            private val cancelled = AtomicBoolean(false)
-            private val onCancelActions = CopyOnWriteArrayList<() -> Unit>()
+            private val lock = Any()
+            @Volatile
+            private var cancelled = false
+            private val onCancelActions = ArrayList<() -> Unit>()
 
-            val isCancelled: Boolean get() = cancelled.get()
+            val isCancelled: Boolean get() = cancelled
 
             fun onCancel(action: () -> Unit) {
-                onCancelActions.add(action)
-                if (cancelled.get()) {
+                val runNow = synchronized(lock) {
+                    if (cancelled) true
+                    else {
+                        onCancelActions.add(action)
+                        false
+                    }
+                }
+                if (runNow) {
                     runCatching { action() }
                 }
             }
 
             fun cancel() {
-                if (cancelled.compareAndSet(false, true)) {
-                    for (action in onCancelActions) {
-                        runCatching { action() }
-                    }
+                val actions = synchronized(lock) {
+                    if (cancelled) return
+                    cancelled = true
+                    val copy = onCancelActions.toList()
                     onCancelActions.clear()
+                    copy
+                }
+                for (action in actions) {
+                    runCatching { action() }
                 }
             }
         }

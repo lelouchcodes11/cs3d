@@ -116,8 +116,12 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
                     failed("page not created: HRESULT 0x${Integer.toHexString(hr)}")
                     return@completed
                 }
-                if (state == State.CLOSED) {
+                if (state == State.CLOSED || host !== window) {
                     Com.call(c, 24)
+                    if (state != State.CLOSED) {
+                        state = State.NONE
+                        rt.release(this)
+                    }
                     return@completed
                 }
                 controller = Com.addRef(c)
