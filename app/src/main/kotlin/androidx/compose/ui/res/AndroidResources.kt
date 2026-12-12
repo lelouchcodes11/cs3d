@@ -5,6 +5,7 @@ package androidx.compose.ui.res
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.painter.BitmapPainter
@@ -13,7 +14,6 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import com.lagradost.desktop.ui.AndroidResourceImages
 import kotlinx.coroutines.Dispatchers
@@ -97,41 +97,30 @@ private val EmptyImageVector by lazy {
     ).build()
 }
 
-/** Painter for an Android drawable resource: vector XML or bitmap */
+// A page can ask for hundreds of icons at once. Keep parsing off the UI thread and
+// leave the rest of the IO pool available to extensions, downloads and playback.
+private val drawableDispatcher = Dispatchers.IO.limitedParallelism(2)
+private val drawableDensity = Density(1f)
+
 @Composable
-fun painterResource(id: Int): Painter {
-    val density = LocalDensity.current
-    val initial = remember(id) { AndroidResourceImages.getCached(id) }
-    val image by produceState<Any?>(initialValue = initial, key1 = id) {
-        if (AndroidResourceImages.isCached(id)) {
-            val cached = AndroidResourceImages.getCached(id)
-            if (value != cached) value = cached
-        } else {
-            value = withContext(Dispatchers.IO) {
-                AndroidResourceImages.load(id, Density(1f))
-            }
+private fun drawableResource(id: Int): Any? {
+    if (AndroidResourceImages.isCached(id)) return AndroidResourceImages.getCached(id)
+    // Reset the placeholder too when a recycled row changes its icon.
+    return key(id) {
+        val image by produceState<Any?>(initialValue = null) {
+            value = withContext(drawableDispatcher) { AndroidResourceImages.load(id, drawableDensity) }
         }
+        image
     }
-    return when (val resolved = image) {
+}
+
+@Composable
+fun painterResource(id: Int): Painter =
+    when (val resolved = drawableResource(id)) {
         is ImageVector -> rememberVectorPainter(resolved)
         is Image -> remember(resolved) { BitmapPainter(resolved.toComposeImageBitmap()) }
         else -> remember { BitmapPainter(EmptyImageBitmap) }
-    }.also { density.density }
-}
-
-/** ImageVector for an Android vector drawable resource */
-@Composable
-fun vectorResource(id: Int): ImageVector {
-    val initial = remember(id) { AndroidResourceImages.getCached(id) as? ImageVector }
-    val image by produceState<ImageVector?>(initialValue = initial, key1 = id) {
-        if (AndroidResourceImages.isCached(id)) {
-            val cached = AndroidResourceImages.getCached(id) as? ImageVector
-            if (value != cached) value = cached
-        } else {
-            value = withContext(Dispatchers.IO) {
-                AndroidResourceImages.load(id, Density(1f)) as? ImageVector
-            }
-        }
     }
-    return image ?: EmptyImageVector
-}
+
+@Composable
+fun vectorResource(id: Int): ImageVector = drawableResource(id) as? ImageVector ?: EmptyImageVector

@@ -4,7 +4,6 @@ import android.util.Log
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.loadXmlImageVector
 import androidx.compose.ui.unit.Density
-import com.lagradost.cloudstream3.R
 import com.lagradost.desktop.runtime.AndroidRuntime
 import org.jetbrains.skia.Image
 import org.xml.sax.InputSource
@@ -27,64 +26,42 @@ object AndroidResourceImages {
     fun isCached(id: Int): Boolean = cache.containsKey(id)
 
     /** @return an [ImageVector], a Skia [Image] or null */
-    fun load(id: Int, density: Density, quiet: Boolean = false): Any? {
-        val cached = cache[id]
-        if (cached != null) return cached.takeIf { it !== MISSING }
-        val result = try {
-            loadUncached(id, density)
-        } catch (t: Throwable) {
-            // the preload tries every drawable of the app, also the library's that no page of this app shows: those are not worth a line in the log
-            if (!quiet) Log.w(TAG, "Could not load drawable ${AndroidRuntime.context.resources.getResourceName(id)}: $t")
-            null
-        }
-        cache[id] = result ?: MISSING
-        return result
-    }
-
-    /**
-     * Loads every vector drawable of the app into the cache, on a thread of its own (about 370 files, a second of one core): the first time a page asks
-     * for its icons (Settings has some hundred of them, and the search composes all of them at the first key) they are there, instead of being parsed one
-     * by one inside the frame (the first key typed into the settings search froze the window for half a second).
-     */
-    fun preloadVectors(density: Density) {
-        Thread {
-            val started = System.currentTimeMillis()
-            var loaded = 0
-            runCatching {
-                for (field in R.drawable::class.java.fields) {
-                    val id = runCatching { field.getInt(null) }.getOrNull() ?: continue
-                    if (cache.containsKey(id)) continue
-                    load(id, density, quiet = true)
-                    loaded++
-                }
+    fun load(id: Int, density: Density, quiet: Boolean = false): Any? =
+        cache.computeIfAbsent(id) {
+            try {
+                loadUncached(id, density) ?: MISSING
+            } catch (t: Exception) {
+                if (!quiet) Log.w(TAG, "Could not load drawable $id: $t")
+                MISSING
             }
-            Log.i(TAG, "$loaded drawables loaded in the background in ${System.currentTimeMillis() - started} ms")
-        }.apply { isDaemon = true; name = "drawable-preload"; priority = Thread.MIN_PRIORITY }.start()
-    }
+        }.takeUnless { it === MISSING }
 
     private fun loadUncached(id: Int, density: Density): Any? {
         val res = AndroidRuntime.context.resources
         val tv = android.util.TypedValue()
         res.getValue(id, tv, true)
         val path = tv.string?.toString() ?: return null
-        val stream = res.assets.let { _ -> AndroidResourceImages::class.java.classLoader.getResourceAsStream("android-res/$path") }
+        val stream = AndroidResourceImages::class.java.classLoader.getResourceAsStream("android-res/$path")
             ?: return null
         return stream.use { input ->
             if (path.endsWith(".xml")) {
-                val text = resolveAttributes(input.readBytes().decodeToString())
+                val text = input.readBytes().decodeToString()
                 if (!text.contains("<vector")) return null
-                loadXmlImageVector(InputSource(text.reader()), density)
+                loadXmlImageVector(InputSource(resolveAttributes(text).reader()), density)
             } else {
                 Image.makeFromEncoded(input.readBytes())
             }
         }
     }
 
+    private val colorReference = Regex("\"(\\?(android:)?(?:attr/)?([A-Za-z0-9_]+)|@color/([A-Za-z0-9_]+)|@android:color/([A-Za-z0-9_]+))\"")
+
     /** Replace ?attr/x and @color/x references that the compose parser can not resolve */
     private fun resolveAttributes(xml: String): String {
+        if ("\"?" !in xml && "\"@" !in xml) return xml
         val res = AndroidRuntime.context.resources
         val theme = AndroidRuntime.context.theme
-        return Regex("\"(\\?(android:)?(?:attr/)?([A-Za-z0-9_]+)|@color/([A-Za-z0-9_]+)|@android:color/([A-Za-z0-9_]+))\"").replace(xml) { m ->
+        return colorReference.replace(xml) { m ->
             val color: Int? = try {
                 when {
                     m.groupValues[3].isNotEmpty() -> {
@@ -120,7 +97,4 @@ object AndroidResourceImages {
             if (color == null) "\"#FFFFFFFF\"" else "\"#%08X\"".format(color)
         }
     }
-
-    @Suppress("unused")
-    private val unusedR = R::class.java
 }

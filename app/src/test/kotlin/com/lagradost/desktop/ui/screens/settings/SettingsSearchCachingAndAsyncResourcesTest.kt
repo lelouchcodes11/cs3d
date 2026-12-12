@@ -24,6 +24,7 @@ import com.lagradost.desktop.core.LocalNavEntry
 import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.ContextImpl
+import com.lagradost.desktop.player.SubtitleEncoding
 import com.lagradost.desktop.ui.AndroidResourceImages
 import com.lagradost.desktop.ui.fluent.FluentTheme
 import java.io.File
@@ -54,6 +55,26 @@ class SettingsSearchCachingAndAsyncResourcesTest {
         field.isAccessible = true
         val map = field.get(AndroidResourceImages) as ConcurrentHashMap<Int, Any>
         map.remove(id)
+    }
+
+    @Test
+    fun encodingListFollowsTheActiveResourceLanguage() {
+        ensureBootstrapped()
+        val config = AndroidRuntime.context.resources.configuration
+        val previous = config.locale
+        try {
+            config.locale = Locale.ENGLISH
+            val english = SubtitleEncoding.entries()
+            assertTrue(english === SubtitleEncoding.entries())
+            assertEquals("", english.first().second)
+            config.locale = Locale.forLanguageTag("es")
+            val spanish = SubtitleEncoding.entries()
+            assertTrue(english !== spanish)
+            assertEquals(AndroidRuntime.context.getString(R.string.automatic), spanish.first().first)
+            assertTrue(spanish === SubtitleEncoding.entries())
+        } finally {
+            config.locale = previous
+        }
     }
 
     @Test
@@ -190,5 +211,27 @@ class SettingsSearchCachingAndAsyncResourcesTest {
             }
         }
         assertEquals(cachedDirect, immediateVector, "cached drawable must be returned immediately on first composition")
+    }
+
+    @Test
+    fun concurrentRequestsShareOneDecodedDrawable() {
+        ensureBootstrapped()
+        val id = R.drawable.dns_24px
+        evictDrawableFromCache(id)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        val gate = java.util.concurrent.CyclicBarrier(8)
+        try {
+            val requests = List(8) {
+                pool.submit<Any?> {
+                    gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    AndroidResourceImages.load(id, Density(1f))
+                }
+            }
+            val images = requests.map { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }
+            assertNotNull(images.first())
+            assertTrue(images.all { it === AndroidResourceImages.getCached(id) })
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }

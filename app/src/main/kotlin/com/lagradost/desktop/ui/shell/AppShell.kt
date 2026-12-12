@@ -105,6 +105,8 @@ import com.lagradost.desktop.ui.screens.search.SearchScreen
 import com.lagradost.desktop.ui.screens.settings.SettingsScreen
 import com.lagradost.desktop.ui.screens.common.SectionPage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Cross page UI state of the shell */
 val TopBarHeight = 52.dp
@@ -470,11 +472,12 @@ private fun lowOnMemory(): Boolean = runCatching {
 }.getOrDefault(false)
 
 /** Returns once 60 frames in a row came within 22 ms of each other (gives up after [maxMs]) */
-private suspend fun awaitCalmFrames(maxMs: Long = 20_000) {
+private suspend fun awaitCalmFrames(maxMs: Long = 20_000, homeOnly: Boolean = false) {
     val give = System.currentTimeMillis() + maxMs
     var calm = 0
     var last = androidx.compose.runtime.withFrameNanos { it }
     while (calm < 60 && System.currentTimeMillis() < give) {
+        if (homeOnly && Navigator.current.route != Route.Home) return
         val now = androidx.compose.runtime.withFrameNanos { it }
         calm = if ((now - last) / 1_000_000 <= 22) calm + 1 else 0
         last = now
@@ -485,7 +488,6 @@ private suspend fun awaitCalmFrames(maxMs: Long = 20_000) {
 private fun ScreenWarmup() {
     if (System.getProperty("cloudstream.warmup") == "false") return
     var step by remember { androidx.compose.runtime.mutableIntStateOf(-1) }
-    val density = androidx.compose.ui.platform.LocalDensity.current
     LaunchedEffect(Unit) {
         val startup = com.lagradost.desktop.ui.Startup
         val pm = com.lagradost.cloudstream3.plugins.PluginManager
@@ -515,15 +517,15 @@ private fun ScreenWarmup() {
             if (warmed) android.util.Log.i("Startup", "pages warmed under the loader")
         }
         startup.revealed.await()
-        // not while the extensions are still loading and updating (several seconds of heavy work in parallel, the pages would only add to it)
-        val giveUp = System.currentTimeMillis() + 60_000
-        while (!(pm.loadedLocalPlugins && pm.loadedOnlinePlugins) && System.currentTimeMillis() < giveUp) delay(500)
+        if (Appearance.light || lowOnMemory()) return@LaunchedEffect
+        withTimeoutOrNull(60_000L) {
+            pm.localPluginsReady.await()
+            pm.onlinePluginsReady.await()
+        }
         delay(3000)
-        // the icons of every page, parsed on a thread of its own: cheap in memory, so also when memory is short
-        com.lagradost.desktop.ui.AndroidResourceImages.preloadVectors(density)
-        // the player's native library (a 39 MB DLL and its bindings) loads here too: the first video loaded it on the UI thread, about 100 ms of the first frame of the player
+        // One optional native warm-up. Playback still initializes these on demand.
+        if (Appearance.light || lowOnMemory() || Navigator.current.route is Route.Player) return@LaunchedEffect
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching { com.lagradost.desktop.player.Mpv.INSTANCE }
             // the first video also started the local stream servers and mpv's own first start (its libraries' set-up) on the UI thread, in the
             // same frame as the video page: one frame of 120-170 ms right as the page changed. Both are done here once, off the UI thread.
             runCatching { com.lagradost.desktop.player.HlsProxy.warmUp(); com.lagradost.desktop.player.DashProxy.warmUp(); com.lagradost.desktop.player.RangeProxy.warmUp() }
@@ -532,42 +534,45 @@ private fun ScreenWarmup() {
             runCatching {
                 val m = com.lagradost.desktop.player.Mpv.INSTANCE
                 m.mpv_create()?.let { core ->
-                    for ((k, v) in listOf("vo" to "null", "ao" to "null", "idle" to "yes", "config" to "no")) m.mpv_set_option_string(core, k, v)
-                    m.mpv_initialize(core)
-                    m.mpv_terminate_destroy(core)
+                    try {
+                        for ((k, v) in listOf("vo" to "null", "ao" to "null", "idle" to "yes", "config" to "no")) m.mpv_set_option_string(core, k, v)
+                        m.mpv_initialize(core)
+                    } finally {
+                        m.mpv_terminate_destroy(core)
+                    }
                 }
             }
         }
-        // the pages are composed off screen to warm them: with little free memory that work is what makes the window stall, so it is left out
-        // the GPU player's controls window (see OverlayPool), made while Home is calm instead of when the first video opens
-        if (com.lagradost.desktop.ui.screens.player.NativeVideo.available() && !lowOnMemory()) {
-            val giveUpAt = System.currentTimeMillis() + 120_000
-            while (System.currentTimeMillis() < giveUpAt) {
-                awaitCalmFrames()
-                if (Navigator.current.route == Route.Home && System.currentTimeMillis() - com.lagradost.desktop.ui.fluent.InputMode.lastInputAt > 3000) {
-                    java.awt.Window.getWindows().firstOrNull { it is androidx.compose.ui.awt.ComposeWindow && it.isShowing }
-                        ?.let { runCatching { com.lagradost.desktop.ui.screens.player.OverlayPool.prewarm(it) } }
-                    break
+        // Suspend off Home instead of continuously requesting frames over another page.
+        suspend fun awaitIdleHome(): Boolean {
+            while (true) {
+                val route = androidx.compose.runtime.snapshotFlow { Navigator.current.route }
+                    .first { it == Route.Home || it is Route.Player }
+                if (route is Route.Player || Appearance.light || lowOnMemory()) return false
+                val idleMs = System.currentTimeMillis() - com.lagradost.desktop.ui.fluent.InputMode.lastInputAt
+                if (idleMs < 3000) {
+                    delay((3000 - idleMs).coerceAtMost(3000))
+                    continue
                 }
-                delay(1000)
+                awaitCalmFrames(homeOnly = true)
+                if (Navigator.current.route == Route.Home &&
+                    System.currentTimeMillis() - com.lagradost.desktop.ui.fluent.InputMode.lastInputAt >= 3000
+                ) return !Appearance.light && !lowOnMemory()
             }
         }
-        if (warmed || lowOnMemory() || Appearance.light) return@LaunchedEffect
+        if (com.lagradost.desktop.ui.screens.player.NativeVideo.available() &&
+            withTimeoutOrNull(120_000L) { awaitIdleHome() } == true
+        ) {
+            java.awt.Window.getWindows().firstOrNull { it is androidx.compose.ui.awt.ComposeWindow && it.isShowing }
+                ?.let { runCatching { com.lagradost.desktop.ui.screens.player.OverlayPool.prewarm(it) } }
+        }
+        if (warmed) return@LaunchedEffect
         var i = 0
-        while (i < 5) {
-            if (Navigator.current.route is Route.Player || lowOnMemory()) break
-            // only on Home: on a title page the next click is often Play, and a page composed here (Settings 126 ms, Search 129 ms measured on a
-            // title page) landed in the same moment as the video page coming in, the shake of the switch to the video
-            if (Navigator.current.route != Route.Home) { delay(1000); continue }
-            // only while the window is calm: a page composed while the extensions are loading (or Chromium is starting) would add its own freeze
-            awaitCalmFrames()
-            // and only while nobody scrolls, clicks or types (measured: Settings composed here under the first scroll of Home made it stutter);
-            // a page cut short by the user is warmed again later
-            if (System.currentTimeMillis() - com.lagradost.desktop.ui.fluent.InputMode.lastInputAt < 3000) { delay(1000); continue }
+        while (i < 5 && awaitIdleHome()) {
             val started = System.currentTimeMillis()
             step = i
-            while (System.currentTimeMillis() - started < 1400 && com.lagradost.desktop.ui.fluent.InputMode.lastInputAt < started) delay(100)
-            if (com.lagradost.desktop.ui.fluent.InputMode.lastInputAt < started) i++
+            while (Navigator.current.route == Route.Home && System.currentTimeMillis() - started < 1400 && com.lagradost.desktop.ui.fluent.InputMode.lastInputAt < started) delay(100)
+            if (Navigator.current.route == Route.Home && com.lagradost.desktop.ui.fluent.InputMode.lastInputAt < started) i++
             step = -1
         }
         step = -1
