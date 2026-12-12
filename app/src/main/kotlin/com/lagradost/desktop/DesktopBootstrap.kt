@@ -248,6 +248,61 @@ object DesktopBootstrap {
     }
 
     /**
+     * Lightweight bootstrap for [com.lagradost.desktop.isolate.ExtensionWorker]: initializes the Android runtime,
+     * security providers, application, and activity context without synchronously constructing [IndexedResourceTable].
+     */
+    fun initWorker(dataDir: File): MainActivity {
+        runCatching { Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) }
+        AndroidRuntime.init(dataDir)
+        TrustStore.installAsync(AndroidRuntime.dataDir)
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            Security.addProvider(BouncyCastleProvider())
+        }
+
+        ContextImpl.appResourceTable = com.lagradost.desktop.runtime.res.LazyResourceTable { resourceIndex() }
+        ContextImpl.invalidateResources()
+        val application = CloudStreamApp()
+        AndroidRuntime.startApplication(application)
+        com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
+
+        val act = MainActivity()
+        act.attach(AndroidRuntime.context, application)
+        activity = act
+        CommonActivity.setActivityInstance(act)
+        return act
+    }
+
+    /**
+     * Minimal non-UI setup for [com.lagradost.desktop.isolate.ExtensionWorker] before RPC starts:
+     * skips UI-only work (`loadThemes`, `updateTv`, `SafeFile.check`), skips redundant pre-settings `initClient()`,
+     * and defers heavy warmup to [warmWorkerAsync] after `RpcPeer.start()`.
+     */
+    fun onCreateWorker(act: MainActivity) {
+        CommonActivity.setActivityInstance(act)
+        com.lagradost.desktop.net.ActiveProviders.install()
+    }
+
+    /**
+     * Background warmup executed after `RpcPeer.start()` in [com.lagradost.desktop.isolate.ExtensionWorker]
+     * so `ping` is answered immediately without blocking on [IndexedResourceTable] or provider/NewPipe warmup.
+     */
+    fun warmWorkerAsync(act: MainActivity): Thread = Thread({
+        runCatching {
+            val table = resourceIndex()
+            ContextImpl.appResourceTable = table
+            ContextImpl.invalidateResources()
+        }
+        runCatching {
+            initAll()
+            apis = allProviders.distinctBy { it }
+        }
+        runCatching {
+            org.schabi.newpipe.extractor.NewPipe.init(com.lagradost.cloudstream3.DownloaderTestImpl.getInstance())
+        }
+        runCatching { act.loadCache() }
+    }, "worker-warmup").apply { isDaemon = true; start() }
+
+    /**
      * Synchronous engine start for headless tools and automated tests: initializes the runtime,
      * attaches [MainActivity], and runs [onCreate] on the calling thread.
      */

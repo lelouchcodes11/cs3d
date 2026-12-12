@@ -183,9 +183,166 @@ object IsolatedHost {
     private val startScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     private var starting: kotlinx.coroutines.Deferred<RpcPeer?>? = null
 
+    // ---- idle eviction & active-work tracking --------------------------------------------------------------------------------------------------
+
+    internal const val DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000L
+    internal const val DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS = 60_000L
+    internal const val DEFAULT_IDLE_CHECK_INTERVAL_MS = 15_000L
+
+    @Volatile internal var idleTimeoutMs: Long =
+        System.getProperty("cloudstream.worker.idleMs")?.toLongOrNull() ?: DEFAULT_IDLE_TIMEOUT_MS
+
+    @Volatile internal var playbackIdleTimeoutMs: Long =
+        System.getProperty("cloudstream.worker.playbackIdleMs")?.toLongOrNull() ?: DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS
+
+    @Volatile internal var idleCheckIntervalMs: Long =
+        System.getProperty("cloudstream.worker.idleCheckMs")?.toLongOrNull() ?: DEFAULT_IDLE_CHECK_INTERVAL_MS
+
+    @Volatile internal var clock: () -> Long = System::currentTimeMillis
+
+    @Volatile internal var isDirectPlaybackActive: () -> Boolean = {
+        runCatching { com.lagradost.desktop.player.MpvPlayer.active?.getIsPlaying() == true }.getOrDefault(false)
+    }
+
+    /** Optional test hook to supply a worker [RpcPeer] without launching a Windows AppContainer process. */
+    @Volatile internal var startWorkerOverride: (suspend () -> RpcPeer)? = null
+
+    private val inFlightRpcs = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activePrepares = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activeInterceptorStreams: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val activeVerifiers: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    @Volatile private var lastActivityAt: Long = System.currentTimeMillis()
+    @Volatile private var idleMonitorJob: kotlinx.coroutines.Job? = null
+
+    internal fun touchActivity() {
+        lastActivityAt = clock()
+    }
+
+    internal fun beginPrepare() {
+        activePrepares.incrementAndGet()
+        touchActivity()
+    }
+
+    internal fun endPrepare() {
+        activePrepares.updateAndGet { if (it > 0) it - 1 else 0 }
+        touchActivity()
+    }
+
+    internal fun onInterceptorOpened(id: Long) {
+        activeInterceptorStreams.add(id)
+        touchActivity()
+    }
+
+    internal fun onInterceptorClosed(id: Long) {
+        activeInterceptorStreams.remove(id)
+        touchActivity()
+    }
+
+    internal fun onVerifierStarted(id: String) {
+        activeVerifiers.add(id)
+        touchActivity()
+    }
+
+    internal fun onVerifierStopped(id: String) {
+        activeVerifiers.remove(id)
+        touchActivity()
+    }
+
+    internal fun isIdleEligible(): Boolean {
+        val activePeer = ready ?: peer ?: return false
+        if (activePeer.isClosed) return false
+        if (inFlightRpcs.get() > 0) return false
+        if (activePrepares.get() > 0) return false
+        if (activeInterceptorStreams.isNotEmpty()) return false
+        if (activeVerifiers.isNotEmpty()) return false
+        if (activeWebviews.isNotEmpty()) return false
+        if (synchronized(loading) { loading.isNotEmpty() }) return false
+        if (RemoteBrowserHost.activePageCount() > 0) return false
+        if (activePeer.activeCallCount() > 0) return false
+        return true
+    }
+
+    internal fun effectiveIdleTimeoutMs(): Long =
+        if (isDirectPlaybackActive()) playbackIdleTimeoutMs else idleTimeoutMs
+
+    /**
+     * Stops the worker when it has been idle longer than [effectiveIdleTimeoutMs] with zero active RPCs,
+     * interceptors, verifiers, remote browser pages, or update preparations.
+     * @return true if the worker was evicted.
+     */
+    internal fun maybeEvictIdle(): Boolean {
+        val timeout = effectiveIdleTimeoutMs()
+        if (timeout <= 0L) return false
+        if (!isIdleEligible()) return false
+        val idleFor = clock() - lastActivityAt
+        if (idleFor < timeout) return false
+        if (!startLock.tryLock()) return false
+        try {
+            val currentTimeout = effectiveIdleTimeoutMs()
+            if (currentTimeout <= 0L || !isIdleEligible()) return false
+            val elapsed = clock() - lastActivityAt
+            if (elapsed < currentTimeout) return false
+            Log.i(TAG, "stopping idle extension sandbox after ${elapsed / 1000}s (playback=${isDirectPlaybackActive()})")
+            stop()
+            return true
+        } finally {
+            startLock.unlock()
+        }
+    }
+
+    private fun startIdleMonitor() {
+        val interval = idleCheckIntervalMs
+        if (interval <= 0L || (idleTimeoutMs <= 0L && playbackIdleTimeoutMs <= 0L)) return
+        synchronized(this) {
+            if (idleMonitorJob?.isActive == true) return
+            idleMonitorJob = startScope.launch {
+                while (true) {
+                    kotlinx.coroutines.delay(idleCheckIntervalMs.coerceAtLeast(100L))
+                    if (ready == null && peer == null) break
+                    if (maybeEvictIdle()) break
+                }
+            }
+        }
+    }
+
+    private fun cancelIdleMonitor() {
+        synchronized(this) {
+            idleMonitorJob?.cancel()
+            idleMonitorJob = null
+        }
+    }
+
+    internal fun resetIdleStateForTest() {
+        stop()
+        synchronized(loaded) { loaded.clear() }
+        synchronized(loading) { loading.clear() }
+        synchronized(settingsPaths) { settingsPaths.clear() }
+        inFlightRpcs.set(0)
+        activePrepares.set(0)
+        activeInterceptorStreams.clear()
+        activeVerifiers.clear()
+        failedStarts = 0
+        lastFailedStart = 0L
+        lastError = null
+        idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS
+        playbackIdleTimeoutMs = DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS
+        idleCheckIntervalMs = DEFAULT_IDLE_CHECK_INTERVAL_MS
+        clock = System::currentTimeMillis
+        isDirectPlaybackActive = {
+            runCatching { com.lagradost.desktop.player.MpvPlayer.active?.getIsPlaying() == true }.getOrDefault(false)
+        }
+        startWorkerOverride = null
+        touchActivity()
+    }
+
+    private fun isWorkerAlive(p: RpcPeer?): Boolean {
+        if (p == null || p.isClosed) return false
+        return if (startWorkerOverride != null) true else process?.isAlive() == true
+    }
+
     /** The sandbox process, started (or started again after it ended). Null when it cannot be started here: the extensions then run in the app. */
     private suspend fun ensureRunning(): RpcPeer? {
-        ready?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
+        ready?.takeIf { isWorkerAlive(it) }?.let { return it }
         val start = synchronized(this) {
             starting?.takeIf { it.isActive } ?: startScope.async { startLock.withLock { startAndReload() } }.also { starting = it }
         }
@@ -193,11 +350,29 @@ object IsolatedHost {
     }
 
     private suspend fun startAndReload(): RpcPeer? {
-        ready?.takeIf { !it.isClosed && process?.isAlive() == true }?.let { return it }
+        ready?.takeIf { isWorkerAlive(it) }?.let { return it }
         // a start that just failed is not repeated for every extension that loads (twenty of them made twenty processes that died the same way): it is tried again after a pause
         if (failedStarts > 0 && System.currentTimeMillis() - lastFailedStart < pauseAfterFailure()) return null
         val started = try {
-            start()
+            val override = startWorkerOverride
+            if (override != null) {
+                stopping = false
+                val rpc = override()
+                rpc.onClosed = { _ ->
+                    if (peer === rpc) peer = null
+                    if (ready === rpc) ready = null
+                    activeInterceptorStreams.clear()
+                    activeVerifiers.clear()
+                    RemoteBrowserHost.closeFor(null)
+                }
+                peer = rpc
+                settingsHash = 0
+                lastSentSettings = null
+                sentCooldownEpoch = cooldownEpoch.get()
+                rpc
+            } else {
+                start()
+            }
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (t: Throwable) {
@@ -230,6 +405,8 @@ object IsolatedHost {
             return null
         }
         ready = started
+        touchActivity()
+        startIdleMonitor()
         return started
     }
 
@@ -255,6 +432,8 @@ object IsolatedHost {
         rpc.onClosed = { reason ->
             if (peer === rpc) peer = null
             if (ready === rpc) ready = null
+            activeInterceptorStreams.clear()
+            activeVerifiers.clear()
             RemoteBrowserHost.closeFor(null)
             reportEnd(child, reason)
         }
@@ -300,43 +479,24 @@ object IsolatedHost {
         val classpathText = System.getProperty("cloudstream.worker.classpathFile")?.let { File(it).readText() }
             ?: System.getProperty("java.class.path").orEmpty()
         val classpath = classpathText.split(File.pathSeparator).filter { it.isNotBlank() }
-        val readable = LinkedHashSet<File>()
-        readable += javaHome
-        classpath.forEach { readable += File(it) }
-        // the program files of Windows already let every app container read; elsewhere the user owns the folder and can grant
-        // what the program may use is checked against Windows' own access lists at every start, not remembered: a runtime or app folder that was replaced (an update, a new
-        // build) has lost the rights it had, and a program that cannot read its own Java runtime dies at once. A folder with thousands of files is granted once (the right is
-        // inherited by what is in it), a file is granted when it has none.
         fun grantOnce(f: File, write: Boolean): Boolean = AppContainerLauncher.hasAccess(container, f, write) || AppContainerLauncher.grant(container, f, write)
         runCatching { File(workerRoot, "granted.txt").delete() } // the list of an earlier version
         // the program files of Windows already let every app container read; elsewhere the user owns the folder and can grant
-        for (f in readable) if (!grantOnce(f, false) && !f.invariantSeparatorsPath.startsWith("C:/Program Files", ignoreCase = true)) Log.w(TAG, "no read access could be granted on ${f.path}")
+        ensureReadableAccess(
+            javaHome = javaHome,
+            classpath = classpath,
+            appOwnedRoots = defaultAppOwnedRoots(javaHome),
+            hasAccess = { f, write -> AppContainerLauncher.hasAccess(container, f, write) },
+            grant = { f, write -> AppContainerLauncher.grant(container, f, write) },
+            onWarn = { msg -> Log.w(TAG, msg) },
+        )
         check(grantOnce(data, true)) { "the sandbox's folder could not be opened for it" }
 
-        // JNA unpacks its native library into a temporary file at first use; the sandbox's own folder is not the place for code that it loads: the library
-        // is put there by the app (checked by size), read only for the container, and loaded from it
+        // JNA, Skiko, and Conscrypt native files are staged read-only for the container using metadata/stamp checks
+        // and stream copies so unchanged binaries are never re-read into heap byte arrays on repeated launches.
         val nativeDir = File(workerRoot, "native").also { it.mkdirs() }
-        val dispatch = File(nativeDir, "jnidispatch.dll")
-        IsolatedHost::class.java.getResourceAsStream("/com/sun/jna/win32-x86-64/jnidispatch.dll")?.use { input ->
-            val bytes = input.readBytes()
-            if (!dispatch.isFile || dispatch.length() != bytes.size.toLong()) dispatch.writeBytes(bytes)
-        } ?: error("no JNA library in the app")
-        // the same for the graphics library: an extension's window (its Cloudflare check page, for one) builds views, and a view makes a paint, which loads it
-        // (in the packaged app the library is a file next to the jars, named by -Dskiko.library.path; from the build it is inside a jar)
         val skikoDir = System.getProperty("skiko.library.path")?.let { File(it) }
-        for (name in listOf("skiko-windows-x64.dll", "icudtl.dat")) {
-            val bytes = IsolatedHost::class.java.getResourceAsStream("/" + name)?.use { it.readBytes() }
-                ?: skikoDir?.let { File(it, name) }?.takeIf { it.isFile }?.readBytes() ?: continue
-            val target = File(nativeDir, name)
-            if (!target.isFile || target.length() != bytes.size.toLong()) target.writeBytes(bytes)
-        }
-        // and for the TLS library (Conscrypt, the first TLS provider as in the app: HTTP/2 and the handshake the sites know): it unpacks its own library into the temp folder
-        // when it is not found, and Windows does not load a file that the sandbox itself wrote (see AppContainerLauncher.MITIGATIONS), so the program never had it
-        val conscrypt = File(nativeDir, "conscrypt_openjdk_jni-windows-x86_64.dll")
-        IsolatedHost::class.java.getResourceAsStream("/META-INF/native/conscrypt_openjdk_jni-windows-x86_64.dll")?.use { input ->
-            val bytes = input.readBytes()
-            if (!conscrypt.isFile || conscrypt.length() != bytes.size.toLong()) conscrypt.writeBytes(bytes)
-        } ?: Log.w(TAG, "no Conscrypt library in the app: the sandbox uses the Java TLS")
+        stageNativeFiles(nativeDir = nativeDir, skikoDir = skikoDir)
         grantOnce(nativeDir, false)
 
         val argFile = File(workerRoot, "worker.args")
@@ -395,6 +555,7 @@ object IsolatedHost {
 
     fun stop() {
         stopping = true
+        cancelIdleMonitor()
         // cancel any in-flight start so it cannot finish after stop() and leave a sandbox running
         synchronized(this) { starting?.cancel(); starting = null }
         peer?.close("the app stops it")
@@ -402,6 +563,248 @@ object IsolatedHost {
         peer = null
         ready = null
         process = null
+        activeInterceptorStreams.clear()
+        activeVerifiers.clear()
+    }
+
+    // ---- pre-launch ACL deduplication & native staging helpers ---------------------------------------------------------------------------------
+
+    private const val NATIVE_STAMP_FILE = ".native-stamp-v1"
+
+    internal fun defaultAppOwnedRoots(javaHome: File): Set<File> {
+        val roots = LinkedHashSet<File>()
+        runCatching { roots += javaHome.canonicalFile }
+        runCatching {
+            val codeSource = IsolatedHost::class.java.protectionDomain?.codeSource?.location?.toURI()?.let { File(it).canonicalFile }
+            if (codeSource != null) {
+                val base = if (codeSource.isDirectory) codeSource else codeSource.parentFile
+                if (base != null) {
+                    roots += base
+                    // Packaged installs typically place JARs under <install>/app or <install>/lib
+                    base.parentFile?.takeIf {
+                        base.name.equals("lib", ignoreCase = true) ||
+                            base.name.equals("libs", ignoreCase = true) ||
+                            base.name.equals("app", ignoreCase = true)
+                    }?.let { roots += it }
+                }
+            }
+        }
+        return roots
+    }
+
+    private fun isUnderRoot(dir: File, roots: Set<File>): Boolean {
+        val path = runCatching { dir.canonicalFile.toPath() }.getOrNull() ?: return false
+        return roots.any { root ->
+            val rootPath = runCatching { root.canonicalFile.toPath() }.getOrNull() ?: return@any false
+            path.startsWith(rootPath)
+        }
+    }
+
+    /**
+     * Verifies and grants read-only AppContainer ACLs for [javaHome] and [classpath] without running
+     * per-JAR `GetNamedSecurityInfoW` loops on verified app-owned library directories.
+     *
+     * For any verified app-owned directory containing 2+ classpath JARs, checks the directory and one
+     * sentinel JAR inside it; if the sentinel still lacks read access (e.g. broken inheritance), falls back
+     * to checking every JAR in that directory individually. OS DACLs are always queried live (never cached).
+     */
+    internal fun ensureReadableAccess(
+        javaHome: File,
+        classpath: List<String>,
+        appOwnedRoots: Set<File>,
+        hasAccess: (File, Boolean) -> Boolean,
+        grant: (File, Boolean) -> Boolean,
+        onWarn: (String) -> Unit = { Log.w(TAG, it) },
+    ) {
+        fun grantOnce(f: File): Boolean = hasAccess(f, false) || grant(f, false)
+        fun warnIfDenied(f: File) {
+            if (!f.invariantSeparatorsPath.startsWith("C:/Program Files", ignoreCase = true)) {
+                onWarn("no read access could be granted on ${f.path}")
+            }
+        }
+
+        val checkedDirs = LinkedHashSet<File>()
+        val javaCanonical = runCatching { javaHome.canonicalFile }.getOrDefault(javaHome)
+        checkedDirs += javaCanonical
+        if (!grantOnce(javaHome)) warnIfDenied(javaHome)
+
+        val entries = LinkedHashSet<File>()
+        classpath.forEach { entries += File(it) }
+
+        val jarsByParent = LinkedHashMap<File, MutableList<File>>()
+        val standalone = ArrayList<File>()
+        for (entry in entries) {
+            val parent = entry.parentFile?.let { runCatching { it.canonicalFile }.getOrDefault(it) }
+            if (entry.isFile && entry.extension.equals("jar", ignoreCase = true) && parent != null && isUnderRoot(parent, appOwnedRoots)) {
+                jarsByParent.getOrPut(parent) { ArrayList() }.add(entry)
+            } else {
+                standalone += entry
+            }
+        }
+
+        for ((dir, jars) in jarsByParent) {
+            if (jars.size < 2) {
+                standalone += jars
+                continue
+            }
+            val dirAccessible = if (dir in checkedDirs) true else {
+                checkedDirs += dir
+                grantOnce(dir)
+            }
+            val sentinel = jars.first()
+            if (dirAccessible && hasAccess(sentinel, false)) {
+                continue
+            }
+            // Fallback: inheritance may be broken on this directory; verify each JAR individually.
+            for (jar in jars) {
+                if (!grantOnce(jar)) warnIfDenied(jar)
+            }
+        }
+
+        for (entry in standalone) {
+            val canonical = runCatching { entry.canonicalFile }.getOrDefault(entry)
+            if (entry.isDirectory && canonical in checkedDirs) continue
+            if (entry.isDirectory) checkedDirs += canonical
+            if (!grantOnce(entry)) warnIfDenied(entry)
+        }
+    }
+
+    internal data class NativeSource(
+        val name: String,
+        val size: Long,
+        val signature: String,
+        val openStream: () -> java.io.InputStream,
+    )
+
+    private fun resolveResourceSource(name: String, resourcePath: String, classLoader: ClassLoader): NativeSource? {
+        val url = classLoader.getResource(resourcePath.removePrefix("/")) ?: return null
+        val (size, stamp) = when (url.protocol.lowercase(java.util.Locale.ROOT)) {
+            "jar" -> {
+                val conn = url.openConnection() as? java.net.JarURLConnection
+                val entry = conn?.jarEntry
+                if (entry != null && entry.size >= 0L) {
+                    entry.size to "jar:${entry.size}:${entry.crc}:${conn.lastModified}"
+                } else {
+                    val len = conn?.contentLengthLong ?: -1L
+                    len to "jar:$len:${conn?.lastModified ?: 0L}"
+                }
+            }
+            "file" -> {
+                val file = runCatching { File(url.toURI()) }.getOrNull()
+                if (file != null && file.isFile) {
+                    file.length() to "file:${file.length()}:${file.lastModified()}"
+                } else {
+                    -1L to "file:-1:0"
+                }
+            }
+            else -> {
+                val conn = url.openConnection()
+                conn.contentLengthLong to "url:${conn.contentLengthLong}:${conn.lastModified}"
+            }
+        }
+        return NativeSource(name, size, stamp) {
+            classLoader.getResourceAsStream(resourcePath.removePrefix("/"))
+                ?: url.openStream()
+        }
+    }
+
+    private fun resolveFileSource(name: String, file: File): NativeSource? {
+        if (!file.isFile) return null
+        val len = file.length()
+        return NativeSource(name, len, "fs:$len:${file.lastModified()}") { file.inputStream() }
+    }
+
+    private fun readNativeStamp(stampFile: File): MutableMap<String, String> {
+        val map = LinkedHashMap<String, String>()
+        if (!stampFile.isFile) return map
+        runCatching {
+            stampFile.forEachLine(Charsets.UTF_8) { line ->
+                val idx = line.indexOf('=')
+                if (idx > 0) map[line.substring(0, idx)] = line.substring(idx + 1)
+            }
+        }
+        return map
+    }
+
+    private fun writeNativeStamp(stampFile: File, map: Map<String, String>) {
+        val content = map.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        val tmp = File(stampFile.parentFile, stampFile.name + ".tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        runCatching {
+            java.nio.file.Files.move(tmp.toPath(), stampFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }.onFailure {
+            stampFile.writeText(content, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun streamCopyTo(source: NativeSource, target: File) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        try {
+            source.openStream().use { input ->
+                tmp.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                }
+            }
+            runCatching {
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }.onFailure {
+                // Fallback if move fails on a locked/unreplaceable target
+                source.openStream().use { input ->
+                    target.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 16 * 1024)
+                    }
+                }
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
+    internal fun stageNativeSources(nativeDir: File, sources: List<NativeSource>): Set<String> {
+        nativeDir.mkdirs()
+        val stampFile = File(nativeDir, NATIVE_STAMP_FILE)
+        val stamps = readNativeStamp(stampFile)
+        val copied = LinkedHashSet<String>()
+        var stampDirty = false
+        for (source in sources) {
+            val target = File(nativeDir, source.name)
+            val matches = source.size >= 0L &&
+                target.isFile &&
+                target.length() == source.size &&
+                stamps[source.name] == source.signature
+            if (matches) continue
+            streamCopyTo(source, target)
+            val recordedSignature = if (source.size >= 0L) source.signature else "len:${target.length()}"
+            stamps[source.name] = recordedSignature
+            copied += source.name
+            stampDirty = true
+        }
+        if (stampDirty) writeNativeStamp(stampFile, stamps)
+        return copied
+    }
+
+    internal fun stageNativeFiles(
+        nativeDir: File,
+        skikoDir: File?,
+        classLoader: ClassLoader = IsolatedHost::class.java.classLoader,
+    ): Set<String> {
+        val sources = ArrayList<NativeSource>(4)
+        sources += resolveResourceSource("jnidispatch.dll", "/com/sun/jna/win32-x86-64/jnidispatch.dll", classLoader)
+            ?: error("no JNA library in the app")
+        for (name in listOf("skiko-windows-x64.dll", "icudtl.dat")) {
+            val src = resolveResourceSource(name, "/$name", classLoader)
+                ?: skikoDir?.let { resolveFileSource(name, File(it, name)) }
+                ?: continue
+            sources += src
+        }
+        val conscrypt = resolveResourceSource("conscrypt_openjdk_jni-windows-x86_64.dll", "/META-INF/native/conscrypt_openjdk_jni-windows-x86_64.dll", classLoader)
+        if (conscrypt != null) {
+            sources += conscrypt
+        } else {
+            Log.w(TAG, "no Conscrypt library in the app: the sandbox uses the Java TLS")
+        }
+        return stageNativeSources(nativeDir, sources)
     }
 
     // ---- the app's settings that extensions read ------------------------------------------------------------------------------------------------
@@ -553,11 +956,15 @@ object IsolatedHost {
     }
 
     suspend fun loadPlugin(spec: Spec): Loaded {
+        inFlightRpcs.incrementAndGet()
+        touchActivity()
         synchronized(loading) { loading += spec.path }
         try {
             return loadPluginNow(spec)
         } finally {
             synchronized(loading) { loading -= spec.path }
+            inFlightRpcs.updateAndGet { if (it > 0) it - 1 else 0 }
+            touchActivity()
         }
     }
 
@@ -567,8 +974,10 @@ object IsolatedHost {
         while (true) {
             val rpc = ensureRunning() ?: return Loaded.Unavailable
             // the container may read this file and nothing else of the extension folders
-            val container = AppContainerLauncher.container(CONTAINER)
-            if (!AppContainerLauncher.hasAccess(container, File(spec.path), false)) AppContainerLauncher.grant(container, File(spec.path), write = false)
+            if (startWorkerOverride == null) {
+                val container = AppContainerLauncher.container(CONTAINER)
+                if (!AppContainerLauncher.hasAccess(container, File(spec.path), false)) AppContainerLauncher.grant(container, File(spec.path), write = false)
+            }
             try {
                 reply = rpc.call("loadPlugin", loadBody(spec), 180_000)
                 break
@@ -591,9 +1000,18 @@ object IsolatedHost {
     /** The sandbox converts the code of an extension file ahead of loading it (see Isolation.prepareUpdate); nothing happens when it is not running */
     suspend fun prepare(path: String) {
         val rpc = peer?.takeIf { !it.isClosed } ?: return
-        val container = AppContainerLauncher.container(CONTAINER)
-        if (!AppContainerLauncher.hasAccess(container, File(path), false)) AppContainerLauncher.grant(container, File(path), write = false)
-        rpc.call("prepare", mapper.createObjectNode().put("path", path), 120_000)
+        inFlightRpcs.incrementAndGet()
+        touchActivity()
+        try {
+            if (startWorkerOverride == null) {
+                val container = AppContainerLauncher.container(CONTAINER)
+                if (!AppContainerLauncher.hasAccess(container, File(path), false)) AppContainerLauncher.grant(container, File(path), write = false)
+            }
+            rpc.call("prepare", mapper.createObjectNode().put("path", path), 120_000)
+        } finally {
+            inFlightRpcs.updateAndGet { if (it > 0) it - 1 else 0 }
+            touchActivity()
+        }
     }
 
     suspend fun unloadPlugin(path: String) {
@@ -601,38 +1019,62 @@ object IsolatedHost {
         synchronized(settingsPaths) { settingsPaths -= path }
         RemoteBrowserHost.closeFor(path)
         val rpc = peer?.takeIf { !it.isClosed } ?: return
-        runCatching { rpc.call("unloadPlugin", mapper.createObjectNode().put("path", path), 30_000) }
+        inFlightRpcs.incrementAndGet()
+        touchActivity()
+        try {
+            runCatching { rpc.call("unloadPlugin", mapper.createObjectNode().put("path", path), 30_000) }
+        } finally {
+            inFlightRpcs.updateAndGet { if (it > 0) it - 1 else 0 }
+            touchActivity()
+        }
     }
 
     /** Sends [op] only when the sandbox process is currently running (used for cleanup like `verifierStop` so a dead sandbox is not restarted). */
     internal suspend fun callIfRunning(op: String, body: Any, timeoutMs: Long): JsonNode? {
         val rpc = peer?.takeIf { !it.isClosed } ?: return null
-        return rpc.call(op, body, timeoutMs)
+        inFlightRpcs.incrementAndGet()
+        touchActivity()
+        try {
+            return rpc.call(op, body, timeoutMs)
+        } finally {
+            inFlightRpcs.updateAndGet { if (it > 0) it - 1 else 0 }
+            touchActivity()
+        }
     }
 
     /** A call for an extension in the sandbox; [onEvent] gets what it sends while the call is open (a link, a subtitle) */
     suspend fun call(op: String, body: Any, timeoutMs: Long, onEvent: ((String, JsonNode) -> Unit)? = null): JsonNode {
-        var attempt = 0
-        // what the first try already handed over (links, subtitles) would come a second time from a retry: the source list showed them twice
-        val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
-        val events: ((String, JsonNode) -> Unit)? = onEvent?.let { handler -> { op, node -> delivered.set(true); handler(op, node) } }
-        while (true) {
-            val rpc = ensureRunning() ?: throw IllegalStateException("the extension sandbox is not available")
-            try {
-                syncCooldowns(rpc)
-                syncSettings(rpc)
-                return rpc.call(op, body, timeoutMs, events)
-            } catch (t: IllegalStateException) {
-                // the process ended while it was working (a crash of the Java runtime in it): it is started again, with its extensions, and the request is made once more
-                if (attempt++ >= 1 || !rpc.isClosed || delivered.get()) throw t
-                Log.w(TAG, "the sandbox ended during $op: starting it again")
+        inFlightRpcs.incrementAndGet()
+        touchActivity()
+        try {
+            var attempt = 0
+            // what the first try already handed over (links, subtitles) would come a second time from a retry: the source list showed them twice
+            val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
+            val events: ((String, JsonNode) -> Unit)? = onEvent?.let { handler -> { op, node -> delivered.set(true); handler(op, node) } }
+            while (true) {
+                val rpc = ensureRunning() ?: throw IllegalStateException("the extension sandbox is not available")
+                try {
+                    if (startWorkerOverride == null) {
+                        syncCooldowns(rpc)
+                        syncSettings(rpc)
+                    }
+                    return rpc.call(op, body, timeoutMs, events)
+                } catch (t: IllegalStateException) {
+                    // the process ended while it was working (a crash of the Java runtime in it): it is started again, with its extensions, and the request is made once more
+                    if (attempt++ >= 1 || !rpc.isClosed || delivered.get()) throw t
+                    Log.w(TAG, "the sandbox ended during $op: starting it again")
+                }
             }
+        } finally {
+            inFlightRpcs.updateAndGet { if (it > 0) it - 1 else 0 }
+            touchActivity()
         }
     }
 
     // ---- what the sandbox may ask of the app ------------------------------------------------------------------------------------------------
 
     private suspend fun serve(req: RpcPeer.Incoming): JsonNode? {
+        touchActivity()
         val b = req.body
         return when (req.op) {
             "toast" -> {

@@ -72,6 +72,8 @@ class RpcPeer(
 
     val isClosed: Boolean get() = closed.get()
 
+    internal fun activeCallCount(): Int = pending.size + running.size
+
     /** Told once when the pipe ends (the other program ended or sent something that is not a message) */
     @Volatile var onClosed: ((String) -> Unit)? = null
 

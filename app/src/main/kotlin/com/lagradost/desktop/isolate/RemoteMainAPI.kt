@@ -252,6 +252,7 @@ class RemoteMainAPI internal constructor(
         if (!meta.hasVerifier) throw NotImplementedError("An operation is not implemented.")
         val handleId = UUID.randomUUID().toString()
         var shouldStop = false
+        IsolatedHost.onVerifierStarted(handleId)
         try {
             try {
                 rpcCall("verifierStart", body("id" to handleId, "data" to extractorData), VERIFIER_START_TIMEOUT_MS, null)
@@ -265,10 +266,12 @@ class RemoteMainAPI internal constructor(
                     runCatching { rpcCallIfRunning("verifierStop", body("id" to handleId), VERIFIER_STOP_TIMEOUT_MS) }
                 }
                 shouldStop = false
+                IsolatedHost.onVerifierStopped(handleId)
                 return target.extractorVerifierJob(extractorData)
             }
             awaitCancellation()
         } finally {
+            IsolatedHost.onVerifierStopped(handleId)
             if (shouldStop) {
                 withContext(NonCancellable) {
                     runCatching { rpcCallIfRunning("verifierStop", body("id" to handleId), VERIFIER_STOP_TIMEOUT_MS) }

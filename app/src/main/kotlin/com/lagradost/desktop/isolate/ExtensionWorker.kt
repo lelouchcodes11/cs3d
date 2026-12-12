@@ -55,7 +55,22 @@ object ExtensionWorker {
      * the extension does not load at all)
      */
     @Volatile internal var pluginContext: android.content.Context? = null
-    @Volatile private var appliedDns: Int = -1
+    @Volatile internal var appliedDns: Int = -1
+    private val clientInitLock = Any()
+
+    internal fun ensureHttpClientsInitialized(ctx: android.content.Context = pluginContext ?: AndroidRuntime.context) {
+        if (appliedDns != -1) return
+        synchronized(clientInitLock) {
+            if (appliedDns != -1) return
+            val defaultPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+            val dns = runCatching { defaultPrefs.getInt(ctx.getString(R.string.dns_key), 0) }.getOrDefault(0)
+            appliedDns = dns
+            app.initClient(ctx, ignoreSSL = false)
+            @OptIn(UnsafeSSL::class)
+            insecureApp.initClient(ctx, ignoreSSL = true)
+            Log.i(TAG, "initialized HTTP clients in the sandbox (DNS=$dns)")
+        }
+    }
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -64,11 +79,11 @@ object ExtensionWorker {
         System.setOut(System.err)
         System.setProperty("java.awt.headless", "true")
         val dataDir = File(System.getProperty("cloudstream.data") ?: error("no data folder"))
-        val activity = DesktopBootstrap.init(dataDir)
+        val activity = DesktopBootstrap.initWorker(dataDir)
         pluginContext = activity
         AndroidRuntime.host = WorkerUiHost
-        DesktopBootstrap.onCreate(activity, loadPlugins = false, activityLifecycle = false)
-        appliedDns = runCatching { androidx.preference.PreferenceManager.getDefaultSharedPreferences(activity).getInt(activity.getString(R.string.dns_key), 0) }.getOrDefault(0)
+        DesktopBootstrap.onCreateWorker(activity)
+        appliedDns = -1
         val rpc = RpcPeer("worker", System.`in`, protocolOut) { handle(it) }
         peer = rpc
         rpc.onClosed = { reason -> System.err.println("worker: $reason"); exitProcess(0) }
@@ -82,6 +97,7 @@ object ExtensionWorker {
             throw UnsupportedOperationException("a browser is not available in the extension sandbox")
         }
         rpc.start()
+        DesktopBootstrap.warmWorkerAsync(activity)
         System.err.println("worker: ready (pid ${ProcessHandle.current().pid()})")
         Thread.currentThread().join()
     }
@@ -147,9 +163,20 @@ object ExtensionWorker {
         return when (req.op) {
             "ping" -> mapper.createObjectNode().put("pid", ProcessHandle.current().pid())
             // how much of its memory the program uses (the app shows it in the log when something is slow)
-            "stats" -> Runtime.getRuntime().let { r -> mapper.createObjectNode().put("usedMb", (r.totalMemory() - r.freeMemory()) / 1_048_576).put("committedMb", r.totalMemory() / 1_048_576).put("maxMb", r.maxMemory() / 1_048_576).put("threads", Thread.activeCount()) }
+            "stats" -> Runtime.getRuntime().let { r ->
+                mapper.createObjectNode()
+                    .put("usedMb", (r.totalMemory() - r.freeMemory()) / 1_048_576)
+                    .put("committedMb", r.totalMemory() / 1_048_576)
+                    .put("maxMb", r.maxMemory() / 1_048_576)
+                    .put("threads", Thread.activeCount())
+                    .put("openInterceptors", WorkerInterceptors.openCount())
+                    .put("activeVerifiers", WorkerVerifiers.activeCount())
+            }
             // what the tests ask: what this process can do on the PC (only when the app that started it asked for the probe)
-            "probe" -> if (System.getProperty("cloudstream.workerprobe") != null) SandboxProbe.run(b) else error("unknown operation probe")
+            "probe" -> if (System.getProperty("cloudstream.workerprobe") != null) {
+                if (b.hasNonNull("trace")) ensureHttpClientsInitialized()
+                SandboxProbe.run(b)
+            } else error("unknown operation probe")
             "settings" -> {
                 applySettings(b)
                 providerMainPagesSnapshot()
@@ -268,16 +295,18 @@ object ExtensionWorker {
                 merge(ctx.getSharedPreferences(name, 0), values)
             }
         }
-        // settings that take effect only when the HTTP client or provider config is updated (the worker started before it received the app's settings,
-        // and the user can also change DNS at runtime without restarting)
+        // settings that take effect only when the HTTP client or provider config is updated (the worker starts before receiving the app's settings
+        // so HTTP clients are initialized once on initial sync, and rebuilt only when DNS changes at runtime)
         runCatching {
             val dns = defaultPrefs.getInt(ctx.getString(R.string.dns_key), 0)
-            if (dns != appliedDns) {
-                appliedDns = dns
-                app.initClient(ctx, ignoreSSL = false)
-                @OptIn(UnsafeSSL::class)
-                insecureApp.initClient(ctx, ignoreSSL = true)
-                Log.i(TAG, "applied DNS setting $dns in the sandbox")
+            synchronized(clientInitLock) {
+                if (dns != appliedDns) {
+                    appliedDns = dns
+                    app.initClient(ctx, ignoreSSL = false)
+                    @OptIn(UnsafeSSL::class)
+                    insecureApp.initClient(ctx, ignoreSSL = true)
+                    Log.i(TAG, "applied DNS setting $dns in the sandbox")
+                }
             }
             MainAPI.settingsForProvider.enableAdult = defaultPrefs.getBoolean(ctx.getString(R.string.enable_nsfw_on_providers_key), false)
         }
@@ -322,6 +351,7 @@ object ExtensionWorker {
     }
 
     private suspend fun loadPlugin(b: JsonNode): JsonNode {
+        ensureHttpClientsInitialized()
         val path = b.get("path").asText()
         val data = PluginData(b.get("internalName").asText(), b.get("url")?.asText(), true, path, -1)
         val loaded = PluginManager.loadPluginFile(pluginContext ?: AndroidRuntime.context, File(path), data)
