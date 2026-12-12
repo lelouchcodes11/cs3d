@@ -213,13 +213,17 @@ fun GroupBuilder.windowItems() {
 @Composable
 fun GroupBuilder.videoItems() {
     fun changed() = Appearance.save()
+    val isWindows = com.lagradost.desktop.DesktopPlatform.isWindows
     val gpuAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
+    val nativeBroken = com.lagradost.desktop.ui.screens.player.NativeVideo.broken
     val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = null)
     val gpuNote = when {
-        !com.lagradost.desktop.DesktopPlatform.isWindows ->
+        !isWindows ->
             "\nOnly available on Windows."
         !gpuAllowed ->
             "\nOverridden by safe graphics mode for this run (switch Graphics renderer in Settings > General > Performance and restart to use it)."
+        nativeBroken ->
+            "\nFailed for this run; using the standard player until you restart the app."
         else -> ""
     }
     val hwdecNote = if (!com.lagradost.desktop.platform.Graphics.hwdecAllowed) {
@@ -229,12 +233,16 @@ fun GroupBuilder.videoItems() {
         ToggleSwitch(Appearance.nativePlayer, { Appearance.nativePlayer = it; changed() })
     }
     val upscalerBadge: String? = when {
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform -> "Windows only"
         upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics -> "Paused (safe graphics)"
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedByNativeFailure -> "Paused (GPU player failed)"
         upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff -> "Inactive"
         upscalerStatus.heavyOnLowEnd -> "Heavy GPU load"
         else -> null
     }
-    val showUpscalerBelow = !gpuAllowed ||
+    val showUpscalerBelow = upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform ||
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics ||
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedByNativeFailure ||
         upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff ||
         upscalerStatus.heavyOnLowEnd
     card(
@@ -245,27 +253,39 @@ fun GroupBuilder.videoItems() {
         below = if (showUpscalerBelow) {
             {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!gpuAllowed) {
-                        CautionNote("Paused by safe graphics mode for this run. Switch Graphics renderer in Settings > General > Performance and restart to use GPU upscaling.")
-                        Button(
-                            "Open Performance settings",
-                            { SettingsNav.page = "general" },
-                            kind = ButtonKind.Standard,
-                            height = 30.dp,
-                        )
-                    } else if (upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff) {
-                        CautionNote("Native GPU player is off, so ${upscalerStatus.shortModeLabel} will not run until you enable it.")
-                        Button(
-                            "Enable Native GPU player",
-                            {
-                                Appearance.nativePlayer = true
-                                changed()
-                            },
-                            kind = ButtonKind.Standard,
-                            height = 30.dp,
-                        )
+                    when (upscalerStatus.state) {
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform -> {
+                            CautionNote("GPU upscaling is only available on Windows.")
+                        }
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics -> {
+                            CautionNote("Paused by safe graphics mode for this run. Switch Graphics renderer in Settings > General > Performance and restart to use GPU upscaling.")
+                            Button(
+                                "Open Performance settings",
+                                { SettingsNav.page = "general" },
+                                kind = ButtonKind.Standard,
+                                height = 30.dp,
+                            )
+                        }
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedByNativeFailure -> {
+                            CautionNote("Native GPU player failed for this run, so GPU upscaling is paused until you restart the app.")
+                        }
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff -> {
+                            CautionNote("Native GPU player is off, so ${upscalerStatus.shortModeLabel} will not run until you enable it.")
+                            Button(
+                                "Enable Native GPU player",
+                                {
+                                    if (isWindows && gpuAllowed && !nativeBroken) {
+                                        Appearance.nativePlayer = true
+                                        changed()
+                                    }
+                                },
+                                kind = ButtonKind.Standard,
+                                height = 30.dp,
+                            )
+                        }
+                        else -> Unit
                     }
-                    if (upscalerStatus.heavyOnLowEnd) {
+                    if (upscalerStatus.heavyOnLowEnd && upscalerStatus.state != com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform) {
                         CautionNote("Low-end PC mode is active: ${Appearance.upscaler.label} has a heavy GPU load and may drop frames.")
                     }
                 }

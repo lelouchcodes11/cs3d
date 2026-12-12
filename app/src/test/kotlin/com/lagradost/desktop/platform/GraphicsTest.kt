@@ -221,10 +221,11 @@ class GraphicsTest {
 
     @Test
     fun gpuPlayerPromptIsGatedToWindowsWithGpuVideoAllowed() {
-        assertTrue(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = true, gpuVideoAllowed = true))
-        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = true, gpuVideoAllowed = false))
-        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = false, gpuVideoAllowed = true))
-        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = false, gpuVideoAllowed = false))
+        assertTrue(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = true, gpuVideoAllowed = true, nativeBroken = false))
+        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = true, gpuVideoAllowed = true, nativeBroken = true))
+        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = true, gpuVideoAllowed = false, nativeBroken = false))
+        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = false, gpuVideoAllowed = true, nativeBroken = false))
+        assertFalse(com.lagradost.desktop.ui.screens.player.PlayerSession.canOfferGpuPlayer(isWindows = false, gpuVideoAllowed = false, nativeBroken = false))
     }
 
     @Test

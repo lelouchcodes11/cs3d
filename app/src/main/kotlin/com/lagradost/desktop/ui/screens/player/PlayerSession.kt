@@ -140,10 +140,13 @@ class PlayerSession(
                     },
                 )
             } else {
-                val message = if (com.lagradost.desktop.DesktopPlatform.isWindows) {
-                    "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
-                } else {
-                    "The picture was made lighter and still does not keep up. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                val message = when {
+                    com.lagradost.desktop.DesktopPlatform.isWindows && !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed ->
+                        "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                    com.lagradost.desktop.DesktopPlatform.isWindows && NativeVideo.broken ->
+                        "The picture was made lighter and still does not keep up. The native GPU player failed for this run, so the standard player is being used. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                    else ->
+                        "The picture was made lighter and still does not keep up. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
                 }
                 com.lagradost.desktop.ui.fluent.Overlays.show(
                     com.lagradost.desktop.ui.fluent.Overlays.Dialog(
@@ -2734,7 +2737,8 @@ class PlayerSession(
         internal fun canOfferGpuPlayer(
             isWindows: Boolean = com.lagradost.desktop.DesktopPlatform.isWindows,
             gpuVideoAllowed: Boolean = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed,
-        ): Boolean = isWindows && gpuVideoAllowed
+            nativeBroken: Boolean = NativeVideo.broken,
+        ): Boolean = isWindows && gpuVideoAllowed && !nativeBroken
         const val VOLUME_KEY = "desktop_player_volume"
         const val AUDIO_LANG_KEY = "desktop_player_audio_lang"
         const val SPEED_KEY_PREFIX = "desktop_player_speed:"

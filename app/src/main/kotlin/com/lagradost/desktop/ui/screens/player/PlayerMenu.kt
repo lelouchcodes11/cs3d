@@ -467,23 +467,94 @@ private fun CompressorPage() {
     }
 }
 
+/** Soft-amber caution banner inside the dark player menu */
+@Composable
+private fun MenuCautionBanner(text: String) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .background(Fluent.colors.caution.copy(alpha = 0.14f), shape)
+            .border(1.dp, Fluent.colors.caution.copy(alpha = 0.30f), shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(Icons.Warning, Modifier.padding(top = 1.dp), size = 14.dp, tint = Fluent.colors.caution)
+        FText(text, style = Fluent.type.caption, color = Fluent.colors.caution)
+    }
+}
+
+/** Full-width secondary action button inside the dark player menu */
+@Composable
+private fun MenuActionButton(text: String, onClick: () -> Unit) {
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .height(34.dp)
+            .clip(shape)
+            .background(if (hovered) Color(0x30FFFFFF) else Color(0x1CFFFFFF), shape)
+            .border(1.dp, MenuColors.border, shape)
+            .fluentClickable(source, true, shape, Role.Button, onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        FText(text, style = Fluent.type.bodyStrong, color = MenuColors.text, maxLines = 1, softWrap = false)
+    }
+}
+
 /** How the picture is enlarged: mpv's own filters, FSR, or Anime4K's neural filters (modes A, B, C). A click applies at once on the native GPU player */
 @Composable
-private fun UpscalingPage() {
+internal fun UpscalingPage(activeSessionNative: Boolean? = com.lagradost.desktop.player.MpvPlayer.active?.native) {
     val pick = Appearance.upscaler
-    val gpuAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
-    val sessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native == true
+    val status = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = activeSessionNative)
     val lowEnd = Appearance.light
     Column(Modifier.verticalScrollIfNeeded()) {
-        if (!gpuAllowed) {
-            Note("Safe graphics mode is active: GPU upscaling is disabled for this run. Your choice will apply after you switch back to a hardware renderer (Settings > General > Performance) and restart.")
-        } else if (!sessionNative) {
-            val pendingText = if (pick != Upscaler.Off) {
-                "This video is using the standard player. ${pick.label.substringBefore(" (").substringBefore(", ")} is saved and will start on the next video."
-            } else {
-                "This video is using the standard player. Picking a mode enables the native GPU player and starts upscaling on the next video."
+        when (status.state) {
+            com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform -> {
+                MenuCautionBanner("GPU upscaling is only available on Windows.")
+                Divider()
             }
-            Note(pendingText)
+            com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics -> {
+                MenuCautionBanner("Safe graphics mode is active: GPU upscaling is disabled for this run. Your choice will apply after you switch back to a hardware renderer (Settings > General > Performance) and restart.")
+                Divider()
+            }
+            com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedByNativeFailure -> {
+                MenuCautionBanner("Native GPU player failed for this run, so GPU upscaling is paused until restart. Your choice is saved for future runs.")
+                Divider()
+            }
+            com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff -> {
+                MenuCautionBanner("Native GPU player is off. ${status.shortModeLabel} is saved, but will not run until you enable it.")
+                MenuActionButton("Enable Native GPU player") {
+                    if (com.lagradost.desktop.DesktopPlatform.isWindows &&
+                        com.lagradost.desktop.platform.Graphics.gpuVideoAllowed &&
+                        !NativeVideo.broken
+                    ) {
+                        Appearance.nativePlayer = true
+                        Appearance.save()
+                    }
+                }
+                Divider()
+            }
+            com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.PendingNextVideo -> {
+                Note("This video is using the standard player. ${status.shortModeLabel} is saved and will start on the next video.")
+            }
+            com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.Off -> {
+                if (activeSessionNative == false) {
+                    val offNote = if (status.nativePlayerPref) {
+                        "This video is using the standard player. Picking a mode will start upscaling on the next video."
+                    } else {
+                        "This video is using the standard player and the native GPU player is off. Pick a mode to save it, then enable the native GPU player."
+                    }
+                    Note(offNote)
+                }
+            }
+            com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.Active -> Unit
         }
         Upscaler.entries.forEach { mode ->
             val heavy = mode.isHeavyOnLowEnd(lowEnd)
@@ -496,10 +567,8 @@ private fun UpscalingPage() {
             ) {
                 if (mode != pick) {
                     Appearance.upscaler = mode
-                    // the scaling filters and shaders are the GPU player's: any mode but Off needs it (the next video when this one is not)
-                    if (gpuAllowed && mode != Upscaler.Off) Appearance.nativePlayer = true
                     Appearance.save()
-                    if (gpuAllowed && sessionNative) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
+                    if (status.canApplyLive) ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
                 }
             }
         }
