@@ -111,6 +111,7 @@ class SubtitleSyncRuntimeTest {
 
     private class FakeSyncTarget(initialDelayMs: Long = 0L) : SubtitleSync.SyncTarget {
         @Volatile override var isReleased: Boolean = false
+        @Volatile override var isPlaybackHealthy: Boolean = true
         @Volatile private var delayMs: Long = initialDelayMs
         val delayReadThreads = java.util.concurrent.CopyOnWriteArrayList<String>()
         val delayWriteThreads = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -310,5 +311,80 @@ class SubtitleSyncRuntimeTest {
         kotlin.test.assertTrue(target.notes.isEmpty())
         kotlin.test.assertTrue(SubtitleSync.state !is SubtitleSync.State.Done)
         kotlin.test.assertTrue(stateWriteThreads.all { it.startsWith("subsync-test-main") }, "State writes: $stateWriteThreads")
+    }
+
+    @Test
+    fun tickDefersAutomaticSyncDuringLowEndOverloadUnhealthyOrBuffering() = kotlinx.coroutines.runBlocking {
+        val target = FakeSyncTarget(initialDelayMs = 0L)
+        var readAheadCalls = 0
+        var lowEnd = true
+        var govLevel = 0
+        var pausedForCache = false
+        SubtitleSync.automatic = true
+        SubtitleSync.activePlayerProvider = { Any() }
+        SubtitleSync.keyProvider = { "movie.mkv|5" }
+        SubtitleSync.lowEndActiveProvider = { lowEnd }
+        SubtitleSync.governorLevelProvider = { govLevel }
+        SubtitleSync.pausedForCacheProvider = { pausedForCache }
+        SubtitleSync.readAheadProvider = { _, _ ->
+            readAheadCalls++
+            10 to null
+        }
+
+        // Low-end mode active -> deferred
+        SubtitleSync.tick(target)
+        assertEquals(0, readAheadCalls)
+
+        // Governor overloaded -> deferred
+        lowEnd = false
+        govLevel = 1
+        SubtitleSync.tick(target)
+        assertEquals(0, readAheadCalls)
+
+        // Main player unhealthy (not playing / loading / low buffer) -> deferred
+        govLevel = 0
+        target.isPlaybackHealthy = false
+        SubtitleSync.tick(target)
+        assertEquals(0, readAheadCalls)
+
+        // Main player paused-for-cache -> deferred
+        target.isPlaybackHealthy = true
+        pausedForCache = true
+        SubtitleSync.tick(target)
+        assertEquals(0, readAheadCalls)
+
+        // All healthy -> automatic sync runs
+        pausedForCache = false
+        SubtitleSync.tick(target)
+        SubtitleSync.currentJob()?.join()
+        drainMain()
+        assertEquals(1, readAheadCalls)
+        assertEquals(-1000L, target.currentDelayMs())
+        assertEquals(SubtitleSync.State.Done(-1000L), SubtitleSync.state)
+    }
+
+    @Test
+    fun manualStartStillRunsDuringLowEndAndGovernorOverload() = kotlinx.coroutines.runBlocking {
+        val target = FakeSyncTarget(initialDelayMs = 200L)
+        var readAheadCalls = 0
+        SubtitleSync.automatic = false
+        SubtitleSync.activePlayerProvider = { Any() }
+        SubtitleSync.keyProvider = { "movie.mkv|6" }
+        SubtitleSync.lowEndActiveProvider = { true }
+        SubtitleSync.governorLevelProvider = { 2 }
+        SubtitleSync.pausedForCacheProvider = { true }
+        target.isPlaybackHealthy = false
+        SubtitleSync.readAheadProvider = { _, _ ->
+            readAheadCalls++
+            5 to null
+        }
+
+        SubtitleSync.start(target)
+        SubtitleSync.currentJob()?.join()
+        drainMain()
+
+        assertEquals(1, readAheadCalls)
+        assertEquals(-300L, target.currentDelayMs())
+        assertEquals(SubtitleSync.State.Done(-500L), SubtitleSync.state)
     }
 }

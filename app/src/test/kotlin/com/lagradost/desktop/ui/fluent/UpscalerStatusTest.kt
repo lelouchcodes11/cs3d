@@ -223,4 +223,36 @@ class UpscalerStatusTest {
             Appearance.nativePlayer = prevNative
         }
     }
+
+    @Test
+    fun lowEndAndGovernorCapsAreReportedInStatusSummaries() {
+        val lowEndCapped = UpscalerStatus.evaluate(
+            upscaler = Upscaler.Anime4kA,
+            gpuVideoAllowed = true,
+            nativePlayerPref = true,
+            activeSessionNative = true,
+            lowEndActive = true,
+        )
+        assertEquals(UpscalerEffectiveState.Active, lowEndCapped.state)
+        assertEquals(Upscaler.Sharp, lowEndCapped.effectiveMode)
+        assertTrue(lowEndCapped.cappedByLowEnd)
+        assertFalse(lowEndCapped.cappedByGovernor)
+        assertEquals("Sharp (Low-end PC)", lowEndCapped.playerMenuSummary())
+        assertEquals("Sharp active · Anime4K · Mode A capped in Low-end PC mode", lowEndCapped.performanceLinkSummary())
+
+        val governorCapped = UpscalerStatus.evaluate(
+            upscaler = Upscaler.Anime4kAHq,
+            gpuVideoAllowed = true,
+            nativePlayerPref = true,
+            activeSessionNative = true,
+            lowEndActive = false,
+            governorCap = Upscaler.Fsr,
+        )
+        assertEquals(UpscalerEffectiveState.Active, governorCapped.state)
+        assertEquals(Upscaler.Fsr, governorCapped.effectiveMode)
+        assertFalse(governorCapped.cappedByLowEnd)
+        assertTrue(governorCapped.cappedByGovernor)
+        assertEquals("FSR + CAS (GPU load)", governorCapped.playerMenuSummary())
+        assertEquals("FSR + CAS active · Anime4K · Mode A capped for GPU load", governorCapped.performanceLinkSummary())
+    }
 }

@@ -417,4 +417,170 @@ class PlaybackGovernorTest {
             ioExecutor.shutdownNow()
         }
     }
+
+    @Test
+    fun nativeGpuCoreStepsDownUpscalerAfterTwoConsecutiveSlowWindowsAndRaisesLevel() = runBlocking {
+        val prevUpscaler = Appearance.upscaler
+        val prevApi = com.lagradost.desktop.platform.Graphics.api
+        val prevFellBack = com.lagradost.desktop.platform.Graphics.fellBack
+        val prevNote = com.lagradost.desktop.platform.Graphics.note
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "gov-gpu-main") }
+        val ioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "gov-gpu-io") }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        try {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
+            Appearance.performance = PerformanceMode.Full
+            Appearance.upscaler = com.lagradost.desktop.ui.fluent.Upscaler.Anime4kAHq
+            PlaybackGovernor.force(0)
+
+            val surface = createSurface()
+            val player = FakeMpvPlayer(
+                mutableMapOf(
+                    "frame-drop-count" to "0",
+                    "decoder-frame-drop-count" to "0",
+                    "container-fps" to "24",
+                    "paused-for-cache" to "no",
+                ),
+            ).apply { native = true }
+            MpvPlayer.active = player
+
+            var nowNs = 1_000_000_000L
+            val upscalerSteps = Collections.synchronizedList(mutableListOf<com.lagradost.desktop.ui.fluent.Upscaler>())
+            val upscalerStepThreads = Collections.synchronizedList(mutableListOf<String>())
+            var stillSlowCalls = 0
+
+            val governor = PlaybackGovernor(
+                surface = surface,
+                isPlaying = { true },
+                onStep = {},
+                onStillSlow = { stillSlowCalls++ },
+                mainDispatcher = mainDispatcher,
+                ioDispatcher = ioDispatcher,
+                onUpscalerStep = { mode ->
+                    upscalerStepThreads.add(Thread.currentThread().name)
+                    upscalerSteps.add(mode)
+                },
+                clockNs = { nowNs },
+            )
+
+            // Helper to run baseline + 2 slow 5s windows (30 dropped frames in 5s at 24fps = 25% > 10%)
+            var totalDropped = 0L
+            suspend fun triggerSlowPair() {
+                // Baseline sample
+                player.props["frame-drop-count"] = totalDropped.toString()
+                governor.check()
+
+                // First slow window (+5s, +30 drops)
+                nowNs += 5_000_000_000L
+                totalDropped += 30L
+                player.props["frame-drop-count"] = totalDropped.toString()
+                governor.check()
+
+                // Second consecutive slow window (+5s, +30 drops) -> triggers step-down
+                nowNs += 5_000_000_000L
+                totalDropped += 30L
+                player.props["frame-drop-count"] = totalDropped.toString()
+                governor.check()
+            }
+
+            triggerSlowPair()
+            assertEquals(listOf(com.lagradost.desktop.ui.fluent.Upscaler.Anime4kA), upscalerSteps)
+            assertEquals(1, PlaybackGovernor.level)
+            assertTrue(PlaybackGovernor.isOverloaded)
+            assertEquals(com.lagradost.desktop.ui.fluent.Upscaler.Anime4kA, PlaybackGovernor.upscalerCap)
+            assertEquals(
+                com.lagradost.desktop.ui.fluent.Upscaler.Anime4kAHq,
+                Appearance.upscaler,
+                "Governor step-down must never mutate saved Appearance.upscaler",
+            )
+            assertTrue(player.setCalls.any { it.first == "glsl-shaders" }, "applyUpscaler must update mpv properties")
+
+            triggerSlowPair()
+            assertEquals(
+                listOf(
+                    com.lagradost.desktop.ui.fluent.Upscaler.Anime4kA,
+                    com.lagradost.desktop.ui.fluent.Upscaler.Fsr,
+                ),
+                upscalerSteps,
+            )
+            assertEquals(2, PlaybackGovernor.level)
+
+            triggerSlowPair()
+            assertEquals(com.lagradost.desktop.ui.fluent.Upscaler.Sharp, PlaybackGovernor.upscalerCap)
+            assertEquals(3, PlaybackGovernor.level)
+
+            triggerSlowPair()
+            assertEquals(com.lagradost.desktop.ui.fluent.Upscaler.Off, PlaybackGovernor.upscalerCap)
+            assertEquals(0, stillSlowCalls, "Native GPU core must not show software-only 'Use the GPU player' dialog")
+            assertTrue(upscalerStepThreads.all { it.startsWith("gov-gpu-main") }, "onUpscalerStep must run on mainDispatcher")
+            assertTrue(player.setThreads.all { it.startsWith("gov-gpu-io") }, "applyUpscaler/applyMpv must run on ioDispatcher")
+        } finally {
+            Appearance.upscaler = prevUpscaler
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+            mainExecutor.shutdownNow()
+            ioExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun nativeGpuCoreSkipsMeasurementWhenPausedOrPausedForCache() = runBlocking {
+        val prevUpscaler = Appearance.upscaler
+        try {
+            Appearance.performance = PerformanceMode.Full
+            Appearance.upscaler = com.lagradost.desktop.ui.fluent.Upscaler.Anime4kA
+            PlaybackGovernor.force(0)
+
+            val surface = createSurface()
+            val player = FakeMpvPlayer(
+                mutableMapOf(
+                    "frame-drop-count" to "0",
+                    "decoder-frame-drop-count" to "0",
+                    "container-fps" to "24",
+                    "paused-for-cache" to "yes",
+                ),
+            ).apply { native = true }
+            MpvPlayer.active = player
+
+            var nowNs = 1_000_000_000L
+            var playing = true
+            val steps = mutableListOf<com.lagradost.desktop.ui.fluent.Upscaler>()
+            val governor = PlaybackGovernor(
+                surface = surface,
+                isPlaying = { playing },
+                onStep = {},
+                onStillSlow = {},
+                mainDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+                onUpscalerStep = { steps.add(it) },
+                clockNs = { nowNs },
+            )
+
+            // Network stall (paused-for-cache=yes) must not trigger step-down even with high drop counts
+            governor.check()
+            nowNs += 5_000_000_000L
+            player.props["frame-drop-count"] = "50"
+            governor.check()
+            nowNs += 5_000_000_000L
+            player.props["frame-drop-count"] = "100"
+            governor.check()
+            assertEquals(emptyList(), steps)
+            assertEquals(0, PlaybackGovernor.level)
+            assertEquals(null, PlaybackGovernor.upscalerCap)
+
+            // Paused playback must also skip evaluation
+            player.props["paused-for-cache"] = "no"
+            playing = false
+            nowNs += 5_000_000_000L
+            player.props["frame-drop-count"] = "150"
+            governor.check()
+            nowNs += 5_000_000_000L
+            player.props["frame-drop-count"] = "200"
+            governor.check()
+            assertEquals(emptyList(), steps)
+            assertEquals(0, PlaybackGovernor.level)
+        } finally {
+            Appearance.upscaler = prevUpscaler
+        }
+    }
 }

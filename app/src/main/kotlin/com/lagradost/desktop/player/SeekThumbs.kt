@@ -5,7 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.graphics.asComposeImageBitmap
 import com.lagradost.desktop.runtime.AndroidRuntime
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -82,12 +82,23 @@ class SeekThumbs(
     /** The size of the preview frames [content] is measured in, null before the first one */
     fun frameSize(): Pair<Int, Int>? = if (frameW > 0 && frameH > 0) frameW to frameH else null
 
-    /** Looks for black bars in [bytes] (a small JPEG) and widens the known picture area by what this frame shows */
-    private fun noteContent(bytes: ByteArray) {
-        val img = runCatching { javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(bytes)) }.getOrNull() ?: return
-        val w = img.width; val h = img.height
+    /** Decodes a preview JPEG once with Skia, updates letterbox bounds, and deterministically closes the Skia Image */
+    internal fun decodeFrame(bytes: ByteArray): ImageBitmap =
+        org.jetbrains.skia.Image.makeFromEncoded(bytes).use { image ->
+            val bitmap = org.jetbrains.skia.Bitmap.makeFromImage(image)
+            runCatching { noteContent(bitmap) }
+            bitmap.setImmutable()
+            bitmap.asComposeImageBitmap()
+        }
+
+    /** Looks for black bars in a decoded Skia bitmap and widens the known picture area by what this frame shows */
+    private fun noteContent(bitmap: org.jetbrains.skia.Bitmap) {
+        val w = bitmap.width; val h = bitmap.height
         if (w < 32 || h < 18) return
-        fun lum(px: Int, py: Int): Int { val c = img.getRGB(px, py); return (((c shr 16) and 255) * 3 + ((c shr 8) and 255) * 6 + (c and 255)) / 10 }
+        fun lum(px: Int, py: Int): Int {
+            val c = bitmap.getColor(px, py)
+            return (((c shr 16) and 255) * 3 + ((c shr 8) and 255) * 6 + (c and 255)) / 10
+        }
         val sx = maxOf(1, w / 40); val sy = maxOf(1, h / 24)
         val dark = 26
         fun rowDark(py: Int): Boolean { var xx = 0; while (xx < w) { if (lum(xx, py) > dark) return false; xx += sx }; return true }
@@ -208,8 +219,7 @@ class SeekThumbs(
                 val bytes = runCatching { file.readBytes() }.getOrNull()
                 dir.listFiles()?.forEach { it.delete() }
                 if (bytes != null && bytes.isNotEmpty() && !closed) {
-                    runCatching { noteContent(bytes) }
-                    runCatching { org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()?.let {
+                    runCatching { decodeFrame(bytes) }.getOrNull()?.let {
                         if (!closed) {
                             publishFrame(i, it)
                             if (frames.size % 8 == 1) Log.i(TAG, "${frames.size} of $count previews")

@@ -474,7 +474,11 @@ open class MpvPlayer internal constructor(
     /** This core draws into a native window (see [nativeWindow]) */
     @Volatile
     var native = false
-        private set
+        internal set
+
+    private val appliedUpscalerLock = Any()
+    private var appliedUpscalerCore: CoreLease? = null
+    private val appliedUpscalerProps = HashMap<String, String>()
 
     /** This core transiently fell back to software rendering (vo=libmpv) without permanently disabling NativeVideo */
     var softwareFallback by androidx.compose.runtime.mutableStateOf(false)
@@ -874,8 +878,14 @@ open class MpvPlayer internal constructor(
                 for ((k, v) in listOf("wid" to wid.toString(), "vo" to (if (System.getProperty("cloudstream.novo") != null) "null" else "gpu"), "gpu-api" to "d3d11", "hwdec" to hwdec,
                     "osc" to "no", "osd-level" to "0", "input-default-bindings" to "no", "input-vo-keyboard" to "no", "input-media-keys" to "no", "media-controls" to "no", "input-cursor" to "no", "cursor-autohide" to "no", "keepaspect" to "yes", "background-color" to "#000000"))
                     mpv.mpv_set_option_string(ctx, k, v)
-                // the upscaling mode of the settings (Off leaves mpv's own defaults alone)
-                com.lagradost.desktop.ui.fluent.Appearance.upscaler.takeIf { it != com.lagradost.desktop.ui.fluent.Upscaler.Off }
+                // persist compiled GPU shader binaries across cold starts
+                runCatching {
+                    val shaderCacheDir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache/shaders").also { it.mkdirs() }
+                    mpv.mpv_set_option_string(ctx, "gpu-shader-cache", "yes")
+                    mpv.mpv_set_option_string(ctx, "gpu-shader-cache-dir", shaderCacheDir.absolutePath)
+                }
+                // the effective upscaling mode after low-end policy and governor step-downs (Off leaves mpv's own defaults alone)
+                resolveEffectiveUpscaler().takeIf { it != com.lagradost.desktop.ui.fluent.Upscaler.Off }
                     ?.let { for ((k, v) in Upscaling.settings(it)) mpv.mpv_set_option_string(ctx, k, v) }
                 // testing: -Dcloudstream.mpvopts=force-window=immediate,d3d11-flip=no sets more mpv options of the native window
                 System.getProperty("cloudstream.mpvopts")?.split(',')?.forEach { kv -> kv.split('=', limit = 2).takeIf { it.size == 2 }?.let { mpv.mpv_set_option_string(ctx, it[0], it[1]) } }
@@ -1354,18 +1364,41 @@ open class MpvPlayer internal constructor(
     /** A new compressor preset or Stable volume switch while a video plays: the audio filter chain is replaced (an empty value takes it away), the position stays */
     fun applyDynamicRange() = setMpvProperty("af", com.lagradost.desktop.ui.fluent.Appearance.audioFilter)
 
+    internal fun resolveEffectiveUpscaler(
+        requested: com.lagradost.desktop.ui.fluent.Upscaler = com.lagradost.desktop.ui.fluent.Appearance.upscaler,
+    ): com.lagradost.desktop.ui.fluent.Upscaler = PlaybackGovernor.effectiveUpscaler(
+        requested = requested,
+        lowEndActive = com.lagradost.desktop.ui.fluent.Appearance.light,
+    )
+
+    private fun applyUpscalerNow(mode: com.lagradost.desktop.ui.fluent.Upscaler) {
+        val core = activeCore.get()
+        val settings = Upscaling.settings(mode)
+        synchronized(appliedUpscalerLock) {
+            if (core !== appliedUpscalerCore) {
+                appliedUpscalerCore = core
+                appliedUpscalerProps.clear()
+            }
+            for ((k, v) in settings) {
+                if (appliedUpscalerProps[k] != v) {
+                    setMpvProperty(k, v)
+                    appliedUpscalerProps[k] = v
+                }
+            }
+        }
+    }
+
     /** A new upscaling mode (scaling filters and shader chain) while a video plays: the picture is redrawn with it at once, the position stays */
-    fun applyUpscaler() {
+    open fun applyUpscaler(mode: com.lagradost.desktop.ui.fluent.Upscaler = resolveEffectiveUpscaler()) {
         if (!native || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed || com.lagradost.desktop.ui.screens.player.NativeVideo.broken) return
-        val mode = com.lagradost.desktop.ui.fluent.Appearance.upscaler
         if (java.awt.EventQueue.isDispatchThread()) {
             controlExecutor.execute {
                 if (!native || isReleased || !hasActiveCore) return@execute
-                for ((k, v) in Upscaling.settings(mode)) setMpvProperty(k, v)
+                applyUpscalerNow(mode)
             }
             return
         }
-        for ((k, v) in Upscaling.settings(mode)) setMpvProperty(k, v)
+        applyUpscalerNow(mode)
     }
 
     /** The picture on screen as a PNG file, at the video's own size, without subtitles and controls (for reading the writing on it); false when mpv has none */
