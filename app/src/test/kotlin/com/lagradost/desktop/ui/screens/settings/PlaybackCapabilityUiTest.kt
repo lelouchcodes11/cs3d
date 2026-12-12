@@ -6,16 +6,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.platform.Graphics
 import com.lagradost.desktop.platform.PerformanceMode
 import com.lagradost.desktop.platform.RenderChoice
@@ -24,6 +28,9 @@ import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentTheme
 import com.lagradost.desktop.ui.fluent.Upscaler
+import com.lagradost.desktop.ui.screens.player.NativeVideo
+import com.lagradost.desktop.ui.screens.player.PlayerSurface
+import com.lagradost.desktop.ui.screens.player.UpscalingPage
 import org.junit.Rule
 import org.junit.Test
 import java.nio.file.Files
@@ -131,7 +138,11 @@ class PlaybackCapabilityUiTest {
         val prevUpscaler = Appearance.upscaler
         val prevPerf = Appearance.performance
         val prevNav = SettingsNav.page
+        val prevWinOverride = DesktopPlatform.isWindowsOverrideForTest
+        val prevBroken = NativeVideo.broken
         try {
+            DesktopPlatform.isWindowsOverrideForTest = true
+            NativeVideo.broken = false
             Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false, needsRestart = false)
             Appearance.nativePlayer = false
             Appearance.upscaler = Upscaler.Anime4kA
@@ -192,6 +203,163 @@ class PlaybackCapabilityUiTest {
             Appearance.upscaler = prevUpscaler
             Appearance.performance = prevPerf
             SettingsNav.page = prevNav
+            DesktopPlatform.isWindowsOverrideForTest = prevWinOverride
+            NativeVideo.broken = prevBroken
+        }
+    }
+
+    @Test
+    fun lookAndPerformanceSettingsShowBrokenNativeFailureAndNonWindowsStatesWithoutEnableButton() {
+        ensureRuntime()
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        val prevRestart = Graphics.restartRequired
+        val prevNative = Appearance.nativePlayer
+        val prevUpscaler = Appearance.upscaler
+        val prevPerf = Appearance.performance
+        val prevWinOverride = DesktopPlatform.isWindowsOverrideForTest
+        val prevBroken = NativeVideo.broken
+        try {
+            DesktopPlatform.isWindowsOverrideForTest = true
+            Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false, needsRestart = false)
+            Appearance.nativePlayer = false
+            Appearance.upscaler = Upscaler.Anime4kA
+            Appearance.performance = PerformanceMode.Full
+            NativeVideo.broken = true
+
+            var forceRefresh by mutableStateOf(0)
+            compose.setContent {
+                FluentTheme {
+                    forceRefresh
+                    Column(
+                        Modifier.fillMaxWidth().background(Fluent.colors.bg).padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val videoGroup = group("Video") { videoItems() }
+                        videoGroup.items.forEach { it.content() }
+                        val perfGroup = group("Performance") { performanceItems() }
+                        perfGroup.items.forEach { it.content() }
+                    }
+                }
+            }
+
+            compose.waitForIdle()
+            compose.onNodeWithText("Paused (GPU player failed)").assertIsDisplayed()
+            compose.onNodeWithText("Native GPU player failed for this run, so GPU upscaling is paused until you restart the app.").assertIsDisplayed()
+            compose.onNodeWithText("GPU upscaling is paused for this run (native GPU player failed)").assertIsDisplayed()
+            compose.onNodeWithText("Enable Native GPU player").assertDoesNotExist()
+
+            // Switch to non-Windows platform override
+            NativeVideo.broken = false
+            DesktopPlatform.isWindowsOverrideForTest = false
+            forceRefresh++
+            compose.waitForIdle()
+            compose.onNodeWithText("Windows only").assertIsDisplayed()
+            compose.onNodeWithText("GPU upscaling is only available on Windows.").assertIsDisplayed()
+            compose.onNodeWithText("GPU upscaling is only available on Windows").assertIsDisplayed()
+            compose.onNodeWithText("Enable Native GPU player").assertDoesNotExist()
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote, needsRestart = prevRestart)
+            Appearance.nativePlayer = prevNative
+            Appearance.upscaler = prevUpscaler
+            Appearance.performance = prevPerf
+            DesktopPlatform.isWindowsOverrideForTest = prevWinOverride
+            NativeVideo.broken = prevBroken
+        }
+    }
+
+    @Test
+    fun playerMenuUpscalingPageGuardsNativePlayerAndShowsExplicitEnableAction() {
+        ensureRuntime()
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        val prevRestart = Graphics.restartRequired
+        val prevNative = Appearance.nativePlayer
+        val prevUpscaler = Appearance.upscaler
+        val prevPerf = Appearance.performance
+        val prevWinOverride = DesktopPlatform.isWindowsOverrideForTest
+        val prevBroken = NativeVideo.broken
+        try {
+            DesktopPlatform.isWindowsOverrideForTest = true
+            Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false, needsRestart = false)
+            Appearance.nativePlayer = false
+            Appearance.upscaler = Upscaler.Anime4kA
+            Appearance.performance = PerformanceMode.Light
+            NativeVideo.broken = false
+
+            var forceRefresh by mutableStateOf(0)
+            compose.setContent {
+                FluentTheme {
+                    forceRefresh
+                    Box(
+                        Modifier.width(360.dp).clip(RoundedCornerShape(18.dp)).background(PlayerSurface).padding(vertical = 6.dp),
+                    ) {
+                        UpscalingPage(activeSessionNative = false)
+                    }
+                }
+            }
+
+            compose.waitForIdle()
+            compose.onNodeWithText("Native GPU player is off. Anime4K · Mode A is saved, but will not run until you enable it.").assertIsDisplayed()
+            compose.onNodeWithText("Enable Native GPU player").assertIsDisplayed()
+
+            System.getenv("CS3D_CAPTURE_DIR")?.let { dir ->
+                captureScene("$dir/player_menu_upscaling_inactive.png", 420, 680) {
+                    FluentTheme {
+                        Box(Modifier.fillMaxWidth().background(Fluent.colors.bg).padding(24.dp)) {
+                            Box(Modifier.width(360.dp).clip(RoundedCornerShape(18.dp)).background(PlayerSurface).padding(vertical = 6.dp)) {
+                                UpscalingPage(activeSessionNative = false)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clicking a non-Off mode saves the upscaler preference without silently enabling nativePlayer
+            compose.onNodeWithText(Upscaler.Fsr.label).performClick()
+            compose.waitForIdle()
+            assertEquals(Upscaler.Fsr, Appearance.upscaler)
+            assertFalse(Appearance.nativePlayer)
+            compose.onNodeWithText("Native GPU player is off. FSR + CAS is saved, but will not run until you enable it.").assertIsDisplayed()
+
+            // Clicking explicit Enable Native GPU player enables it and transitions to PendingNextVideo
+            compose.onNodeWithText("Enable Native GPU player").performClick()
+            compose.waitForIdle()
+            assertTrue(Appearance.nativePlayer)
+            compose.onNodeWithText("Enable Native GPU player").assertDoesNotExist()
+            compose.onNodeWithText("This video is using the standard player. FSR + CAS is saved and will start on the next video.").assertIsDisplayed()
+
+            // Runtime GPU failure pauses upscaling, hides enable action, and guards mode clicks
+            Appearance.nativePlayer = false
+            NativeVideo.broken = true
+            compose.waitForIdle()
+            compose.onNodeWithText("Native GPU player failed for this run, so GPU upscaling is paused until restart. Your choice is saved for future runs.").assertIsDisplayed()
+            compose.onNodeWithText("Enable Native GPU player").assertDoesNotExist()
+            compose.onNodeWithText(Upscaler.Anime4kB.label).performClick()
+            compose.waitForIdle()
+            assertEquals(Upscaler.Anime4kB, Appearance.upscaler)
+            assertFalse(Appearance.nativePlayer)
+
+            // Non-Windows reports Windows-only, hides enable action, and guards mode clicks
+            NativeVideo.broken = false
+            DesktopPlatform.isWindowsOverrideForTest = false
+            forceRefresh++
+            compose.waitForIdle()
+            compose.onNodeWithText("GPU upscaling is only available on Windows.").assertIsDisplayed()
+            compose.onNodeWithText("Enable Native GPU player").assertDoesNotExist()
+            compose.onNodeWithText(Upscaler.Sharp.label).performClick()
+            compose.waitForIdle()
+            assertEquals(Upscaler.Sharp, Appearance.upscaler)
+            assertFalse(Appearance.nativePlayer)
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote, needsRestart = prevRestart)
+            Appearance.nativePlayer = prevNative
+            Appearance.upscaler = prevUpscaler
+            Appearance.performance = prevPerf
+            DesktopPlatform.isWindowsOverrideForTest = prevWinOverride
+            NativeVideo.broken = prevBroken
         }
     }
 
