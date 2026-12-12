@@ -5,16 +5,19 @@ import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginWrapper
 import com.lagradost.cloudstream3.plugins.SitePlugin
 import com.lagradost.cloudstream3.ui.settings.extensions.PluginViewData
+import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
 import com.lagradost.desktop.isolate.Isolation
 import com.lagradost.desktop.sandbox.PluginSandbox
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.io.File
@@ -391,6 +394,241 @@ class ExtensionsSnapshotTest {
             withTimeout(2_000) { failedDone.await() }
             assertEquals(1, trustRevision.get(), "trustRevision must not increment when trust verification fails")
             assertFalse(controller.isInFlight("card-2"))
+        } finally {
+            scope.cancel()
+            ioDispatcher.close()
+            mainDispatcher.close()
+            ioExecutor.shutdownNow()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun extensionsActionControllerSerializesUpdateAllAndRefreshesStats() = runBlocking {
+        val ioExecutor = Executors.newFixedThreadPool(2) { r -> Thread(r, "test-ext-io") }
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ext-main") }
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        try {
+            val updateGate = CompletableDeferred<Unit>()
+            val updateStarted = CompletableDeferred<Unit>()
+            val updateCalls = AtomicInteger(0)
+            val statsCalls = AtomicInteger(0)
+            val afterUpdateCalls = AtomicInteger(0)
+            val updateThread = AtomicReference<String?>()
+            val afterUpdateDone = CompletableDeferred<Unit>()
+
+            val controller = ExtensionsActionController(
+                updateAllPlugins = {
+                    updateCalls.incrementAndGet()
+                    updateThread.set(Thread.currentThread().name)
+                    updateStarted.complete(Unit)
+                    updateGate.await()
+                },
+                loadStats = { statsCalls.incrementAndGet() },
+                ioDispatcher = ioDispatcher,
+                mainDispatcher = mainDispatcher,
+            )
+
+            assertFalse(controller.isUpdatingAll)
+            assertTrue(
+                controller.updateAll(scope) {
+                    afterUpdateCalls.incrementAndGet()
+                    afterUpdateDone.complete(Unit)
+                },
+            )
+            assertTrue(controller.isUpdatingAll)
+            withTimeout(2_000) { updateStarted.await() }
+
+            // Duplicate concurrent click must be ignored while update is running
+            assertFalse(controller.updateAll(scope) { afterUpdateCalls.incrementAndGet() })
+            assertEquals(1, updateCalls.get())
+
+            updateGate.complete(Unit)
+            withTimeout(2_000) { afterUpdateDone.await() }
+            // Wait for finally block on mainDispatcher
+            withTimeout(2_000) { scope.launch(mainDispatcher) {}.join() }
+
+            assertFalse(controller.isUpdatingAll)
+            assertEquals(1, updateCalls.get())
+            assertEquals(1, statsCalls.get())
+            assertEquals(1, afterUpdateCalls.get())
+            assertTrue(updateThread.get()?.startsWith("test-ext-io") == true)
+
+            // Subsequent click after completion is accepted again
+            val secondDone = CompletableDeferred<Unit>()
+            assertTrue(controller.updateAll(scope) { secondDone.complete(Unit) })
+            withTimeout(2_000) { secondDone.await() }
+            withTimeout(2_000) { scope.launch(mainDispatcher) {}.join() }
+            assertFalse(controller.isUpdatingAll)
+            assertEquals(2, updateCalls.get())
+            assertEquals(2, statsCalls.get())
+        } finally {
+            scope.cancel()
+            ioDispatcher.close()
+            mainDispatcher.close()
+            ioExecutor.shutdownNow()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun extensionsActionControllerResetsUpdateAllBusyStateOnFailure() = runBlocking {
+        val ioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ext-err-io") }
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ext-err-main") }
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        try {
+            val errorSeen = CompletableDeferred<Throwable>()
+            val statsCalls = AtomicInteger(0)
+            val controller = ExtensionsActionController(
+                updateAllPlugins = { throw IllegalStateException("network down") },
+                loadStats = { statsCalls.incrementAndGet() },
+                onError = { errorSeen.complete(it) },
+                ioDispatcher = ioDispatcher,
+                mainDispatcher = mainDispatcher,
+            )
+
+            assertTrue(controller.updateAll(scope))
+            val err = withTimeout(2_000) { errorSeen.await() }
+            withTimeout(2_000) { scope.launch(mainDispatcher) {}.join() }
+
+            assertEquals("network down", err.message)
+            assertFalse(controller.isUpdatingAll)
+            assertEquals(0, statsCalls.get())
+        } finally {
+            scope.cancel()
+            ioDispatcher.close()
+            mainDispatcher.close()
+            ioExecutor.shutdownNow()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun extensionsActionControllerTracksPerRepoInstallAllAndRefreshesStats() = runBlocking {
+        val ioExecutor = Executors.newFixedThreadPool(2) { r -> Thread(r, "test-repo-io") }
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "test-repo-main") }
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        try {
+            val repoA = RepositoryData("Repo A", "https://repo-a.example/repo.json")
+            val repoB = RepositoryData("Repo B", "https://repo-b.example/repo.json")
+            val jobA = CompletableDeferred<Unit>()
+            val jobB = CompletableDeferred<Unit>()
+            val statsCalls = AtomicInteger(0)
+            val downloadCalls = AtomicInteger(0)
+
+            val controller = ExtensionsActionController(
+                downloadAllForRepo = { repo ->
+                    downloadCalls.incrementAndGet()
+                    if (repo.url == repoA.url) jobA else jobB
+                },
+                loadStats = { statsCalls.incrementAndGet() },
+                ioDispatcher = ioDispatcher,
+                mainDispatcher = mainDispatcher,
+            )
+
+            assertTrue(controller.installAll(repoA, scope))
+            assertTrue(controller.isInstallingRepo(repoA.url))
+            assertFalse(controller.isInstallingRepo(repoB.url))
+
+            // Duplicate click on repoA is ignored
+            assertFalse(controller.installAll(repoA, scope))
+
+            // Independent repoB can run concurrently
+            assertTrue(controller.installAll(repoB, scope))
+            assertTrue(controller.isInstallingRepo(repoB.url))
+
+            // Complete repoB first
+            jobB.complete(Unit)
+            withTimeout(2_000) {
+                while (controller.isInstallingRepo(repoB.url)) {
+                    scope.launch(mainDispatcher) {}.join()
+                }
+            }
+            assertFalse(controller.isInstallingRepo(repoB.url))
+            assertTrue(controller.isInstallingRepo(repoA.url))
+            assertEquals(1, statsCalls.get())
+
+            // Complete repoA
+            jobA.complete(Unit)
+            withTimeout(2_000) {
+                while (controller.isInstallingRepo(repoA.url)) {
+                    scope.launch(mainDispatcher) {}.join()
+                }
+            }
+            assertFalse(controller.isInstallingRepo(repoA.url))
+            assertEquals(2, statsCalls.get())
+            assertEquals(2, downloadCalls.get())
+        } finally {
+            scope.cancel()
+            ioDispatcher.close()
+            mainDispatcher.close()
+            ioExecutor.shutdownNow()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun extensionsActionControllerTracksPerCardInstallUninstallAndRefreshesStats() = runBlocking {
+        val ioExecutor = Executors.newFixedThreadPool(2) { r -> Thread(r, "test-card-io") }
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "test-card-main") }
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        try {
+            val repo = RepositoryData("Repo", "https://repo.example/repo.json")
+            val wrapper1 = PluginWrapper.getLocalPluginWrapper(sitePlugin("Ext1", "Ext1", url = "https://repo.example/Ext1.cs3"))
+            val wrapper2 = PluginWrapper.getLocalPluginWrapper(sitePlugin("Ext2", "Ext2", url = "https://repo.example/Ext2.cs3"))
+            val job1 = CompletableDeferred<Unit>()
+            val job2 = CompletableDeferred<Unit>()
+            val statsCalls = AtomicInteger(0)
+            val actionCalls = AtomicInteger(0)
+
+            val controller = ExtensionsActionController(
+                runPluginAction = { _, wrapper, _ ->
+                    actionCalls.incrementAndGet()
+                    if (wrapper.plugin.internalName == "Ext1") job1 else job2
+                },
+                loadStats = { statsCalls.incrementAndGet() },
+                ioDispatcher = ioDispatcher,
+                mainDispatcher = mainDispatcher,
+            )
+
+            assertTrue(controller.runCardAction("card-1", listOf(repo), wrapper1, local = true, scope = scope))
+            assertTrue(controller.isCardBusy("card-1"))
+            assertFalse(controller.isCardBusy("card-2"))
+
+            // Duplicate click on card-1 is ignored
+            assertFalse(controller.runCardAction("card-1", listOf(repo), wrapper1, local = true, scope = scope))
+
+            // card-2 is independent and accepted
+            assertTrue(controller.runCardAction("card-2", listOf(repo), wrapper2, local = false, scope = scope))
+            assertTrue(controller.isCardBusy("card-2"))
+
+            job1.complete(Unit)
+            withTimeout(2_000) {
+                while (controller.isCardBusy("card-1")) {
+                    scope.launch(mainDispatcher) {}.join()
+                }
+            }
+            assertFalse(controller.isCardBusy("card-1"))
+            assertTrue(controller.isCardBusy("card-2"))
+            assertEquals(1, statsCalls.get())
+
+            job2.complete(Unit)
+            withTimeout(2_000) {
+                while (controller.isCardBusy("card-2")) {
+                    scope.launch(mainDispatcher) {}.join()
+                }
+            }
+            assertFalse(controller.isCardBusy("card-2"))
+            assertEquals(2, statsCalls.get())
+            assertEquals(2, actionCalls.get())
         } finally {
             scope.cancel()
             ioDispatcher.close()
