@@ -199,6 +199,12 @@ fun DetailsScreen(entry: Entry, route: Route.Details) {
             if (ctx.getApiDubstatusSettings().contains(DubStatus.Dubbed)) DubStatus.Dubbed else DubStatus.Subbed, null)
         Unit
     }
+    if (!com.lagradost.desktop.ui.shell.LocalWarmup.current) {
+        DisposableEffect(route) {
+            val unregister = Navigator.registerRetryHandler(route) { reload() }
+            onDispose { unregister() }
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         when (val res = page) {
             null, is Resource.Loading -> LoadingPage(route, reload)

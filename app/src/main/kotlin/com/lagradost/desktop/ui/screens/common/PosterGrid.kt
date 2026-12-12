@@ -115,6 +115,18 @@ fun SectionPage(route: Route.Section) {
             }
         }
     }
+    if (!com.lagradost.desktop.ui.shell.LocalWarmup.current) {
+        androidx.compose.runtime.DisposableEffect(route) {
+            val unregister = com.lagradost.desktop.core.Navigator.registerRetryHandler(route) {
+                if (route.more != null) {
+                    hasMore = true
+                    empty = 0
+                    loadMore()
+                }
+            }
+            onDispose { unregister() }
+        }
+    }
     PosterGrid(
         items, onEnd = if (route.more != null) loadMore else null,
         header = {

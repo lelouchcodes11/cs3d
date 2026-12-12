@@ -110,4 +110,81 @@ class CloudflareGateHandoffTest {
         assertNull(CloudflareGate.phaseOf(activeHost))
         assertTrue(CloudflareGate.allowsSolving(activeHost))
     }
+
+    @Test
+    fun markFailedPublishesNoticeImmediatelyForActiveHostOnly() {
+        val activeHost = "active-timeout.example"
+        val inactiveHost = "inactive-timeout.example"
+        CloudflareGate.activeApis = { setOf("ActiveExt") }
+        CloudflareGate.apisOfHost = { host ->
+            when (host.lowercase()) {
+                activeHost -> setOf("ActiveExt")
+                inactiveHost -> setOf("InactiveExt")
+                else -> emptySet()
+            }
+        }
+
+        CloudflareGate.markFailed(inactiveHost)
+        assertNull(CloudflareGate.activeNotice, "Inactive extension timeout must stay silent")
+        assertNull(CloudflareGate.phaseOf(inactiveHost))
+
+        CloudflareGate.markFailed(activeHost)
+        val notice = CloudflareGate.activeNotice
+        assertNotNull(notice, "First-attempt timeout for active extension must publish notice immediately")
+        assertEquals(activeHost, notice.host)
+        assertEquals(CloudflareGate.NoticeReason.FAILED_COOLDOWN, notice.reason)
+        assertEquals(CloudflareGate.Phase.BLOCKED, CloudflareGate.phaseOf(activeHost))
+    }
+
+    @Test
+    fun clearRetryCooldownsClearsCaptchaQuietInMemoryAndOnDisk() {
+        val tempDir = java.nio.file.Files.createTempDirectory("captcha-quiet-test").toFile()
+        try {
+            com.lagradost.desktop.runtime.AndroidRuntime.init(tempDir)
+            val ext = "GoTaku.2137779647.cs3"
+            CaptchaQuiet.markShown(ext)
+            assertTrue(CaptchaQuiet.recentlyShown(ext))
+
+            val propsFile = java.io.File(tempDir, "captcha_shown.properties")
+            assertTrue(propsFile.isFile, "captcha_shown.properties should be written on disk")
+            val before = java.util.Properties().apply { propsFile.inputStream().use { load(it) } }
+            assertTrue(before.containsKey(CaptchaQuiet.keyOf(ext)))
+
+            CloudflareGate.clearRetryCooldowns()
+
+            assertFalse(CaptchaQuiet.recentlyShown(ext), "CaptchaQuiet in-memory state must be cleared")
+            val after = java.util.Properties().apply { propsFile.inputStream().use { load(it) } }
+            assertTrue(after.isEmpty, "captcha_shown.properties on disk must be empty after clearRetryCooldowns")
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun keepsOpeningToastPointsToNetworkAndSecuritySettingsPath() {
+        val prevHost = com.lagradost.desktop.runtime.AndroidRuntime.host
+        val toasts = mutableListOf<String>()
+        com.lagradost.desktop.runtime.AndroidRuntime.host = object : com.lagradost.desktop.runtime.UiHost by com.lagradost.desktop.runtime.UiHost.Headless {
+            override fun showToast(message: CharSequence, long: Boolean) {
+                toasts.add(message.toString())
+            }
+        }
+        try {
+            assertFalse(CloudflareGate.keepsOpening())
+            assertFalse(CloudflareGate.keepsOpening())
+            assertTrue(CloudflareGate.keepsOpening())
+
+            assertEquals(1, toasts.size)
+            assertTrue(
+                toasts.single().contains("Settings > Advanced > Network and security > Pass Cloudflare checks"),
+                "Expected updated Settings path in toast, got: ${toasts.single()}",
+            )
+            assertFalse(
+                toasts.single().contains("Settings > General > Pass Cloudflare checks"),
+                "Toast must not reference obsolete Settings > General path",
+            )
+        } finally {
+            com.lagradost.desktop.runtime.AndroidRuntime.host = prevHost
+        }
+    }
 }

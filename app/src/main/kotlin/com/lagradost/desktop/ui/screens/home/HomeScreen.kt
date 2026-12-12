@@ -165,6 +165,16 @@ fun playCard(card: SearchResponse) {
 @Composable
 fun HomeScreen() {
     val vm = appVm<HomeViewModel>()
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    if (!warming) {
+        androidx.compose.runtime.DisposableEffect(Route.Home) {
+            val unregister = Navigator.registerRetryHandler(Route.Home) {
+                HomeLayout.clearMixedCache()
+                vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false)
+            }
+            onDispose { unregister() }
+        }
+    }
     LaunchedEffect(Unit) {
         vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = false)
         vm.reloadStored()

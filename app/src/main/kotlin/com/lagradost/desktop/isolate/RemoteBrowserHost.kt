@@ -581,11 +581,17 @@ object RemoteBrowserHost {
         showWindow(page, names.firstOrNull())
     }
 
+    private fun handoffKeyFor(page: Page, extension: String?): String =
+        runCatching { page.view.getUrl()?.let { host(it) } }.getOrNull()
+            ?: extension?.takeIf { it.isNotBlank() }
+            ?: File(page.path).nameWithoutExtension.ifBlank { page.id }
+
     private fun showWindow(page: Page, extension: String?): Boolean {
         if (page.dialog != null) return true
         // once an hour at most after the user cancelled a check of this extension, also across restarts
         if (com.lagradost.desktop.runtime.web.CaptchaQuiet.recentlyShown(File(page.path).name)) {
             Log.i(TAG, "a check window of ${File(page.path).name} was dismissed less than an hour ago: not again")
+            CloudflareGate.publishNotice(handoffKeyFor(page, extension), CloudflareGate.NoticeReason.CANCELLED_COOLDOWN)
             return false
         }
         val ctx = DesktopBootstrap.activity
@@ -610,9 +616,7 @@ object RemoteBrowserHost {
         dialog.show()
         // the app's own rules for such windows may have refused it: then there is no window to keep
         if (!dialog.isShowing()) { page.dialog = null; (page.view.getParent() as? ViewGroup)?.removeView(page.view); return false }
-        val handoffKey = runCatching { page.view.getUrl()?.let { host(it) } }.getOrNull()
-            ?: extension?.takeIf { it.isNotBlank() }
-            ?: File(page.path).nameWithoutExtension.ifBlank { page.id }
+        val handoffKey = handoffKeyFor(page, extension)
         page.handoffHost = handoffKey
         page.completing = false
         CloudflareGate.markWindowOpen(handoffKey)
