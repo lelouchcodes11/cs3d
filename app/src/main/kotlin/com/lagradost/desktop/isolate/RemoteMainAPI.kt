@@ -169,6 +169,9 @@ class RemoteMainAPI internal constructor(
     /** A call for this provider's extension in the sandbox (used by [RemoteInterceptor]) */
     internal suspend fun callHost(op: String, timeoutMs: Long, vararg pairs: Pair<String, Any?>): JsonNode = rpcCall(op, body(*pairs), timeoutMs, null)
 
+    /** A raw RPC call using this provider's RPC channel (used by [RemoteInterceptor] for stream read/close) */
+    internal suspend fun callRaw(op: String, body: Any, timeoutMs: Long): JsonNode = rpcCall(op, body, timeoutMs, null)
+
     /**
      * The extension's video interceptor runs in the sandbox, around a request the sandbox makes (see [RemoteInterceptor]); asked once per link, as the player does.
      * Null when the extension has none for this link.

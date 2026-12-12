@@ -1,7 +1,18 @@
 package com.lagradost.desktop.player
 
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.ProviderType
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.VPNStatus
+import com.lagradost.cloudstream3.mapper
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.desktop.isolate.RemoteInterceptor
+import com.lagradost.desktop.isolate.RemoteMainAPI
+import com.lagradost.desktop.isolate.WorkerInterceptors
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -249,6 +260,206 @@ class ProxyCookieStoreTest {
             assertTrue(onDemandRangeCookies.all { it.contains("token=new") && it.contains("stay=1") && !it.contains("token=old") }, "OnDemandDash RangeProxy cookies: $onDemandRangeCookies")
             odBase.cancelAll()
         } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun remoteInterceptorPreservesRedirectFinalUrlAndCookiesAcrossAllProxies() {
+        val hlsSegCookies = CopyOnWriteArrayList<String>()
+        val dashSegCookies = CopyOnWriteArrayList<String>()
+        val onDemandSegCookies = CopyOnWriteArrayList<String>()
+        val rangeChunkCookies = CopyOnWriteArrayList<String>()
+
+        val server = startServer { ex ->
+            val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+            when (ex.requestURI.path) {
+                "/hls/entry" -> {
+                    ex.responseHeaders.add("Set-Cookie", "hop_hls=1; Path=/")
+                    ex.responseHeaders.add("Location", "/hls/redirected/master.m3u8")
+                    ex.sendResponseHeaders(302, -1)
+                }
+                "/hls/redirected/master.m3u8" -> {
+                    ex.responseHeaders.add("Set-Cookie", "final_hls=2; Path=/hls/redirected")
+                    val body = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/hls/redirected/seg0.ts" -> {
+                    hlsSegCookies.add(cookie)
+                    val body = ByteArray(188) { 0x47 }
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/dash/entry" -> {
+                    ex.responseHeaders.add("Set-Cookie", "hop_dash=1; Path=/")
+                    ex.responseHeaders.add("Location", "/dash/redirected/manifest.mpd")
+                    ex.sendResponseHeaders(302, -1)
+                }
+                "/dash/redirected/manifest.mpd" -> {
+                    ex.responseHeaders.add("Set-Cookie", "final_dash=2; Path=/dash/redirected")
+                    val body = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+ <Period id="1">
+  <AdaptationSet mimeType="video/mp4">
+   <SegmentBase><Initialization sourceURL="init.mp4"/></SegmentBase>
+   <Representation id="v1" bandwidth="1000000"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/dash/redirected/init.mp4" -> {
+                    dashSegCookies.add(cookie)
+                    val body = "dash-init".toByteArray()
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/od/entry" -> {
+                    ex.responseHeaders.add("Set-Cookie", "hop_od=1; Path=/")
+                    ex.responseHeaders.add("Location", "/od/redirected/template.mpd")
+                    ex.sendResponseHeaders(302, -1)
+                }
+                "/od/redirected/template.mpd" -> {
+                    ex.responseHeaders.add("Set-Cookie", "final_od=2; Path=/od/redirected")
+                    val body = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+ <Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+   <SegmentTemplate timescale="1000" initialization="v_init.mp4" media="v_${'$'}Number${'$'}.m4s" duration="4000" startNumber="1"/>
+   <Representation id="v1" bandwidth="1000000" height="720"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/od/redirected/v_init.mp4", "/od/redirected/v_1.m4s" -> {
+                    onDemandSegCookies.add(cookie)
+                    val body = "seg".toByteArray()
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/range/entry" -> {
+                    ex.responseHeaders.add("Set-Cookie", "hop_range=1; Path=/")
+                    ex.responseHeaders.add("Location", "/range/redirected/video.mp4")
+                    ex.sendResponseHeaders(302, -1)
+                }
+                "/range/redirected/video.mp4" -> {
+                    val data = "0123456789ABCDEF".toByteArray()
+                    val range = ex.requestHeaders.getFirst("Range")
+                    if (range == "bytes=0-511") {
+                        ex.responseHeaders.add("Set-Cookie", "final_range=2; Path=/")
+                    } else {
+                        rangeChunkCookies.add(cookie)
+                    }
+                    ex.responseHeaders.add("Content-Range", "bytes 0-${data.lastIndex}/${data.size}")
+                    ex.sendResponseHeaders(206, data.size.toLong())
+                    ex.responseBody.use { it.write(data) }
+                }
+                else -> ex.sendResponseHeaders(404, -1)
+            }
+        }
+
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        val workerApi = object : MainAPI() {
+            override var name = "ProxyRedirectApi"
+        }.apply { sourcePlugin = "/plugins/proxy-redirect.cs3" }
+
+        val meta = RemoteMainAPI.Meta(
+            path = "/plugins/proxy-redirect.cs3",
+            name = "ProxyRedirectApi",
+            mainUrl = "https://example.com",
+            lang = "en",
+            types = setOf(TvType.Movie),
+            hasMainPage = false,
+            hasQuickSearch = false,
+            usesWebView = false,
+            instantLinkLoading = false,
+            chromecast = false,
+            download = false,
+            vpn = VPNStatus.None,
+            providerType = ProviderType.DirectProvider,
+            syncNames = emptySet(),
+            mainPage = emptyList(),
+            hasInterceptor = true,
+        )
+        val remoteApi = RemoteMainAPI(
+            meta,
+            rpcCall = { op, body, _, _ ->
+                val node = mapper.valueToTree<com.fasterxml.jackson.databind.JsonNode>(body)
+                when (op) {
+                    "interceptOpen" -> WorkerInterceptors.open(workerApi, node)
+                    "interceptRead" -> WorkerInterceptors.read(node)
+                    "interceptClose" -> {
+                        WorkerInterceptors.close(node.get("id").asLong())
+                        mapper.nullNode()
+                    }
+                    else -> error("unexpected op $op")
+                }
+            },
+        )
+        fun remoteInterceptorFor(url: String, type: ExtractorLinkType): RemoteInterceptor =
+            RemoteInterceptor(remoteApi, runBlocking { newExtractorLink("Src", "1080p", url, type) })
+
+        val client = OkHttpClient()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+
+            // Direct ProxyCookieStore contract against RemoteInterceptor response
+            val directStore = ProxyCookieStore()
+            val directClient = OkHttpClient.Builder()
+                .addInterceptor(remoteInterceptorFor("$base/hls/entry", ExtractorLinkType.M3U8))
+                .build()
+            directClient.newCall(Request.Builder().url("$base/hls/entry").build()).execute().use { r ->
+                assertEquals("$base/hls/redirected/master.m3u8", r.request.url.toString())
+                directStore.rememberFromResponse(r)
+            }
+            val directCookies = directStore.cookieFor("$base/hls/redirected/seg0.ts".toHttpUrl(), null)
+            assertNotNull(directCookies)
+            assertTrue(directCookies.contains("hop_hls=1") && directCookies.contains("final_hls=2"), "Direct cookies: $directCookies")
+
+            // 1. HlsProxy
+            val hlsWrapped = HlsProxy.wrap("$base/hls/entry", emptyMap(), interceptor = remoteInterceptorFor("$base/hls/entry", ExtractorLinkType.M3U8))
+            val hlsPl = client.newCall(Request.Builder().url(hlsWrapped).build()).execute().use { it.body.string() }
+            val hlsSeg = hlsPl.lineSequence().first { it.isNotBlank() && !it.startsWith("#") }
+            client.newCall(Request.Builder().url(hlsSeg).build()).execute().use { assertEquals(200, it.code) }
+            assertTrue(hlsSegCookies.isNotEmpty())
+            assertTrue(hlsSegCookies.all { it.contains("hop_hls=1") && it.contains("final_hls=2") }, "HlsProxy cookies: $hlsSegCookies")
+
+            // 2. DashProxy
+            val dashWrapped = DashProxy.wrap("$base/dash/entry", emptyMap(), interceptor = remoteInterceptorFor("$base/dash/entry", ExtractorLinkType.DASH))
+            val dashXml = client.newCall(Request.Builder().url(dashWrapped).build()).execute().use { it.body.string() }
+            val initRef = Regex("""sourceURL="([^"]+)"""").find(dashXml)!!.groupValues[1]
+            val dashBase = Regex("""<BaseURL>([^<]+)</BaseURL>""").find(dashXml)?.groupValues?.get(1)
+                ?: (dashWrapped.substringBeforeLast('/') + "/")
+            val dashInitUrl = dashBase.toHttpUrl().resolve(initRef)!!.toString()
+            client.newCall(Request.Builder().url(dashInitUrl).build()).execute().use { assertEquals(200, it.code) }
+            assertTrue(dashSegCookies.isNotEmpty())
+            assertTrue(dashSegCookies.all { it.contains("hop_dash=1") && it.contains("final_dash=2") }, "DashProxy cookies: $dashSegCookies")
+
+            // 3. OnDemandDash
+            val odResolved = assertNotNull(
+                OnDemandDash.resolve("$base/od/entry", emptyMap(), interceptor = remoteInterceptorFor("$base/od/entry", ExtractorLinkType.DASH)),
+            )
+            val odPl = client.newCall(Request.Builder().url(odResolved.video).build()).execute().use { it.body.string() }
+            val odSeg = odPl.lineSequence().first { it.isNotBlank() && !it.startsWith("#") }
+            client.newCall(Request.Builder().url(odSeg).build()).execute().use { assertEquals(200, it.code) }
+            assertTrue(onDemandSegCookies.isNotEmpty())
+            assertTrue(onDemandSegCookies.all { it.contains("hop_od=1") && it.contains("final_od=2") }, "OnDemandDash cookies: $onDemandSegCookies")
+            odResolved.cancelAll()
+
+            // 4. RangeProxy
+            val rangeWrapped = RangeProxy.wrap("$base/range/entry", emptyMap(), interceptor = remoteInterceptorFor("$base/range/entry", ExtractorLinkType.VIDEO))
+            client.newCall(Request.Builder().url(rangeWrapped).build()).execute().use {
+                assertEquals(200, it.code)
+                assertEquals("0123456789ABCDEF", it.body.string())
+            }
+            assertTrue(rangeChunkCookies.isNotEmpty())
+            assertTrue(rangeChunkCookies.all { it.contains("hop_range=1") && it.contains("final_range=2") }, "RangeProxy cookies: $rangeChunkCookies")
+        } finally {
+            WorkerInterceptors.clearAll()
             server.stop(0)
         }
     }

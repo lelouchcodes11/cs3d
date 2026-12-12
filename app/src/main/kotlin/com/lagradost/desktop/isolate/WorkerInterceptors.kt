@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mapper
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal object WorkerInterceptors {
     internal const val DEFAULT_MAX_CACHE_ENTRIES = 256
+    internal const val MAX_PRIOR_RESPONSES = 20
 
     @Volatile
     internal var maxCacheEntries: Int = DEFAULT_MAX_CACHE_ENTRIES
@@ -34,7 +36,15 @@ internal object WorkerInterceptors {
         @Volatile var used: Long,
     )
 
-    private data class CacheKey(val plugin: String?, val apiName: String, val url: String)
+    private data class CacheKey(
+        val plugin: String?,
+        val apiName: String,
+        val url: String,
+        val referer: String,
+        val extractorData: String?,
+        val type: ExtractorLinkType,
+        val headers: List<Pair<String, String>>,
+    )
 
     private val open = ConcurrentHashMap<Long, Open>()
     private val ids = AtomicLong()
@@ -46,7 +56,18 @@ internal object WorkerInterceptors {
 
     /** The extension's interceptor for this link (asked once per link, like the player does) */
     fun interceptorOf(api: MainAPI, link: ExtractorLink): Interceptor? = synchronized(cache) {
-        val key = CacheKey(api.sourcePlugin, api.name, link.url)
+        val canonicalHeaders = link.headers.entries
+            .map { (k, v) -> k to v }
+            .sortedWith(compareBy<Pair<String, String>>({ it.first }, { it.second }))
+        val key = CacheKey(
+            plugin = api.sourcePlugin,
+            apiName = api.name,
+            url = link.url,
+            referer = link.referer,
+            extractorData = link.extractorData,
+            type = link.type,
+            headers = canonicalHeaders,
+        )
         cache.getOrPut(key) { Cached(runCatching { api.getVideoInterceptor(link) }.getOrNull()) }.interceptor
     }
 
@@ -113,9 +134,43 @@ internal object WorkerInterceptors {
         val id = ids.incrementAndGet()
         val contentLength = response.body.contentLength()
         open[id] = Open(api.sourcePlugin, response, response.body.source(), contentLength, System.currentTimeMillis())
-        return mapper.createObjectNode().put("id", id).put("code", response.code).put("message", response.message).put("contentLength", contentLength).also { n ->
-            n.set<JsonNode>("headers", mapper.createArrayNode().also { a -> response.headers.forEach { (k, v) -> a.add(mapper.createArrayNode().add(k).add(v)) } })
+        val priorChain = ArrayList<Response>()
+        var prior = response.priorResponse
+        while (prior != null && priorChain.size < MAX_PRIOR_RESPONSES) {
+            priorChain.add(prior)
+            prior = prior.priorResponse
         }
+        priorChain.reverse()
+        val priorArray = mapper.createArrayNode().also { arr ->
+            for (hop in priorChain) {
+                arr.add(
+                    mapper.createObjectNode()
+                        .put("url", hop.request.url.toString())
+                        .put("code", hop.code)
+                        .put("message", hop.message)
+                        .also { hopNode ->
+                            hopNode.set<JsonNode>(
+                                "setCookies",
+                                mapper.createArrayNode().also { cookiesArr ->
+                                    for (cookie in hop.headers("Set-Cookie")) {
+                                        cookiesArr.add(cookie)
+                                    }
+                                },
+                            )
+                        },
+                )
+            }
+        }
+        return mapper.createObjectNode()
+            .put("id", id)
+            .put("code", response.code)
+            .put("message", response.message)
+            .put("contentLength", contentLength)
+            .put("finalUrl", response.request.url.toString())
+            .also { n ->
+                n.set<JsonNode>("headers", mapper.createArrayNode().also { a -> response.headers.forEach { (k, v) -> a.add(mapper.createArrayNode().add(k).add(v)) } })
+                n.set<JsonNode>("priorResponses", priorArray)
+            }
     }
 
     fun read(b: JsonNode): JsonNode {

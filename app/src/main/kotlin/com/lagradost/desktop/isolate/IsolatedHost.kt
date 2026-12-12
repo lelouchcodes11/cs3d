@@ -838,13 +838,14 @@ object IsolatedHost {
         fun currentVisitedHosts(): Set<String> = synchronized(visitedHosts) { visitedHosts.toSet() }
         fun clearanceMap(hosts: Set<String>): Map<String, String> =
             cookiesForVisitedHosts(hosts).filter { it.name == "cf_clearance" }.associate { it.key to it.value }
-        val clearanceBefore = if (cloudflareSolve) {
-            WebCookies.all().filter { it.name == "cf_clearance" }.associate { it.key to it.value }
-        } else emptyMap()
         try {
             return browsers.withPermit {
                 // re-validate and pre-resolve off the UI thread right before WebView navigation
                 require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
+                val cookiesBefore = WebCookies.all().associateBy { it.key }
+                val clearanceBefore = if (cloudflareSolve) {
+                    cookiesBefore.values.filter { it.name == "cf_clearance" }.associate { it.key to it.value }
+                } else emptyMap()
                 val watcher = if (!cloudflareSolve) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     val tested = HashSet<String>()
                     while (true) {
@@ -885,12 +886,10 @@ object IsolatedHost {
                 val hostsFinal = currentVisitedHosts()
                 for (h in hostsFinal) runCatching { WebCookies.freshHeader("https://$h/") }
                 val initialCookies = cookiesForVisitedHosts(setOf(host))
-                val redirectClearance = if (cloudflareSolve) {
-                    cookiesForVisitedHosts(hostsFinal - host).filter {
-                        it.name == "cf_clearance" && clearanceBefore[it.key] != it.value
-                    }
-                } else emptyList()
-                val cookies = (initialCookies + redirectClearance).distinctBy { it.key }
+                val redirectCookies = cookiesForVisitedHosts(hostsFinal - host.lowercase()).filter {
+                    cookiesBefore[it.key] != it
+                }
+                val cookies = (initialCookies + redirectCookies).distinctBy { it.key }
                 if (cloudflareSolve) {
                     // no clearance at all (a clearance that was already there and is still good gives none that is new, and is no failure)
                     if (clearanceMap(hostsFinal).isEmpty()) {
