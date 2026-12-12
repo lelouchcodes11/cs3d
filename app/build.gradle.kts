@@ -834,7 +834,7 @@ compose.desktop {
             "--add-opens=java.desktop/java.awt=ALL-UNNAMED",
             "--add-exports=java.desktop/sun.awt=ALL-UNNAMED",
             "--add-exports=java.desktop/sun.java2d=ALL-UNNAMED",
-            "-Xss4m",
+            "-Xss1m",
             // Java2D's own Direct3D 9 pipeline is not needed (Skia draws the window) and starting it can make the whole screen flicker on an old graphics driver
             "-Dsun.java2d.d3d=false",
             // Shenandoah: the heap is collected while the app runs, the UI thread is stopped for well under a millisecond. G1 with the tight heap it
@@ -1206,7 +1206,7 @@ tasks.register<JavaExec>("runDev") {
         "--add-opens=java.desktop/java.awt=ALL-UNNAMED",
         "--add-exports=java.desktop/sun.awt=ALL-UNNAMED",
         "--add-exports=java.desktop/sun.java2d=ALL-UNNAMED",
-        "-Xss4m",
+        "-Xss1m",
         "-XX:+UseShenandoahGC",
         "-Dfile.encoding=UTF-8",
     )

@@ -47,7 +47,11 @@ internal class JcefHeadless(
     companion object {
         private const val TAG = "HeadlessBrowser"
         private const val MAX_REQUEST_BODY_BYTES = 1_048_576
-        private val executor = Executors.newCachedThreadPool { r -> Thread(r, "headless-browser").also { it.isDaemon = true } }
+        private val executor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 8,
+            name = "headless-browser",
+            queueCapacity = 256,
+        )
 
         internal fun formatInitFailure(t: Throwable): String {
             var current: Throwable = t

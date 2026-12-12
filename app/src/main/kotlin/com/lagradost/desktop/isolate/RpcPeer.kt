@@ -67,7 +67,11 @@ class RpcPeer(
     }
 
     companion object {
-        private val eventPool = java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r, "rpc-events").apply { isDaemon = true } }
+        private val eventPool = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 8,
+            name = "rpc-events",
+            queueCapacity = 256,
+        )
     }
 
     val isClosed: Boolean get() = closed.get()

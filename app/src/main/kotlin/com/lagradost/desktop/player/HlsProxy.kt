@@ -208,34 +208,62 @@ object HlsProxy {
             ?: list.withIndex().maxByOrNull { it.value.bandwidth })?.index
     }
 
+    internal const val MAX_INCOMING_BYTES = 16 * 1024 * 1024
+    internal const val MAX_FIRST_SEGMENTS = 16
+    internal const val MAX_FIRST_SEGMENTS_TOTAL_BYTES = 64L * 1024 * 1024
+
+    @Volatile
+    internal var maxIncomingBytes: Int = MAX_INCOMING_BYTES
+    @Volatile
+    internal var maxFirstSegments: Int = MAX_FIRST_SEGMENTS
+    @Volatile
+    internal var maxFirstSegmentsTotalBytes: Long = MAX_FIRST_SEGMENTS_TOTAL_BYTES
+
     /**
      * A segment on its way from its server: the bytes so far, which the player is given while the rest still comes. The player used to get a
      * segment only once all of it was here, so a slow server held the start: a 4.4 MB first segment at ~0.7 MB/s was 6 s before the first picture.
      */
-    private class Incoming(val at: Long) {
-        class Snap(val buf: ByteArray, val size: Int, val done: Boolean)
+    private class Incoming(val at: Long, val maxBytes: Int = maxIncomingBytes) {
+        class Snap(val buf: ByteArray, val size: Int, val done: Boolean, val overflowed: Boolean = false)
         private val lock = Object()
-        private var buf = ByteArray(64 * 1024)
+        private var buf = ByteArray(minOf(64 * 1024, maxBytes.coerceAtLeast(1)))
         private var size = 0
         @Volatile var code = 0; private set
         @Volatile var length = -1L; private set
         @Volatile var done = false; private set
         /** ended before all of it came (connection lost, cancelled) */
         @Volatile var failed = false
+        /** exceeded [maxBytes]; caller must fall back to direct pass-through streaming */
+        @Volatile var overflowed = false; private set
         @Volatile var call: okhttp3.Call? = null
         @Volatile var cancelled = false
 
+        fun currentSize(): Int = synchronized(lock) { size }
+
         fun answered(status: Int, contentLength: Long) = synchronized(lock) {
             code = status; length = contentLength
-            if (contentLength in buf.size.toLong()..(64L shl 20)) buf = buf.copyOf(contentLength.toInt())
+            if (status in 200..299 && contentLength > maxBytes.toLong()) {
+                overflowed = true
+            } else if (contentLength in buf.size.toLong()..maxBytes.toLong()) {
+                buf = buf.copyOf(contentLength.toInt())
+            }
             lock.notifyAll()
         }
 
-        fun append(chunk: ByteArray, n: Int) = synchronized(lock) {
-            if (size + n > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, size + n))
+        fun append(chunk: ByteArray, n: Int): Boolean = synchronized(lock) {
+            if (size.toLong() + n.toLong() > maxBytes.toLong()) {
+                overflowed = true
+                lock.notifyAll()
+                return false
+            }
+            if (size + n > buf.size) {
+                val nextCap = minOf(maxOf(buf.size.toLong() * 2L, size.toLong() + n.toLong()), maxBytes.toLong()).toInt()
+                buf = buf.copyOf(nextCap)
+            }
             System.arraycopy(chunk, 0, buf, size, n)
             size += n
             lock.notifyAll()
+            true
         }
 
         fun finish() = synchronized(lock) { done = true; lock.notifyAll() }
@@ -259,15 +287,51 @@ object HlsProxy {
         /** Waits up to [timeoutMs] until there are more than [have] bytes or the download ended. Bytes below the size never change, a later copy keeps them */
         fun await(have: Int, timeoutMs: Long): Snap = synchronized(lock) {
             val end = System.currentTimeMillis() + timeoutMs
-            while (size <= have && !done) {
+            while (size <= have && !done && !overflowed) {
                 val left = end - System.currentTimeMillis()
                 if (left <= 0) break
                 lock.wait(left)
             }
-            Snap(buf, size, done)
+            Snap(buf, size, done, overflowed)
         }
     }
+    private val firstSegmentsLock = Any()
     private val firstSegments = ConcurrentHashMap<String, Incoming>()
+
+    internal fun firstSegmentCount(): Int = firstSegments.size
+
+    internal fun firstSegmentTotalBytes(): Long = firstSegments.values.sumOf { it.currentSize().toLong() }
+
+    private fun evictFirstSegments(keepKey: String? = null, reserveSlot: Boolean = false) = synchronized(firstSegmentsLock) {
+        val now = System.currentTimeMillis()
+        val it = firstSegments.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (now - e.value.at > 120_000) {
+                e.value.cancel()
+                it.remove()
+            }
+        }
+        val maxEntries = maxFirstSegments.coerceAtLeast(1)
+        val entryTarget = if (reserveSlot) (maxEntries - 1).coerceAtLeast(0) else maxEntries
+        while (firstSegments.size > entryTarget) {
+            val oldest = firstSegments.entries
+                .filter { it.key != keepKey }
+                .minByOrNull { it.value.at } ?: break
+            if (firstSegments.remove(oldest.key, oldest.value)) {
+                oldest.value.cancel()
+            }
+        }
+        val maxTotal = maxFirstSegmentsTotalBytes.coerceAtLeast(0L)
+        while (firstSegments.values.sumOf { it.currentSize().toLong() } > maxTotal) {
+            val oldest = firstSegments.entries
+                .filter { it.key != keepKey }
+                .minByOrNull { it.value.at } ?: break
+            if (firstSegments.remove(oldest.key, oldest.value)) {
+                oldest.value.cancel()
+            }
+        }
+    }
 
     private class Fetched(val status: Int, val body: ByteArray, val final: Boolean)
     private class CacheEntry(val result: java.util.concurrent.CompletableFuture<Fetched>, val at: Long) {
@@ -360,10 +424,13 @@ object HlsProxy {
     private fun prefetchSegment(url: String, id: String, headers: Map<String, String>): String {
         requireAllowedUrl(url)
         allowSegment(id, url)
-        val now = System.currentTimeMillis()
-        firstSegments.entries.removeIf { e -> (now - e.value.at > 120_000).also { old -> if (old) e.value.cancel() } }
         val key = "$id|$url"
-        firstSegments.computeIfAbsent(key) { download(url, headers, interceptorsById[id], id) }
+        synchronized(firstSegmentsLock) {
+            if (!firstSegments.containsKey(key)) {
+                evictFirstSegments(keepKey = key, reserveSlot = true)
+                firstSegments[key] = download(url, headers, interceptorsById[id], id, cacheKey = key)
+            }
+        }
         return "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(url, "UTF-8")}"
     }
 
@@ -371,74 +438,92 @@ object HlsProxy {
     private val TRANSIENT_SEGMENT_STATUS = setOf(429, 500, 502, 503, 504)
 
     /** Starts fetching a segment (see [Incoming]): no time limit for all of it (a slow server's big segment is still coming), only for each read */
-    private fun download(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor?, id: String): Incoming {
-        val incoming = Incoming(System.currentTimeMillis())
-        sidePool.execute {
-            var call: okhttp3.Call? = null
-            try {
-                requireAllowedUrl(url)
-                for (attempt in 1..SEGMENT_RETRIES) {
-                    if (incoming.cancelled) break
-                    val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-                    val builder = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
-                        .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
-                        .apply { interceptor?.let { addInterceptor(it) } }
-                    val client = PrivateNetworkHttp.guard(builder, base.dns).build()
-                    call = client.newCall(requestFor(url, headers, id))
-                    incoming.call = call
-                    if (incoming.cancelled) { call.cancel(); break }
-                    activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
-                    try {
-                        call.execute().use { r ->
-                            rememberCookies(id, r)
-                            if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES && !incoming.cancelled) {
-                                Log.w(TAG, "segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
-                                Thread.sleep(250L * attempt)
-                                return@use
-                            }
-                            val ok = r.code in 200..299
-                            incoming.answered(r.code, if (ok) r.body.contentLength() else -1L)
-                            if (ok) {
-                                val src = r.body.byteStream()
-                                val chunk = ByteArray(64 * 1024)
-                                while (true) {
-                                    val n = src.read(chunk)
-                                    if (n < 0) break
-                                    if (n > 0) incoming.append(chunk, n)
+    private fun download(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor?, id: String, cacheKey: String? = null): Incoming {
+        val incoming = Incoming(System.currentTimeMillis(), maxIncomingBytes)
+        try {
+            sidePool.execute {
+                var call: okhttp3.Call? = null
+                try {
+                    requireAllowedUrl(url)
+                    for (attempt in 1..SEGMENT_RETRIES) {
+                        if (incoming.cancelled) break
+                        val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
+                        val builder = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                            .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
+                            .apply { interceptor?.let { addInterceptor(it) } }
+                        val client = PrivateNetworkHttp.guard(builder, base.dns).build()
+                        call = client.newCall(requestFor(url, headers, id))
+                        incoming.call = call
+                        if (incoming.cancelled) { call.cancel(); break }
+                        activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
+                        try {
+                            call.execute().use { r ->
+                                rememberCookies(id, r)
+                                if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES && !incoming.cancelled) {
+                                    Log.w(TAG, "segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
+                                    Thread.sleep(250L * attempt)
+                                    return@use
                                 }
+                                val ok = r.code in 200..299
+                                incoming.answered(r.code, if (ok) r.body.contentLength() else -1L)
+                                if (ok && !incoming.overflowed) {
+                                    val src = r.body.byteStream()
+                                    val chunk = ByteArray(64 * 1024)
+                                    while (!incoming.cancelled) {
+                                        val n = src.read(chunk)
+                                        if (n < 0) break
+                                        if (n > 0) {
+                                            if (!incoming.append(chunk, n)) {
+                                                call?.cancel()
+                                                break
+                                            }
+                                            if (cacheKey != null && firstSegments[cacheKey] === incoming) {
+                                                evictFirstSegments(keepKey = cacheKey)
+                                            }
+                                        }
+                                    }
+                                } else if (incoming.overflowed) {
+                                    call?.cancel()
+                                }
+                                return@execute
                             }
-                            return@execute
+                        } catch (e: PrivateNetworkBlockedException) {
+                            incoming.answered(403, -1L)
+                            throw e
+                        } catch (t: Throwable) {
+                            val stopped = incoming.cancelled || incoming.overflowed || t.message?.contains("cancel", ignoreCase = true) == true
+                            if (!stopped && incoming.code == 0 && attempt < SEGMENT_RETRIES) {
+                                Log.w(TAG, "segment request failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
+                                runCatching { Thread.sleep(250L * attempt) }
+                                continue
+                            }
+                            if (incoming.overflowed) return@execute
+                            throw t
+                        } finally {
+                            activeCalls[id]?.remove(call)
+                            call = null
                         }
-                    } catch (e: PrivateNetworkBlockedException) {
-                        incoming.answered(403, -1L)
-                        throw e
-                    } catch (t: Throwable) {
-                        val stopped = incoming.cancelled || t.message?.contains("cancel", ignoreCase = true) == true
-                        if (!stopped && incoming.code == 0 && attempt < SEGMENT_RETRIES) {
-                            Log.w(TAG, "segment request failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
-                            runCatching { Thread.sleep(250L * attempt) }
-                            continue
-                        }
-                        throw t
-                    } finally {
-                        activeCalls[id]?.remove(call)
-                        call = null
                     }
+                } catch (e: PrivateNetworkBlockedException) {
+                    incoming.failed = true
+                    if (incoming.code == 0) incoming.answered(403, -1L)
+                    Log.w(TAG, "segment download blocked: ${e.message}")
+                } catch (t: Throwable) {
+                    if (!incoming.overflowed) {
+                        incoming.failed = true
+                        // cancelled: the player went away or the stream was closed (cancel / cancelAll)
+                        val stopped = incoming.cancelled || t.message?.contains("cancel", ignoreCase = true) == true
+                        val line = "segment download ended (status ${incoming.code}, ${incoming.await(Int.MAX_VALUE, 0).size} bytes): $t"
+                        if (stopped) Log.d(TAG, line) else Log.w(TAG, line)
+                    }
+                } finally {
+                    call?.let { c -> activeCalls[id]?.remove(c) }
+                    incoming.finish()
                 }
-            } catch (e: PrivateNetworkBlockedException) {
-                incoming.failed = true
-                if (incoming.code == 0) incoming.answered(403, -1L)
-                Log.w(TAG, "segment download blocked: ${e.message}")
-            } catch (t: Throwable) {
-                incoming.failed = true
-                // cancelled: the player went away or the stream was closed (cancel / cancelAll)
-                val stopped = incoming.cancelled || t.message?.contains("cancel", ignoreCase = true) == true
-                val line = "segment download ended (status ${incoming.code}, ${incoming.await(Int.MAX_VALUE, 0).size} bytes): $t"
-                if (stopped) Log.d(TAG, line) else Log.w(TAG, line)
-            } finally {
-                call?.let { c -> activeCalls[id]?.remove(c) }
-                incoming.finish()
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            incoming.failed = true
+            incoming.finish()
         }
         return incoming
     }
@@ -458,23 +543,41 @@ object HlsProxy {
         // mpv asks for every segment with "Range: bytes=0-": that is all of it (answered 200), or the segment fetched ahead was not used and came a second
         // time, both at once on a slow server, and a fake header in front was never cut off
         ex.requestHeaders.getFirst("Range")?.takeUnless { it.replace(" ", "").equals("bytes=0-", true) }?.let { range -> return passRange(ex, url, id, range) }
-        var incoming = firstSegments.remove("$id|$url")
-        // asked for again later (a seek back to the start), not fetched ahead, or the early fetch failed: fetched now
-        if (incoming == null || incoming.awaitAnswer(30_000) !in 200..299) {
-            incoming?.cancel()
-            incoming = download(url, headers, interceptorsById[id], id)
+        val incoming = firstSegments.remove("$id|$url")
+        if (incoming == null) {
+            passThrough(ex, url, id)
+            return
         }
         try {
-            val code = incoming.awaitAnswer(60_000)
-            if (code !in 200..299) { ex.sendResponseHeaders(if (code == 0) 502 else code, -1); ex.close(); return }
+            val code = incoming.awaitAnswer(30_000)
+            if (incoming.overflowed || code !in 200..299) {
+                incoming.cancel()
+                passThrough(ex, url, id)
+                return
+            }
             // where the video starts (behind a fake file header): known from its first bytes
             var snap = incoming.await(-1, 0)
             var start = videoStart(snap.buf, snap.size, snap.done)
             while (start == null) {
+                if (snap.overflowed || incoming.overflowed) {
+                    incoming.cancel()
+                    passThrough(ex, url, id)
+                    return
+                }
                 val more = incoming.await(snap.size, 30_000)
+                if (more.overflowed || incoming.overflowed) {
+                    incoming.cancel()
+                    passThrough(ex, url, id)
+                    return
+                }
                 if (more.size == snap.size && !more.done) { ex.sendResponseHeaders(504, -1); ex.close(); return }
                 snap = more
                 start = videoStart(snap.buf, snap.size, snap.done)
+            }
+            if (incoming.overflowed) {
+                incoming.cancel()
+                passThrough(ex, url, id)
+                return
             }
             if (start > 0) Log.i(TAG, "segment behind a fake $start-byte header: cut off")
             if (snap.done && incoming.failed && snap.size == 0) { ex.sendResponseHeaders(502, -1); ex.close(); return }
@@ -492,12 +595,153 @@ object HlsProxy {
                         out.write(s.buf, pos, s.size - pos)
                         out.flush()
                         pos = s.size
-                    } else break // all of it, or nothing new for 30 s
+                    } else if (s.overflowed || incoming.overflowed) {
+                        // Unknown-length segment exceeded the 16 MiB Incoming buffer mid-stream: finish via direct pass-through
+                        incoming.cancel()
+                        resumePassThrough(url, id, pos.toLong(), out)
+                        break
+                    } else {
+                        break // all of it, or nothing new for 30 s
+                    }
                 }
             }
         } finally {
             // the player went away (a seek, the player closed) before all of it came: the rest is not needed
             if (!incoming.done) incoming.cancel()
+        }
+    }
+
+    /** Direct pass-through streaming for non-prefetched or >16 MiB segments, stripping any disguised header from the initial probe window without buffering the full segment in memory. */
+    private fun passThrough(ex: HttpExchange, url: String, id: String) {
+        requireAllowedUrl(url)
+        val headers = headersById[id].orEmpty()
+        val interceptor = interceptorsById[id]
+        for (attempt in 1..SEGMENT_RETRIES) {
+            val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
+            val clientBuilder = base.newBuilder()
+                .callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
+                .apply { interceptor?.let { addInterceptor(it) } }
+            val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+            val call = client.newCall(requestFor(url, headers, id))
+            activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
+            var headersSent = false
+            try {
+                call.execute().use { r ->
+                    rememberCookies(id, r)
+                    if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES) {
+                        Log.w(TAG, "pass-through segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
+                        Thread.sleep(250L * attempt)
+                        return@use
+                    }
+                    if (r.code !in 200..299) {
+                        ex.sendResponseHeaders(r.code, -1)
+                        ex.close()
+                        return
+                    }
+                    val src = r.body.byteStream()
+                    val probeCap = 256 * 1024 + 4 * 188 + 16
+                    var probeBuf = ByteArray(minOf(64 * 1024, probeCap))
+                    var probeSize = 0
+                    var eof = false
+                    var start: Int? = null
+                    while (start == null && !eof && probeSize < probeCap) {
+                        if (probeSize == probeBuf.size) {
+                            probeBuf = probeBuf.copyOf(minOf(probeBuf.size * 2, probeCap))
+                        }
+                        val n = src.read(probeBuf, probeSize, probeBuf.size - probeSize)
+                        if (n < 0) {
+                            eof = true
+                        } else if (n > 0) {
+                            probeSize += n
+                        }
+                        start = videoStart(probeBuf, probeSize, eof)
+                    }
+                    val offset = start ?: 0
+                    if (offset > 0) Log.i(TAG, "segment behind a fake $offset-byte header: cut off (pass-through)")
+                    val length = r.body.contentLength()
+                    headersSent = true
+                    ex.sendResponseHeaders(
+                        200,
+                        when {
+                            eof -> (probeSize - offset).coerceAtLeast(0).toLong()
+                            length > offset -> length - offset
+                            else -> 0L
+                        },
+                    )
+                    ex.responseBody.use { out ->
+                        if (probeSize > offset) {
+                            out.write(probeBuf, offset, probeSize - offset)
+                            out.flush()
+                        }
+                        if (!eof) {
+                            val chunk = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = src.read(chunk)
+                                if (n < 0) break
+                                if (n > 0) {
+                                    out.write(chunk, 0, n)
+                                    out.flush()
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+            } catch (e: PrivateNetworkBlockedException) {
+                if (!headersSent) { ex.sendResponseHeaders(403, -1); ex.close() }
+                return
+            } catch (t: Throwable) {
+                val cancelled = t.message?.contains("cancel", ignoreCase = true) == true
+                if (!headersSent && !cancelled && attempt < SEGMENT_RETRIES) {
+                    Log.w(TAG, "pass-through segment failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
+                    runCatching { Thread.sleep(250L * attempt) }
+                    continue
+                }
+                throw t
+            } finally {
+                activeCalls[id]?.remove(call)
+            }
+        }
+    }
+
+    /** Continues streaming an unknown-length segment directly from upstream starting at byte offset [skipBytes]. */
+    private fun resumePassThrough(url: String, id: String, skipBytes: Long, out: java.io.OutputStream) {
+        requireAllowedUrl(url)
+        val headers = headersById[id].orEmpty()
+        val interceptor = interceptorsById[id]
+        val base = com.lagradost.cloudstream3.app.baseClient
+        val clientBuilder = base.newBuilder()
+            .callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
+            .apply { interceptor?.let { addInterceptor(it) } }
+        val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+        val req = requestFor(url, headers, id).newBuilder().header("Range", "bytes=$skipBytes-").build()
+        val call = client.newCall(req)
+        activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
+        try {
+            call.execute().use { r ->
+                rememberCookies(id, r)
+                if (r.code !in 200..299) return
+                val src = r.body.byteStream()
+                val chunk = ByteArray(64 * 1024)
+                var toSkip = if (r.code == 206) 0L else skipBytes
+                while (toSkip > 0L) {
+                    val n = src.read(chunk, 0, minOf(chunk.size.toLong(), toSkip).toInt())
+                    if (n < 0) return
+                    toSkip -= n
+                }
+                while (true) {
+                    val n = src.read(chunk)
+                    if (n < 0) break
+                    if (n > 0) {
+                        out.write(chunk, 0, n)
+                        out.flush()
+                    }
+                }
+            }
+        } finally {
+            activeCalls[id]?.remove(call)
         }
     }
 
@@ -586,7 +830,11 @@ object HlsProxy {
     /** Live playlists whose start segment was fetched ahead already (id|address) */
     private val liveFirstRead: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-    private val sidePool = java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r, "HlsProxy-side").apply { isDaemon = true } }
+    private val sidePool = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+        maxThreads = 8,
+        name = "HlsProxy-side",
+        queueCapacity = 256,
+    )
 
     /**
      * The single file of a subtitle playlist that lists exactly one (`#EXTINF:99999` over the whole film), or null. ffmpeg's HLS reader
@@ -738,7 +986,11 @@ object HlsProxy {
 
     private val server: HttpServer by lazy {
         HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32).apply {
-            executor = Executors.newCachedThreadPool { r -> Thread(r, "HlsProxy").apply { isDaemon = true } }
+            executor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+                maxThreads = 16,
+                name = "HlsProxy",
+                queueCapacity = 128,
+            )
             createContext("/pl") { ex -> runCatching { playlist(ex) }.onFailure { fail(ex, it) } }
             createContext("/gen") { ex -> runCatching { generated(ex) }.onFailure { fail(ex, it) } }
             createContext("/seg") { ex -> runCatching { firstSegment(ex) }.onFailure { fail(ex, it) } }
@@ -1018,9 +1270,12 @@ object HlsProxy {
     }
 
     // eight at a time, in the order they were asked for
-    private val pool = java.util.concurrent.ThreadPoolExecutor(8, 8, 30, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue()) { r ->
-        Thread(r, "HlsProxy-fetch").apply { isDaemon = true }
-    }.apply { allowCoreThreadTimeOut(true) }
+    private val pool = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+        maxThreads = 8,
+        name = "HlsProxy-fetch",
+        keepAliveSeconds = 30L,
+        queueCapacity = 256,
+    )
 
     /** [runner]: where the fetch runs; [pool] unless the caller is itself one of its threads and waits for the result (see the master probe in [rewrite]) */
     private fun fetch(url: String, id: String, headers: Map<String, String>, forPlayer: Boolean, runner: java.util.concurrent.Executor = pool): java.util.concurrent.CompletableFuture<Fetched> {

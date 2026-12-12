@@ -111,8 +111,16 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         private const val TAG = "WebView"
         private const val DEFAULT_WIDTH = 1280
         private const val DEFAULT_HEIGHT = 720
-        private val bridgeExecutor = Executors.newCachedThreadPool { r -> Thread(r, "JavaBridge").also { it.isDaemon = true } }
-        private val setupExecutor = Executors.newCachedThreadPool { r -> Thread(r, "webview-setup").also { it.isDaemon = true } }
+        private val bridgeExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 8,
+            name = "JavaBridge",
+            queueCapacity = 128,
+        )
+        private val setupExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 4,
+            name = "webview-setup",
+            queueCapacity = 128,
+        )
     }
 
     private val main = Handler(Looper.getMainLooper())

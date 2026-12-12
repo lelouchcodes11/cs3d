@@ -403,14 +403,28 @@ object DashProxy {
      * the same time, and answered from memory when they are asked for.
      */
     private const val AHEAD = 3
-    private const val AHEAD_LIMIT = 18
-    private const val AHEAD_MAX_BYTES = 16L * 1024 * 1024
+    internal const val AHEAD_LIMIT = 10
+    internal const val AHEAD_MAX_BYTES = 8L * 1024 * 1024
+    internal const val AHEAD_BUDGET_BYTES = 48L * 1024 * 1024
+    @Volatile
+    internal var aheadLimit: Int = AHEAD_LIMIT
+    @Volatile
+    internal var aheadMaxBytes: Long = AHEAD_MAX_BYTES
+    @Volatile
+    internal var aheadBudgetBytes: Long = AHEAD_BUDGET_BYTES
     internal const val MAX_DECRYPT_SEGMENT_BYTES = 64L * 1024 * 1024
     @Volatile
     internal var maxDecryptSegmentBytes: Long = MAX_DECRYPT_SEGMENT_BYTES
     private const val MANIFEST_BG_REFRESH_MS = 1_800L
     private const val MANIFEST_CACHE_MAX_AGE_MS = 10_000L
-    private val aheadPool by lazy { Executors.newFixedThreadPool(8) { r -> Thread(r, "DashAhead").apply { isDaemon = true } } }
+    private val aheadPool by lazy {
+        com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 6,
+            name = "DashAhead",
+            keepAliveSeconds = 30L,
+            queueCapacity = 64,
+        )
+    }
 
     private fun readBoundedBytes(body: okhttp3.ResponseBody, maxBytes: Long): ByteArray? {
         val declared = body.contentLength()
@@ -467,9 +481,24 @@ object DashProxy {
                 else -> routedPrefix + nextRest
             }
             if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead scheduled ${nextAsked.takeLast(30)}")
-            entry.ahead[cacheKey] = java.util.concurrent.CompletableFuture.supplyAsync({ runCatching { fetchWhole(entry, url, nextAsked) }.onFailure { Log.w(TAG, "ahead failed: ${it.message}") }.getOrNull() }, aheadPool)
-            entry.aheadOrder.add(cacheKey)
-            while (entry.aheadOrder.size > AHEAD_LIMIT) entry.aheadOrder.poll()?.let { entry.ahead.remove(it) }
+            val future = java.util.concurrent.CompletableFuture<Cached?>()
+            entry.registerAhead(cacheKey, future)
+            try {
+                aheadPool.execute {
+                    val result = runCatching { fetchWhole(entry, url, nextAsked) }
+                        .onFailure { Log.w(TAG, "ahead failed: ${it.message}") }
+                        .getOrNull()
+                    if (result != null) {
+                        entry.recordAheadBytes(cacheKey, future, result.body.size.toLong())
+                    } else {
+                        entry.removeAheadIfSame(cacheKey, future)
+                    }
+                    future.complete(result)
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                entry.removeAheadIfSame(cacheKey, future)
+                future.complete(null)
+            }
         }
     }
 
@@ -492,7 +521,7 @@ object DashProxy {
             call.execute().use { r ->
                 if (r.code != 200 || entry.cancelled) { if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead answered ${r.code} ${url.takeLast(30)}"); return null }
                 entry.cookies.rememberFromResponse(r)
-                val raw = readBoundedBytes(r.body, AHEAD_MAX_BYTES) ?: return null
+                val raw = readBoundedBytes(r.body, aheadMaxBytes) ?: return null
                 val body = if (entry.clearKeys.isNotEmpty()) decryptSegment(entry, askedPath, raw) else raw
                 return Cached(r.header("Content-Type"), body)
             }
@@ -690,8 +719,66 @@ object DashProxy {
         val activeCalls = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Call>()
 
         /** Segments fetched ahead of the player's request (whole bodies, by the address they come from), see [readAhead] */
+        val aheadLock = Any()
         val ahead = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Cached?>>()
-        val aheadOrder = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val aheadOrder = java.util.ArrayDeque<String>()
+        val aheadSizes = HashMap<String, Long>()
+        @Volatile
+        var aheadBytes = 0L
+
+        fun registerAhead(key: String, future: java.util.concurrent.CompletableFuture<Cached?>) = synchronized(aheadLock) {
+            if (cancelled) {
+                future.complete(null)
+                return@synchronized
+            }
+            ahead[key]?.let { prev ->
+                prev.cancel(false)
+                aheadSizes.remove(key)?.let { aheadBytes = (aheadBytes - it).coerceAtLeast(0L) }
+                aheadOrder.remove(key)
+            }
+            ahead[key] = future
+            aheadOrder.addLast(key)
+            evictAheadLocked(keepKey = key)
+        }
+
+        fun recordAheadBytes(key: String, future: java.util.concurrent.CompletableFuture<Cached?>, size: Long) = synchronized(aheadLock) {
+            if (cancelled || ahead[key] !== future) return@synchronized
+            val prev = aheadSizes.put(key, size) ?: 0L
+            aheadBytes = (aheadBytes - prev + size).coerceAtLeast(0L)
+            evictAheadLocked(keepKey = key)
+        }
+
+        fun removeAheadIfSame(key: String, future: java.util.concurrent.CompletableFuture<Cached?>) = synchronized(aheadLock) {
+            if (ahead.remove(key, future)) {
+                aheadSizes.remove(key)?.let { aheadBytes = (aheadBytes - it).coerceAtLeast(0L) }
+                aheadOrder.remove(key)
+            }
+        }
+
+        fun takeAhead(key: String): java.util.concurrent.CompletableFuture<Cached?>? = synchronized(aheadLock) {
+            val removed = ahead.remove(key)
+            if (removed != null) {
+                aheadSizes.remove(key)?.let { aheadBytes = (aheadBytes - it).coerceAtLeast(0L) }
+                aheadOrder.remove(key)
+            }
+            removed
+        }
+
+        private fun evictAheadLocked(keepKey: String?) {
+            val limit = aheadLimit.coerceAtLeast(1)
+            val budget = aheadBudgetBytes.coerceAtLeast(0L)
+            while (ahead.size > limit || (aheadBytes > budget && ahead.size > 1)) {
+                val oldest = aheadOrder.pollFirst() ?: break
+                if (oldest == keepKey) {
+                    aheadOrder.addLast(oldest)
+                    if (aheadOrder.size <= 1) break
+                    continue
+                }
+                val removed = ahead.remove(oldest)
+                aheadSizes.remove(oldest)?.let { aheadBytes = (aheadBytes - it).coerceAtLeast(0L) }
+                removed?.cancel(false)
+            }
+        }
 
         fun cancel() {
             cancelled = true
@@ -699,8 +786,15 @@ object DashProxy {
                 runCatching { call.cancel() }
             }
             activeCalls.clear()
-            ahead.clear()
-            aheadOrder.clear()
+            synchronized(aheadLock) {
+                for (f in ahead.values) {
+                    runCatching { f.cancel(false) }
+                }
+                ahead.clear()
+                aheadOrder.clear()
+                aheadSizes.clear()
+                aheadBytes = 0L
+            }
         }
 
         fun serverNow() = System.currentTimeMillis() + clockOffsetMs
@@ -812,12 +906,16 @@ object DashProxy {
         if (!entry.live || entry.cancelled) return
         if (System.currentTimeMillis() - entry.manifestAt < MANIFEST_BG_REFRESH_MS) return
         if (!entry.manifestRefreshInFlight.compareAndSet(false, true)) return
-        aheadPool.execute {
-            try {
-                refreshManifest(entry)
-            } finally {
-                entry.manifestRefreshInFlight.set(false)
+        try {
+            aheadPool.execute {
+                try {
+                    refreshManifest(entry)
+                } finally {
+                    entry.manifestRefreshInFlight.set(false)
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            entry.manifestRefreshInFlight.set(false)
         }
     }
 
@@ -884,7 +982,11 @@ object DashProxy {
 
     private val server: HttpServer by lazy {
         HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32).apply {
-            executor = Executors.newCachedThreadPool { r -> Thread(r, "DashProxy").apply { isDaemon = true } }
+            executor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+                maxThreads = 16,
+                name = "DashProxy",
+                queueCapacity = 128,
+            )
             createContext("/d") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: ${it.message}") }; ex.close() }
             start()
             com.lagradost.desktop.net.NetProxy.allowLocalPort(address.port)
@@ -892,6 +994,10 @@ object DashProxy {
     }
 
     private fun entryOf(address: String?): Entry? = address?.substringAfter("/d/", "")?.substringBefore("/")?.let { entries[it] }
+
+    internal fun aheadCachedBytes(address: String?): Long = entryOf(address)?.let { synchronized(it.aheadLock) { it.aheadBytes } } ?: 0L
+
+    internal fun aheadCachedCount(address: String?): Int = entryOf(address)?.let { synchronized(it.aheadLock) { it.ahead.size } } ?: 0
 
     /** The video bandwidths of the manifest of a [wrap] address, lowest first (empty before it was read) */
     fun ladder(address: String?): List<Long> = entryOf(address)?.ladder.orEmpty()
@@ -1068,7 +1174,7 @@ object DashProxy {
             maybeRefreshManifestAsync(entry)
         }
         if (matched != null && !ex.requestMethod.equals("HEAD", true)) {
-            val pending = entry.ahead.remove(aheadKey(matched.first, url))
+            val pending = entry.takeAhead(aheadKey(matched.first, url))
             if (pending != null) {
                 val hit = runCatching { pending.get(if (entry.interceptor != null) 60 else 15, TimeUnit.SECONDS) }.getOrNull()
                 if (hit != null && !entry.cancelled && serveCached(ex, hit)) {

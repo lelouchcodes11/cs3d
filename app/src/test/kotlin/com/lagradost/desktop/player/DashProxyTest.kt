@@ -788,5 +788,79 @@ class DashProxyTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun prefetchEvictsOldestEntriesUnderByteBudget() {
+        assertEquals(10, DashProxy.AHEAD_LIMIT)
+        assertEquals(8L * 1024 * 1024, DashProxy.AHEAD_MAX_BYTES)
+        assertEquals(48L * 1024 * 1024, DashProxy.AHEAD_BUDGET_BYTES)
+
+        val segSize = 40 * 1024
+        val segBody = ByteArray(segSize) { (it and 0xFF).toByte() }
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val body = if (path.endsWith(".mpd")) {
+                """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" availabilityStartTime="1970-01-01T00:00:00Z" minimumUpdatePeriod="PT2S" timeShiftBufferDepth="PT60S">
+ <Period id="1" start="PT0S">
+  <AdaptationSet mimeType="video/mp4" contentType="video">
+   <SegmentTemplate timescale="1000" media="seg_${'$'}Time${'$'}.m4s" initialization="init.mp4">
+    <SegmentTimeline><S t="1000000000" d="2000" r="12"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="v1" bandwidth="2000000" codecs="avc1.4d401f"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+            } else {
+                segBody
+            }
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        val prevBudget = DashProxy.aheadBudgetBytes
+        val prevMax = DashProxy.aheadMaxBytes
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        // Budget fits at most 2 segments of 40 KiB (85 KiB < 3 * 40 KiB = 120 KiB)
+        DashProxy.aheadBudgetBytes = 85L * 1024
+        DashProxy.aheadMaxBytes = 64L * 1024
+        val wrapped = DashProxy.wrap("http://127.0.0.1:${server.address.port}/live/budget.mpd", emptyMap())
+        try {
+            val client = okhttp3.OkHttpClient()
+            val base = wrapped.substringBeforeLast('/') + "/"
+            fun getBytes(name: String): ByteArray = client.newCall(okhttp3.Request.Builder().url(base + name).build()).execute().use { r ->
+                assertEquals(200, r.code, "Unexpected status for $name")
+                r.body.bytes()
+            }
+
+            // Load manifest and first two segments to trigger readAhead (AHEAD=3 => fetches 3 following segments = 120 KiB)
+            assertTrue(getBytes("budget.mpd").isNotEmpty())
+            assertEquals(segSize, getBytes("seg_1000000000.m4s").size)
+            assertEquals(segSize, getBytes("seg_1000002000.m4s").size)
+
+            // Wait for background readAhead tasks to settle and apply budget eviction
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (DashProxy.aheadCachedBytes(wrapped) == 0L && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+            }
+            Thread.sleep(250)
+
+            val cachedBytes = DashProxy.aheadCachedBytes(wrapped)
+            val cachedCount = DashProxy.aheadCachedCount(wrapped)
+            assertTrue(cachedBytes in 1L..DashProxy.aheadBudgetBytes, "Cached bytes ($cachedBytes) must stay within budget (${DashProxy.aheadBudgetBytes})")
+            assertTrue(cachedCount <= 2, "Oldest prefetched entries should be evicted to fit budget (count=$cachedCount)")
+
+            // Requesting the next segment still succeeds (either from cache or fallback upstream)
+            assertEquals(segSize, getBytes("seg_1000004000.m4s").size)
+        } finally {
+            DashProxy.aheadBudgetBytes = prevBudget
+            DashProxy.aheadMaxBytes = prevMax
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            DashProxy.cancel(wrapped)
+            server.stop(0)
+        }
+    }
 }
 

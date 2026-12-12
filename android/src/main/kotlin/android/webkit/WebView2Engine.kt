@@ -39,8 +39,16 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         private const val DEFAULT_WIDTH = 1280
         private const val DEFAULT_HEIGHT = 720
         private val serial = AtomicInteger()
-        private val bridgeExecutor = Executors.newCachedThreadPool { r -> Thread(r, "JavaBridge").also { it.isDaemon = true } }
-        private val interceptExecutor = Executors.newCachedThreadPool { r -> Thread(r, "webview-intercept").also { it.isDaemon = true } }
+        private val bridgeExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 8,
+            name = "JavaBridge",
+            queueCapacity = 128,
+        )
+        private val interceptExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 12,
+            name = "webview-intercept",
+            queueCapacity = 256,
+        )
     }
 
     private val id = "w" + serial.incrementAndGet()
@@ -461,44 +469,51 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             )
             val deferral = Com.getPtr(a, 6) ?: return
             Com.addRef(a)
-            interceptExecutor.execute {
-                val clientResponse = if (overridesIntercept) {
-                    try {
-                        view.client.shouldInterceptRequest(view, req)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
-                        null
-                    }
-                } else {
-                    null
-                }
-                val response = clientResponse ?: swClient?.let { sw ->
-                    try {
-                        sw.shouldInterceptRequest(req)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "ServiceWorkerClient.shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
-                        null
-                    }
-                }
-                val body = response?.let { r -> runCatching { r.getData()?.use { it.readBytes() } }.getOrNull() }
-                rt.post {
-                    try {
-                        if (response != null) {
-                            val headers = LinkedHashMap(response.getResponseHeaders() ?: emptyMap())
-                            val mime = response.getMimeType() ?: "text/plain"
-                            if (headers.keys.none { it.equals("Content-Type", true) }) {
-                                headers["Content-Type"] = response.getEncoding()?.let { "$mime; charset=$it" } ?: mime
-                            }
-                            if (headers.keys.none { it.equals("Access-Control-Allow-Origin", true) }) headers["Access-Control-Allow-Origin"] = "*"
-                            val status = response.getStatusCode().takeIf { it in 100..599 } ?: 200
-                            respond(a, status, response.getReasonPhrase() ?: "OK", headers, body ?: ByteArray(0))
+            val dispatched = runCatching {
+                interceptExecutor.execute {
+                    val clientResponse = if (overridesIntercept) {
+                        try {
+                            view.client.shouldInterceptRequest(view, req)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                            null
                         }
-                    } finally {
-                        Com.call(deferral, 3)
-                        Com.release(deferral)
-                        Com.release(a)
+                    } else {
+                        null
+                    }
+                    val response = clientResponse ?: swClient?.let { sw ->
+                        try {
+                            sw.shouldInterceptRequest(req)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "ServiceWorkerClient.shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                            null
+                        }
+                    }
+                    val body = response?.let { r -> runCatching { r.getData()?.use { it.readBytes() } }.getOrNull() }
+                    rt.post {
+                        try {
+                            if (response != null) {
+                                val headers = LinkedHashMap(response.getResponseHeaders() ?: emptyMap())
+                                val mime = response.getMimeType() ?: "text/plain"
+                                if (headers.keys.none { it.equals("Content-Type", true) }) {
+                                    headers["Content-Type"] = response.getEncoding()?.let { "$mime; charset=$it" } ?: mime
+                                }
+                                if (headers.keys.none { it.equals("Access-Control-Allow-Origin", true) }) headers["Access-Control-Allow-Origin"] = "*"
+                                val status = response.getStatusCode().takeIf { it in 100..599 } ?: 200
+                                respond(a, status, response.getReasonPhrase() ?: "OK", headers, body ?: ByteArray(0))
+                            }
+                        } finally {
+                            Com.call(deferral, 3)
+                            Com.release(deferral)
+                            Com.release(a)
+                        }
                     }
                 }
+            }.isSuccess
+            if (!dispatched) {
+                Com.call(deferral, 3)
+                Com.release(deferral)
+                Com.release(a)
             }
         } finally {
             Com.release(request)

@@ -502,7 +502,7 @@ object IsolatedHost {
         val argFile = File(workerRoot, "worker.args")
         // the program's options with [d] as its data folder and [t] as its temporary one (the start-up archive is made with the same ones, see WorkerCds)
         fun options(d: File, t: File): List<String> = listOf(
-            "-Xms64m", "-Xmx768m", "-XX:MaxMetaspaceSize=384m", "-Xss4m", "-XX:+UseSerialGC",
+            "-Xms64m", "-Xmx768m", "-XX:MaxMetaspaceSize=384m", "-Xss2m", "-XX:+UseSerialGC",
             // give memory back after a busy spell, as the app does: with the defaults (70 % free allowed) the heap kept what a search across all
             // extensions had grown it to (298 MB held for 128 MB used). Owner's extensions, 4 searches, idle: 484/462 -> 433/425 MB in memory
             "-XX:MaxHeapFreeRatio=30", "-XX:MinHeapFreeRatio=10",
