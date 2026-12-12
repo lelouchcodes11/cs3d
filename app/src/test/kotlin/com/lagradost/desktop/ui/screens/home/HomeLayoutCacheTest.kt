@@ -2,20 +2,27 @@ package com.lagradost.desktop.ui.screens.home
 
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.HomePageResponse
+import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.desktop.core.Kids
+import com.lagradost.desktop.core.VmScope
 import com.lagradost.desktop.runtime.AndroidRuntime
+import com.lagradost.desktop.ui.fluent.Appearance
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -95,6 +102,52 @@ class HomeLayoutCacheTest {
             rowName,
             listOf(api.newMovieSearchResponse(title, "https://example.invalid/$title", TvType.Movie)),
         )
+
+    @Test
+    fun hiddenBannerDefersDetailsAndResumesOnlyTheCurrentShelfOnce() = runBlocking {
+        val shelfCalls = AtomicInteger()
+        val details = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        fun provider(label: String) = registerProvider(object : MainAPI() {
+            override var name = "Banner-$label-" + System.nanoTime()
+            override var mainUrl = "https://example.invalid"
+            override val hasMainPage = true
+            override val mainPage = mainPageOf("popular" to label)
+            override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+                shelfCalls.incrementAndGet()
+                return nonEmptyResponse(this, label, label)
+            }
+            override suspend fun load(url: String): LoadResponse {
+                details.add(label)
+                return newMovieLoadResponse(label, url, TvType.Movie, "local")
+            }
+        })
+        val original = Appearance.homeBanner
+        val scope = VmScope()
+        try {
+            Appearance.homeBanner = false
+            val vm = scope.get<HomeViewModel>()
+            for (label in listOf("Previous", "Current")) {
+                vm.loadAndCancel(provider(label).name).join()
+                withTimeout(5_000) {
+                    while ((vm.page.value as? Resource.Success)?.value?.containsKey(label) != true) delay(10)
+                }
+            }
+            assertTrue(details.isEmpty())
+            Appearance.homeBanner = true
+            vm.resumeDeferredBanner()
+            vm.resumeDeferredBanner()
+            withTimeout(5_000) {
+                while (vm.preview.value !is Resource.Success) delay(10)
+            }
+            val slides = (vm.preview.value as Resource.Success).value.second
+            assertEquals(listOf("Current"), slides.map { it.name })
+            assertEquals(listOf("Current"), details.toList())
+            assertEquals(2, shelfCalls.get())
+        } finally {
+            scope.clear()
+            Appearance.homeBanner = original
+        }
+    }
 
     @Test
     fun cacheHitWithinTtlAndRefetchAfterExpiry() = runBlocking {

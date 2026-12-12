@@ -182,6 +182,10 @@ fun HomeScreen() {
         vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = false)
         vm.reloadStored()
     }
+    val showBanner = com.lagradost.desktop.ui.fluent.Appearance.homeBanner
+    LaunchedEffect(vm, showBanner) {
+        if (showBanner) vm.resumeDeferredBanner()
+    }
     val page by vm.page.observeAsState()
     val preview by vm.preview.observeAsState()
     val pendingHero by vm.pendingHero.observeAsState()
@@ -251,7 +255,7 @@ fun HomeScreen() {
             item(key = "hero") {
                 val res = preview
                 val items = (res as? Resource.Success)?.value?.second.orEmpty()
-                if (!com.lagradost.desktop.ui.fluent.Appearance.homeBanner) {
+                if (!showBanner) {
                     Box(Modifier.height(com.lagradost.desktop.ui.shell.TopBarHeight + 8.dp))
                 } else if (items.isNotEmpty()) {
                     val heroScroll = { if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else Float.MAX_VALUE }

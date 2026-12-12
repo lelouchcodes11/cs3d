@@ -5,7 +5,6 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.context
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
@@ -50,6 +49,7 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper.getLastWatched
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getResultWatchState
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getViewPos
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
+import com.lagradost.desktop.ui.fluent.Appearance
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -134,11 +134,6 @@ class HomeViewModel : ViewModel() {
     private val _randomItems = MutableLiveData<List<SearchResponse>?>(null)
     val randomItems: LiveData<List<SearchResponse>?> = _randomItems
 
-
-    private fun autoloadRepo(): APIRepository {
-        return APIRepository(apis.withLock { apis.first { it.hasMainPage } })
-    }
-
     private val _availableWatchStatusTypes =
         MutableLiveData<Pair<Set<WatchType>, Set<WatchType>>>()
     val availableWatchStatusTypes: LiveData<Pair<Set<WatchType>, Set<WatchType>>> =
@@ -150,6 +145,7 @@ class HomeViewModel : ViewModel() {
     private val _preview = MutableLiveData<Resource<Pair<Boolean, List<LoadResponse>>>>()
     private val _pendingHero = MutableLiveData<SearchResponse?>(null)
     val pendingHero: LiveData<SearchResponse?> = _pendingHero
+    private var deferredBanner: List<SearchResponse>? = null
     private var remainingSlides: Iterator<SearchResponse> = emptyList<SearchResponse>().iterator()
     private var slides: List<LoadResponse> = emptyList()
 
@@ -220,14 +216,14 @@ class HomeViewModel : ViewModel() {
     private fun startHome(name: String, api: MainAPI?, forceReload: Boolean) {
         // A plugin refresh can briefly remove the active provider from the registry.
         // Keep the ongoing page by name until a forced reload or a genuine switch.
-        if (!forceReload && repo?.name == name) {
-            val current = page.value
-            if (onGoingLoad?.isActive == true || current is Resource.Success && current.value.isNotEmpty()) return
-        }
+        // The worker may already be done while LiveData is still queued on a busy
+        // window thread. Check the rows committed under this lock, not page.value.
+        if (!forceReload && repo?.name == name && (onGoingLoad?.isActive == true || expandable.isNotEmpty())) return
         onGoingLoad?.cancel()
         addJob?.cancel()
         val source = api?.let { APIRepository(it) }
         repo = source
+        deferredBanner = null
         expandable.clear()
         _pendingHero.postValue(null)
         remainingSlides = emptyList<SearchResponse>().iterator()
@@ -335,6 +331,15 @@ class HomeViewModel : ViewModel() {
         }
     }
 
+    /** Use the current shelves once if the user switches the banner back on. */
+    @Synchronized
+    internal fun resumeDeferredBanner() {
+        val source = repo ?: return
+        val candidates = deferredBanner ?: return
+        deferredBanner = null
+        onGoingLoad = ioSafe { loadBanner(source, candidates) }
+    }
+
     private suspend fun loadBanner(source: APIRepository, candidates: List<SearchResponse>) {
         val started = System.nanoTime()
         val pick = candidates.take(BANNER_TITLES)
@@ -363,7 +368,7 @@ class HomeViewModel : ViewModel() {
         // again twice spares the user the error page and "Try again"
         val early = java.util.concurrent.atomic.AtomicReference<SearchResponse?>()
         suspend fun fetchHome() = source.getMainPage(1, null) { row ->
-            if (early.get() != null) return@getMainPage
+            if (early.get() != null || !Appearance.homeBanner) return@getMainPage
             val cards = row.items.flatMap { it.list }
             val allowed = context?.filterSearchResultByFilmQuality(cards) ?: cards
             val poster = allowed.filter { !it.posterUrl.isNullOrBlank() }.randomOrNull() ?: return@getMainPage
@@ -402,18 +407,26 @@ class HomeViewModel : ViewModel() {
                         if (index > 0) java.util.Collections.swap(candidates, 0, index)
                     }
                     ensureActive()
-                    synchronized(this@HomeViewModel) {
+                    val showBanner = synchronized(this@HomeViewModel) {
                         if (repo !== source) return@ioSafe
+                        // Publish the shelves and any deferred work together. Reuse the
+                        // existing candidates so a hidden banner costs no detail requests.
+                        val enabled = Appearance.homeBanner
+                        if (!enabled) {
+                            deferredBanner = candidates
+                            _pendingHero.postValue(null)
+                        }
                         expandable.putAll(rows)
                         _randomItems.postValue(candidates)
                         _page.postValue(Resource.Success(pageSnapshot()))
+                        enabled
                     }
                     try {
                         PluginManager.rememberHomePlugin(api)
                     } catch (e: Exception) {
                         logError(e)
                     }
-                    loadBanner(source, candidates)
+                    if (showBanner) loadBanner(source, candidates)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -488,6 +501,7 @@ class HomeViewModel : ViewModel() {
     @Synchronized
     override fun onCleared() {
         repo = null
+        deferredBanner = null
         onGoingLoad?.cancel()
         addJob?.cancel()
         MainActivity.bookmarksUpdatedEvent -= ::bookmarksUpdated
