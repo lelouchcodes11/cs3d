@@ -2,6 +2,7 @@ package com.lagradost.desktop.ui.screens.explore
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.desktop.DesktopLifecycle
@@ -82,18 +83,23 @@ class ExploreHeroPolicyTest {
         )
     }
 
+    private fun showFirstSlide() {
+        val row = fakeRow()
+        compose.setContent { FluentTheme { ExploreHero(row) } }
+        // The test clock drives Compose, while the catalog runs on Dispatchers.IO.
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText("Explore First Title").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Explore First Title").assertIsDisplayed()
+    }
+
     @Test
     fun exploreHeroPausesWhenUnfocusedOrMinimizedAndResumesWhenActive() {
         compose.mainClock.autoAdvance = false
         DesktopLifecycle.windowFocus(false)
 
-        compose.setContent {
-            FluentTheme {
-                ExploreHero(fakeRow())
-            }
-        }
-        compose.mainClock.advanceTimeByFrame()
-        compose.onNodeWithText("Explore First Title").assertIsDisplayed()
+        showFirstSlide()
 
         // While unfocused, advancing well past EXPLORE_HERO_MS must not rotate slides
         compose.mainClock.advanceTimeBy(EXPLORE_HERO_MS * 3, ignoreFrameDuration = true)
@@ -124,13 +130,7 @@ class ExploreHeroPolicyTest {
         exploreHeroShownSince = System.currentTimeMillis() - UiMotionPolicy.DEFAULT_IDLE_TIMEOUT_MS - 5_000L
         InputMode.lastInputAt = 0L
 
-        compose.setContent {
-            FluentTheme {
-                ExploreHero(fakeRow())
-            }
-        }
-        compose.mainClock.advanceTimeByFrame()
-        compose.onNodeWithText("Explore First Title").assertIsDisplayed()
+        showFirstSlide()
 
         // Advance past EXPLORE_HERO_MS while idle -> stays on slide 0
         compose.mainClock.advanceTimeBy(EXPLORE_HERO_MS * 3, ignoreFrameDuration = true)
@@ -152,13 +152,7 @@ class ExploreHeroPolicyTest {
         compose.mainClock.autoAdvance = false
         Appearance.motionChoice = Motion.Off
 
-        compose.setContent {
-            FluentTheme {
-                ExploreHero(fakeRow())
-            }
-        }
-        compose.mainClock.advanceTimeByFrame()
-        compose.onNodeWithText("Explore First Title").assertIsDisplayed()
+        showFirstSlide()
 
         compose.mainClock.advanceTimeBy(EXPLORE_HERO_MS * 3, ignoreFrameDuration = true)
         compose.mainClock.advanceTimeByFrame()

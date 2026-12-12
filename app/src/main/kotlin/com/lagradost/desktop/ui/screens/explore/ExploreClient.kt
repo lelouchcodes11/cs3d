@@ -5,11 +5,15 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbCard
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.LocalDate
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 enum class ExploreKind(val label: String) { Movies("Movies"), Series("TV series"), Anime("Anime") }
 
@@ -21,7 +25,26 @@ enum class ExploreScope { Global, Local }
  * so "See all" can go on past the first 20 titles of the shelf.
  */
 class ExploreRow(val title: String, val subtitle: String?, val ranked: Boolean = false, val loadPage: suspend (Int) -> List<TmdbCard>) {
-    suspend fun load(): List<TmdbCard> = loadPage(1)
+    // Hero and shelf mount together. Share their in-flight page without extending
+    // the catalog cache lifetime or tying a scrolled-away hero to the shelf.
+    private val firstPage = AtomicReference<CompletableDeferred<List<TmdbCard>>?>()
+
+    suspend fun load(): List<TmdbCard> {
+        val request = CompletableDeferred<List<TmdbCard>>()
+        while (true) {
+            val current = firstPage.compareAndExchange(null, request) ?: break
+            try {
+                return current.await()
+            } catch (e: CancellationException) {
+                // The owner left the screen. A still-visible consumer can take over.
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        val result = runCatching { loadPage(1) }
+        firstPage.set(null)
+        result.onSuccess { request.complete(it) }.onFailure { request.completeExceptionally(it) }
+        return result.getOrThrow()
+    }
 }
 
 /**
