@@ -275,6 +275,41 @@ class ExtensionsSnapshotTest {
     }
 
     @Test
+    fun confirmationStartedByDialogKeepsItsGuardUntilPersistenceEnds() {
+        val tasks = java.util.ArrayDeque<Runnable>()
+        val dispatcher = java.util.concurrent.Executor { tasks.addLast(it) }.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val data = PluginData("Example", null, false, "/ext/Example.cs3", 1)
+        val controller = TrustActionController(
+            identityFor = { _, _ -> null },
+            trust = { _, _ -> null },
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+        )
+        try {
+            var started = false
+            var complete = false
+            assertTrue(controller.requestTrust("card", data, null, scope) {
+                started = controller.confirmTrust("card", data, null, scope, {}, {
+                    complete = !controller.isInFlight("card")
+                })
+            })
+            tasks.removeFirst().run()
+            assertTrue(started)
+            assertTrue(controller.isInFlight("card"))
+            assertFalse(controller.requestTrust("card", data, null, scope) {})
+            while (tasks.isNotEmpty()) tasks.removeFirst().run()
+            assertTrue(complete)
+            scope.cancel()
+            controller.requestTrust("card", data, null, scope) { error("cancelled") }
+            while (tasks.isNotEmpty()) tasks.removeFirst().run()
+            assertFalse(controller.isInFlight("card"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun trustActionControllerOffloadsIdentityAndPersistenceWithPerCardGuard() = runBlocking {
         val ioExecutor = Executors.newFixedThreadPool(2) { r -> Thread(r, "test-trust-io") }
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "test-trust-main") }

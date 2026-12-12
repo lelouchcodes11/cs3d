@@ -213,9 +213,29 @@ internal class TrustActionController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
-    private val inFlightCards = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightCards = ConcurrentHashMap<String, Any>()
 
-    fun isInFlight(cardKey: String): Boolean = cardKey in inFlightCards
+    fun isInFlight(cardKey: String): Boolean = inFlightCards.containsKey(cardKey)
+
+    private fun <T> runGuarded(
+        cardKey: String,
+        scope: CoroutineScope,
+        work: () -> T,
+        deliver: (T) -> Unit,
+    ): Boolean {
+        val token = Any()
+        if (inFlightCards.putIfAbsent(cardKey, token) != null) return false
+        scope.launch(mainDispatcher) {
+            val result = withContext(ioDispatcher) { work() }
+            // A dialog callback may immediately start the next action for this card.
+            inFlightCards.remove(cardKey, token)
+            deliver(result)
+        }.invokeOnCompletion {
+            // Also handles cancellation before launch, without clearing a newer action.
+            inFlightCards.remove(cardKey, token)
+        }
+        return true
+    }
 
     /**
      * Resolves the extension's verified identity on [ioDispatcher], then invokes [onShowConfirmation]
@@ -228,23 +248,11 @@ internal class TrustActionController(
         installedFile: File?,
         scope: CoroutineScope,
         onShowConfirmation: (sourceLabel: String) -> Unit,
-    ): Boolean {
-        if (!inFlightCards.add(cardKey)) return false
-        scope.launch(mainDispatcher) {
-            try {
-                val identity = withContext(ioDispatcher) {
-                    identityFor(syncData, installedFile)
-                }
-                val sourceLabel = identity?.url
-                    ?: identity?.sha256?.let { "SHA-256: ${it.take(16)}…" }
-                    ?: syncData.filePath
-                inFlightCards.remove(cardKey)
-                onShowConfirmation(sourceLabel)
-            } finally {
-                inFlightCards.remove(cardKey)
-            }
-        }
-        return true
+    ): Boolean = runGuarded(cardKey, scope, { identityFor(syncData, installedFile) }) { identity ->
+        val sourceLabel = identity?.url
+            ?: identity?.sha256?.let { "SHA-256: ${it.take(16)}…" }
+            ?: syncData.filePath
+        onShowConfirmation(sourceLabel)
     }
 
     /**
@@ -259,23 +267,8 @@ internal class TrustActionController(
         scope: CoroutineScope,
         onTrusted: (PluginSandbox.TrustedExtension) -> Unit,
         onVerificationFailed: () -> Unit,
-    ): Boolean {
-        if (!inFlightCards.add(cardKey)) return false
-        scope.launch(mainDispatcher) {
-            try {
-                val entry = withContext(ioDispatcher) {
-                    trust(syncData, installedFile)
-                }
-                if (entry != null) {
-                    onTrusted(entry)
-                } else {
-                    onVerificationFailed()
-                }
-            } finally {
-                inFlightCards.remove(cardKey)
-            }
-        }
-        return true
+    ): Boolean = runGuarded(cardKey, scope, { trust(syncData, installedFile) }) { entry ->
+        if (entry != null) onTrusted(entry) else onVerificationFailed()
     }
 }
 
