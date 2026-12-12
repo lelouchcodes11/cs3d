@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -45,6 +44,8 @@ import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
+import com.lagradost.desktop.core.produceEntryState
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbCrew
 import com.lagradost.desktop.tmdb.TmdbInfo
@@ -115,9 +116,9 @@ private fun openPerson(p: CastEntry) { p.id?.let { Navigator.go(Route.Person(it,
 @Composable
 fun CastAndCrewTab(info: TmdbInfo?, extensionCast: List<ActorData>, actorsText: String?, mediaTitle: String, seasonNumbers: List<Int>) {
     val c = Fluent.colors
-    var season by remember(info?.id) { mutableStateOf<Int?>(null) }
+    var season by rememberEntryState("cast:season:${info?.id}") { mutableStateOf<Int?>(null) }
     // no TMDB entry any more ("Wrong match?" > No match): the extension's cast again, not the cast of the entry that was dropped
-    val credits by produceState(info?.allCredits(), info?.id, season) { value = info?.let { creditsOf(it, season) } }
+    val credits by produceEntryState("cast:credits", info?.allCredits(), info?.id, season) { value = info?.let { creditsOf(it, season) } }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val shown = credits
         val cast = shown?.castEntries() ?: extensionCast.take(60).map { CastEntry(null, it.actor.name, it.actor.image, it.roleString) }
@@ -222,12 +223,12 @@ internal fun CastCard(name: String, image: String?, role: String?, badge: String
 fun FullCastScreen(route: Route.FullCast) {
     val c = Fluent.colors
     // TMDB not answering gave "Loading…" for ever: [failed] shows a message with Try again ([tries] loads once more)
-    var tries by remember { mutableStateOf(0) }
-    var failed by remember { mutableStateOf(false) }
-    val info by produceState<TmdbInfo?>(null, route.tmdbId, tries) { failed = false; value = Tmdb.byId(route.tmdbId, route.isMovie); failed = value == null }
-    var season by remember { mutableStateOf(route.initialSeason) }
-    var query by remember { mutableStateOf("") }
-    val credits by produceState<Credits?>(null, info, season) { value = info?.let { creditsOf(it, season) } }
+    var tries by rememberEntryState("fullCast:tries") { mutableStateOf(0) }
+    var failed by rememberEntryState("fullCast:failed") { mutableStateOf(false) }
+    val info by produceEntryState<TmdbInfo?>("fullCast:info", null, route.tmdbId, tries) { failed = false; value = Tmdb.byId(route.tmdbId, route.isMovie); failed = value == null }
+    var season by rememberEntryState("fullCast:season") { mutableStateOf(route.initialSeason) }
+    var query by rememberEntryState("fullCast:query") { mutableStateOf("") }
+    val credits by produceEntryState<Credits?>("fullCast:credits", null, info, season) { value = info?.let { creditsOf(it, season) } }
     val listState = rememberLazyListState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val perRow = ((maxWidth - 72.dp + 18.dp) / (CastTileWidth + 18.dp)).toInt().coerceAtLeast(2)

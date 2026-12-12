@@ -2,6 +2,9 @@ package com.lagradost.desktop.core
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.ProduceStateScope
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -17,7 +20,10 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.lagradost.cloudstream3.SearchResponse
 import java.awt.EventQueue
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 // ---------------------------------------------------------------------------------------------
 // LiveData -> Compose
@@ -191,6 +197,50 @@ fun <T : Any> rememberEntryState(key: String, init: () -> T): T {
     return remember(entry?.id, key, warming) {
         entry?.uiState?.getOrPut(key, init) ?: init()
     }
+}
+
+private class EntryProducedState<T>(initialValue: T) {
+    val state: MutableState<T> = mutableStateOf(initialValue)
+    var loaded: Boolean = false
+    var loadedKeys: List<Any?> = emptyList()
+}
+
+private class EntryProduceStateScope<T>(
+    state: MutableState<T>,
+    override val coroutineContext: CoroutineContext,
+) : ProduceStateScope<T>, MutableState<T> by state {
+    override suspend fun awaitDispose(onDispose: () -> Unit): Nothing {
+        try {
+            suspendCancellableCoroutine<Nothing> {}
+        } finally {
+            onDispose()
+        }
+    }
+}
+
+/**
+ * Like [androidx.compose.runtime.produceState], but retains the resolved value and last completed input keys in [Entry.uiState].
+ * On Back navigation, restores the retained value on frame 1 and skips re-running [producer] when [keys] match the completed load.
+ * Re-runs [producer] when [keys] change or if a prior load did not finish. Bypasses [Entry.uiState] during off-screen warmup.
+ */
+@Composable
+fun <T> produceEntryState(
+    key: String,
+    initialValue: T,
+    vararg keys: Any?,
+    producer: suspend ProduceStateScope<T>.() -> Unit,
+): State<T> {
+    val holder = rememberEntryState(key) { EntryProducedState(initialValue) }
+    val keyList = keys.toList()
+    LaunchedEffect(holder, keyList) {
+        if (holder.loaded && holder.loadedKeys == keyList) return@LaunchedEffect
+        holder.loaded = false
+        EntryProduceStateScope(holder.state, coroutineContext).producer()
+        coroutineContext.ensureActive()
+        holder.loadedKeys = keyList
+        holder.loaded = true
+    }
+    return holder.state
 }
 
 /** Set by an open native video page: starts its orderly exit and runs the given step when the core is gone; false when it has nothing to wait for */

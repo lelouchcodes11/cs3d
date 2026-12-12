@@ -26,7 +26,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -37,6 +36,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.core.Route
+import com.lagradost.desktop.core.produceEntryState
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.net.Online
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbPersonInfo
@@ -70,9 +71,9 @@ private val gutter = 36.dp
 @Composable
 fun PersonScreen(route: Route.Person) {
     val c = Fluent.colors
-    var tries by remember(route.id) { mutableIntStateOf(0) }
+    var tries by rememberEntryState("person:tries") { mutableIntStateOf(0) }
     // (finished, result)
-    val loaded by produceState(false to (null as TmdbPersonInfo?), route.id, tries) {
+    val loaded by produceEntryState("person:loaded", false to (null as TmdbPersonInfo?), route.id, tries) {
         value = false to null
         val got = runCatching { Tmdb.person(route.id) }.getOrNull()
         ensureActive()
@@ -130,7 +131,7 @@ fun PersonScreen(route: Route.Person) {
 private fun Header(route: Route.Person, info: TmdbPersonInfo?) {
     val c = Fluent.colors
     val image = info?.image ?: route.image
-    var open by remember { mutableStateOf(false) }
+    var open by rememberEntryState("person:bioOpen") { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 26.dp), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
         val shape = RoundedCornerShape(FluentShapes.card)
         Box(Modifier.width(210.dp).aspectRatio(2f / 3f).clip(shape).background(c.card).hairBorder(c.stroke, shape), contentAlignment = Alignment.Center) {
