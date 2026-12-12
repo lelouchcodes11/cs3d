@@ -17,6 +17,7 @@ import com.lagradost.desktop.core.Kids
 import com.lagradost.desktop.core.VmScope
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.ui.fluent.Appearance
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -102,6 +103,119 @@ class HomeLayoutCacheTest {
             rowName,
             listOf(api.newMovieSearchResponse(title, "https://example.invalid/$title", TvType.Movie)),
         )
+
+    @Test
+    fun firstHeroIsPlayableBeforeSlowShelvesFinishAndEachTitleLoadsOnce() = checkFirstHero(sequential = false)
+
+    @Test
+    fun sequentialProviderCompletesShelvesBeforeFetchingDetails() = checkFirstHero(sequential = true)
+
+    private fun checkFirstHero(sequential: Boolean) = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val waiting = CompletableDeferred<Unit>()
+        val details = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val provider = registerProvider(object : MainAPI() {
+            override var name = "EarlyBanner-" + System.nanoTime()
+            override var mainUrl = "https://example.invalid"
+            override val hasMainPage = true
+            override var sequentialMainPage = sequential
+            override val mainPage = mainPageOf("first" to "Fast", "second" to "Slow")
+            override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+                if (request.name == "Slow") {
+                    waiting.complete(Unit)
+                    release.await()
+                }
+                val cards = (1..4).map { n ->
+                    newMovieSearchResponse(request.name + n, "/${request.name}$n") {
+                        posterUrl = "$mainUrl/poster$n"
+                    }
+                }
+                return newHomePageResponse(request.name, cards, hasNext = false)
+            }
+            override suspend fun load(url: String): LoadResponse {
+                details.add(url)
+                return newMovieLoadResponse(url.substringAfterLast('/'), url, TvType.Movie, "local")
+            }
+        })
+        val original = Appearance.homeBanner
+        val scope = VmScope()
+        try {
+            Appearance.homeBanner = true
+            val vm = scope.get<HomeViewModel>()
+            fun slides() = (vm.preview.value as? Resource.Success)?.value?.second.orEmpty()
+            vm.loadAndCancel(provider.name).join()
+            withTimeout(5_000) {
+                waiting.await()
+                if (sequential) {
+                    while (vm.pendingHero.value == null) delay(10)
+                    assertTrue(details.isEmpty())
+                } else {
+                    while (slides().isEmpty()) delay(10)
+                    assertTrue(vm.page.value is Resource.Loading)
+                    assertEquals(1, details.size)
+                    assertTrue(slides().single().name.startsWith("Fast"))
+                }
+                val first = slides().firstOrNull()
+                release.complete(Unit)
+                while (slides().size != 8) delay(10)
+                if (first != null) assertEquals(first.url, slides().first().url)
+                assertEquals(8, details.size)
+                assertEquals(8, details.toSet().size)
+            }
+        } finally {
+            release.complete(Unit)
+            scope.clear()
+            Appearance.homeBanner = original
+        }
+    }
+
+    @Test
+    fun slowFirstLookupDoesNotBlockOtherTitlesOrReplaceTheVisibleOne() = runBlocking {
+        val lookupStarted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val provider = registerProvider(object : MainAPI() {
+            override var name = "SlowTitle-" + System.nanoTime()
+            override var mainUrl = "https://example.invalid"
+            override val hasMainPage = true
+            override val mainPage = mainPageOf("one" to "First", "two" to "Other")
+            override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+                if (request.name == "Other") lookupStarted.await()
+                val card = newMovieSearchResponse(request.name, "/${request.name}") {
+                    posterUrl = "$mainUrl/poster"
+                }
+                return newHomePageResponse(request.name, listOf(card), hasNext = false)
+            }
+            override suspend fun load(url: String): LoadResponse {
+                calls.incrementAndGet()
+                if (url.endsWith("First")) {
+                    lookupStarted.complete(Unit)
+                    release.await()
+                }
+                return newMovieLoadResponse(url.substringAfterLast('/'), url, TvType.Movie, "local")
+            }
+        })
+        val original = Appearance.homeBanner
+        val scope = VmScope()
+        try {
+            Appearance.homeBanner = true
+            val vm = scope.get<HomeViewModel>()
+            fun slides() = (vm.preview.value as? Resource.Success)?.value?.second.orEmpty()
+            vm.loadAndCancel(provider.name).join()
+            withTimeout(5_000) {
+                while (slides().isEmpty()) delay(10)
+                assertEquals("Other", slides().single().name)
+                release.complete(Unit)
+                while (slides().size < 2) delay(10)
+                assertEquals(listOf("Other", "First"), slides().map { it.name })
+                assertEquals(2, calls.get())
+            }
+        } finally {
+            release.complete(Unit)
+            scope.clear()
+            Appearance.homeBanner = original
+        }
+    }
 
     @Test
     fun hiddenBannerDefersDetailsAndResumesOnlyTheCurrentShelfOnce() = runBlocking {

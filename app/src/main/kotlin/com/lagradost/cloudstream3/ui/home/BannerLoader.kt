@@ -17,12 +17,16 @@ internal suspend fun <T : Any> collectBanner(
     count: Int,
     softMs: Long = 5_000,
     hardMs: Long = 15_000,
+    alreadyShown: T? = null,
     load: suspend (Int) -> T?,
     publish: (List<T>, complete: Boolean) -> Unit,
 ) = coroutineScope {
     val start = TimeSource.Monotonic.markNow()
     val replies = Channel<Pair<Int, T?>>(count)
-    val jobs = List(count) { i ->
+    // The first row may have already supplied a playable title. Keep its slot
+    // without loading it again or publishing another single-title update.
+    val offset = if (alreadyShown == null) 0 else 1
+    val jobs = (offset until count).map { i ->
         launch(Dispatchers.IO) {
             val result = try {
                 load(i)
@@ -36,9 +40,10 @@ internal suspend fun <T : Any> collectBanner(
         }
     }
     val loaded = mutableMapOf<Int, T>()
-    var first: Int? = null
+    if (alreadyShown != null) loaded[0] = alreadyShown
+    var first: Int? = if (alreadyShown == null) null else 0
     try {
-        for (received in 0 until count) {
+        for (received in offset until count) {
             val deadline = if (loaded.size >= 3) minOf(softMs, hardMs) else hardMs
             val remaining = deadline - start.elapsedNow().inWholeMilliseconds
             val (index, title) = withTimeoutOrNull(remaining) { replies.receive() } ?: break

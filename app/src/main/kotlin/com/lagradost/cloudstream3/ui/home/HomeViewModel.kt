@@ -50,8 +50,10 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper.getResultWatchState
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getViewPos
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.desktop.ui.fluent.Appearance
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -340,11 +342,21 @@ class HomeViewModel : ViewModel() {
         onGoingLoad = ioSafe { loadBanner(source, candidates) }
     }
 
-    private suspend fun loadBanner(source: APIRepository, candidates: List<SearchResponse>) {
+    private suspend fun loadBanner(
+        source: APIRepository,
+        candidates: List<SearchResponse>,
+        firstRequest: Deferred<LoadResponse?>? = null,
+        budget: Int = BANNER_TITLES,
+    ) {
         val started = System.nanoTime()
-        val pick = candidates.take(BANNER_TITLES)
-        collectBanner(pick.size, load = { i ->
-            (source.load(pick[i].url) as? Resource.Success)?.value
+        val pick = candidates.take(budget)
+        val shown = synchronized(this) {
+            if (repo !== source) return
+            if (firstRequest != null) slides.firstOrNull() else null
+        }
+        collectBanner(pick.size, alreadyShown = shown, load = { i ->
+            if (i == 0 && firstRequest != null) firstRequest.await()
+            else (source.load(pick[i].url) as? Resource.Success)?.value
         }) { ready, complete ->
             synchronized(this) {
                 if (repo !== source) return@collectBanner
@@ -367,13 +379,32 @@ class HomeViewModel : ViewModel() {
         // desktop: a failure right at the start (a connection the network resets, a busy host) usually does not repeat; asking
         // again twice spares the user the error page and "Try again"
         val early = java.util.concurrent.atomic.AtomicReference<SearchResponse?>()
+        var firstRequest: Deferred<LoadResponse?>? = null
+        var fetchingRows = true
         suspend fun fetchHome() = source.getMainPage(1, null) { row ->
             if (early.get() != null || !Appearance.homeBanner) return@getMainPage
             val cards = row.items.flatMap { it.list }
             val allowed = context?.filterSearchResultByFilmQuality(cards) ?: cards
             val poster = allowed.filter { !it.posterUrl.isNullOrBlank() }.randomOrNull() ?: return@getMainPage
             synchronized(this@HomeViewModel) {
-                if (repo === source && early.compareAndSet(null, poster)) _pendingHero.postValue(poster)
+                if (repo !== source || !early.compareAndSet(null, poster)) return@getMainPage
+                _pendingHero.postValue(poster)
+                // Use one of the eight existing slots while other shelves finish.
+                // Sequential extensions must finish their row requests first.
+                if (!api.sequentialMainPage && source.mainPage.size > 1) {
+                    firstRequest = async(Dispatchers.IO) {
+                        val title = (source.load(poster.url) as? Resource.Success)?.value
+                        ensureActive()
+                        synchronized(this@HomeViewModel) {
+                            if (title != null && fetchingRows && repo === source && Appearance.homeBanner) {
+                                slides = listOf(title)
+                                _preview.postValue(Resource.Success(false to slides))
+                                _pendingHero.postValue(null)
+                            }
+                        }
+                        title
+                    }
+                }
             }
         }
         var first = fetchHome()
@@ -387,6 +418,7 @@ class HomeViewModel : ViewModel() {
         // desktop: another source was chosen while this one loaded. Its request was cancelled, but the extension's answer (or the "error" a
         // cancelled request turns into) still came back here and replaced the page of the source now chosen
         if (!isActive || repo !== source) return@ioSafe
+        synchronized(this@HomeViewModel) { fetchingRows = false }
         when (val data = first) {
             is Resource.Success -> {
                 try {
@@ -426,7 +458,17 @@ class HomeViewModel : ViewModel() {
                     } catch (e: Exception) {
                         logError(e)
                     }
-                    if (showBanner) loadBanner(source, candidates)
+                    if (showBanner) {
+                        // A provider can replace a row with another of the same name.
+                        // Drop the superseded title and still respect the request budget.
+                        val replaced = firstRequest != null && candidates.firstOrNull()?.url != early.get()?.url
+                        if (replaced) {
+                            firstRequest?.cancel()
+                            loadBanner(source, candidates, budget = BANNER_TITLES - 1)
+                        } else {
+                            loadBanner(source, candidates, firstRequest)
+                        }
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -438,10 +480,14 @@ class HomeViewModel : ViewModel() {
                         _preview.postValue(failure)
                     }
                     logError(e)
+                } finally {
+                    // A banner timeout also ends any in-flight early request.
+                    firstRequest?.cancel()
                 }
             }
 
             is Resource.Failure -> synchronized(this@HomeViewModel) {
+                firstRequest?.cancel()
                 if (repo !== source) return@ioSafe
                 _pendingHero.postValue(null)
                 _page.postValue(data)

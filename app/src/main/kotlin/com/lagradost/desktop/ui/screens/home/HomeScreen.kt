@@ -189,7 +189,7 @@ fun HomeScreen() {
     val page by vm.page.observeAsState()
     val preview by vm.preview.observeAsState()
     val pendingHero by vm.pendingHero.observeAsState()
-    if (!warming && (pendingHero != null || page is Resource.Success)) {
+    if (!warming && (pendingHero != null || preview is Resource.Success || page is Resource.Success)) {
         androidx.compose.runtime.SideEffect { com.lagradost.desktop.ui.Startup.homeReady.complete(Unit) }
     }
     val apiName by vm.apiName.observeAsState()
