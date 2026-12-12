@@ -64,10 +64,10 @@ object ExtensionWorker {
             if (appliedDns != -1) return
             val defaultPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
             val dns = runCatching { defaultPrefs.getInt(ctx.getString(R.string.dns_key), 0) }.getOrDefault(0)
-            appliedDns = dns
             app.initClient(ctx, ignoreSSL = false)
             @OptIn(UnsafeSSL::class)
             insecureApp.initClient(ctx, ignoreSSL = true)
+            appliedDns = dns
             Log.i(TAG, "initialized HTTP clients in the sandbox (DNS=$dns)")
         }
     }
@@ -301,10 +301,10 @@ object ExtensionWorker {
             val dns = defaultPrefs.getInt(ctx.getString(R.string.dns_key), 0)
             synchronized(clientInitLock) {
                 if (dns != appliedDns) {
-                    appliedDns = dns
                     app.initClient(ctx, ignoreSSL = false)
                     @OptIn(UnsafeSSL::class)
                     insecureApp.initClient(ctx, ignoreSSL = true)
+                    appliedDns = dns
                     Log.i(TAG, "applied DNS setting $dns in the sandbox")
                 }
             }

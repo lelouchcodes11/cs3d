@@ -18,6 +18,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import com.sun.jna.Pointer
 import java.io.File
+import kotlinx.coroutines.asExecutor
 
 /** What the subtitle loader is doing with [subtitle]: fetching it, showing it, or giving up on it */
 enum class SubtitleLoadState { Loading, Loaded, Failed }
@@ -45,7 +46,19 @@ open class MpvPlayer internal constructor(
 
         private val streamSubtitlesPool = idlePool(4, "stream-subtitles", queueCapacity = 128)
         private val backgroundPool = idlePool(6, "MpvPlayer-Bg", queueCapacity = 64)
-        private val teardownPool = idlePool(2, "MpvPlayer-Teardown", queueCapacity = 64)
+        // Destruction waits for leases. A queued HWND detach holding one must be able
+        // to run even when every teardown thread is waiting for a lease.
+        private fun cleanupPool(name: String) =
+            com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+                maxThreads = 2,
+                name = name,
+                queueCapacity = 64,
+                // Native cleanup cannot be dropped or run on the window thread.
+                rejectionHandler = { task, _ -> kotlinx.coroutines.Dispatchers.IO.asExecutor().execute(task) },
+            )
+
+        private val teardownPool = cleanupPool("MpvPlayer-Teardown")
+        private val detachPool = cleanupPool("MpvPlayer-Detach")
 
         private const val TAG = "MpvPlayer"
         /** Link headers mpv must not send as given: it makes them itself for every request (Range for each seek) */
@@ -3076,7 +3089,7 @@ open class MpvPlayer internal constructor(
         if (!core.tryAcquire()) return
         try {
             // the call waits for the core: not on the UI thread. The core lease ensures destroy waits for it.
-            teardownPool.execute {
+            detachPool.execute {
                 try {
                     runCatching { mpv.mpv_set_property_string(core.handle, "wid", "0") }
                 } finally {

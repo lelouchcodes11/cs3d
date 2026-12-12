@@ -284,6 +284,41 @@ class MpvPlayerLeaseTest {
     }
 
     @Test
+    fun nativeWindowCanDetachWhileBothTeardownThreadsAreBlocked() = withPlayerGlobals(
+        headless = false,
+        nativeWindow = { 0x1234L },
+    ) {
+        val busy = CountDownLatch(2)
+        val unblock = CountDownLatch(1)
+        val blockers = List(2) {
+            val fake = FakeMpv()
+            fake.onTerminateDestroy = {
+                busy.countDown()
+                unblock.await(10, TimeUnit.SECONDS)
+                Unit
+            }
+            MpvPlayer(fake).also { it.initMpvIfNeeded(); it.release() }
+        }
+        val detached = CountDownLatch(1)
+        val target = FakeMpv()
+        target.onSetPropertyString = { _, key, value ->
+            if (key == "wid" && value == "0") detached.countDown()
+            0
+        }
+        val player = MpvPlayer(target)
+        try {
+            assertTrue(busy.await(5, TimeUnit.SECONDS))
+            player.initMpvIfNeeded()
+            player.detachNativeWindow()
+            assertTrue(detached.await(3, TimeUnit.SECONDS), "HWND detach waited for unrelated destroys")
+        } finally {
+            unblock.countDown()
+            player.release()
+            (blockers + player).forEach { it.destroyed.get(5, TimeUnit.SECONDS) }
+        }
+    }
+
+    @Test
     fun concurrentDetachNativeWindowAndReleaseNeverSetsWidAfterDestroy() = withPlayerGlobals(
         headless = false,
         nativeWindow = { 0x1234L },

@@ -27,7 +27,7 @@ class PrivateNetworkGuardTest {
                 release.await(5, TimeUnit.SECONDS)
             }
             assertTrue(entered.await(5, TimeUnit.SECONDS))
-            smallPool.execute {
+            val queued = smallPool.submit {
                 release.await(5, TimeUnit.SECONDS)
             }
             assertEquals(1, smallPool.queue.size)
@@ -45,6 +45,7 @@ class PrivateNetworkGuardTest {
 
             // Release blocked tasks and verify subsequent lookup for the same host succeeds (no leaked pending entry)
             release.countDown()
+            queued.get(5, TimeUnit.SECONDS) // The worker has now freed the only queue slot.
             val retryResult = AtomicBoolean(false)
             SwingUtilities.invokeAndWait {
                 retryResult.set(PrivateNetworkGuard.hostAllowed("overflow-test.example.com"))
