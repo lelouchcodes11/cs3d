@@ -449,5 +449,344 @@ class DashProxyTest {
             manifestServer.stop(0)
         }
     }
+
+    private fun mp4Box(type: String, vararg parts: ByteArray): ByteArray {
+        val total = 8 + parts.sumOf { it.size }
+        val out = java.io.ByteArrayOutputStream(total)
+        out.write((total ushr 24) and 0xFF)
+        out.write((total ushr 16) and 0xFF)
+        out.write((total ushr 8) and 0xFF)
+        out.write(total and 0xFF)
+        out.write(type.toByteArray(Charsets.ISO_8859_1))
+        for (p in parts) out.write(p)
+        return out.toByteArray()
+    }
+
+    private fun mp4FullBox(type: String, version: Int, flags: Int, vararg parts: ByteArray): ByteArray {
+        val hdr = byteArrayOf(
+            version.toByte(),
+            ((flags ushr 16) and 0xFF).toByte(),
+            ((flags ushr 8) and 0xFF).toByte(),
+            (flags and 0xFF).toByte(),
+        )
+        return mp4Box(type, hdr, *parts)
+    }
+
+    private fun u32Bytes(v: Int) = byteArrayOf(
+        ((v ushr 24) and 0xFF).toByte(),
+        ((v ushr 16) and 0xFF).toByte(),
+        ((v ushr 8) and 0xFF).toByte(),
+        (v and 0xFF).toByte(),
+    )
+
+    private fun buildEncryptedInit(trackId: Int, encType: String, origFourcc: String, kidHex: String): ByteArray {
+        val ftyp = mp4Box("ftyp", "isom".toByteArray(Charsets.ISO_8859_1), u32Bytes(0x200))
+        val tkhdPayload = ByteArray(80)
+        System.arraycopy(u32Bytes(trackId), 0, tkhdPayload, 8, 4)
+        val tkhd = mp4FullBox("tkhd", 0, 3, tkhdPayload)
+        val frma = mp4Box("frma", origFourcc.toByteArray(Charsets.ISO_8859_1))
+        val schm = mp4FullBox("schm", 0, 0, "cenc".toByteArray(Charsets.ISO_8859_1), u32Bytes(0x00010000))
+        val tencPayload = java.io.ByteArrayOutputStream().apply {
+            write(0); write(0); write(1); write(8)
+            write(CencDecryptor.hexToBytes(kidHex)!!)
+        }.toByteArray()
+        val sinf = mp4Box("sinf", frma, schm, mp4Box("schi", mp4FullBox("tenc", 0, 0, tencPayload)))
+        val fixedHeader = if (encType == "encv") ByteArray(78) else ByteArray(28)
+        val sampleEntry = mp4Box(encType, fixedHeader, mp4Box("avcC", byteArrayOf(1, 2, 3, 4)), sinf)
+        val stsd = mp4FullBox("stsd", 0, 0, u32Bytes(1), sampleEntry)
+        val trak = mp4Box("trak", tkhd, mp4Box("mdia", mp4Box("minf", mp4Box("stbl", stsd))))
+        val pssh = mp4FullBox("pssh", 0, 0, ByteArray(20))
+        return ftyp + mp4Box("moov", trak, pssh)
+    }
+
+    private fun buildEncryptedMedia(trackId: Int, plain: ByteArray, keyHex: String, iv: ByteArray): ByteArray {
+        val iv16 = ByteArray(16).also { System.arraycopy(iv, 0, it, 0, iv.size) }
+        val cipher = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding").apply {
+            init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(CencDecryptor.hexToBytes(keyHex)!!, "AES"), javax.crypto.spec.IvParameterSpec(iv16))
+        }
+        val enc = cipher.doFinal(plain)
+        val mfhd = mp4FullBox("mfhd", 0, 0, u32Bytes(1))
+        val tfhd = mp4FullBox("tfhd", 0, 0x020000, u32Bytes(trackId))
+        val senc = mp4FullBox("senc", 0, 0, u32Bytes(1), iv)
+        fun makeMoof(dataOffset: Int): ByteArray {
+            val trun = mp4FullBox("trun", 0, 0x000201, u32Bytes(1), u32Bytes(dataOffset), u32Bytes(enc.size))
+            return mp4Box("moof", mfhd, mp4Box("traf", tfhd, trun, senc))
+        }
+        val moof = makeMoof(makeMoof(0).size + 8)
+        return moof + mp4Box("mdat", enc)
+    }
+
+    private fun extractMdat(bytes: ByteArray): ByteArray {
+        val needle = "mdat".toByteArray(Charsets.ISO_8859_1)
+        for (i in 4..bytes.size - 4) {
+            if (bytes[i] == needle[0] && bytes[i + 1] == needle[1] && bytes[i + 2] == needle[2] && bytes[i + 3] == needle[3]) {
+                val size = ((bytes[i - 4].toInt() and 0xFF) shl 24) or
+                    ((bytes[i - 3].toInt() and 0xFF) shl 16) or
+                    ((bytes[i - 2].toInt() and 0xFF) shl 8) or
+                    (bytes[i - 1].toInt() and 0xFF)
+                return bytes.copyOfRange(i + 4, i - 4 + size)
+            }
+        }
+        error("mdat not found")
+    }
+
+    @Test
+    fun testPrefetchedRoutedSegmentsWithCollidingTrackIdDecryptWithOwnKeys() {
+        val videoKid = "11223344556677889900aabbccddeeff"
+        val videoKey = "00112233445566778899aabbccddeeff"
+        val audioKid = "ffeeddccbbaa00998877665544332211"
+        val audioKey = "ffeeddccbbaa99887766554433221100"
+
+        val videoPlain = ByteArray(32) { (0x10 + it).toByte() }
+        val audioPlain = ByteArray(32) { (0x80 + it).toByte() }
+        val videoInit = buildEncryptedInit(trackId = 1, encType = "encv", origFourcc = "avc1", kidHex = videoKid)
+        val audioInit = buildEncryptedInit(trackId = 1, encType = "enca", origFourcc = "mp4a", kidHex = audioKid)
+        val videoSeg = buildEncryptedMedia(trackId = 1, plain = videoPlain, keyHex = videoKey, iv = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
+        val audioSeg = buildEncryptedMedia(trackId = 1, plain = audioPlain, keyHex = audioKey, iv = byteArrayOf(9, 8, 7, 6, 5, 4, 3, 2))
+
+        val cdnHits = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+        val cdnServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val manifestServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val videoBase = "http://127.0.0.1:${cdnServer.address.port}/vcdn/"
+        val audioBase = "http://127.0.0.1:${cdnServer.address.port}/acdn/"
+
+        manifestServer.createContext("/live.mpd") { ex ->
+            val body = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" availabilityStartTime="1970-01-01T00:00:00Z" minimumUpdatePeriod="PT2S" timeShiftBufferDepth="PT60S">
+ <Period id="1" start="PT0S">
+  <AdaptationSet mimeType="video/mp4" contentType="video">
+   <BaseURL>$videoBase</BaseURL>
+   <SegmentTemplate timescale="1000" initialization="init.mp4" media="seg_${'$'}Time${'$'}.m4s">
+    <SegmentTimeline><S t="1000000" d="2000" r="6"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="v1" bandwidth="1500000"/>
+  </AdaptationSet>
+  <AdaptationSet mimeType="audio/mp4" contentType="audio">
+   <BaseURL>$audioBase</BaseURL>
+   <SegmentTemplate timescale="1000" initialization="init.mp4" media="seg_${'$'}Time${'$'}.m4s">
+    <SegmentTimeline><S t="1000000" d="2000" r="6"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="a1" bandwidth="128000"/>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/dash+xml")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        cdnServer.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            cdnHits.computeIfAbsent(path) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
+            val body = when {
+                path == "/vcdn/init.mp4" -> videoInit
+                path == "/acdn/init.mp4" -> audioInit
+                path.startsWith("/vcdn/seg_") -> videoSeg
+                path.startsWith("/acdn/seg_") -> audioSeg
+                else -> null
+            }
+            if (body == null) {
+                ex.sendResponseHeaders(404, -1)
+            } else {
+                ex.responseHeaders.add("Content-Type", "video/mp4")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.write(body)
+            }
+            ex.close()
+        }
+        cdnServer.start()
+        manifestServer.start()
+        var wrapped: String? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            wrapped = DashProxy.wrap(
+                url = "http://127.0.0.1:${manifestServer.address.port}/live.mpd",
+                headers = emptyMap(),
+                clearKeys = mapOf(videoKid to videoKey, audioKid to audioKey),
+            )
+            val base = wrapped.substringBeforeLast('/') + "/"
+            val client = okhttp3.OkHttpClient()
+
+            // 1. Fetch manifest and both init segments (both have track_ID=1)
+            client.newCall(okhttp3.Request.Builder().url(wrapped).build()).execute().use { assertEquals(200, it.code) }
+            client.newCall(okhttp3.Request.Builder().url("${base}b0/init.mp4").build()).execute().use { assertEquals(200, it.code) }
+            client.newCall(okhttp3.Request.Builder().url("${base}b1/init.mp4").build()).execute().use { assertEquals(200, it.code) }
+
+            // 2. Fetch first two segments for video (b0/) and audio (b1/) to trigger readAhead prefetch for seg_1004000.m4s
+            for (prefix in listOf("b0/", "b1/")) {
+                client.newCall(okhttp3.Request.Builder().url("${base}${prefix}seg_1000000.m4s").build()).execute().use { assertEquals(200, it.code) }
+                client.newCall(okhttp3.Request.Builder().url("${base}${prefix}seg_1002000.m4s").build()).execute().use { assertEquals(200, it.code) }
+            }
+
+            // Wait for readAhead to prefetch both b0/seg_1004000.m4s and b1/seg_1004000.m4s
+            val deadline = System.currentTimeMillis() + 3000
+            while (System.currentTimeMillis() < deadline &&
+                ((cdnHits["/vcdn/seg_1004000.m4s"]?.get() ?: 0) == 0 || (cdnHits["/acdn/seg_1004000.m4s"]?.get() ?: 0) == 0)
+            ) {
+                Thread.sleep(50)
+            }
+            assertEquals(1, cdnHits["/vcdn/seg_1004000.m4s"]?.get() ?: 0, "video seg_1004000 should be prefetched")
+            assertEquals(1, cdnHits["/acdn/seg_1004000.m4s"]?.get() ?: 0, "audio seg_1004000 should be prefetched")
+
+            // 3. Fetch prefetched segments from proxy; each must be served from cache and decrypted with its own key
+            val decVideo = client.newCall(okhttp3.Request.Builder().url("${base}b0/seg_1004000.m4s").build()).execute().use { it.body.bytes() }
+            val decAudio = client.newCall(okhttp3.Request.Builder().url("${base}b1/seg_1004000.m4s").build()).execute().use { it.body.bytes() }
+            kotlin.test.assertContentEquals(videoPlain, extractMdat(decVideo))
+            kotlin.test.assertContentEquals(audioPlain, extractMdat(decAudio))
+            assertEquals(1, cdnHits["/vcdn/seg_1004000.m4s"]?.get() ?: 0, "prefetched video segment must be served from memory")
+            assertEquals(1, cdnHits["/acdn/seg_1004000.m4s"]?.get() ?: 0, "prefetched audio segment must be served from memory")
+        } finally {
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            DashProxy.cancel(wrapped)
+            manifestServer.stop(0)
+            cdnServer.stop(0)
+        }
+    }
+
+    @Test
+    fun testParseTrackPatternsHandlesPerRepresentationOverridesAndCombinedBaseUrlWithAbsoluteMedia() {
+        val xml = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+ <Period id="1">
+  <BaseURL>b0/</BaseURL>
+  <AdaptationSet mimeType="video/mp4">
+   <BaseURL>tracks/</BaseURL>
+   <SegmentTemplate initialization="init_${'$'}RepresentationID${'$'}.mp4" media="seg_${'$'}RepresentationID${'$'}_${'$'}Number${'$'}.m4s"/>
+   <Representation id="v1" bandwidth="800000"/>
+   <Representation id="v2" bandwidth="2400000">
+    <SegmentTemplate initialization="/d/sess123/b1/high_init.mp4" media="/d/sess123/b1/high_${'$'}Number${'$'}.m4s"/>
+   </Representation>
+  </AdaptationSet>
+  <AdaptationSet mimeType="audio/mp4">
+   <Representation id="a1" bandwidth="128000">
+    <BaseURL>b2</BaseURL>
+    <SegmentBase indexRange="0-999"><Initialization range="0-500"/></SegmentBase>
+   </Representation>
+  </AdaptationSet>
+ </Period>
+</MPD>"""
+        val patterns = DashProxy.parseTrackPatterns(xml)
+        assertEquals("p0:as0:v1", DashProxy.streamKeyFor(patterns, "b0/tracks/init_v1.mp4"))
+        assertEquals("p0:as0:v1", DashProxy.streamKeyFor(patterns, "b0/tracks/seg_v1_42.m4s"))
+        // Per-Representation override with /d/{id}/ prefix stripped consistently
+        assertEquals("p0:as0:v2", DashProxy.streamKeyFor(patterns, "b1/high_init.mp4"))
+        assertEquals("p0:as0:v2", DashProxy.streamKeyFor(patterns, "b1/high_99.m4s"))
+        assertEquals("p0:as0:v2", DashProxy.streamKeyFor(patterns, "/d/sess123/b1/high_99.m4s"))
+        // SegmentBase BaseURL-only representation
+        assertEquals("p0:as1:a1", DashProxy.streamKeyFor(patterns, "b2"))
+
+        // XXE / DOCTYPE must be safely rejected
+        val xxeXml = """<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><MPD><Period><AdaptationSet><Representation id="&xxe;"/></AdaptationSet></Period></MPD>"""
+        assertTrue(DashProxy.parseTrackPatterns(xxeXml).isEmpty(), "DOCTYPE/XXE manifest must be rejected")
+    }
+
+    @Test
+    fun testSegmentBaseForwardsRangeHeadersPreservesByteLengthsAndEnforcesMemoryCap() {
+        val kid = "11223344556677889900aabbccddeeff"
+        val key = "00112233445566778899aabbccddeeff"
+        val plain = ByteArray(64) { (0x30 + it).toByte() }
+        val init = buildEncryptedInit(trackId = 1, encType = "encv", origFourcc = "avc1", kidHex = kid)
+        val sidx = mp4FullBox("sidx", 0, 0, u32Bytes(1), u32Bytes(1000))
+        val media = buildEncryptedMedia(trackId = 1, plain = plain, keyHex = key, iv = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
+        val fullFile = init + sidx + media
+
+        val receivedRanges = java.util.concurrent.CopyOnWriteArrayList<String?>()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val fileUrl = "http://127.0.0.1:${server.address.port}/movie.mp4"
+        server.createContext("/vod.mpd") { ex ->
+            val mpd = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+ <Period id="1">
+  <AdaptationSet mimeType="video/mp4">
+   <Representation id="v1" bandwidth="2000000">
+    <BaseURL>$fileUrl</BaseURL>
+    <SegmentBase indexRange="${init.size}-${init.size + sidx.size - 1}">
+     <Initialization range="0-${init.size - 1}"/>
+    </SegmentBase>
+   </Representation>
+  </AdaptationSet>
+ </Period>
+</MPD>""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/dash+xml")
+            ex.sendResponseHeaders(200, mpd.size.toLong())
+            ex.responseBody.write(mpd)
+            ex.close()
+        }
+        server.createContext("/movie.mp4") { ex ->
+            val range = ex.requestHeaders.getFirst("Range")
+            receivedRanges.add(range)
+            if (range != null) {
+                val m = Regex("""bytes=(\d+)-(\d+)""").find(range)!!
+                val start = m.groupValues[1].toInt()
+                val end = m.groupValues[2].toInt()
+                val slice = fullFile.copyOfRange(start, end + 1)
+                ex.responseHeaders.add("Content-Type", "video/mp4")
+                ex.responseHeaders.add("Accept-Ranges", "bytes")
+                ex.responseHeaders.add("Content-Range", "bytes $start-$end/${fullFile.size}")
+                ex.sendResponseHeaders(206, slice.size.toLong())
+                ex.responseBody.write(slice)
+            } else {
+                ex.responseHeaders.add("Content-Type", "video/mp4")
+                ex.sendResponseHeaders(200, fullFile.size.toLong())
+                ex.responseBody.write(fullFile)
+            }
+            ex.close()
+        }
+        server.start()
+        var wrapped: String? = null
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        val prevCap = DashProxy.maxDecryptSegmentBytes
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        try {
+            wrapped = DashProxy.wrap(
+                url = "http://127.0.0.1:${server.address.port}/vod.mpd",
+                headers = emptyMap(),
+                clearKeys = mapOf(kid to key),
+            )
+            val base = wrapped.substringBeforeLast('/') + "/"
+            val client = okhttp3.OkHttpClient()
+
+            // 1. Manifest
+            client.newCall(okhttp3.Request.Builder().url(wrapped).build()).execute().use { assertEquals(200, it.code) }
+
+            // 2. Init range request
+            val initRange = "bytes=0-${init.size - 1}"
+            val decInit = client.newCall(
+                okhttp3.Request.Builder().url("${base}b0").header("Range", initRange).build(),
+            ).execute().use { r ->
+                assertEquals(206, r.code)
+                assertEquals("bytes 0-${init.size - 1}/${fullFile.size}", r.header("Content-Range"))
+                r.body.bytes()
+            }
+            assertEquals(init.size, decInit.size, "Decrypted init range must preserve exact byte length via free padding")
+
+            // 3. Media range request
+            val mediaStart = init.size + sidx.size
+            val mediaEnd = fullFile.size - 1
+            val mediaRange = "bytes=$mediaStart-$mediaEnd"
+            val decMedia = client.newCall(
+                okhttp3.Request.Builder().url("${base}b0").header("Range", mediaRange).build(),
+            ).execute().use { r ->
+                assertEquals(206, r.code)
+                assertEquals("bytes $mediaStart-$mediaEnd/${fullFile.size}", r.header("Content-Range"))
+                r.body.bytes()
+            }
+            assertEquals(media.size, decMedia.size)
+            kotlin.test.assertContentEquals(plain, extractMdat(decMedia))
+            assertEquals(listOf(initRange, mediaRange), receivedRanges.toList(), "Upstream must receive forwarded Range headers")
+
+            // 4. Bounded memory cap rejects oversized non-ranged encrypted segments with 413
+            DashProxy.maxDecryptSegmentBytes = 32L
+            client.newCall(okhttp3.Request.Builder().url("${base}b0").build()).execute().use { r ->
+                assertEquals(413, r.code, "Oversized encrypted segment must be rejected with 413")
+            }
+        } finally {
+            DashProxy.maxDecryptSegmentBytes = prevCap
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            DashProxy.cancel(wrapped)
+            server.stop(0)
+        }
+    }
 }
 

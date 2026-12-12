@@ -162,6 +162,12 @@ fun SearchScreen(route: Route.Search) {
         }
     }
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    if (!warming) {
+        androidx.compose.runtime.DisposableEffect(route) {
+            val unregister = Navigator.registerRetryHandler(route) { run() }
+            onDispose { unregister() }
+        }
+    }
     LaunchedEffect(route.nonce) {
         // built off-screen by the warm-up: the real Search page's text and results are left as they are
         if (warming) return@LaunchedEffect

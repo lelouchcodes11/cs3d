@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.fluent
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -14,6 +15,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import com.lagradost.desktop.ui.fluent.tabletVerticalScroll as verticalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -34,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -56,6 +60,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
@@ -73,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.PaddingValues
 
 
@@ -566,83 +573,241 @@ object Overlays {
     }
 }
 
+private class DialogEntry(
+    val dialog: Overlays.Dialog,
+    var order: Int,
+    var exiting: Boolean = false,
+)
+
 @Composable
 fun DialogLayer() {
-    val top = Overlays.dialogs.lastOrNull()
+    val activeDialogs = Overlays.dialogs.toList()
+    val topActive = activeDialogs.lastOrNull()
+    val hasActive = topActive != null
     val c = Fluent.colors
-    val focusManager = LocalFocusManager.current
-    AnimatedVisibility(top != null, enter = fadeIn(FluentMotion.tweenIn(FluentMotion.BASE)), exit = fadeOut(FluentMotion.tweenOut(110))) {
-        // keep the last dialog drawn while the exit animation runs
-        val shown = remember(top) { top }
-        // the card rises and grows into place
-        val appear = remember(shown) { androidx.compose.animation.core.Animatable(0f) }
-        androidx.compose.runtime.LaunchedEffect(shown) { appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE)) }
-        androidx.compose.foundation.layout.BoxWithConstraints(
-            Modifier.fillMaxSize().background(c.scrim.copy(alpha = (c.scrim.alpha * 1.4f).coerceAtMost(0.75f))).pointerInput(shown) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val e = awaitPointerEvent()
-                        // the card consumes its own clicks: a press that reaches the scrim is outside it
-                        val outside = e.type == androidx.compose.ui.input.pointer.PointerEventType.Press && e.changes.none { it.isConsumed }
-                        // only presses and the wheel: a button under the pointer drops its click when any event during the press comes back
-                        // consumed, and Windows sends moves (also of 0 px, "Unknown" here) between press and release, so buttons in dialogs often
-                        // needed a second click
-                        if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press || e.type == androidx.compose.ui.input.pointer.PointerEventType.Scroll) e.changes.forEach { it.consume() }
-                        if (outside && shown?.dismissOnOutside == true) { Overlays.dismiss(shown); shown.onClose() }
-                    }
-                }
-            },
-            contentAlignment = Alignment.Center,
-        ) {
-            val windowWidth = maxWidth
-            val windowHeight = maxHeight
-            if (shown != null) {
-                key(shown) {
-                    val dialogFocus = remember { FocusRequester() }
-                    var hasFocus by remember { mutableStateOf(false) }
-                    LaunchedEffect(shown) {
-                        // wait a frame so layout is ready and a dialog body that focuses its own field keeps it
-                        withFrameNanos {}
-                        if (!hasFocus && !runCatching { dialogFocus.requestFocus() }.getOrDefault(false)) {
-                            // nothing in the dialog can take focus: clear whatever behind the scrim had it
-                            runCatching { focusManager.clearFocus() }
-                        }
-                    }
-                    // keep Tab, Shift+Tab and arrow-key focus inside the open dialog instead of reaching page controls behind the scrim
-                    val focusTrap = Modifier
-                        .focusRequester(dialogFocus)
-                        .onFocusChanged { hasFocus = it.hasFocus }
-                        .focusProperties { onExit = { cancelFocusChange() } }
-                        .focusGroup()
-                    if (shown.fullscreen) {
-                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = appear.value }.then(focusTrap)) {
-                            shown.body { Overlays.dismiss(shown) }
-                        }
-                    } else {
-                        Box(
-                            Modifier
-                                .graphicsLayer { val a = appear.value; alpha = a; val s = 0.97f + 0.03f * a; scaleX = s; scaleY = s }
-                                .then(focusTrap)
-                                .pointerInput(Unit) { awaitPointerEventScope { while (true) { val e = awaitPointerEvent(); if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press) e.changes.forEach { it.consume() } } } },
-                        ) {
-                            androidx.compose.runtime.CompositionLocalProvider(
-                                androidx.compose.ui.platform.LocalLayoutDirection provides if (com.lagradost.desktop.i18n.Tr.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
-                            ) {
-                                ContentDialogCard(shown, windowWidth, windowHeight)
+    val entries = remember { mutableListOf<DialogEntry>() }
+    val nextOrder = remember { intArrayOf(0) }
+    var pruneTick by remember { mutableIntStateOf(0) }
+    // subscribe to exit-completion pruning
+    @Suppress("UNUSED_EXPRESSION")
+    pruneTick
+
+    // Reconcile active stack into retained entries synchronously so active dialogs stay composed
+    // in stack order and dismissed dialogs remain mounted until their exit fade completes.
+    for (entry in entries) {
+        if (activeDialogs.none { it === entry.dialog }) {
+            entry.exiting = true
+        }
+    }
+    for (dialog in activeDialogs) {
+        val existing = entries.firstOrNull { it.dialog === dialog }
+        if (existing == null) {
+            entries.add(DialogEntry(dialog, ++nextOrder[0], exiting = false))
+        } else if (existing.exiting) {
+            existing.exiting = false
+            existing.order = ++nextOrder[0]
+        }
+    }
+
+    val scrimAlpha = remember { Animatable(0f) }
+    LaunchedEffect(hasActive) {
+        if (hasActive) {
+            if (Appearance.motion == Motion.Off) scrimAlpha.snapTo(1f)
+            else scrimAlpha.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
+        } else {
+            if (Appearance.motion == Motion.Off) scrimAlpha.snapTo(0f)
+            else scrimAlpha.animateTo(0f, FluentMotion.tweenOut(FluentMotion.FAST))
+        }
+    }
+
+    if (entries.isEmpty() && scrimAlpha.value <= 0f) return
+
+    val topActiveEntry = topActive?.let { active -> entries.firstOrNull { it.dialog === active } }
+    val scrimZ = topActiveEntry?.let { it.order * 2f - 1f } ?: 0f
+
+    BoxWithConstraints(
+        Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        val windowWidth = maxWidth
+        val windowHeight = maxHeight
+
+        // Single shared backdrop scrim positioned directly beneath the top active dialog so
+        // covered dialogs never stack dark scrims and cannot receive pointer input.
+        var dismissedOutside by remember(topActive) { mutableStateOf(false) }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zIndex(scrimZ)
+                .background(c.scrim.copy(alpha = (c.scrim.alpha * 1.4f).coerceAtMost(0.75f) * scrimAlpha.value))
+                .pointerInput(topActive) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            // the card consumes its own clicks: a press that reaches the scrim is outside it
+                            val outside = e.type == PointerEventType.Press && e.changes.none { it.isConsumed }
+                            // only presses and the wheel: a button under the pointer drops its click when any event during the press comes back
+                            // consumed, and Windows sends moves (also of 0 px, "Unknown" here) between press and release, so buttons in dialogs often
+                            // needed a second click
+                            if (e.type == PointerEventType.Press || e.type == PointerEventType.Scroll) e.changes.forEach { it.consume() }
+                            if (outside && !dismissedOutside && topActive?.dismissOnOutside == true) {
+                                dismissedOutside = true
+                                Overlays.dismiss(topActive)
+                                topActive.onClose()
                             }
                         }
                     }
-                }
+                },
+        )
+
+        for (entry in entries.toList()) {
+            key(entry.dialog) {
+                val isTopActive = !entry.exiting && entry.dialog === topActive
+                DialogLayerEntry(
+                    entry = entry,
+                    exiting = entry.exiting,
+                    isTopActive = isTopActive,
+                    windowWidth = windowWidth,
+                    windowHeight = windowHeight,
+                    onExitFinished = { finished ->
+                        if (finished.exiting && entries.remove(finished)) {
+                            pruneTick++
+                        }
+                    },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight: Dp) {
+private fun DialogLayerEntry(
+    entry: DialogEntry,
+    exiting: Boolean,
+    isTopActive: Boolean,
+    windowWidth: Dp,
+    windowHeight: Dp,
+    onExitFinished: (DialogEntry) -> Unit,
+) {
+    val dialog = entry.dialog
+    val focusManager = LocalFocusManager.current
+    // the card rises and grows into place on enter, and fades out over 110 ms on exit
+    val appear = remember { Animatable(0f) }
+    LaunchedEffect(exiting) {
+        if (!exiting) {
+            if (Appearance.motion == Motion.Off) appear.snapTo(1f)
+            else appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
+        } else {
+            if (Appearance.motion == Motion.Off) appear.snapTo(0f)
+            else appear.animateTo(0f, FluentMotion.tweenOut(FluentMotion.FAST))
+            onExitFinished(entry)
+        }
+    }
+
+    val dialogFocus = remember { FocusRequester() }
+    var hasFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(isTopActive) {
+        if (!isTopActive) return@LaunchedEffect
+        // wait a frame so layout and focus properties are ready and a dialog body that focuses its own field keeps it
+        withFrameNanos {}
+        if (!hasFocus) {
+            val restored = runCatching { dialogFocus.restoreFocusedChild() }.getOrDefault(false)
+            if (!restored && !runCatching { dialogFocus.requestFocus() }.getOrDefault(false)) {
+                // nothing in the dialog can take focus: clear whatever behind the scrim had it
+                runCatching { focusManager.clearFocus() }
+            }
+        }
+    }
+
+    // Only the top active dialog traps Tab, Shift+Tab, and arrow-key focus; covered and exiting
+    // dialogs reject focus entry and release onExit so parent/page focus restoration is never blocked.
+    val focusTrap = Modifier
+        .focusRequester(dialogFocus)
+        .onFocusChanged { hasFocus = it.hasFocus }
+        .focusProperties {
+            if (isTopActive) {
+                onExit = { cancelFocusChange() }
+            } else {
+                canFocus = false
+                onEnter = { cancelFocusChange() }
+            }
+        }
+        .focusRestorer()
+        .focusGroup()
+
+    // Swallow pointer events on an exiting dialog before they reach its buttons during the 110 ms fade-out.
+    val exitingInputGuard = if (exiting) {
+        Modifier.pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    val e = awaitPointerEvent(PointerEventPass.Initial)
+                    if (e.type == PointerEventType.Press || e.type == PointerEventType.Release || e.type == PointerEventType.Scroll) {
+                        e.changes.forEach { it.consume() }
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
+    val z = entry.order * 2f
+    if (dialog.fullscreen) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zIndex(z)
+                .graphicsLayer { alpha = appear.value }
+                .then(exitingInputGuard)
+                .then(focusTrap),
+        ) {
+            dialog.body { Overlays.dismiss(dialog) }
+        }
+    } else {
+        Box(
+            Modifier
+                .zIndex(z)
+                .graphicsLayer {
+                    val a = appear.value
+                    alpha = a
+                    val s = 0.97f + 0.03f * a
+                    scaleX = s
+                    scaleY = s
+                }
+                .then(exitingInputGuard)
+                .then(focusTrap)
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            if (e.type == PointerEventType.Press) e.changes.forEach { it.consume() }
+                        }
+                    }
+                },
+        ) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalLayoutDirection provides if (com.lagradost.desktop.i18n.Tr.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
+            ) {
+                ContentDialogCard(dialog, windowWidth, windowHeight, interactive = isTopActive)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight: Dp, interactive: Boolean = true) {
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.overlay)
     val dismiss = { Overlays.dismiss(d) }
+    var closing by remember(d) { mutableStateOf(false) }
+    LaunchedEffect(interactive) {
+        if (interactive) closing = false
+    }
+    fun act(action: () -> Unit) {
+        if (!interactive || closing) return
+        closing = true
+        try { action() } finally { dismiss() }
+    }
     // never wider than the window, and a list never taller than what is left of it under the title and above the buttons
     val width = minOf(d.width, (windowWidth - 48.dp).coerceAtLeast(280.dp))
     // a dialog without a title has that much more room
@@ -668,9 +833,9 @@ private fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight:
                 Modifier.fillMaxWidth().background(c.bgPane.copy(alpha = if (c.dark) 0.6f else 0.8f)).padding(24.dp, 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (d.primary != null) Button(d.primary, { try { d.onPrimary() } finally { dismiss() } }, Modifier.weight(1f), ButtonKind.Accent, enabled = d.primaryEnabled())
-                if (d.secondary != null) Button(d.secondary, { try { d.onSecondary() } finally { dismiss() } }, Modifier.weight(1f))
-                if (d.close != null) Button(d.close, { try { d.onClose() } finally { dismiss() } }, Modifier.weight(1f))
+                if (d.primary != null) Button(d.primary, { act(d.onPrimary) }, Modifier.weight(1f), ButtonKind.Accent, enabled = d.primaryEnabled())
+                if (d.secondary != null) Button(d.secondary, { act(d.onSecondary) }, Modifier.weight(1f))
+                if (d.close != null) Button(d.close, { act(d.onClose) }, Modifier.weight(1f))
             }
         }
     }

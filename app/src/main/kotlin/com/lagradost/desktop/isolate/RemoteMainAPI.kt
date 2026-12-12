@@ -135,10 +135,13 @@ class RemoteMainAPI internal constructor(
     val className: String? get() = meta.className
     override val overrideClassName: String? get() = meta.className ?: super.overrideClassName
     val isClone: Boolean get() = meta.cloneOf != null
+    internal val providerPath: String get() = meta.path
+    internal val providerName: String get() = meta.name
+    internal val cloneParentName: String? get() = meta.cloneOf
 
     /** This provider under another name and address (Settings > General > Clone site) */
     fun cloned(name: String, url: String, lang: String): RemoteMainAPI = RemoteMainAPI(
-        meta.copy(name = name, mainUrl = url.trimEnd('/'), lang = lang, cloneOf = meta.name),
+        meta.copy(name = name, mainUrl = url.trimEnd('/'), lang = lang, cloneOf = meta.name, mainPage = mainPage.toList()),
         rpcCall,
         rpcCallIfRunning,
     )
@@ -153,7 +156,13 @@ class RemoteMainAPI internal constructor(
     override val vpnStatus: VPNStatus = meta.vpn
     override val providerType: ProviderType = meta.providerType
     override val supportedSyncNames: Set<SyncIdName> = meta.syncNames
-    override val mainPage: List<MainPageData> = meta.mainPage.ifEmpty { listOf(MainPageData("", "", false)) }
+    @Volatile
+    private var _mainPage: List<MainPageData> = java.util.concurrent.CopyOnWriteArrayList(meta.mainPage)
+    override val mainPage: List<MainPageData> get() = _mainPage
+
+    internal fun updateMainPage(pages: List<MainPageData>) {
+        _mainPage = java.util.concurrent.CopyOnWriteArrayList(pages)
+    }
     override var sequentialMainPage: Boolean = meta.sequentialMainPage
     override var sequentialMainPageDelay: Long = meta.sequentialMainPageDelay
     override var sequentialMainPageScrollDelay: Long = meta.sequentialMainPageScrollDelay
@@ -168,6 +177,9 @@ class RemoteMainAPI internal constructor(
 
     /** A call for this provider's extension in the sandbox (used by [RemoteInterceptor]) */
     internal suspend fun callHost(op: String, timeoutMs: Long, vararg pairs: Pair<String, Any?>): JsonNode = rpcCall(op, body(*pairs), timeoutMs, null)
+
+    /** A raw RPC call using this provider's RPC channel (used by [RemoteInterceptor] for stream read/close) */
+    internal suspend fun callRaw(op: String, body: Any, timeoutMs: Long): JsonNode = rpcCall(op, body, timeoutMs, null)
 
     /**
      * The extension's video interceptor runs in the sandbox, around a request the sandbox makes (see [RemoteInterceptor]); asked once per link, as the player does.

@@ -251,4 +251,73 @@ class MpvRecorderTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun prepareRecordingIsolatesClearKeyCacheForSharedLicenseUrl() {
+        val kidA = "11111111111111111111111111111111"
+        val keyA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val kidB = "22222222222222222222222222222222"
+        val keyB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        fun b64(hex: String) = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+
+        val licenseHits = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/license") { ex ->
+            licenseHits.incrementAndGet()
+            val channel = ex.requestHeaders.getFirst("X-Channel")
+            val (kid, key) = if (channel == "B") kidB to keyB else kidA to keyA
+            val body = """{"keys":[{"kty":"oct","kid":"${b64(kid)}","k":"${b64(key)}"}]}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.write(body)
+            ex.close()
+        }
+        server.start()
+
+        ClearKeyLicense.clearCache()
+        val prevAllowed = PrivateNetworkGuard.testAllowedHosts
+        PrivateNetworkGuard.testAllowedHosts = setOf("127.0.0.1")
+        val sharedLicenseUrl = "http://127.0.0.1:${server.address.port}/license"
+        val linkA = runBlocking {
+            com.lagradost.cloudstream3.utils.newDrmExtractorLink(
+                "test", "Channel A", "http://127.0.0.1:${server.address.port}/chA.mpd",
+                ExtractorLinkType.DASH, com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID,
+            ) {
+                this.key = ""
+                this.kid = kidA
+                this.licenseUrl = sharedLicenseUrl
+                this.keyRequestParameters = hashMapOf("X-Channel" to "A")
+            }
+        }
+        val linkB = runBlocking {
+            com.lagradost.cloudstream3.utils.newDrmExtractorLink(
+                "test", "Channel B", "http://127.0.0.1:${server.address.port}/chB.mpd",
+                ExtractorLinkType.DASH, com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID,
+            ) {
+                this.key = ""
+                this.kid = kidB
+                this.licenseUrl = sharedLicenseUrl
+                this.keyRequestParameters = hashMapOf("X-Channel" to "B")
+            }
+        }
+
+        var prepA: MpvRecorder.PreparedRecording? = null
+        var prepB: MpvRecorder.PreparedRecording? = null
+        try {
+            prepA = MpvRecorder.prepareRecording(linkA, isWindows = true)
+            prepB = MpvRecorder.prepareRecording(linkB, isWindows = true)
+            assertEquals(null, prepA.error)
+            assertEquals(null, prepB.error)
+            assertEquals(2, licenseHits.get(), "Channels sharing licenseUrl with different context must not collide in cache")
+            assertTrue(prepA.demuxerLavfOptions.orEmpty().contains("$kidA=$keyA"), prepA.demuxerLavfOptions)
+            assertTrue(prepB.demuxerLavfOptions.orEmpty().contains("$kidB=$keyB"), prepB.demuxerLavfOptions)
+        } finally {
+            ClearKeyLicense.clearCache()
+            PrivateNetworkGuard.testAllowedHosts = prevAllowed
+            prepA?.proxied?.let { VideoProxyRouter.cancel(it) }
+            prepB?.proxied?.let { VideoProxyRouter.cancel(it) }
+            server.stop(0)
+        }
+    }
 }

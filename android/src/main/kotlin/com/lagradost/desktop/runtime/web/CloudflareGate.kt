@@ -174,17 +174,24 @@ object CloudflareGate {
     fun markFailed(host: String) {
         failedHosts[normalizeHost(host)] = System.currentTimeMillis()
         Log.i(TAG, "no clearance came for $host: it is left alone for ${FAILED_MS / 60_000} minutes")
+        if (inUseHost(host)) publishNotice(host, NoticeReason.FAILED_COOLDOWN)
     }
 
     /** Records a 10-minute failure cooldown for [solve]'s host unless the solve was user-cancelled or superseded by [clearRetryCooldowns]. */
     fun markFailed(solve: Solve) {
-        synchronized(this) {
+        val shouldMark = synchronized(this) {
             val currentEpoch = clearEpoch.get()
             if (solve.cancelled || solve.epoch < currentEpoch) {
                 Log.i(TAG, "ignoring stale failure for ${solve.host} (cancelled=${solve.cancelled}, epoch=${solve.epoch}, clearEpoch=$currentEpoch)")
-                return
+                false
+            } else {
+                failedHosts[normalizeHost(solve.host)] = System.currentTimeMillis()
+                true
             }
-            markFailed(solve.host)
+        }
+        if (shouldMark) {
+            Log.i(TAG, "no clearance came for ${solve.host}: it is left alone for ${FAILED_MS / 60_000} minutes")
+            if (inUseHost(solve.host)) publishNotice(solve.host, NoticeReason.FAILED_COOLDOWN)
         }
     }
 
@@ -231,6 +238,7 @@ object CloudflareGate {
             val remaining = hostPhases.filterValues { it != Phase.BLOCKED && it != Phase.FAILED }
             if (remaining.size != hostPhases.size) hostPhases = remaining
         }
+        runCatching { CaptchaQuiet.clearAll() }
         runCatching { onClearRetryCooldowns?.invoke() }
     }
 
@@ -394,7 +402,7 @@ object CloudflareGate {
     private const val PAUSE_MS = 20 * 60_000L
 
     /** Another page in a dialog while a few were just shown and closed (a check that never ends in a cookie): paused for a while, not shown again and again */
-    private fun keepsOpening(): Boolean = synchronized(this) {
+    internal fun keepsOpening(): Boolean = synchronized(this) {
         val now = System.currentTimeMillis()
         if (now < pausedUntil) return true
         shown.addLast(now)
@@ -402,8 +410,8 @@ object CloudflareGate {
         if (shown.size > MAX_IN_WINDOW) {
             pausedUntil = now + PAUSE_MS
             shown.clear()
-            Log.w(TAG, "pages in dialogs were asked for ${MAX_IN_WINDOW + 1} times within ${WINDOW_MS / 1000} s: none is shown for the next ${PAUSE_MS / 60_000} minutes (Settings > General > Pass Cloudflare checks turns them off for good)")
-            runCatching { AndroidRuntime.host.showToast("A site's Cloudflare check keeps coming back, so no more check windows for ${PAUSE_MS / 60_000} minutes. Settings > General > Pass Cloudflare checks turns them off.", true) }
+            Log.w(TAG, "pages in dialogs were asked for ${MAX_IN_WINDOW + 1} times within ${WINDOW_MS / 1000} s: none is shown for the next ${PAUSE_MS / 60_000} minutes (Settings > Advanced > Network and security > Pass Cloudflare checks turns them off for good)")
+            runCatching { AndroidRuntime.host.showToast("A site's Cloudflare check keeps coming back, so no more check windows for ${PAUSE_MS / 60_000} minutes. Settings > Advanced > Network and security > Pass Cloudflare checks turns them off.", true) }
             true
         } else false
     }

@@ -65,6 +65,7 @@ class ExtensionKeySyncTest {
 
     @AfterTest
     fun tearDown() {
+        Isolation.resetSettingsSessionForTest()
         WipeGuard.allow {
             if (defaultKeysToClean.isNotEmpty()) {
                 val e = defaultPrefs().edit()
@@ -365,5 +366,113 @@ class ExtensionKeySyncTest {
             if (prevKeep == null) System.clearProperty("cloudstream.keep") else System.setProperty("cloudstream.keep", prevKeep)
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun settingsSessionRegistersHostUiWritesBlocksReservedAndBackgroundAndSyncsOnDialogClose() {
+        storeKeysToClean += listOf("dialog_api_token", "bg_host_token", "auth_tokens/mal/0", "desktop_secret")
+        defaultKeysToClean += listOf("dialog_cookie", "desktop_theme_secret", "bg_default_token")
+
+        val syncCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        Isolation.onSettingsSessionSync = { syncCalls.incrementAndGet() }
+
+        lateinit var settingsDialog: android.app.Dialog
+        lateinit var childDialog: android.app.Dialog
+
+        // Open settings session on EDT (no BaseDexClassLoader frame on stack)
+        java.awt.EventQueue.invokeAndWait {
+            Isolation.runSettingsSession {
+                settingsDialog = android.app.Dialog(AndroidRuntime.context)
+                settingsDialog.show()
+            }
+        }
+        // Flush the post-open invokeLater check
+        java.awt.EventQueue.invokeAndWait { }
+
+        assertTrue(Isolation.isSettingsSessionActive(), "Settings session must remain active while dialog is open")
+        assertEquals(0, syncCalls.get(), "Settings sync must not fire before the settings dialog closes")
+
+        // Background thread host write while settings dialog is open must NOT register keys
+        val bgThread = Thread {
+            CloudStreamApp.setKey("bg_host_token", "bg-secret")
+            defaultPrefs().edit().putString("bg_default_token", "bg-default").commit()
+        }
+        bgThread.start()
+        bgThread.join(5_000)
+
+        assertFalse(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DATA_STORE, "bg_host_token"), "Background store write must not register")
+        assertFalse(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DEFAULT_STORE, "bg_default_token"), "Background default write must not register")
+
+        // Host-dispatched UI-thread writes inside the open settings dialog (no BaseDexClassLoader frame)
+        java.awt.EventQueue.invokeAndWait {
+            // Open a child dialog (e.g., nested AlertDialog inside settings)
+            childDialog = android.app.Dialog(AndroidRuntime.context)
+            childDialog.show()
+
+            CloudStreamApp.setKey("dialog_api_token", "tok-from-dialog")
+            defaultPrefs().edit().putString("dialog_cookie", "sid=from-dialog").commit()
+
+            // Reserved and desktop_* keys must remain blocked even during an active settings session
+            CloudStreamApp.setKey("auth_tokens/mal/0", "mal-secret")
+            CloudStreamApp.setKey("desktop_secret", "desktop-val")
+            defaultPrefs().edit().putString("desktop_theme_secret", "theme-val").commit()
+        }
+
+        assertTrue(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DATA_STORE, "dialog_api_token"))
+        assertTrue(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DEFAULT_STORE, "dialog_cookie"))
+        assertFalse(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DATA_STORE, "auth_tokens/mal/0"))
+        assertFalse(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DATA_STORE, "desktop_secret"))
+        assertFalse(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DEFAULT_STORE, "desktop_theme_secret"))
+
+        // Closing the child dialog while parent settings dialog is still open must NOT end the session or sync yet
+        java.awt.EventQueue.invokeAndWait { childDialog.dismiss() }
+        assertTrue(Isolation.isSettingsSessionActive(), "Session must stay active until all tracked dialogs dismiss")
+        assertEquals(0, syncCalls.get(), "Closing child dialog must not trigger premature sync")
+
+        // Closing the main settings dialog ends the session and triggers sync
+        java.awt.EventQueue.invokeAndWait { settingsDialog.dismiss() }
+        assertFalse(Isolation.isSettingsSessionActive(), "Session must end after final settings dialog dismisses")
+        assertEquals(1, syncCalls.get(), "Closing final settings dialog must trigger settings sync exactly once")
+
+        val snapshot = IsolatedHost.settingsSnapshot()
+        assertTrue(snapshot.get("store").has("dialog_api_token"))
+        assertTrue(snapshot.get("default").has("dialog_cookie"))
+        assertFalse(snapshot.get("store").has("bg_host_token"))
+        assertFalse(snapshot.get("default").has("bg_default_token"))
+        assertFalse(snapshot.get("store").has("auth_tokens/mal/0"))
+        assertFalse(snapshot.get("store").has("desktop_secret"))
+        assertFalse(snapshot.get("default").has("desktop_theme_secret"))
+
+        // Verify worker receives the synced dialog credentials
+        WipeGuard.allow {
+            storePrefs().edit().remove("dialog_api_token").commit()
+            defaultPrefs().edit().remove("dialog_cookie").commit()
+        }
+        ExtensionWorker.applySettings(snapshot)
+        assertEquals("tok-from-dialog", CloudStreamApp.getKey<String>("dialog_api_token"))
+        assertEquals("sid=from-dialog", defaultPrefs().getString("dialog_cookie", null))
+
+        // After dialog closes, subsequent UI-thread host writes must NOT register
+        storeKeysToClean += "post_close_token"
+        java.awt.EventQueue.invokeAndWait {
+            CloudStreamApp.setKey("post_close_token", "should-not-register")
+        }
+        assertFalse(ExtensionKeyRegistry.isAllowed(ExtensionKeyRegistry.DATA_STORE, "post_close_token"))
+    }
+
+    @Test
+    fun settingsSessionWithoutDialogEndsCleanlyAndTriggersSync() {
+        val syncCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        Isolation.onSettingsSessionSync = { syncCalls.incrementAndGet() }
+
+        java.awt.EventQueue.invokeAndWait {
+            Isolation.runSettingsSession {
+                // Extension settings action that opens no dialog
+            }
+        }
+        java.awt.EventQueue.invokeAndWait { }
+
+        assertFalse(Isolation.isSettingsSessionActive(), "Session with no dialog must close cleanly")
+        assertEquals(1, syncCalls.get(), "Session with no dialog must still trigger sync after open() finishes")
     }
 }

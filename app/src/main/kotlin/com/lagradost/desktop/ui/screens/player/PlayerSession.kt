@@ -140,10 +140,13 @@ class PlayerSession(
                     },
                 )
             } else {
-                val message = if (com.lagradost.desktop.DesktopPlatform.isWindows) {
-                    "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
-                } else {
-                    "The picture was made lighter and still does not keep up. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                val message = when {
+                    com.lagradost.desktop.DesktopPlatform.isWindows && !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed ->
+                        "The picture was made lighter and still does not keep up. Safe graphics mode disables the GPU player for this run. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                    com.lagradost.desktop.DesktopPlatform.isWindows && NativeVideo.broken ->
+                        "The picture was made lighter and still does not keep up. The native GPU player failed for this run, so the standard player is being used. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
+                    else ->
+                        "The picture was made lighter and still does not keep up. Try choosing a lighter source (such as 720p or 1080p) or turning on Low-end PC mode in Settings > General > Performance."
                 }
                 com.lagradost.desktop.ui.fluent.Overlays.show(
                     com.lagradost.desktop.ui.fluent.Overlays.Dialog(
@@ -340,8 +343,6 @@ class PlayerSession(
     private var released = false
     /** Still being built: set until the last line of the class has run (see the init block at its end) */
     private var constructing = true
-    /** The first source of this page has been handed to the player (see loadLink) */
-    private var firstBeginDone = false
     val isReleased: Boolean get() = released
     private var audioApplied = false
     private val removers = mutableListOf<() -> Unit>()
@@ -764,12 +765,7 @@ class PlayerSession(
             playingTorrent = false
             torrentStatus = null
             TorrentEngine.release(this)
-            // the first video of the page: mpv starts in an event of its own, after the frame that shows the page. Together they made one frame of
-            // 70-170 ms right as the page changed (the shake of the first video after a start); the later sources load at once
-            if (!firstBeginDone) {
-                firstBeginDone = true
-                java.awt.EventQueue.invokeLater { if (!released && selectedLink == link) begin(url) }
-            } else begin(url)
+            begin(url)
             return
         }
         // a magnet / torrent source: the engine finds the peers and gives the player an address on this PC to play
@@ -1593,12 +1589,16 @@ class PlayerSession(
     }
 
     private fun applySubtitle(sub: SubtitleData?, userInitiated: Boolean): Boolean {
-        if (!userInitiated && sub != null && sub != selectedSubtitle) android.util.Log.i("PlayerSession", "subtitle automatic: ${sub.name.trim()} ${sub.nameSuffix} [rank ${checkRank(sub)}, source ${sourceAffinity(sub)}]")
-        if (sub != selectedSubtitle && userInitiated) {
-            val tag = if (sub == null) "" else sub.getIETF_tag()
-            if (tag != null) {
-                setKey(SUBTITLE_AUTO_SELECT_KEY, tag)
-                preferredSubLang = tag
+        val changed = sub != selectedSubtitle
+        if (!userInitiated && sub != null && changed) android.util.Log.i("PlayerSession", "subtitle automatic: ${sub.name.trim()} ${sub.nameSuffix} [rank ${checkRank(sub)}, source ${sourceAffinity(sub)}]")
+        if (changed) {
+            SubtitleSync.cancel()
+            if (userInitiated) {
+                val tag = if (sub == null) "" else sub.getIETF_tag()
+                if (tag != null) {
+                    setKey(SUBTITLE_AUTO_SELECT_KEY, tag)
+                    preferredSubLang = tag
+                }
             }
         }
         selectedSubtitle = sub
@@ -2674,14 +2674,14 @@ class PlayerSession(
      * 20 s). Returns false when this is not a native page, there is nothing to wait for.
      */
     fun closeThen(done: () -> Unit): Boolean {
-        if (!player.native || released) return false
+        if ((!player.native && !player.isInitializing) || released) return false
         if (closing) return true
         closing = true
         val fired = java.util.concurrent.atomic.AtomicBoolean(false)
         val go = { if (fired.compareAndSet(false, true)) java.awt.EventQueue.invokeLater(done) }
         Thread({ runCatching { Thread.sleep(20_000) }; go() }, "player-close-timeout").apply { isDaemon = true; start() }
-        player.destroyed.thenRun { go() }
         runCatching { release() }.onFailure { android.util.Log.w("PlayerSession", "release failed: $it") }
+        player.destroyed.thenRun { go() }
         return true
     }
 
@@ -2734,7 +2734,8 @@ class PlayerSession(
         internal fun canOfferGpuPlayer(
             isWindows: Boolean = com.lagradost.desktop.DesktopPlatform.isWindows,
             gpuVideoAllowed: Boolean = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed,
-        ): Boolean = isWindows && gpuVideoAllowed
+            nativeBroken: Boolean = NativeVideo.broken,
+        ): Boolean = isWindows && gpuVideoAllowed && !nativeBroken
         const val VOLUME_KEY = "desktop_player_volume"
         const val AUDIO_LANG_KEY = "desktop_player_audio_lang"
         const val SPEED_KEY_PREFIX = "desktop_player_speed:"

@@ -47,7 +47,10 @@ class ResetAppTest {
 
     private fun fill() {
         File(data, "shared_prefs").mkdirs()
+        File(data, "shared_prefs_host").mkdirs()
         File(data, "shared_prefs_runtime").mkdirs()
+        File(data, "shared_prefs_host/com.lagradost.cloudstream3_preferences.xml").writeText("<map/>")
+        File(data, "shared_prefs_host/rebuild_preference.xml").writeText("<map><string name=\"PLUGINS_KEY\">x</string></map>")
         File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.xml").writeText("<map/>")
         File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.xml.wal").writeBytes(byteArrayOf(1, 2, 3))
         File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.lock").writeText("")
@@ -75,13 +78,15 @@ class ResetAppTest {
     fun settingsResetKeepsTheUsersData() {
         mark(ResetApp.Scope.Settings)
         ResetApp.applyPending()
-        assertFalse(File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.xml").exists(), "the settings file goes")
+        assertFalse(File(data, "shared_prefs_host/com.lagradost.cloudstream3_preferences.xml").exists(), "the host settings file goes")
+        assertFalse(File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.xml").exists(), "the legacy settings file goes")
         assertFalse(File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.xml.wal").exists(), "the legacy settings WAL goes")
         assertFalse(File(data, "shared_prefs/com.lagradost.cloudstream3_preferences.lock").exists(), "the legacy settings lock goes")
         assertFalse(File(data, "shared_prefs_runtime/com.lagradost.cloudstream3_preferences.xml.wal").exists(), "the runtime settings WAL goes")
         assertFalse(File(data, "shared_prefs_runtime/com.lagradost.cloudstream3_preferences.lock").exists(), "the runtime settings lock goes")
         assertFalse(File(data, "window.properties").exists())
         assertFalse(File(data, "files/graphics.txt").exists())
+        assertTrue(File(data, "shared_prefs_host/rebuild_preference.xml").isFile, "host profiles, library, history and extensions stay")
         assertTrue(File(data, "shared_prefs/rebuild_preference.xml").isFile, "profiles, library, history and extensions stay")
         assertTrue(File(data, "shared_prefs/rebuild_preference.xml.wal").isFile, "rebuild_preference WAL stays")
         assertTrue(File(data, "shared_prefs/rebuild_preference.lock").isFile, "rebuild_preference lock stays")
@@ -118,7 +123,9 @@ class ResetAppTest {
     @Test
     fun onlyADataFolderIsWiped() {
         assertTrue(ResetApp.isSafeToWipe(data))
-        // the user's home, a drive root and a folder that is not an app data folder (no shared_prefs or files)
+        val hostOnly = File(root, "host-only").also { File(it, "shared_prefs_host").mkdirs() }
+        assertTrue(ResetApp.isSafeToWipe(hostOnly), "a data folder with shared_prefs_host/ is recognized")
+        // the user's home, a drive root and a folder that is not an app data folder (no shared_prefs, shared_prefs_host, or files)
         assertFalse(ResetApp.isSafeToWipe(File(System.getProperty("user.home"))))
         assertFalse(ResetApp.isSafeToWipe(File(System.getProperty("user.home")).parentFile))
         assertFalse(ResetApp.isSafeToWipe(File("C:\\")))

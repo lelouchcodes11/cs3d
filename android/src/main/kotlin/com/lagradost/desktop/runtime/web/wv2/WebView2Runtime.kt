@@ -172,7 +172,22 @@ object WebView2Runtime {
         timer.schedule({ post(block) }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
     }
 
-    val isWebViewThread: Boolean get() = Thread.currentThread() === thread
+    @Volatile internal var isWebViewThreadForTest: (() -> Boolean)? = null
+    @Volatile internal var isWindowForTest: ((WinDef.HWND) -> Boolean)? = null
+    @Volatile internal var setParentForTest: ((WinDef.HWND, WinDef.HWND) -> Boolean)? = null
+    @Volatile internal var moveWindowForTest: ((WinDef.HWND, Int, Int, Int, Int, Boolean) -> Unit)? = null
+    @Volatile internal var destroyWindowForTest: ((WinDef.HWND) -> Unit)? = null
+    @Volatile internal var parkingForTest: WinDef.HWND? = null
+
+    val isWebViewThread: Boolean get() = isWebViewThreadForTest?.invoke() ?: (Thread.currentThread() === thread)
+
+    internal fun isWindow(hwnd: WinDef.HWND): Boolean =
+        isWindowForTest?.invoke(hwnd) ?: User32.INSTANCE.IsWindow(hwnd)
+
+    internal fun moveWindow(hwnd: WinDef.HWND, x: Int, y: Int, width: Int, height: Int, repaint: Boolean) {
+        moveWindowForTest?.let { it(hwnd, x, y, width, height, repaint); return }
+        User32.INSTANCE.MoveWindow(hwnd, x, y, width, height, repaint)
+    }
 
     /** A window for one browser (WebView2 thread): a child of the hidden parking window until a WebView is shown on screen */
     internal fun createHost(browser: Wv2Browser, width: Int, height: Int): WinDef.HWND {
@@ -184,15 +199,32 @@ object WebView2Runtime {
         return hwnd
     }
 
-    internal fun destroyHost(hwnd: WinDef.HWND) {
+    /** Removes a host handle that Windows already destroyed (e.g. when its parent Canvas window closed) */
+    internal fun forgetHost(hwnd: WinDef.HWND) {
         hosts.remove(hwnd.pointer)
+    }
+
+    internal fun destroyHost(hwnd: WinDef.HWND) {
+        forgetHost(hwnd)
+        if (!isWindow(hwnd)) return
+        destroyWindowForTest?.let { it(hwnd); return }
         User32.INSTANCE.DestroyWindow(hwnd)
     }
 
-    /** Moves a browser's window back into the hidden parking window (any thread: the WebView left the screen) */
-    internal fun park(hwnd: WinDef.HWND) {
-        parking?.let { User32.INSTANCE.SetParent(hwnd, it) }
+    /** Moves a browser's window back into the hidden parking window (WebView2 STA thread only). Returns true when reparenting succeeded. */
+    internal fun park(hwnd: WinDef.HWND): Boolean {
+        if (!isWebViewThread) return false
+        val target = parkingForTest ?: parking ?: return false
+        if (!isWindow(hwnd)) return false
+        setParentForTest?.let { return it(hwnd, target) }
+        return User32.INSTANCE.SetParent(hwnd, target) != null
     }
+
+    internal fun registerHostForTest(hwnd: WinDef.HWND, browser: Wv2Browser) {
+        hosts[hwnd.pointer] = browser
+    }
+
+    internal fun hasHostForTest(hwnd: WinDef.HWND): Boolean = hosts.containsKey(hwnd.pointer)
 
     // ------------------------------------------------------------------ the environment (browser processes)
 

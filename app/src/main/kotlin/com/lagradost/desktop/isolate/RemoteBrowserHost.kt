@@ -222,20 +222,15 @@ object RemoteBrowserHost {
         }
     }
 
+    @Volatile internal var viewFactory: () -> WebView = { WebView(DesktopBootstrap.activity) }
+
     private suspend fun open(id: String, path: String): JsonNode {
         val ok = owns(path) && pages.size < MAX_PAGES && pages.values.count { it.path == path } < MAX_PER_EXTENSION && !pages.containsKey(id)
         if (!ok) return mapper.createObjectNode().put("ok", false)
-        // the page of a sandboxed extension is only safe on the engine whose requests the app can all look at (WebView2)
-        if (!com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) {
-            val label = runCatching { APIHolder.allProviders.toList().firstOrNull { it.sourcePlugin == path }?.name }.getOrNull()
-                ?: File(path).nameWithoutExtension.ifBlank { "extension" }
-            CloudflareGate.publishNotice(label, CloudflareGate.NoticeReason.WEBVIEW2_MISSING)
-            return mapper.createObjectNode().put("ok", false)
-        }
         val page = Page(id, path)
         val made = runCatching {
             onMain {
-                page.view = WebView(DesktopBootstrap.activity).also { v ->
+                page.view = viewFactory().also { v ->
                     v.getSettings().setAllowFileAccess(false)
                     v.networkGuard = PrivateNetworkGuard::isAllowed
                     v.setBackgroundColor(com.lagradost.desktop.net.CheckWindow.pageColor())
@@ -247,7 +242,15 @@ object RemoteBrowserHost {
                 }
             }
         }.onFailure { Log.w(TAG, "no page could be made for ${File(path).name}: $it") }.isSuccess
-        if (made) { pages[id] = page; startSweep() } else page.shutdown()
+        if (made) {
+            pages[id] = page
+            startSweep()
+        } else {
+            page.shutdown()
+            val label = runCatching { APIHolder.allProviders.toList().firstOrNull { it.sourcePlugin == path }?.name }.getOrNull()
+                ?: File(path).nameWithoutExtension.ifBlank { "extension" }
+            CloudflareGate.publishNotice(label, CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED)
+        }
         return mapper.createObjectNode().put("ok", made)
     }
 
@@ -578,11 +581,17 @@ object RemoteBrowserHost {
         showWindow(page, names.firstOrNull())
     }
 
+    private fun handoffKeyFor(page: Page, extension: String?): String =
+        runCatching { page.view.getUrl()?.let { host(it) } }.getOrNull()
+            ?: extension?.takeIf { it.isNotBlank() }
+            ?: File(page.path).nameWithoutExtension.ifBlank { page.id }
+
     private fun showWindow(page: Page, extension: String?): Boolean {
         if (page.dialog != null) return true
         // once an hour at most after the user cancelled a check of this extension, also across restarts
         if (com.lagradost.desktop.runtime.web.CaptchaQuiet.recentlyShown(File(page.path).name)) {
             Log.i(TAG, "a check window of ${File(page.path).name} was dismissed less than an hour ago: not again")
+            CloudflareGate.publishNotice(handoffKeyFor(page, extension), CloudflareGate.NoticeReason.CANCELLED_COOLDOWN)
             return false
         }
         val ctx = DesktopBootstrap.activity
@@ -607,9 +616,7 @@ object RemoteBrowserHost {
         dialog.show()
         // the app's own rules for such windows may have refused it: then there is no window to keep
         if (!dialog.isShowing()) { page.dialog = null; (page.view.getParent() as? ViewGroup)?.removeView(page.view); return false }
-        val handoffKey = runCatching { page.view.getUrl()?.let { host(it) } }.getOrNull()
-            ?: extension?.takeIf { it.isNotBlank() }
-            ?: File(page.path).nameWithoutExtension.ifBlank { page.id }
+        val handoffKey = handoffKeyFor(page, extension)
         page.handoffHost = handoffKey
         page.completing = false
         CloudflareGate.markWindowOpen(handoffKey)
@@ -668,10 +675,18 @@ object RemoteBrowserHost {
         if (pages.remove(page.id, page).not()) return
         page.closed = true
         main.post {
-            hideWindow(page)
             runCatching { page.view.destroy() }
+            hideWindow(page)
             page.shutdown()
         }
+    }
+
+    internal fun registerPageForTest(id: String, path: String, view: WebView, dialog: CheckDialog) {
+        val page = Page(id, path).apply {
+            this.view = view
+            this.dialog = dialog
+        }
+        pages[id] = page
     }
 
     @Volatile private var sweeping = false

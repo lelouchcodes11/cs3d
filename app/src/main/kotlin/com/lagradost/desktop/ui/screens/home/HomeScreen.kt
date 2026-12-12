@@ -165,6 +165,16 @@ fun playCard(card: SearchResponse) {
 @Composable
 fun HomeScreen() {
     val vm = appVm<HomeViewModel>()
+    val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
+    if (!warming) {
+        androidx.compose.runtime.DisposableEffect(Route.Home) {
+            val unregister = Navigator.registerRetryHandler(Route.Home) {
+                HomeLayout.clearMixedCache()
+                vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false)
+            }
+            onDispose { unregister() }
+        }
+    }
     LaunchedEffect(Unit) {
         vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = false)
         vm.reloadStored()
@@ -252,6 +262,7 @@ fun HomeScreen() {
             val bookmarksShown = bookmarks?.second?.isNotEmpty() == true
             if (resumeShown) {
                 item(key = "resume") {
+                    LaunchedEffect(Unit) { com.lagradost.desktop.stats.ResumeExtras.loadAsync() }
                     Column(Modifier.let { if (resumeShown) it.climb() else it }.reveal("home/$apiName/resume", 60).padding(bottom = space)) {
                         if (skin != null) com.lagradost.desktop.ui.fluent.SkinRowHeader(skin, "Continue watching", Modifier.padding(horizontal = gutter), onSeeAll = { Navigator.go(Route.History) })
                         else com.lagradost.desktop.ui.fluent.RichSectionHeader("Continue watching", Modifier.padding(horizontal = gutter), onSeeAll = { Navigator.go(Route.History) })

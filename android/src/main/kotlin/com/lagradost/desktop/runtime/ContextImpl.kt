@@ -71,9 +71,26 @@ class ContextImpl private constructor(
             cachedResources = null
         }
 
+        private fun prefsFileFor(name: String): File {
+            require(name.isNotBlank() && !name.contains('/') && !name.contains('\\') && !name.contains("..")) {
+                "Invalid SharedPreferences name: $name"
+            }
+            val isHost = SharedPreferencesImpl.isHostPreferenceName(name)
+            val dir = if (isHost) AndroidRuntime.hostSharedPrefsDir() else AndroidRuntime.sharedPrefsDir()
+            val fileBase = if (isHost) {
+                val lower = name.lowercase(java.util.Locale.ROOT)
+                if (lower.endsWith(".xml")) lower.dropLast(4) else lower
+            } else {
+                name
+            }
+            return File(dir, "$fileBase.xml")
+        }
+
         @JvmStatic
-        fun sharedPreferences(name: String): SharedPreferencesImpl =
-            prefs.getOrPut(name) { SharedPreferencesImpl(File(AndroidRuntime.sharedPrefsDir(), "$name.xml")) }
+        fun sharedPreferences(name: String): SharedPreferencesImpl {
+            val file = prefsFileFor(name)
+            return prefs.getOrPut(file.absolutePath) { SharedPreferencesImpl(file) }
+        }
     }
 
     private val mainLooper = Looper.getMainLooper()
@@ -135,17 +152,21 @@ class ContextImpl private constructor(
     override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = sharedPreferences(name)
 
     override fun deleteSharedPreferences(name: String): Boolean {
-        prefs.remove(name)?.let { sp ->
+        val isHost = SharedPreferencesImpl.isHostPreferenceName(name)
+        val xmlFile = prefsFileFor(name)
+        prefs.remove(xmlFile.absolutePath)?.let { sp ->
             sp.edit().clear().commit()
             sp.closeAndUnregister()
         }
-        val dir = AndroidRuntime.sharedPrefsDir()
-        val xmlFile = File(dir, "$name.xml")
         SharedPreferencesImpl.walFileFor(xmlFile).delete()
         SharedPreferencesImpl.lockFileFor(xmlFile).delete()
-        File(dir, "$name.xml.wal").delete()
-        File(dir, "$name.lock").delete()
-        return xmlFile.delete()
+        val fileBase = xmlFile.nameWithoutExtension
+        val legacyDir = AndroidRuntime.sharedPrefsDir()
+        File(legacyDir, "$fileBase.xml.wal").delete()
+        File(legacyDir, "$fileBase.lock").delete()
+        val deletedPrimary = xmlFile.delete()
+        val deletedLegacy = if (isHost) File(legacyDir, "$fileBase.xml").delete() else false
+        return deletedPrimary || deletedLegacy
     }
 
     override fun openFileInput(name: String): FileInputStream = FileInputStream(File(filesDir, name))

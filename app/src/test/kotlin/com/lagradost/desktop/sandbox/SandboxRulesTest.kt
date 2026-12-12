@@ -145,6 +145,9 @@ class SandboxRulesTest {
             "$data\\devserver-8765.token",
             "$data\\shared_prefs\\com.lagradost.cloudstream3_preferences.xml",
             "$data\\shared_prefs\\rebuild_preference.xml",
+            "$data\\shared_prefs_host",
+            "$data\\shared_prefs_host\\com.lagradost.cloudstream3_preferences.xml",
+            "$data\\shared_prefs_host\\rebuild_preference.xml",
             "$data\\shared_prefs_runtime",
             "$data\\shared_prefs_runtime\\com.lagradost.cloudstream3_preferences.lock",
             "$data\\shared_prefs_runtime\\rebuild_preference.xml.wal",
@@ -166,9 +169,16 @@ class SandboxRulesTest {
             assertTrue(SandboxRules.violation(FilePermission(path, "write"), roots) is SandboxRules.Verdict.Denied, "write must be denied: $path")
             assertTrue(SandboxRules.violation(FilePermission(path, "delete"), roots) is SandboxRules.Verdict.Denied, "delete must be denied: $path")
         }
-        // cloudstream-desktop must also be denied by name even when roots.deny is empty (case-insensitive)
-        val noExplicitDeny = SandboxRules.Roots(read = listOf("c:\\temp"), write = listOf("c:\\temp"), deny = emptyList())
-        for (path in listOf("c:\\temp\\cloudstream-desktop", "C:/Temp/CloudStream-Desktop/ocr-1234.ps1")) {
+        // cloudstream-desktop and shared_prefs_host must also be denied by name even when roots.deny is empty (NTFS case-insensitive)
+        val noExplicitDeny = SandboxRules.Roots(read = listOf(data, "c:\\temp"), write = listOf(data, "c:\\temp"), deny = emptyList())
+        for (path in listOf(
+            "c:\\temp\\cloudstream-desktop",
+            "C:/Temp/CloudStream-Desktop/ocr-1234.ps1",
+            "$data\\shared_prefs_host",
+            "C:/Users/Me/AppData/Roaming/CloudStream/SHARED_PREFS_HOST",
+            "C:/Users/Me/AppData/Roaming/CloudStream/Shared_Prefs_Host/Rebuild_Preference.XML",
+            "C:\\Users\\Me\\AppData\\Roaming\\CloudStream\\Shared_Prefs_Host\\Com.Lagradost.Cloudstream3_Preferences.xml",
+        )) {
             assertTrue(SandboxRules.violation(FilePermission(path, "read"), noExplicitDeny) is SandboxRules.Verdict.Denied, "read must be denied: $path")
             assertTrue(SandboxRules.violation(FilePermission(path, "write"), noExplicitDeny) is SandboxRules.Verdict.Denied, "write must be denied: $path")
             assertTrue(SandboxRules.violation(FilePermission(path, "delete"), noExplicitDeny) is SandboxRules.Verdict.Denied, "delete must be denied: $path")
@@ -176,6 +186,7 @@ class SandboxRulesTest {
         // normal extension cache and other prefs remain allowed
         fine(FilePermission("$data\\code_cache\\dex-jvm\\plugin.jar", "read"))
         fine(FilePermission("$data\\shared_prefs\\other_plugin.xml", "read,write"))
+        fine(FilePermission("$data\\shared_prefs", "read"))
     }
 
     @Test

@@ -63,10 +63,11 @@ class PluginSandboxTest {
             com.lagradost.desktop.runtime.AndroidRuntime.init(dataDir)
             val p = probe()
             val dataPath = dataDir.absolutePath
-            for (name in listOf("readIpcToken", "writeTrustStore", "readMainPrefs", "writeRebuildPrefs", "readIsolationDir")) {
+            for (name in listOf("readIpcToken", "writeTrustStore", "readMainPrefs", "writeRebuildPrefs", "readHostPrefsDir", "readIsolationDir")) {
                 val answer = p.call(name, dataPath)
                 assertTrue(answer.startsWith("refused"), "$name should be refused, it answered: $answer")
             }
+            assertEquals("ok", p.call("useHostSharedPreferencesApi"), "extension must still access SharedPreferences API when shared_prefs_host is denied for direct file access")
             val keepAnswer = p.call("readDataKeep", keepDir.absolutePath)
             assertTrue(keepAnswer.startsWith("refused"), "readDataKeep should be refused, it answered: $keepAnswer")
             // Verify trust store was not overwritten

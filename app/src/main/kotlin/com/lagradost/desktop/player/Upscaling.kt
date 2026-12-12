@@ -36,7 +36,17 @@ internal object Upscaling {
                     ?: Upscaling::class.java.classLoader?.getResourceAsStream("shaders/$name")
                     ?: Upscaling::class.java.getResourceAsStream("/shaders/$name")
                     ?: error("Shader resource shaders/$name not found")
-                stream.use { input -> file.outputStream().use { input.copyTo(it) } }
+                val tmp = File(dir, "$name.${System.nanoTime()}.tmp")
+                try {
+                    stream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    if (!tmp.renameTo(file)) {
+                        if (!file.isFile || file.length() == 0L) tmp.copyTo(file, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (t: Throwable) {
+                    tmp.delete()
+                    throw t
+                }
             }
             file.absolutePath.replace('\\', '/')
         }

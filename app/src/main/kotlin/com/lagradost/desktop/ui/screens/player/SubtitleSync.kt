@@ -4,12 +4,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.lagradost.desktop.player.MpvPlayer
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -30,6 +33,13 @@ object SubtitleSync {
         data class Failed(val reason: String) : State
     }
 
+    internal interface SyncTarget {
+        val isReleased: Boolean
+        val subtitleDelayMs: Long
+        fun setSubtitleDelay(ms: Long)
+        fun showSubtitleNote(text: String)
+    }
+
     var state by mutableStateOf<State>(State.Idle)
         private set
 
@@ -39,7 +49,18 @@ object SubtitleSync {
     /** How much sound is read ahead of the position (seconds of video) */
     private const val AHEAD_SECONDS = 150.0
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
+    internal var mainImmediateDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+    internal var activePlayerProvider: () -> Any? = { MpvPlayer.active }
+    internal var keyProvider: () -> String? = ::key
+    internal var readAheadProvider: suspend (Any, Long) -> Pair<Int?, String?> = { player, delayMs ->
+        readAhead(player as MpvPlayer, delayMs)
+    }
+    internal var onStateWrite: ((State) -> Unit)? = null
+
+    private val scope = CoroutineScope(SupervisorJob())
+    private val stateSeq = AtomicLong(0L)
     @Volatile private var job: Job? = null
     /** The video and subtitle a sync already ran for (the automatic one runs once per pair) */
     @Volatile private var doneFor: String? = null
@@ -55,14 +76,44 @@ object SubtitleSync {
             runCatching { prefs().edit().putBoolean(PREF, v).apply() }
         }
 
+    private fun PlayerSession.asSyncTarget(): SyncTarget = object : SyncTarget {
+        override val isReleased: Boolean get() = this@asSyncTarget.isReleased
+        override val subtitleDelayMs: Long get() = this@asSyncTarget.subtitleDelayMs
+        override fun setSubtitleDelay(ms: Long) = this@asSyncTarget.setSubtitleDelay(ms)
+        override fun showSubtitleNote(text: String) = this@asSyncTarget.showSubtitleNote(text)
+    }
+
+    private fun assignState(newState: State) {
+        state = newState
+        onStateWrite?.invoke(newState)
+    }
+
+    private fun postState(token: Long, newState: State) {
+        scope.launch(mainImmediateDispatcher) {
+            if (stateSeq.get() == token) assignState(newState)
+        }
+    }
+
+    private suspend fun setStateSuspending(token: Long, newState: State) {
+        withContext(mainDispatcher) {
+            if (isActive && stateSeq.get() == token) assignState(newState)
+        }
+    }
+
     /** Called about once a second by the player screen: starts a sync for a new video + subtitle when the automatic sync is on */
-    fun tick(s: PlayerSession) {
-        if (job?.isActive == true) return
-        val key = key()
+    suspend fun tick(s: PlayerSession) = tick(s.asSyncTarget())
+
+    internal suspend fun tick(target: SyncTarget) {
+        if (!automatic || job?.isActive == true) return
+        val key = withContext(ioDispatcher) { keyProvider() }
         // another video or subtitle: what the menu said about the last one ("Moved by -2.0 s") no longer applies
-        if (key != doneFor && state != State.Idle) state = State.Idle
-        if (!automatic || key == null) return
-        if (key != doneFor) start(s)
+        if (key != doneFor) {
+            withContext(mainImmediateDispatcher) {
+                if (job?.isActive != true && state != State.Idle) assignState(State.Idle)
+            }
+        }
+        if (!automatic || key == null || job?.isActive == true) return
+        if (key != doneFor) start(target)
     }
 
     private fun key(): String? {
@@ -73,31 +124,38 @@ object SubtitleSync {
     }
 
     /** Reads ahead and moves the subtitle delay once (the player menu's button; the automatic sync uses it too) */
-    fun start(s: PlayerSession) {
+    fun start(s: PlayerSession) = start(s.asSyncTarget())
+
+    internal fun start(target: SyncTarget) {
         job?.cancel()
-        val player = MpvPlayer.active ?: run { state = State.Failed("Nothing is playing"); return }
-        state = State.Reading
+        val token = stateSeq.incrementAndGet()
+        val player = activePlayerProvider() ?: run { postState(token, State.Failed("Nothing is playing")); return }
+        postState(token, State.Reading)
         // key() reads mpv properties synchronously; run it off the UI thread so clicking "Sync now" cannot stall the window
-        job = scope.launch {
-            val key = key() ?: run { doneFor = null; state = State.Failed("Turn on subtitles first"); return@launch }
-            if (!isActive || s.isReleased) return@launch
+        job = scope.launch(ioDispatcher) {
+            val key = keyProvider() ?: run { doneFor = null; setStateSuspending(token, State.Failed("Turn on subtitles first")); return@launch }
+            if (!isActive || target.isReleased) return@launch
             doneFor = key
-            val (shift, why) = runCatching { readAhead(player, s.subtitleDelayMs) }
+            val baselineDelayMs = withContext(mainDispatcher) { target.subtitleDelayMs }
+            if (!isActive || target.isReleased) return@launch
+            val (shift, why) = runCatching { readAheadProvider(player, baselineDelayMs) }
                 .onFailure { android.util.Log.w("SubtitleSync", "reading ahead failed: ${it.message}") }
                 .getOrElse { null to "Could not read the video ahead" }
             // skip if cancelled, released, or the video/subtitle changed while reading ahead
-            if (!isActive || s.isReleased || key() != key) return@launch
-            if (shift == null) { state = State.Failed(why ?: "Could not match the lines to the voices"); return@launch }
+            if (!isActive || target.isReleased || keyProvider() != key) return@launch
+            if (shift == null) { setStateSuspending(token, State.Failed(why ?: "Could not match the lines to the voices")); return@launch }
             // lines that show `shift` bins after the voice are late by that much: the delay goes down by it
             val ms = shift * BIN_MS.toLong()
-            state = State.Done(-ms)
-            // and a short note at the top of the picture, as when a subtitle loads
-            val note = "Subtitles auto-synced · " + label()
-            kotlinx.coroutines.withContext(Dispatchers.Main) {
-                if (!s.isReleased && isActive) {
-                    s.setSubtitleDelay(s.subtitleDelayMs - ms)
-                    s.showSubtitleNote(note)
-                    android.util.Log.i("SubtitleSync", "moved the subtitles by ${-ms} ms")
+            val targetDelayMs = baselineDelayMs - ms
+            withContext(mainDispatcher) {
+                if (!target.isReleased && isActive && stateSeq.get() == token) {
+                    val appliedDeltaMs = targetDelayMs - target.subtitleDelayMs
+                    target.setSubtitleDelay(targetDelayMs)
+                    assignState(State.Done(appliedDeltaMs))
+                    // and a short note at the top of the picture, as when a subtitle loads
+                    val note = "Subtitles auto-synced · " + label()
+                    target.showSubtitleNote(note)
+                    android.util.Log.i("SubtitleSync", "moved the subtitles by $appliedDeltaMs ms")
                 }
             }
         }
@@ -165,6 +223,25 @@ object SubtitleSync {
 
     fun cancel() {
         job?.cancel()
+        val token = stateSeq.incrementAndGet()
+        postState(token, State.Idle)
+    }
+
+    internal fun currentJob(): Job? = job
+
+    internal fun resetForTest() {
+        job?.cancel()
+        job = null
+        doneFor = null
+        stateSeq.incrementAndGet()
+        ioDispatcher = Dispatchers.IO
+        mainDispatcher = Dispatchers.Main
+        mainImmediateDispatcher = Dispatchers.Main.immediate
+        activePlayerProvider = { MpvPlayer.active }
+        keyProvider = ::key
+        readAheadProvider = { player, delayMs -> readAhead(player as MpvPlayer, delayMs) }
+        onStateWrite = null
+        automaticState = false
         state = State.Idle
     }
 

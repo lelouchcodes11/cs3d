@@ -1,5 +1,12 @@
 package com.lagradost.desktop.runtime.web
 
+import com.lagradost.desktop.runtime.web.wv2.Com
+import com.lagradost.desktop.runtime.web.wv2.Wv2Browser
+import com.sun.jna.Callback
+import com.sun.jna.CallbackReference
+import com.sun.jna.Memory
+import com.sun.jna.Native
+import com.sun.jna.Pointer
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.callback.CefCallback
@@ -14,6 +21,9 @@ import org.cef.network.MutableFakeCefPostDataElement
 import java.lang.reflect.Proxy
 import java.util.Vector
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -21,6 +31,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -199,5 +210,336 @@ class HeadlessBrowserPostAndRespondTest {
         assertTrue(actual is HeadlessBrowser.Decision.Respond)
         assertEquals(200, actual.status)
         assertContentEquals("hello".toByteArray(), actual.body)
+    }
+
+    private interface QueryFn : Callback {
+        fun invoke(self: Pointer?, riid: Pointer?, ppv: Pointer?): Int
+    }
+
+    private interface RefFn : Callback {
+        fun invoke(self: Pointer?): Int
+    }
+
+    private interface GetPtrFn : Callback {
+        fun invoke(self: Pointer?, out: Pointer?): Int
+    }
+
+    private interface StreamReadFn : Callback {
+        fun invoke(self: Pointer?, pv: Pointer?, cb: Int, pcbRead: Pointer?): Int
+    }
+
+    private interface StreamSeekFn : Callback {
+        fun invoke(self: Pointer?, dlibMove: Long, dwOrigin: Int, plibNewPosition: Pointer?): Int
+    }
+
+    private class FakeComObject(slotCount: Int) {
+        private val keepAlive = mutableListOf<Any>()
+        private val vtable = Memory(slotCount.toLong() * Native.POINTER_SIZE)
+        private val obj = Memory(Native.POINTER_SIZE.toLong())
+        val pointer: Pointer get() = obj
+        val releaseCount = AtomicInteger(0)
+
+        init {
+            vtable.clear()
+            setSlot(0, object : QueryFn {
+                override fun invoke(self: Pointer?, riid: Pointer?, ppv: Pointer?): Int = Com.E_NOINTERFACE
+            })
+            setSlot(1, object : RefFn {
+                override fun invoke(self: Pointer?): Int = 1
+            })
+            setSlot(2, object : RefFn {
+                override fun invoke(self: Pointer?): Int = releaseCount.incrementAndGet()
+            })
+            obj.setPointer(0, vtable)
+        }
+
+        fun setSlot(index: Int, callback: Callback) {
+            keepAlive.add(callback)
+            vtable.setPointer(index.toLong() * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(callback))
+        }
+    }
+
+    @Test
+    fun wv2ReadRequestBodyReadsPostPayloadWithinLimitRewindsAndReleasesStream() {
+        val payload = """{"action":"extract","id":42}""".toByteArray(Charsets.UTF_8)
+        var pos = 0
+        val seekCalls = mutableListOf<Pair<Long, Int>>()
+
+        val fakeStream = FakeComObject(6)
+        fakeStream.setSlot(3, object : StreamReadFn {
+            override fun invoke(self: Pointer?, pv: Pointer?, cb: Int, pcbRead: Pointer?): Int {
+                val remaining = payload.size - pos
+                if (remaining <= 0) {
+                    pcbRead?.setInt(0, 0)
+                    return 1 // S_FALSE
+                }
+                val n = minOf(cb, remaining)
+                pv?.write(0, payload, pos, n)
+                pos += n
+                pcbRead?.setInt(0, n)
+                return if (pos >= payload.size) 1 else Com.S_OK
+            }
+        })
+        fakeStream.setSlot(5, object : StreamSeekFn {
+            override fun invoke(self: Pointer?, dlibMove: Long, dwOrigin: Int, plibNewPosition: Pointer?): Int {
+                seekCalls.add(dlibMove to dwOrigin)
+                if (dwOrigin == 0 && dlibMove == 0L) pos = 0
+                return Com.S_OK
+            }
+        })
+
+        val fakeRequest = FakeComObject(8)
+        fakeRequest.setSlot(7, object : GetPtrFn {
+            override fun invoke(self: Pointer?, out: Pointer?): Int {
+                out?.setPointer(0, fakeStream.pointer)
+                return Com.S_OK
+            }
+        })
+
+        val body = Wv2Headless.readRequestBody(fakeRequest.pointer)
+        assertNotNull(body)
+        assertContentEquals(payload, body)
+        assertEquals(listOf(0L to 0), seekCalls, "IStream must be rewound to 0 via STREAM_SEEK_SET")
+        assertEquals(0, pos, "Stream position must be rewound for Continue")
+        assertEquals(1, fakeStream.releaseCount.get(), "COM IStream must be released in finally")
+    }
+
+    @Test
+    fun wv2ReadRequestBodyReturnsNullAbove1MiBWhileStillRewindingAndReleasingStream() {
+        val oversized = ByteArray(Wv2Headless.MAX_REQUEST_BODY_BYTES + 128) { 0x41 }
+        var pos = 0
+        val seekCount = AtomicInteger(0)
+
+        val fakeStream = FakeComObject(6)
+        fakeStream.setSlot(3, object : StreamReadFn {
+            override fun invoke(self: Pointer?, pv: Pointer?, cb: Int, pcbRead: Pointer?): Int {
+                val remaining = oversized.size - pos
+                if (remaining <= 0) {
+                    pcbRead?.setInt(0, 0)
+                    return 1
+                }
+                val n = minOf(cb, remaining)
+                pv?.write(0, oversized, pos, n)
+                pos += n
+                pcbRead?.setInt(0, n)
+                return if (pos >= oversized.size) 1 else Com.S_OK
+            }
+        })
+        fakeStream.setSlot(5, object : StreamSeekFn {
+            override fun invoke(self: Pointer?, dlibMove: Long, dwOrigin: Int, plibNewPosition: Pointer?): Int {
+                seekCount.incrementAndGet()
+                if (dwOrigin == 0 && dlibMove == 0L) pos = 0
+                return Com.S_OK
+            }
+        })
+
+        val fakeRequest = FakeComObject(8)
+        fakeRequest.setSlot(7, object : GetPtrFn {
+            override fun invoke(self: Pointer?, out: Pointer?): Int {
+                out?.setPointer(0, fakeStream.pointer)
+                return Com.S_OK
+            }
+        })
+
+        val body = Wv2Headless.readRequestBody(fakeRequest.pointer)
+        assertNull(body, "POST bodies larger than 1 MiB must be rejected")
+        assertEquals(1, seekCount.get(), "Oversized stream must still be rewound")
+        assertEquals(0, pos)
+        assertEquals(1, fakeStream.releaseCount.get(), "Oversized stream must still be released")
+    }
+
+    @Test
+    fun wv2BrowserAndJcefPreserveRepeatedSetCookieHeadersWithCommaBearingExpires() {
+        val cookie1 = "cf_clearance=tok1==; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly"
+        val cookie2 = "session_id=abc=def==; Expires=Thu, 22 Oct 2026 07:28:00 GMT; Path=/; Secure"
+        val headerPairs = listOf(
+            "Content-Type" to "text/html; charset=utf-8",
+            "Set-Cookie" to cookie1,
+            "Set-Cookie" to cookie2,
+        )
+        val respond = HeadlessBrowser.Decision.Respond(
+            status = 200,
+            reason = "OK",
+            headerList = headerPairs,
+            body = "<html>ok</html>".toByteArray(Charsets.UTF_8),
+        )
+
+        // Verify Wv2Browser formats each header pair as its own CRLF line
+        val formatted = Wv2Browser.formatResponseHeaders(respond.headerList)
+        assertEquals(
+            "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: $cookie1\r\nSet-Cookie: $cookie2",
+            formatted,
+        )
+
+        // Verify JcefHeadless applies each header via setHeaderByName(name, value, false)
+        val cefResp = FakeCefResponse()
+        val lengthRef = IntRef(-1)
+        JcefHeadless.applyResponseHeaders(respond, cefResp, lengthRef)
+        assertEquals(200, cefResp.status)
+        assertEquals("text/html", cefResp.mimeType)
+        assertEquals(
+            listOf(
+                Triple("Content-Type", "text/html; charset=utf-8", false),
+                Triple("Set-Cookie", cookie1, false),
+                Triple("Set-Cookie", cookie2, false),
+            ),
+            cefResp.setHeaderByNameCalls,
+        )
+    }
+
+    @Test
+    fun jcefRespondAsyncDoesNotBlockOnBeforeResourceLoadAndCompletesViaCefCallback() {
+        val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "test-jcef-async").apply { isDaemon = true } }
+        try {
+            val callerThread = Thread.currentThread()
+            val proxyRanOnThread = AtomicReference<Thread?>()
+            val proxyStarted = CountDownLatch(1)
+            val allowProxyToFinish = CountDownLatch(1)
+            val callbackContinued = CountDownLatch(1)
+            val callbackCancelled = AtomicBoolean(false)
+
+            val cookie1 = "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/"
+            val cookie2 = "b=2; Expires=Thu, 22 Oct 2026 07:28:00 GMT; Path=/"
+
+            val requestHandler = JcefHeadless.createRequestHandler(
+                expectedBrowser = { null },
+                pendingHeaders = ConcurrentHashMap(),
+                onRequest = {
+                    HeadlessBrowser.Decision.RespondAsync {
+                        proxyRanOnThread.set(Thread.currentThread())
+                        proxyStarted.countDown()
+                        allowProxyToFinish.await(5, TimeUnit.SECONDS)
+                        HeadlessBrowser.Decision.Respond(
+                            status = 200,
+                            reason = "OK",
+                            headerList = listOf(
+                                "Content-Type" to "application/json",
+                                "Set-Cookie" to cookie1,
+                                "Set-Cookie" to cookie2,
+                            ),
+                            body = """{"async":true}""".toByteArray(Charsets.UTF_8),
+                        )
+                    }
+                },
+                asyncExecutor = worker,
+            )
+
+            val cefReq = FakeCefRequest(url = "https://async.example.test/api")
+            val rrh = assertNotNull(requestHandler.getResourceRequestHandler(null, null, cefReq, false, false, null, null))
+
+            // onBeforeResourceLoad returns false immediately without executing RespondAsync
+            assertFalse(rrh.onBeforeResourceLoad(null, null, cefReq))
+            assertEquals(1L, proxyStarted.count, "RespondAsync must not execute during onBeforeResourceLoad")
+
+            val rh = assertNotNull(rrh.getResourceHandler(null, null, cefReq))
+            // processRequest returns true immediately without blocking callerThread
+            assertTrue(
+                rh.processRequest(
+                    cefReq,
+                    object : CefCallback {
+                        override fun Continue() {
+                            callbackContinued.countDown()
+                        }
+
+                        override fun cancel() {
+                            callbackCancelled.set(true)
+                        }
+                    },
+                )
+            )
+            assertTrue(proxyStarted.await(5, TimeUnit.SECONDS), "Proxy must start on async executor")
+            assertNotEquals(callerThread, proxyRanOnThread.get(), "Proxy must run off the CEF IO calling thread")
+            assertEquals(1L, callbackContinued.count, "CefCallback.Continue must wait for proxy completion")
+
+            allowProxyToFinish.countDown()
+            assertTrue(callbackContinued.await(5, TimeUnit.SECONDS), "CefCallback.Continue must be called on completion")
+            assertFalse(callbackCancelled.get())
+
+            val cefResp = FakeCefResponse()
+            val lengthRef = IntRef(-1)
+            rh.getResponseHeaders(cefResp, lengthRef, StringRef())
+            assertEquals(200, cefResp.status)
+            assertEquals(
+                listOf(cookie1, cookie2),
+                cefResp.setHeaderByNameCalls.filter { it.first == "Set-Cookie" && !it.third }.map { it.second },
+            )
+            val out = ByteArray(64)
+            val readRef = IntRef(0)
+            assertTrue(rh.readResponse(out, out.size, readRef, null))
+            assertEquals("""{"async":true}""", String(out, 0, readRef.get(), Charsets.UTF_8))
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun jcefRespondAsyncCancelAbortsInFlightWork() {
+        val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "test-jcef-cancel").apply { isDaemon = true } }
+        try {
+            val proxyStarted = CountDownLatch(1)
+            val cancelObserved = CountDownLatch(1)
+            val callbackContinued = AtomicBoolean(false)
+
+            val requestHandler = JcefHeadless.createRequestHandler(
+                expectedBrowser = { null },
+                pendingHeaders = ConcurrentHashMap(),
+                onRequest = {
+                    HeadlessBrowser.Decision.RespondAsync { cancelToken ->
+                        cancelToken.onCancel { cancelObserved.countDown() }
+                        proxyStarted.countDown()
+                        cancelObserved.await(5, TimeUnit.SECONDS)
+                        HeadlessBrowser.Decision.Block
+                    }
+                },
+                asyncExecutor = worker,
+            )
+
+            val cefReq = FakeCefRequest(url = "https://slow.example.test/video")
+            val rrh = assertNotNull(requestHandler.getResourceRequestHandler(null, null, cefReq, false, false, null, null))
+            assertFalse(rrh.onBeforeResourceLoad(null, null, cefReq))
+            val rh = assertNotNull(rrh.getResourceHandler(null, null, cefReq))
+
+            assertTrue(
+                rh.processRequest(
+                    cefReq,
+                    object : CefCallback {
+                        override fun Continue() { callbackContinued.set(true) }
+                        override fun cancel() {}
+                    },
+                )
+            )
+            assertTrue(proxyStarted.await(5, TimeUnit.SECONDS))
+            rh.cancel()
+            assertTrue(cancelObserved.await(5, TimeUnit.SECONDS), "CefResourceHandler.cancel() must trigger CancelToken")
+            assertFalse(callbackContinued.get(), "Cancelled async handler must never call CefCallback.Continue()")
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun wv2EvaluateRequestExecutesRespondAsync() {
+        val req = HeadlessBrowser.Request(
+            url = "https://doh.example.test/async",
+            method = "POST",
+            headers = emptyMap(),
+            isMainFrame = false,
+            isNavigation = false,
+            resourceType = "Fetch",
+            body = "payload".toByteArray(),
+        )
+        val actual = Wv2Headless.evaluateRequest(req) {
+            HeadlessBrowser.Decision.RespondAsync {
+                HeadlessBrowser.Decision.Respond(
+                    status = 200,
+                    reason = "OK",
+                    headerList = listOf("Set-Cookie" to "a=1", "Set-Cookie" to "b=2"),
+                    body = "done".toByteArray(),
+                )
+            }
+        }
+        assertTrue(actual is HeadlessBrowser.Decision.Respond)
+        assertEquals(listOf("Set-Cookie" to "a=1", "Set-Cookie" to "b=2"), actual.headerList)
+        assertContentEquals("done".toByteArray(), actual.body)
     }
 }

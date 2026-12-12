@@ -155,9 +155,18 @@ object ExternalPlayers {
         val referer = resolveReferer(link.headers, link.referer)
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
-        val proxied = isPlaylist || (interceptor != null && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded))
+        val allowHttpProxy = com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
+        val probedType = if (!isPlaylist && allowHttpProxy) {
+            VideoProxyRouter.probeManifestType(link, VideoProxyRouter.normalizeHeaders(link), interceptor)
+        } else null
+        val proxied = isPlaylist || ((interceptor != null || probedType != null) && allowHttpProxy)
         val address = if (proxied) {
-            VideoProxyRouter.wrap(link, interceptor = interceptor)
+            VideoProxyRouter.wrap(
+                link,
+                interceptor = interceptor,
+                forcedType = probedType,
+                proxyMedia = needsHeaders(link),
+            )
         } else {
             encoded
         }
@@ -296,8 +305,17 @@ object ExternalPlayers {
         val others = link.headers.filterKeys { !it.equals("User-Agent", true) && !it.equals("Referer", true) }
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
-        val address = if (isPlaylist || ((others.isNotEmpty() || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded))) {
-            VideoProxyRouter.wrap(link, interceptor = interceptor)
+        val allowHttpProxy = com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
+        val probedType = if (!isPlaylist && allowHttpProxy) {
+            VideoProxyRouter.probeManifestType(link, VideoProxyRouter.normalizeHeaders(link), interceptor)
+        } else null
+        val address = if (isPlaylist || ((others.isNotEmpty() || interceptor != null || probedType != null) && allowHttpProxy)) {
+            VideoProxyRouter.wrap(
+                link,
+                interceptor = interceptor,
+                forcedType = probedType,
+                proxyMedia = others.isNotEmpty(),
+            )
         } else {
             encoded
         }
@@ -424,9 +442,18 @@ object ExternalPlayers {
         val interceptor = VideoProxyRouter.resolveInterceptor(link)
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
-        val address = if (isPlaylist || ((needsHeaders(link) || interceptor != null) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded))) {
+        val allowHttpProxy = com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
+        val probedType = if (!isPlaylist && allowHttpProxy) {
+            VideoProxyRouter.probeManifestType(link, VideoProxyRouter.normalizeHeaders(link), interceptor)
+        } else null
+        val address = if (isPlaylist || ((needsHeaders(link) || interceptor != null || probedType != null) && allowHttpProxy)) {
             if (!energyLoopbackCheck()) return Outcome(false, ENERGY_LOOPBACK)
-            VideoProxyRouter.wrap(link, interceptor = interceptor)
+            VideoProxyRouter.wrap(
+                link,
+                interceptor = interceptor,
+                forcedType = probedType,
+                proxyMedia = needsHeaders(link),
+            )
         } else {
             encoded
         }

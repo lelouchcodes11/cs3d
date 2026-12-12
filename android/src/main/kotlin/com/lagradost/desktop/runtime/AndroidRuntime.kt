@@ -69,7 +69,10 @@ object AndroidRuntime {
         this.dataDir.mkdirs()
         this.externalStorageDir = File(this.dataDir, "storage").also { it.mkdirs() }
         val prefsDir = File(this.dataDir, "shared_prefs")
-        if (prefsDir.isDirectory) SharedPreferencesImpl.migrateLegacySidecars(prefsDir)
+        if (prefsDir.isDirectory) {
+            SharedPreferencesImpl.migrateLegacySidecars(prefsDir)
+            SharedPreferencesImpl.migrateLegacyHostPrefs(prefsDir, File(this.dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME))
+        }
     }
 
     val isInitialized: Boolean get() = this::dataDir.isInitialized
@@ -91,7 +94,14 @@ object AndroidRuntime {
 
     fun filesDir(): File = File(dataDir, "files").also { it.mkdirs() }
     fun cacheDir(): File = File(dataDir, "cache").also { it.mkdirs() }
-    fun sharedPrefsDir(): File = File(dataDir, "shared_prefs").also { it.mkdirs() }
-    fun sharedPrefsRuntimeDir(): File = File(dataDir, SharedPreferencesImpl.SIDECAR_DIR_NAME).also { it.mkdirs() }
+    fun sharedPrefsDir(): File = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+        File(dataDir, "shared_prefs").also { it.mkdirs() }
+    })
+    fun hostSharedPrefsDir(): File = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+        File(dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME).also { it.mkdirs() }
+    })
+    fun sharedPrefsRuntimeDir(): File = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+        File(dataDir, SharedPreferencesImpl.SIDECAR_DIR_NAME).also { it.mkdirs() }
+    })
     fun externalFilesDir(): File = File(dataDir, "external_files").also { it.mkdirs() }
 }

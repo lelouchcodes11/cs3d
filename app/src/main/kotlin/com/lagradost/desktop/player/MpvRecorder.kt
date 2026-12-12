@@ -39,10 +39,13 @@ object MpvRecorder {
         if (drm != null && drm.uuid != com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID) {
             return PreparedRecording("", null, null, emptyList(), error = "Unsupported DRM scheme ${drm.uuid}")
         }
+        val probedType = VideoProxyRouter.probeManifestType(link, headers, interceptor)
+        val effectiveDash = probedType == com.lagradost.cloudstream3.utils.ExtractorLinkType.DASH || VideoProxyRouter.isDash(link)
         var licensed: List<Pair<String, String>>? = null
         val licenseUrl = drm?.licenseUrl
         if (drm != null && MpvPlayer.shouldFetchClearKeyLicense(drm) && !licenseUrl.isNullOrBlank()) {
-            licensed = ClearKeyLicense.cached(licenseUrl)
+            val cacheKey = MpvPlayer.clearKeyCacheKey(drm, headers, isDashLink = effectiveDash)!!
+            licensed = ClearKeyLicense.cached(cacheKey)
             if (licensed == null) {
                 val licenseHeaders = buildMap {
                     putAll(headers)
@@ -54,14 +57,14 @@ object MpvRecorder {
                 val fetched = runCatching {
                     ClearKeyLicense.fetch(
                         licenseUrl = licenseUrl,
-                        manifestUrl = link.url.takeIf { VideoProxyRouter.isDash(link) && it.startsWith("http", ignoreCase = true) },
+                        manifestUrl = cacheKey.manifestUrl,
                         manifestHeaders = headers,
                         licenseHeaders = licenseHeaders,
                         interceptor = interceptor,
                         explicitKid = drm.kid,
                     )
                 }.onFailure { Log.w(TAG, "license server not asked: ${it.message}") }.getOrDefault(emptyList())
-                ClearKeyLicense.remember(licenseUrl, fetched)
+                ClearKeyLicense.remember(cacheKey, fetched)
                 licensed = fetched
             }
         }
@@ -73,11 +76,11 @@ object MpvRecorder {
         val address = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val playlist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
         val allowProxy = playlist || com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)
-        val proxyDecrypt = !isWindows && drm != null && resolvedClearKey.keyHex != null && VideoProxyRouter.isDash(link) && allowProxy
+        val proxyDecrypt = !isWindows && drm != null && resolvedClearKey.keyHex != null && effectiveDash && allowProxy
         val clearKeys = if (proxyDecrypt) resolvedClearKey.clearKeysMap() else emptyMap()
 
         val proxied = if (allowProxy) {
-            runCatching { proxyUrlFor(link, headers, audioLanguage, clearKeys) }.getOrNull()
+            runCatching { proxyUrlFor(link, headers, audioLanguage, clearKeys, forcedType = probedType) }.getOrNull()
         } else null
         val target = proxied ?: if (!playlist && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
             address
@@ -219,7 +222,14 @@ object MpvRecorder {
         headers: Map<String, String> = VideoProxyRouter.normalizeHeaders(link),
         audioLanguage: String? = null,
         clearKeys: Map<String, String> = emptyMap(),
-    ): String = VideoProxyRouter.wrap(link, headers = headers, audioLanguage = audioLanguage, clearKeys = clearKeys)
+        forcedType: com.lagradost.cloudstream3.utils.ExtractorLinkType? = null,
+    ): String = VideoProxyRouter.wrap(
+        link,
+        headers = headers,
+        audioLanguage = audioLanguage,
+        forcedType = forcedType,
+        clearKeys = clearKeys,
+    )
 
     private fun number(mpv: Mpv, ctx: Pointer, name: String): Double? {
         val p = mpv.mpv_get_property_string(ctx, name) ?: return null

@@ -38,8 +38,6 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         private const val TAG = "WebView"
         private const val DEFAULT_WIDTH = 1280
         private const val DEFAULT_HEIGHT = 720
-        private const val INLINE_HOST_SUFFIX = ".cloudstream-inline.invalid"
-        private val INLINE_HTML = Regex("text/html(?:;charset=([A-Za-z0-9._-]+))?(;base64)?", RegexOption.IGNORE_CASE)
         private val serial = AtomicInteger()
         private val bridgeExecutor = Executors.newCachedThreadPool { r -> Thread(r, "JavaBridge").also { it.isDaemon = true } }
         private val interceptExecutor = Executors.newCachedThreadPool { r -> Thread(r, "webview-intercept").also { it.isDaemon = true } }
@@ -63,13 +61,12 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     private val programmatic = ConcurrentHashMap.newKeySet<String>()
     private val pendingData = ConcurrentHashMap<String, Triple<String, String, String>>()
-    private class InlinePage(val origin: String, val dataUrl: String, val type: String, val bytes: ByteArray) {
-        val documentUrl = "$origin/document"
-    }
-    @Volatile private var inlinePage: InlinePage? = null
+    @Volatile private var inlinePage: InlineHtmlPage? = null
     private val jsInterfaces = ConcurrentHashMap<String, Any>()
     private var bridgeScriptId: String? = null
     private var mobileMetricsApplied = false
+    @Volatile private var consoleListeningCore: Pointer? = null
+    internal var consoleListenerInstallerForTest: ((Pointer) -> Unit)? = null
 
     @Volatile private var overridesIntercept = false
     @Volatile private var overridesLoadResource = false
@@ -104,6 +101,13 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         overridesHttpError = overridden("onReceivedHttpError", WebView::class.java, WebResourceRequest::class.java, WebResourceResponse::class.java)
         overridesOverrideUrl = overridden("shouldOverrideUrlLoading", WebView::class.java, WebResourceRequest::class.java) ||
                 overridden("shouldOverrideUrlLoading", WebView::class.java, String::class.java)
+        if (!destroyed && isReady && overridesConsole()) {
+            rt.post {
+                if (!destroyed && isReady) {
+                    core?.let { ensureConsoleListener(it) }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ page life
@@ -141,6 +145,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         resumeUrl = loadedUrl ?: lastUrl
         bridgeScriptId = null
         mobileMetricsApplied = false
+        consoleListeningCore = null
         park()
     }
 
@@ -151,6 +156,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (state == State.READY) resumeUrl = loadedUrl ?: lastUrl
         bridgeScriptId = null
         mobileMetricsApplied = false
+        consoleListeningCore = null
         super.dropAfterCrash()
     }
 
@@ -160,6 +166,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     override fun setup(core: Pointer) {
         mobileMetricsApplied = false
+        consoleListeningCore = null
         Com.getPtr(core, 3)?.let { settings ->
             // Read the engine default before an extension's per-WebView override is applied.
             Com.query(settings, IID_SETTINGS2)?.let { s2 ->
@@ -209,7 +216,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             on(c14, 106, IID_CERTIFICATE_ERROR) { _, a -> if (a != null) onCertificateError(a) }
             Com.release(c14)
         }
-        if (overridesConsole()) listenToConsole(core)
+        ensureConsoleListener(core)
         installBridgeScript(core)
         devTools(core, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
         if (customUa == null) {
@@ -224,18 +231,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     private fun publicUrl(url: String): String = inlinePage?.takeIf { it.documentUrl == url }?.dataUrl ?: url
 
     /** Give inline HTML a fresh, intercepted origin for synchronous calls to its own Java bridge. */
-    private fun inlineHtml(url: String): InlinePage? {
-        if (!url.startsWith("data:", ignoreCase = true)) return null
-        val comma = url.indexOf(',')
-        if (comma < 5) return null
-        val format = INLINE_HTML.matchEntire(url.substring(5, comma)) ?: return null
-        val encoding = format.groupValues[1].ifBlank { "UTF-8" }
-        val body = url.substring(comma + 1)
-        val bytes = if (format.groupValues[2].isEmpty()) Uri.decode(body).toByteArray(charset(encoding))
-        else runCatching { java.util.Base64.getDecoder().decode(body) }.getOrNull() ?: return null
-        val origin = "https://${java.util.UUID.randomUUID()}$INLINE_HOST_SUFFIX"
-        return InlinePage(origin, url, "text/html; charset=$encoding", bytes)
-    }
+    private fun inlineHtml(url: String): InlineHtmlPage? = InlineHtmlPage.parse(url)
 
     override fun pageBackground(argb: Int) = setPageBackground(argb)
 
@@ -426,15 +422,12 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             val url = Com.getString(request, 3) ?: return
             val inline = inlinePage
             if (inline != null && url == inline.documentUrl) {
-                respond(a, 200, "OK", mapOf("Content-Type" to inline.type), inline.bytes)
+                respond(a, 200, "OK", mapOf("Content-Type" to inline.contentType), inline.bytes)
                 return
             }
-            if (inline != null && (lastUrl == inline.documentUrl || navigating == inline.documentUrl)) {
-                val inlineBridge = "${inline.origin}/__cs_bridge"
-                if (url.startsWith("$inlineBridge/$id/")) {
-                    bridgeCall(a, request, JsBridge.ORIGIN + url.removePrefix(inlineBridge))
-                    return
-                }
+            if (inline != null && (lastUrl == inline.documentUrl || navigating == inline.documentUrl) && inline.isBridgeRequest(url, id)) {
+                bridgeCall(a, request, inline.toCanonicalBridgeUrl(url))
+                return
             }
             if (url.startsWith("${JsBridge.ORIGIN}/$id/")) {
                 bridgeCall(a, request, url)
@@ -455,7 +448,8 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             }
             if (context == CONTEXT_DOCUMENT) {
                 consumePendingData(url)?.let { (data, mime, enc) ->
-                    respond(a, 200, "OK", mapOf("Content-Type" to "$mime; charset=$enc"), data.toByteArray(charset(enc)))
+                    val decoded = WebViewDataPayload.decode(data, mime, enc)
+                    respond(a, 200, "OK", mapOf("Content-Type" to decoded.contentType), decoded.bytes)
                     return
                 }
             }
@@ -601,13 +595,13 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         }
     }
 
-    private fun overridesConsole(): Boolean {
-        val c = view.chromeClient ?: return false
-        return try {
-            c.javaClass.getMethod("onConsoleMessage", ConsoleMessage::class.java).declaringClass != WebChromeClient::class.java
-        } catch (_: NoSuchMethodException) {
-            false
-        }
+    internal fun overridesConsole(): Boolean = WebChromeClientCompat.overridesConsoleMessage(view.chromeClient)
+
+    internal fun ensureConsoleListener(core: Pointer) {
+        if (consoleListeningCore === core || !overridesConsole()) return
+        consoleListeningCore = core
+        consoleListenerInstallerForTest?.let { it(core); return }
+        listenToConsole(core)
     }
 
     private fun listenToConsole(core: Pointer) {
@@ -658,7 +652,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     private fun installBridgeScript(core: Pointer) {
         bridgeScriptId?.let { Com.call(core, 28, WString(it)) }
         bridgeScriptId = null
-        val script = JsBridge.script(id, jsInterfaces, INLINE_HOST_SUFFIX) ?: return
+        val script = JsBridge.script(id, jsInterfaces, InlineHtmlPage.HOST_SUFFIX) ?: return
         val handler = com.lagradost.desktop.runtime.web.wv2.ComObject.completed(IID_ADD_SCRIPT_DONE) { hr, result ->
             if (Com.ok(hr)) bridgeScriptId = result?.getWideString(0)
         }
@@ -752,11 +746,13 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     }
 
     override fun layoutChanged() {
-        if (screenParent != null) return
+        if (destroyed || screenParent != null) return
         rt.post {
+            if (destroyed || screenParent != null) return@post
             val window = host ?: return@post
+            if (!rt.isWindow(window)) return@post
             val (w, h) = hiddenSize()
-            User32.INSTANCE.MoveWindow(window, 0, 0, max(1, w), max(1, h), false)
+            rt.moveWindow(window, 0, 0, max(1, w), max(1, h), false)
         }
     }
 
@@ -777,6 +773,8 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         destroyed = true
         programmatic.clear()
         pendingData.clear()
+        inlinePage = null
+        consoleListeningCore = null
         screenParent = null
         visibilityResetFor = null
         // Never call SetParent synchronously on the caller's thread (can deadlock with the webview2 STA):
@@ -817,6 +815,37 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         rt.postDelayed(150) { if (!destroyed && screenParent == parent) fitInto(parent) }
     }
 
+    /** Moves [window] back to the hidden parking window on the WebView2 STA thread, or recovers if the parent Canvas already destroyed it */
+    internal fun detachHost(window: WinDef.HWND) {
+        if (destroyed || screenParent != null || host !== window) return
+        if (rt.park(window)) {
+            val (w, h) = hiddenSize()
+            rt.moveWindow(window, 0, 0, max(1, w), max(1, h), false)
+            return
+        }
+        if (!destroyed && !rt.isWindow(window)) {
+            Log.i(TAG, "$id host window destroyed during detach; will reopen on next use")
+            resumeUrl = loadedUrl ?: lastUrl
+            resuming = false
+            afterResume.clear()
+            bridgeScriptId = null
+            mobileMetricsApplied = false
+            consoleListeningCore = null
+            rt.forgetHost(window)
+            host = null
+            park()
+        }
+    }
+
+    internal fun setHostForTest(hwnd: WinDef.HWND?) { host = hwnd }
+    internal fun hostForTest(): WinDef.HWND? = host
+    internal fun setScreenParentForTest(parent: WinDef.HWND?) { screenParent = parent }
+    internal fun setUrlsForTest(loaded: String?, last: String?) { loadedUrl = loaded; lastUrl = last }
+    internal fun resumeUrlForTest(): String? = resumeUrl
+    internal fun setPageFlagsForTest(bridgeId: String?, mobileMetrics: Boolean) { bridgeScriptId = bridgeId; mobileMetricsApplied = mobileMetrics }
+    internal fun bridgeScriptIdForTest(): String? = bridgeScriptId
+    internal fun mobileMetricsAppliedForTest(): Boolean = mobileMetricsApplied
+
     /** The AWT component that shows the page: a heavyweight canvas whose window becomes the parent of the page's window */
     private inner class Canvas : java.awt.Canvas() {
         init {
@@ -835,9 +864,12 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         override fun removeNotify() {
             screenParent = null
             visibilityResetFor = null
-            // back into the hidden window before this canvas' window is destroyed (that would destroy the page's window with it)
-            if (!destroyed) host?.let { rt.park(it) }
-            layoutChanged()
+            // Never call SetParent synchronously on the AWT EDT (can deadlock with the webview2 STA):
+            // park asynchronously on the webview2 thread and recover via resumeUrl if Windows destroyed the host first.
+            val window = host
+            if (!destroyed && window != null) {
+                rt.post { detachHost(window) }
+            }
             super.removeNotify()
         }
 

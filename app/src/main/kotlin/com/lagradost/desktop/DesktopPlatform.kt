@@ -12,7 +12,13 @@ import java.util.Locale
 object DesktopPlatform {
     private const val TAG = "DesktopPlatform"
 
-    val isWindows = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
+    private val osIsWindows = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
+
+    @Volatile
+    internal var isWindowsOverrideForTest: Boolean? = null
+
+    val isWindows: Boolean
+        get() = isWindowsOverrideForTest ?: osIsWindows
     val isMac = System.getProperty("os.name").lowercase(Locale.ROOT).contains("mac")
 
     /** Validates and normalizes an http/https URI string, returning null if invalid. */

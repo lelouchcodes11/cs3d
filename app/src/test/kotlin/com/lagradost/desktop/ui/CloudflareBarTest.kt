@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.runtime.web.CloudflareGate
@@ -38,14 +39,18 @@ class CloudflareBarTest {
     fun setUp() {
         CloudflareGate.clearRetryCooldowns()
         CloudflareGate.solves.clear()
+        Navigator.clearRetryHandlers()
         Navigator.reset(Route.Home)
+        java.awt.EventQueue.invokeAndWait {}
     }
 
     @After
     fun tearDown() {
         CloudflareGate.clearRetryCooldowns()
         CloudflareGate.solves.clear()
+        Navigator.clearRetryHandlers()
         Navigator.reset(Route.Home)
+        java.awt.EventQueue.invokeAndWait {}
     }
 
     @Test
@@ -117,6 +122,92 @@ class CloudflareBarTest {
         CloudflareGate.dismissNotice()
         compose.waitForIdle()
         assertNull(CloudflareGate.activeNotice)
+    }
+
+    @Test
+    fun retryNowDispatchesToActiveRouteHandlerAndRespectsCleanup() {
+        val searchRoute = Route.Search(query = "naruto", nonce = 42L)
+        val detailsRoute = Route.Details(url = "https://animepahe.ru/anime/1", apiName = "AnimePahe", name = "Naruto")
+        val sectionRoute = Route.Section(title = "Popular", items = emptyList())
+        val counts = mutableMapOf("home" to 0, "search" to 0, "details" to 0, "section" to 0)
+
+        val unregHome = Navigator.registerRetryHandler(Route.Home) { counts["home"] = counts.getValue("home") + 1 }
+        val unregSearch = Navigator.registerRetryHandler(searchRoute) { counts["search"] = counts.getValue("search") + 1 }
+        val unregDetails = Navigator.registerRetryHandler(detailsRoute) { counts["details"] = counts.getValue("details") + 1 }
+        val unregSection = Navigator.registerRetryHandler(sectionRoute) { counts["section"] = counts.getValue("section") + 1 }
+
+        compose.setContent {
+            FluentTheme {
+                CloudflareSolveBar()
+            }
+        }
+
+        val cases = listOf(
+            Route.Home to "home",
+            searchRoute to "search",
+            detailsRoute to "details",
+            sectionRoute to "section",
+        )
+        for ((route, key) in cases) {
+            Navigator.reset(route)
+            java.awt.EventQueue.invokeAndWait {}
+            CloudflareGate.publishNotice("animepahe.ru", CloudflareGate.NoticeReason.FAILED_COOLDOWN)
+            compose.waitForIdle()
+
+            compose.onNodeWithText("Retry now").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+
+            assertNull(CloudflareGate.activeNotice, "Retry now must clear active notice for $key")
+            assertEquals(1, counts[key], "Retry now must invoke active route handler for $key")
+        }
+        assertEquals(mapOf("home" to 1, "search" to 1, "details" to 1, "section" to 1), counts)
+
+        unregSection()
+        assertEquals(false, Navigator.retryCurrent(), "Unregistered handler must not be invoked")
+        unregHome()
+        unregSearch()
+        unregDetails()
+    }
+
+    @Test
+    fun sectionPageRetryResetsPaginationFlagsAndResumesLoadMore() {
+        val api = object : com.lagradost.cloudstream3.MainAPI() {
+            override var name = "TestExt"
+        }
+        val firstItem = api.newMovieSearchResponse("First Title", "https://example.test/1", com.lagradost.cloudstream3.TvType.Movie)
+        val secondItem = api.newMovieSearchResponse("Second Title", "https://example.test/2", com.lagradost.cloudstream3.TvType.Movie)
+        var calls = 0
+        val sectionRoute = Route.Section(
+            title = "Trending",
+            items = listOf(firstItem),
+            more = {
+                calls++
+                if (calls == 1) throw RuntimeException("Cloudflare check timed out")
+                listOf(firstItem, secondItem) to false
+            },
+        )
+        Navigator.reset(sectionRoute)
+        java.awt.EventQueue.invokeAndWait {}
+
+        compose.setContent {
+            FluentTheme {
+                Box(Modifier.fillMaxSize()) {
+                    com.lagradost.desktop.ui.screens.common.SectionPage(sectionRoute)
+                    CloudflareSolveBar()
+                }
+            }
+        }
+        compose.waitForIdle()
+        // Initial loadMore threw and set hasMore = false; simulate a Cloudflare cooldown notice and click Retry now
+        CloudflareGate.publishNotice("example.test", CloudflareGate.NoticeReason.FAILED_COOLDOWN)
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Retry now").assertIsDisplayed().performClick()
+        compose.waitUntil(timeoutMillis = 5_000) { calls >= 2 }
+        compose.waitForIdle()
+
+        assertTrue(calls >= 2, "SectionPage retry must reset hasMore/empty and invoke loadMore again")
+        compose.onNodeWithText("2 titles").assertIsDisplayed()
     }
 
     @Test

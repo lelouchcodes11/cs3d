@@ -26,6 +26,7 @@ object WinProbe {
     /** WindowFromPoint takes its POINT by value: x in the low 32 bits, y in the high ones (as WinChrome passes it to MonitorFromPoint) */
     private interface PointApi : com.sun.jna.win32.StdCallLibrary {
         fun WindowFromPoint(point: Long): Pointer?
+        fun ScreenToClient(hWnd: WinDef.HWND, lpPoint: WinDef.POINT): Boolean
     }
 
     private val pointApi: PointApi? by lazy {
@@ -68,6 +69,14 @@ object WinProbe {
         if (h == 0L) return null
         val r = WinDef.RECT()
         if (user?.GetWindowRect(hwnd(h), r) == true) intArrayOf(r.left, r.top, r.right, r.bottom) else null
+    }.getOrNull()
+
+    /** Converts physical screen pixels (x, y) to physical client pixels of window [h], or null if unavailable. */
+    fun screenToClient(h: Long, x: Int, y: Int): IntArray? = runCatching {
+        if (h == 0L) return null
+        val api = pointApi ?: return null
+        val p = WinDef.POINT(x, y)
+        if (api.ScreenToClient(hwnd(h), p)) intArrayOf(p.x, p.y) else null
     }.getOrNull()
 
     /** Test only (-Dcloudstream.overlaytest=blind): the window lets every pointer event through to what is below it, as a broken controls window would */

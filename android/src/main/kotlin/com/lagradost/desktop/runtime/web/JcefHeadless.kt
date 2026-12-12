@@ -27,6 +27,7 @@ import java.util.Locale
 import java.util.Vector
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -132,9 +133,28 @@ internal class JcefHeadless(
             }
         }
 
+        internal fun applyResponseHeaders(
+            resp: HeadlessBrowser.Decision.Respond,
+            response: CefResponse,
+            responseLength: IntRef,
+        ) {
+            response.status = resp.status
+            response.statusText = resp.reason
+            val contentType = resp.headerList.firstOrNull { it.first.equals("Content-Type", ignoreCase = true) }?.second
+            val mime = contentType?.substringBefore(';')?.trim()?.ifBlank { null } ?: "application/octet-stream"
+            response.mimeType = mime
+            for ((name, value) in resp.headerList) {
+                response.setHeaderByName(name, value, false)
+            }
+            responseLength.set(resp.body.size)
+        }
+
         internal fun createRequestHandler(
             expectedBrowser: () -> CefBrowser?,
             pendingHeaders: ConcurrentHashMap<String, Map<String, String>>,
+            asyncExecutor: Executor = executor,
+            activeCancels: MutableSet<HeadlessBrowser.Decision.CancelToken> = ConcurrentHashMap.newKeySet(),
+            isDestroyed: () -> Boolean = { false },
             onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
         ): CefRequestHandlerAdapter = object : CefRequestHandlerAdapter() {
             override fun getResourceRequestHandler(
@@ -146,6 +166,8 @@ internal class JcefHeadless(
                 return object : CefResourceRequestHandlerAdapter() {
                     @Volatile
                     private var injectedResponse: HeadlessBrowser.Decision.Respond? = null
+                    @Volatile
+                    private var asyncDecision: HeadlessBrowser.Decision.RespondAsync? = null
 
                     override fun onBeforeResourceLoad(b: CefBrowser?, frame: CefFrame?, req: CefRequest): Boolean {
                         val url = req.url ?: return false
@@ -177,12 +199,17 @@ internal class JcefHeadless(
                                 injectedResponse = decision
                                 false
                             }
+                            is HeadlessBrowser.Decision.RespondAsync -> {
+                                asyncDecision = decision
+                                false
+                            }
                         }
                     }
 
                     override fun getResourceHandler(b: CefBrowser?, frame: CefFrame?, req: CefRequest): CefResourceHandler? {
-                        val resp = injectedResponse ?: return null
-                        return InjectedResourceHandler(resp)
+                        injectedResponse?.let { return InjectedResourceHandler(it) }
+                        asyncDecision?.let { return AsyncResourceHandler(it, asyncExecutor, activeCancels, isDestroyed) }
+                        return null
                     }
                 }
             }
@@ -206,14 +233,7 @@ internal class JcefHeadless(
         }
 
         override fun getResponseHeaders(response: CefResponse, responseLength: IntRef, redirectUrl: StringRef?) {
-            response.status = resp.status
-            response.statusText = resp.reason
-            val contentType = resp.headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
-            val mime = contentType?.substringBefore(';')?.trim()?.ifBlank { null } ?: "application/octet-stream"
-            response.mimeType = mime
-            val map = HashMap(resp.headers)
-            response.setHeaderMap(map)
-            responseLength.set(resp.body.size)
+            applyResponseHeaders(resp, response, responseLength)
         }
 
         override fun readResponse(dataOut: ByteArray, bytesToRead: Int, bytesRead: IntRef, callback: CefCallback?): Boolean {
@@ -229,6 +249,91 @@ internal class JcefHeadless(
         }
     }
 
+    private class AsyncResourceHandler(
+        private val asyncDecision: HeadlessBrowser.Decision.RespondAsync,
+        private val asyncExecutor: Executor,
+        private val activeCancels: MutableSet<HeadlessBrowser.Decision.CancelToken>,
+        private val isDestroyed: () -> Boolean = { false },
+    ) : CefResourceHandlerAdapter() {
+        private val cancelToken = HeadlessBrowser.Decision.CancelToken()
+        @Volatile
+        private var resolvedResponse: HeadlessBrowser.Decision.Respond? = null
+        private var offset = 0
+
+        override fun processRequest(request: CefRequest?, callback: CefCallback): Boolean {
+            if (cancelToken.isCancelled || isDestroyed()) {
+                cancelToken.cancel()
+                callback.cancel()
+                return false
+            }
+            activeCancels.add(cancelToken)
+            if (isDestroyed()) {
+                activeCancels.remove(cancelToken)
+                cancelToken.cancel()
+                callback.cancel()
+                return false
+            }
+            val dispatched = runCatching {
+                asyncExecutor.execute {
+                    try {
+                        if (cancelToken.isCancelled || isDestroyed()) {
+                            callback.cancel()
+                            return@execute
+                        }
+                        val resolved = try {
+                            asyncDecision.execute(cancelToken)
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "async request proxy failed: ${t.message ?: t.javaClass.simpleName}", t)
+                            HeadlessBrowser.Decision.Block
+                        }
+                        if (cancelToken.isCancelled || isDestroyed()) {
+                            callback.cancel()
+                            return@execute
+                        }
+                        when (resolved) {
+                            is HeadlessBrowser.Decision.Respond -> {
+                                resolvedResponse = resolved
+                                callback.Continue()
+                            }
+                            else -> callback.cancel()
+                        }
+                    } finally {
+                        activeCancels.remove(cancelToken)
+                    }
+                }
+            }.isSuccess
+            if (!dispatched) {
+                activeCancels.remove(cancelToken)
+                callback.cancel()
+                return false
+            }
+            return true
+        }
+
+        override fun getResponseHeaders(response: CefResponse, responseLength: IntRef, redirectUrl: StringRef?) {
+            val resp = resolvedResponse ?: return
+            applyResponseHeaders(resp, response, responseLength)
+        }
+
+        override fun readResponse(dataOut: ByteArray, bytesToRead: Int, bytesRead: IntRef, callback: CefCallback?): Boolean {
+            val resp = resolvedResponse
+            if (resp == null || offset >= resp.body.size) {
+                bytesRead.set(0)
+                return false
+            }
+            val n = minOf(bytesToRead, resp.body.size - offset)
+            System.arraycopy(resp.body, offset, dataOut, 0, n)
+            offset += n
+            bytesRead.set(n)
+            return true
+        }
+
+        override fun cancel() {
+            activeCancels.remove(cancelToken)
+            cancelToken.cancel()
+        }
+    }
+
     @Volatile private var client: CefClient? = null
     @Volatile private var browser: CefBrowser? = null
     private val created = CompletableFuture<CefBrowser>()
@@ -237,6 +342,7 @@ internal class JcefHeadless(
     @Volatile override var lastHttpStatusCode: Int = 0
         private set
     private val pendingHeaders = ConcurrentHashMap<String, Map<String, String>>()
+    private val activeCancels: MutableSet<HeadlessBrowser.Decision.CancelToken>? = ConcurrentHashMap.newKeySet()
 
     init {
         executor.execute {
@@ -255,7 +361,7 @@ internal class JcefHeadless(
                     override fun onBeforePopup(b: CefBrowser?, frame: CefFrame?, targetUrl: String?, targetFrameName: String?): Boolean = true
                 })
                 c.addLoadHandler(createLoadHandler({ browser }, { status -> lastHttpStatusCode = status }, onPageFinished))
-                c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, onRequest))
+                c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, executor, activeCancels ?: ConcurrentHashMap.newKeySet(), { destroyed }, onRequest))
                 val b = CefBrowserHeadlessOsr(c, "about:blank")
                 browser = b
                 b.createImmediately()
@@ -325,6 +431,13 @@ internal class JcefHeadless(
         if (destroyed) return
         destroyed = true
         pendingHeaders.clear()
+        activeCancels?.let { set ->
+            val tokens = set.toList()
+            set.clear()
+            for (token in tokens) {
+                token.cancel()
+            }
+        }
         val b = browser
         val c = client
         browser = null

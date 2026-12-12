@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +55,7 @@ import com.lagradost.desktop.ui.fluent.smoothWheel
 import com.lagradost.desktop.ui.shell.TopBarHeight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -127,6 +129,7 @@ private fun compute(): Totals {
 
 @Composable
 fun StatsScreen() {
+    val scope = rememberCoroutineScope()
     var version by remember { mutableStateOf(0) }
     val t by produceState<Totals?>(null, version) {
         // WatchLog.snapshot() and DataStoreHelper.getAllViewPositions() read disk/DataStore: keep them off the UI thread
@@ -152,7 +155,12 @@ fun StatsScreen() {
                     "Stats", icon = Icons.Chart, tint = androidx.compose.ui.graphics.Color(0xFFFFA24C),
                     trailing = {
                         if (data != null && data.loggedMs > 0) Button("Reset", {
-                            Overlays.message("Reset the stats?", "The diary of what you watched (this page) is cleared. Your library, history and tracker lists stay.", primary = "Reset", onPrimary = { WatchLog.reset(); version++ })
+                            Overlays.message("Reset the stats?", "The diary of what you watched (this page) is cleared. Your library, history and tracker lists stay.", primary = "Reset", onPrimary = {
+                                scope.launch {
+                                    WatchLog.resetAsync()
+                                    version++
+                                }
+                            })
                         }, kind = ButtonKind.Standard, icon = Icons.Delete, height = 34.dp)
                     },
                 )

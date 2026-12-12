@@ -227,6 +227,7 @@ class DesktopUiHost : UiHost {
     }
 
     override fun showDialog(dialog: Dialog) {
+        com.lagradost.desktop.isolate.Isolation.onSettingsDialogShown(dialog)
         EventQueue.invokeLater {
             // desktop: the native UI shows simple Android dialogs (message, buttons, plain lists) as Fluent dialogs
             if (com.lagradost.desktop.core.NativeUi.active && FluentAlerts.show(dialog)) return@invokeLater
@@ -245,6 +246,7 @@ class DesktopUiHost : UiHost {
             waiting.remove(dialog)
             androidDialogs.remove(dialog)
             FluentAlerts.dismiss(dialog)
+            com.lagradost.desktop.isolate.Isolation.onSettingsDialogDismissed(dialog)
             // the waiting ones come up in order as long as no page is up (a page among them stops the rest again)
             while (waiting.isNotEmpty() && androidDialogs.none { holdsPage(it) }) waiting.removeFirst().let { if (it.isShowing()) androidDialogs.add(it) }
         }

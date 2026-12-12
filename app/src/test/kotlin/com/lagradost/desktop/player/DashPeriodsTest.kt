@@ -64,4 +64,18 @@ class DashPeriodsTest {
         assertSame(vod, DashPeriods.merge(vod))
         assertFalse(DashPeriods.merge(one).contains("duration=\"PT33"))
     }
+
+    @Test
+    fun staticContiguousPeriodsMergeWhenIncludeStaticIsEnabledAndNonContiguousStayIntact() {
+        val vod = willow.replace("type=\"dynamic\"", "type=\"static\"")
+        val merged = DashPeriods.merge(vod, includeStatic = true)
+        assertEquals(1, Regex("<Period\\b").findAll(merged).count())
+        assertTrue(merged.contains("""t="150"""") && merged.contains("""t="200"""") && merged.contains("""t="7200""""))
+
+        val nonContiguousVod = mpd(
+            period(1, "PT0S", "PT10S", 100, """<S t="0" d="50" r="1"/>"""),
+            period(2, "PT10S", null, 105, """<S t="100" d="50"/>"""),
+        ).replace("type=\"dynamic\"", "type=\"static\"")
+        assertSame(nonContiguousVod, DashPeriods.merge(nonContiguousVod, includeStatic = true))
+    }
 }

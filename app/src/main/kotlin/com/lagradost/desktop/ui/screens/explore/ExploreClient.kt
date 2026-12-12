@@ -5,6 +5,8 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbCard
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
@@ -167,48 +169,52 @@ object ExploreClient {
     private suspend fun tmdb(key: String, movie: Boolean, load: suspend () -> List<TmdbCard>): List<TmdbCard> = cached("tmdb/${if (movie) "m" else "t"}/$key", load)
 
     private suspend fun cinemeta(type: String, sort: String): List<TmdbCard> = cached("cm/$type/$sort") {
-        val json = JSONObject(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.get("https://cinemeta-catalogs.strem.io/$sort/catalog/$type/$sort.json", timeout = 20).text })
-        val metas = json.optJSONArray("metas") ?: return@cached emptyList()
-        buildList {
-            for (i in 0 until metas.length()) {
-                val m = metas.getJSONObject(i)
-                val name = m.optString("name").takeIf { it.isNotBlank() } ?: continue
-                val poster = m.optString("poster").takeIf { it.isNotBlank() } ?: continue
-                val genres = m.optJSONArray("genre")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
-                add(
-                    TmdbCard(
-                        name = name, url = "cinemeta:" + m.optString("imdb_id", name), type = if (type == "movie") TvType.Movie else TvType.TvSeries,
-                        posterUrl = poster, year = m.optString("year").take(4).toIntOrNull(), genres = genres,
-                        score = Score.from10(m.optString("imdbRating").toDoubleOrNull()), isMovie = type == "movie",
-                    ),
-                )
+        withContext(Dispatchers.IO) {
+            val json = JSONObject(app.get("https://cinemeta-catalogs.strem.io/$sort/catalog/$type/$sort.json", timeout = 20).text)
+            val metas = json.optJSONArray("metas") ?: return@withContext emptyList()
+            buildList {
+                for (i in 0 until metas.length()) {
+                    val m = metas.getJSONObject(i)
+                    val name = m.optString("name").takeIf { it.isNotBlank() } ?: continue
+                    val poster = m.optString("poster").takeIf { it.isNotBlank() } ?: continue
+                    val genres = m.optJSONArray("genre")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
+                    add(
+                        TmdbCard(
+                            name = name, url = "cinemeta:" + m.optString("imdb_id", name), type = if (type == "movie") TvType.Movie else TvType.TvSeries,
+                            posterUrl = poster, year = m.optString("year").take(4).toIntOrNull(), genres = genres,
+                            score = Score.from10(m.optString("imdbRating").toDoubleOrNull()), isMovie = type == "movie",
+                        ),
+                    )
+                }
             }
         }
     }
 
     private suspend fun anilist(sort: String, status: String?, genre: String?, page: Int = 1): List<TmdbCard> = cached("al/$sort/$status/$genre/$page") {
-        val filters = buildString {
-            append("type: ANIME, isAdult: false, sort: [$sort]")
-            if (status != null) append(", status: $status")
-            if (genre != null) append(", genre: \"${genre.replace("\"", "")}\"")
-        }
-        val query = "{ Page(page: $page, perPage: 30) { media($filters) { id title { romaji english } coverImage { extraLarge } averageScore seasonYear genres format } } }"
-        val json = JSONObject(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.post("https://graphql.anilist.co", json = mapOf("query" to query), timeout = 20).text })
-        val media = json.optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media") ?: return@cached emptyList()
-        buildList {
-            for (i in 0 until media.length()) {
-                val m = media.getJSONObject(i)
-                val t = m.optJSONObject("title")
-                val name = (t?.optString("english")?.takeIf { it.isNotBlank() && it != "null" } ?: t?.optString("romaji"))?.takeIf { it.isNotBlank() } ?: continue
-                val cover = m.optJSONObject("coverImage")?.optString("extraLarge")?.takeIf { it.isNotBlank() } ?: continue
-                val genres = m.optJSONArray("genres")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
-                add(
-                    TmdbCard(
-                        name = name, url = "anilist:" + m.optInt("id"), type = if (m.optString("format") == "MOVIE") TvType.AnimeMovie else TvType.Anime,
-                        posterUrl = cover, year = m.optInt("seasonYear").takeIf { it > 0 }, genres = genres,
-                        score = Score.from100(m.optInt("averageScore").takeIf { it > 0 }), isMovie = false,
-                    ),
-                )
+        withContext(Dispatchers.IO) {
+            val filters = buildString {
+                append("type: ANIME, isAdult: false, sort: [$sort]")
+                if (status != null) append(", status: $status")
+                if (genre != null) append(", genre: \"${genre.replace("\"", "")}\"")
+            }
+            val query = "{ Page(page: $page, perPage: 30) { media($filters) { id title { romaji english } coverImage { extraLarge } averageScore seasonYear genres format } } }"
+            val json = JSONObject(app.post("https://graphql.anilist.co", json = mapOf("query" to query), timeout = 20).text)
+            val media = json.optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media") ?: return@withContext emptyList()
+            buildList {
+                for (i in 0 until media.length()) {
+                    val m = media.getJSONObject(i)
+                    val t = m.optJSONObject("title")
+                    val name = (t?.optString("english")?.takeIf { it.isNotBlank() && it != "null" } ?: t?.optString("romaji"))?.takeIf { it.isNotBlank() } ?: continue
+                    val cover = m.optJSONObject("coverImage")?.optString("extraLarge")?.takeIf { it.isNotBlank() } ?: continue
+                    val genres = m.optJSONArray("genres")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
+                    add(
+                        TmdbCard(
+                            name = name, url = "anilist:" + m.optInt("id"), type = if (m.optString("format") == "MOVIE") TvType.AnimeMovie else TvType.Anime,
+                            posterUrl = cover, year = m.optInt("seasonYear").takeIf { it > 0 }, genres = genres,
+                            score = Score.from100(m.optInt("averageScore").takeIf { it > 0 }), isMovie = false,
+                        ),
+                    )
+                }
             }
         }
     }

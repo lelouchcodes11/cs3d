@@ -43,6 +43,7 @@ internal class FakeCefResponse : CefResponse() {
     var reasonText: String? = null
     var mime: String? = null
     val headersMap: MutableMap<String, String> = LinkedHashMap()
+    val setHeaderByNameCalls: MutableList<Triple<String, String, Boolean>> = mutableListOf()
 
     override fun dispose() {}
     override fun isReadOnly(): Boolean = false
@@ -56,7 +57,10 @@ internal class FakeCefResponse : CefResponse() {
     override fun setMimeType(mimeType: String?) { mime = mimeType }
     override fun getHeaderByName(name: String?): String? = headersMap[name]
     override fun setHeaderByName(name: String?, value: String?, overwrite: Boolean) {
-        if (name != null && value != null) headersMap[name] = value
+        if (name != null && value != null) {
+            setHeaderByNameCalls.add(Triple(name, value, overwrite))
+            headersMap[name] = value
+        }
     }
     override fun getHeaderMap(headerMap: MutableMap<String, String>?) {
         headerMap?.putAll(this.headersMap)

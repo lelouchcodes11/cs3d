@@ -26,7 +26,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,6 +41,8 @@ import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.desktop.core.Navigator
+import com.lagradost.desktop.core.produceEntryState
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.notify.ComingSoon
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbCard
@@ -69,6 +70,7 @@ import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.fluent.scrollEdgeFade
 import com.lagradost.desktop.ui.fluent.shimmer
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
@@ -119,13 +121,15 @@ private fun ComingSoon.Item.toCard(): TmdbCard = TmdbCard(
 @Composable
 private fun ComingSoonBody(width: Dp) {
     val c = Fluent.colors
-    var refresh by remember { mutableStateOf(0) }
-    val loaded by produceState<Result<List<ComingSoon.Item>>?>(null, refresh) {
+    var refresh by rememberEntryState("comingSoon:refresh") { mutableStateOf(0) }
+    val loaded by produceEntryState<Result<List<ComingSoon.Item>>?>("comingSoon:loaded", null, refresh) {
         value = null
-        value = runCatching { ComingSoon.upcoming(force = refresh > 0) }
+        val res = runCatching { ComingSoon.upcoming(force = refresh > 0) }
+        ensureActive()
+        value = res
     }
-    var kind by remember { mutableStateOf(0) }
-    var where by remember { mutableStateOf(0) }
+    var kind by rememberEntryState("comingSoon:kind") { mutableStateOf(0) }
+    var where by rememberEntryState("comingSoon:where") { mutableStateOf(0) }
     val result = loaded
     when {
         result == null -> Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
@@ -204,7 +208,11 @@ private fun Shelves(shown: List<ComingSoon.Item>, today: LocalDate, cardWidth: D
 /** The slider: one release at a time, large, turning by itself every few seconds (it waits while the pointer is on it) */
 @Composable
 private fun SoonHero(items: List<ComingSoon.Item>, today: LocalDate) {
-    var index by remember(items) { mutableStateOf(0) }
+    var index by rememberEntryState("comingSoon:heroIndex") { mutableStateOf(0) }
+    val current = index.coerceIn(0, items.lastIndex)
+    LaunchedEffect(items.size) {
+        if (index !in items.indices) index = 0
+    }
     val source = rememberInteraction()
     val hovering by source.collectIsHoveredAsState()
     LaunchedEffect(items, hovering) {
@@ -216,7 +224,7 @@ private fun SoonHero(items: List<ComingSoon.Item>, today: LocalDate) {
     val bg = if (Fluent.colors.dark) Fluent.colors.bg else Color(0xFF0B0B0F)
     BoxWithConstraints(Modifier.fillMaxWidth().height(340.dp).clip(shape).hoverable(source)) {
         val roomy = maxWidth >= 820.dp
-        Crossfade(items[index.coerceIn(0, items.lastIndex)], animationSpec = FluentMotion.tweenStd(600), label = "soonHero") { item ->
+        Crossfade(items[current], animationSpec = FluentMotion.tweenStd(600), label = "soonHero") { item ->
             Box(Modifier.fillMaxSize()) {
                 if (item.backdrop != null) RemoteImage(item.backdrop, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
                 else SoftImage(item.poster, null, Modifier.fillMaxSize(), alpha = 0.9f)
@@ -249,13 +257,13 @@ private fun SoonHero(items: List<ComingSoon.Item>, today: LocalDate) {
             }
         }
         if (items.size > 1) {
-            HeroArrow(Icons.ChevronLeft, "Previous", Modifier.align(Alignment.CenterStart).padding(start = 8.dp)) { index = (index - 1 + items.size) % items.size }
-            HeroArrow(Icons.ChevronRight, "Next", Modifier.align(Alignment.CenterEnd).padding(end = 8.dp)) { index = (index + 1) % items.size }
+            HeroArrow(Icons.ChevronLeft, "Previous", Modifier.align(Alignment.CenterStart).padding(start = 8.dp)) { index = (current - 1 + items.size) % items.size }
+            HeroArrow(Icons.ChevronRight, "Next", Modifier.align(Alignment.CenterEnd).padding(end = 8.dp)) { index = (current + 1) % items.size }
             Row(Modifier.align(Alignment.TopEnd).padding(18.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items.forEachIndexed { i, _ ->
                     Box(
-                        Modifier.size(if (i == index) 22.dp else 8.dp, 4.dp).clip(RoundedCornerShape(2.dp))
-                            .background(if (i == index) Color.White else Color(0x55FFFFFF))
+                        Modifier.size(if (i == current) 22.dp else 8.dp, 4.dp).clip(RoundedCornerShape(2.dp))
+                            .background(if (i == current) Color.White else Color(0x55FFFFFF))
                             .clickable(remember { MutableInteractionSource() }, null) { index = i },
                     )
                 }

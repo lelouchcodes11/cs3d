@@ -398,6 +398,7 @@ object PluginSandbox {
                 norm(File(dataDir, "isolation").path)?.let(::add)
                 norm(File(dataDir, "backups").path)?.let(::add)
                 norm(File(dataDir, com.lagradost.desktop.runtime.SharedPreferencesImpl.SIDECAR_DIR_NAME).path)?.let(::add)
+                norm(File(dataDir, com.lagradost.desktop.runtime.SharedPreferencesImpl.HOST_PREFS_DIR_NAME).path)?.let(::add)
                 val prefs = File(dataDir, "shared_prefs")
                 for (name in listOf(
                     "com.lagradost.cloudstream3_preferences.xml",

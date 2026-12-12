@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -211,6 +212,8 @@ object WatchLog {
         }
         runCatching { file.delete() }
     }
+
+    suspend fun resetAsync() = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { reset() }
 
     // ------------------------------------------------------------------ reading
 

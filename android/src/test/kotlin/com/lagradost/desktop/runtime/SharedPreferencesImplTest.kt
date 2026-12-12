@@ -524,6 +524,119 @@ class SharedPreferencesImplTest {
         assertTrue(secondDone.await(5, java.util.concurrent.TimeUnit.SECONDS))
         assertFalse(secondEnteredWhileFirstHeld.get(), "withFileLock must provide mutual exclusion")
     }
+
+    @Test
+    fun hostPreferencesRouteToHostDirAndKeepSidecarsInRuntimeDir() {
+        assertTrue(SharedPreferencesImpl.isHostPreferenceName("com.lagradost.cloudstream3_preferences"))
+        assertTrue(SharedPreferencesImpl.isHostPreferenceName("COM.LAGRADOST.CLOUDSTREAM3_PREFERENCES.XML"))
+        assertTrue(SharedPreferencesImpl.isHostPreferenceName("rebuild_preference"))
+        assertTrue(SharedPreferencesImpl.isHostPreferenceName("Rebuild_Preference.xml"))
+        assertFalse(SharedPreferencesImpl.isHostPreferenceName("ultima_prefs"))
+        assertFalse(SharedPreferencesImpl.isHostPreferenceName("ultima_prefs.xml"))
+
+        val prevDataDir = if (AndroidRuntime.isInitialized) AndroidRuntime.dataDir else null
+        val root = folder()
+        val ctx = ContextImpl.create()
+        try {
+            AndroidRuntime.init(root)
+            val mainPrefs = ctx.getSharedPreferences("com.lagradost.cloudstream3_preferences", 0)
+            val rebuildPrefs = ctx.getSharedPreferences("Rebuild_Preference", 0)
+            val extPrefs = ctx.getSharedPreferences("ultima_prefs", 0)
+
+            mainPrefs.edit().putString("theme", "dark").commit()
+            mainPrefs.edit().putString("theme", "amoled").commit()
+            rebuildPrefs.edit().putString("PLUGINS_KEY", "[]").commit()
+            rebuildPrefs.edit().putString("REPOSITORIES_KEY", "[]").commit()
+            extPrefs.edit().putString("sync_key", "abc").commit()
+
+            val prefsDir = AndroidRuntime.sharedPrefsDir()
+            val hostDir = AndroidRuntime.hostSharedPrefsDir()
+            val runtimeDir = AndroidRuntime.sharedPrefsRuntimeDir()
+
+            assertTrue(File(hostDir, "com.lagradost.cloudstream3_preferences.xml").isFile)
+            assertTrue(File(hostDir, "rebuild_preference.xml").isFile)
+            assertFalse(File(prefsDir, "com.lagradost.cloudstream3_preferences.xml").exists())
+            assertFalse(File(prefsDir, "rebuild_preference.xml").exists())
+            assertTrue(File(prefsDir, "ultima_prefs.xml").isFile)
+
+            // Sidecars for both host and extension stores must live in shared_prefs_runtime/
+            assertTrue(File(runtimeDir, "com.lagradost.cloudstream3_preferences.xml.wal").isFile)
+            assertTrue(File(runtimeDir, "com.lagradost.cloudstream3_preferences.lock").isFile)
+            assertTrue(File(runtimeDir, "rebuild_preference.xml.wal").isFile)
+            assertTrue(File(runtimeDir, "rebuild_preference.lock").isFile)
+            assertFalse(File(hostDir, "rebuild_preference.xml.wal").exists())
+            assertFalse(File(hostDir, "rebuild_preference.lock").exists())
+
+            // Scanning shared_prefs/ must only enumerate extension XML files
+            assertEquals(listOf("ultima_prefs.xml"), prefsDir.list()?.sorted())
+
+            // deleteSharedPreferences cleans up host XML, runtime sidecars, and any legacy copy
+            File(prefsDir, "rebuild_preference.xml").writeText("<map/>")
+            assertTrue(ctx.deleteSharedPreferences("rebuild_preference"))
+            assertFalse(File(hostDir, "rebuild_preference.xml").exists())
+            assertFalse(File(prefsDir, "rebuild_preference.xml").exists())
+            assertFalse(File(runtimeDir, "rebuild_preference.xml.wal").exists())
+            assertFalse(File(runtimeDir, "rebuild_preference.lock").exists())
+        } finally {
+            ctx.deleteSharedPreferences("com.lagradost.cloudstream3_preferences")
+            ctx.deleteSharedPreferences("rebuild_preference")
+            ctx.deleteSharedPreferences("ultima_prefs")
+            prevDataDir?.let { AndroidRuntime.init(it) }
+        }
+    }
+
+    @Test
+    fun legacyHostPrefsAreMigratedOnStartupAndExistingHostCopyWins() {
+        val prevDataDir = if (AndroidRuntime.isInitialized) AndroidRuntime.dataDir else null
+        val root = folder()
+        try {
+            val prefsDir = File(root, "shared_prefs").also { it.mkdirs() }
+            val legacyMain = File(prefsDir, "com.lagradost.cloudstream3_preferences.xml")
+            val mainWriter = SharedPreferencesImpl(legacyMain)
+            mainWriter.edit().putString("base", "v1").commit()
+            mainWriter.edit().putString("wal_key", "from-legacy-wal").commit()
+            mainWriter.closeAndUnregister()
+            // Move WAL back to legacy shared_prefs/ to simulate pre-upgrade state
+            val mainNewWal = SharedPreferencesImpl.walFileFor(legacyMain)
+            val mainLegacyWal = File(prefsDir, "com.lagradost.cloudstream3_preferences.xml.wal")
+            mainNewWal.copyTo(mainLegacyWal, overwrite = true)
+            assertTrue(mainNewWal.delete())
+
+            // Simulate both legacy and already-migrated copies of rebuild_preference.xml existing
+            val hostDir = File(root, SharedPreferencesImpl.HOST_PREFS_DIR_NAME).also { it.mkdirs() }
+            val existingHostRebuild = File(hostDir, "rebuild_preference.xml")
+            val hostWriter = SharedPreferencesImpl(existingHostRebuild)
+            hostWriter.edit().putString("source", "migrated-host").commit()
+            hostWriter.closeAndUnregister()
+
+            val legacyRebuild = File(prefsDir, "rebuild_preference.xml")
+            legacyRebuild.writeText("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"source\">stale-legacy</string>\n</map>\n")
+
+            // Extension preference file must remain in shared_prefs/
+            val extXml = File(prefsDir, "extension_only.xml")
+            extXml.writeText("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"k\">v</string>\n</map>\n")
+
+            AndroidRuntime.init(root)
+
+            assertFalse(legacyMain.exists(), "Legacy main prefs XML must be moved out of shared_prefs/")
+            assertFalse(mainLegacyWal.exists(), "Legacy main prefs WAL must be moved out of shared_prefs/")
+            assertFalse(legacyRebuild.exists(), "Duplicate legacy rebuild_preference.xml must be removed from shared_prefs/")
+            assertEquals(listOf("extension_only.xml"), prefsDir.list()?.sorted())
+
+            val migratedMain = SharedPreferencesImpl(File(hostDir, "com.lagradost.cloudstream3_preferences.xml"))
+            val keptRebuild = SharedPreferencesImpl(existingHostRebuild)
+            try {
+                assertEquals("v1", migratedMain.getString("base", null))
+                assertEquals("from-legacy-wal", migratedMain.getString("wal_key", null))
+                assertEquals("migrated-host", keptRebuild.getString("source", null))
+            } finally {
+                migratedMain.closeAndUnregister()
+                keptRebuild.closeAndUnregister()
+            }
+        } finally {
+            prevDataDir?.let { AndroidRuntime.init(it) }
+        }
+    }
 }
 
 /** A sync extension that lists the folder while the app saves must never find the profile missing */

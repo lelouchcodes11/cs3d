@@ -10,9 +10,12 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.PlayListItem
 import com.lagradost.desktop.net.PrivateNetworkBlockedException
 import com.lagradost.desktop.net.PrivateNetworkHttp
+import com.lagradost.desktop.net.RawHeaders
 import com.lagradost.desktop.net.UrlFix
 import okhttp3.Interceptor
+import okhttp3.Request
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
 
 /**
@@ -126,8 +129,8 @@ object VideoProxyRouter {
     }
 
     /**
-     * Wraps an external [AudioFile] track in the matching loopback proxy when per-track headers or a [VideoInterceptor]
-     * are present; returns the encoded URL directly when neither is needed.
+     * Wraps an external [AudioFile] track in the matching loopback proxy when per-track headers, a [VideoInterceptor],
+     * or a probed HLS/DASH manifest are present; returns the encoded URL directly when none are needed.
      */
     fun wrapAudioTrack(
         link: ExtractorLink,
@@ -135,21 +138,30 @@ object VideoProxyRouter {
         headers: Map<String, String>? = null,
         interceptor: Interceptor? = resolveInterceptor(link),
         defaultUserAgent: String = USER_AGENT,
+        forcedType: ExtractorLinkType? = null,
+        allowProbe: Boolean = true,
     ): String {
         val address = UrlFix.encode(track.url)
         val hasCustomHeaders = !track.headers.isNullOrEmpty()
-        if (!hasCustomHeaders && interceptor == null) return address
         val merged = headers ?: normalizeAudioHeaders(link, track, defaultUserAgent)
+        val probedType = forcedType ?: when {
+            isDashUrl(address) -> ExtractorLinkType.DASH
+            isHlsUrl(address) -> ExtractorLinkType.M3U8
+            allowProbe && PrivateNetworkHttp.isAllowedHttpUrl(address) -> probeManifestType(address, merged, interceptor)
+            else -> null
+        }
+        if (!hasCustomHeaders && interceptor == null && probedType == null) return address
         return when {
-            isDashUrl(address) -> DashProxy.wrap(
+            probedType == ExtractorLinkType.DASH -> DashProxy.wrap(
                 url = address,
                 headers = merged,
                 interceptor = interceptor,
             )
-            isHlsUrl(address) -> HlsProxy.wrap(
+            probedType == ExtractorLinkType.M3U8 -> HlsProxy.wrap(
                 url = address,
                 headers = merged,
                 interceptor = interceptor,
+                proxyMedia = hasCustomHeaders,
             )
             else -> RangeProxy.wrap(
                 url = address,
@@ -157,6 +169,101 @@ object VideoProxyRouter {
                 interceptor = interceptor,
             )
         }
+    }
+
+    private const val PROBE_MAX_BYTES = 512
+    private const val PROBE_CONNECT_TIMEOUT_SECONDS = 3L
+    private const val PROBE_READ_TIMEOUT_SECONDS = 3L
+    private const val PROBE_CALL_TIMEOUT_SECONDS = 4L
+
+    private val KNOWN_DIRECT_MEDIA_EXTENSIONS = setOf(
+        "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "wmv",
+        "m4a", "mp3", "ogg", "opus", "flac", "aac", "wav", "ts", "mts", "m2ts",
+    )
+
+    internal fun isKnownDirectMediaUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#')
+        val lastSegment = path.substringAfterLast('/')
+        val dot = lastSegment.lastIndexOf('.')
+        if (dot <= 0 || dot == lastSegment.lastIndex) return false
+        return lastSegment.substring(dot + 1).lowercase() in KNOWN_DIRECT_MEDIA_EXTENSIONS
+    }
+
+    /**
+     * Bounded, SSRF-guarded manifest probe for public HTTP URLs without `.m3u8` or `.mpd` extensions.
+     * Sends a short-timeout `Range: bytes=0-511` request, reads at most 512 bytes, and classifies with [sniffManifestType].
+     * Returns null for disallowed/private URLs, obvious direct media files, non-manifest responses, or transient network errors.
+     */
+    fun probeManifestType(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        interceptor: Interceptor? = null,
+    ): ExtractorLinkType? {
+        val encoded = UrlFix.encode(url)
+        if (isHlsUrl(encoded)) return ExtractorLinkType.M3U8
+        if (isDashUrl(encoded)) return ExtractorLinkType.DASH
+        if (isKnownDirectMediaUrl(encoded)) return null
+        if (!PrivateNetworkHttp.isAllowedHttpUrl(encoded)) return null
+        return runCatching {
+            val httpUrl = PrivateNetworkHttp.requireAllowedHttpUrl(encoded)
+            val base = com.lagradost.cloudstream3.app.baseClient
+            val builder = base.newBuilder()
+                .connectTimeout(PROBE_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(PROBE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .callTimeout(PROBE_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (interceptor != null) builder.addInterceptor(interceptor)
+            val client = PrivateNetworkHttp.guard(builder, base.dns).build()
+
+            val reqBuilder = Request.Builder().url(httpUrl).get()
+            var hasUa = false
+            for ((k, v) in headers) {
+                if (k.lowercase() in HOP_BY_HOP_HEADERS) continue
+                if (k.equals("User-Agent", ignoreCase = true)) {
+                    if (v.isBlank()) continue
+                    hasUa = true
+                }
+                RawHeaders.set(reqBuilder, k, v)
+            }
+            if (!hasUa) reqBuilder.header("User-Agent", USER_AGENT)
+            reqBuilder.header("Range", "bytes=0-${PROBE_MAX_BYTES - 1}")
+
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) return@runCatching null
+                val contentType = response.header("Content-Type")
+                sniffManifestType(contentType, null)?.let { return@runCatching it }
+                val headBytes = response.body.byteStream().use { stream ->
+                    stream.readNBytes(PROBE_MAX_BYTES)
+                }
+                sniffManifestType(contentType, headBytes)?.let { return@runCatching it }
+                val finalUrl = response.request.url.toString()
+                when {
+                    isHlsUrl(finalUrl) -> ExtractorLinkType.M3U8
+                    isDashUrl(finalUrl) -> ExtractorLinkType.DASH
+                    else -> null
+                }
+            }
+        }.onFailure { err ->
+            if (err is PrivateNetworkBlockedException) {
+                Log.w(TAG, "manifest probe blocked: ${err.message}")
+            } else {
+                Log.d(TAG, "manifest probe skipped/failed for ${encoded.take(100)}: ${err.message}")
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Probes [link] when it is a public HTTP URL without an explicit `M3U8` or `DASH` type and without `.m3u8`/`.mpd` extensions.
+     * Returns null when [link] already declares a known manifest type, is a playlist/torrent/magnet, or does not sniff as HLS/DASH.
+     */
+    fun probeManifestType(
+        link: ExtractorLink,
+        headers: Map<String, String> = normalizeHeaders(link),
+        interceptor: Interceptor? = null,
+    ): ExtractorLinkType? {
+        if (link is ExtractorLinkPlayList) return null
+        if (isHls(link) || isDash(link)) return null
+        if (link.type == ExtractorLinkType.TORRENT || link.type == ExtractorLinkType.MAGNET) return null
+        return probeManifestType(link.url, headers, interceptor)
     }
 
     /** Sniffs HLS (`#EXTM3U`) or DASH (`<MPD`) manifest types from HTTP `Content-Type` and/or leading response bytes. */
@@ -191,6 +298,7 @@ object VideoProxyRouter {
         audioLanguage: String? = null,
         forcedType: ExtractorLinkType? = null,
         clearKeys: Map<String, String> = emptyMap(),
+        proxyMedia: Boolean = false,
     ): String {
         if (link is ExtractorLinkPlayList) {
             val playlist = buildPlaylistM3u8(link.playlist)
@@ -217,6 +325,7 @@ object VideoProxyRouter {
                 interceptor = interceptor,
                 startBehindSeconds = startBehindSeconds,
                 audioLanguage = audioLanguage,
+                proxyMedia = proxyMedia,
             )
             else -> RangeProxy.wrap(
                 url = address,

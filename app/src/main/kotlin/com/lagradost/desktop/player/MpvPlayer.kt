@@ -136,6 +136,22 @@ open class MpvPlayer internal constructor(
         internal fun shouldFetchClearKeyLicense(drm: com.lagradost.cloudstream3.utils.DrmExtractorLink?): Boolean =
             drm != null && drm.key.isNullOrBlank() && !drm.licenseUrl.isNullOrBlank()
 
+        internal fun clearKeyCacheKey(
+            drm: com.lagradost.cloudstream3.utils.DrmExtractorLink,
+            headers: Map<String, String>,
+            isDashLink: Boolean = VideoProxyRouter.isDash(drm),
+        ): ClearKeyLicense.CacheKey? {
+            val licenseUrl = drm.licenseUrl?.takeIf { it.isNotBlank() } ?: return null
+            val manifestUrl = drm.url.takeIf { isDashLink && it.startsWith("http", ignoreCase = true) }
+            return ClearKeyLicense.cacheKey(
+                licenseUrl = licenseUrl,
+                manifestUrl = manifestUrl,
+                explicitKid = drm.kid,
+                keyRequestParameters = drm.keyRequestParameters,
+                headers = headers,
+            )
+        }
+
         internal data class ResolvedClearKey(
             val keySet: List<Pair<String, String>>,
             val keyHex: String?,
@@ -431,6 +447,20 @@ open class MpvPlayer internal constructor(
     var native = false
         private set
 
+    /** This core transiently fell back to software rendering (vo=libmpv) without permanently disabling NativeVideo */
+    var softwareFallback by androidx.compose.runtime.mutableStateOf(false)
+        private set
+
+    private val initExecutor = idlePool(1, "MpvPlayer-Init")
+    private val initInFlightCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** True while an asynchronous libmpv core initialization is queued or running on [initExecutor] */
+    val isInitializing: Boolean get() = initInFlightCount.get() > 0
+
+    private val pendingPropsLock = Any()
+    private val pendingProperties = LinkedHashMap<String, String>()
+    @Volatile private var pendingSubtitleStyle: SaveCaptionStyle? = null
+
     // Video goes through libmpv's software render API into the view's bitmap (vo=libmpv), so the
     // player controls are drawn over it like on Android
     private val renderLock = Any()
@@ -600,15 +630,17 @@ open class MpvPlayer internal constructor(
     /** DASH manifests read ahead: the files of an on-demand one, or [NO_FILES] for any other kind (see OnDemandDash) */
     private val onDemand = java.util.concurrent.ConcurrentHashMap<String, OnDemandDash.Files>()
     private val NO_FILES = OnDemandDash.Files("", null, 0)
-    /** Manifest type sniffed by RangeProxy for an extensionless stream, persisted across retry escalation */
+    /** Manifest type sniffed by RangeProxy or pre-routing probe for an extensionless stream, persisted across retry escalation */
     @Volatile private var detectedManifestType: Pair<String, com.lagradost.cloudstream3.utils.ExtractorLinkType>? = null
+    /** Per-link pre-routing manifest probe results (`M3U8`, `DASH`, or `NONE`) to avoid re-probing on loadPlayer re-entry */
+    private val probedManifests = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Embedded text subtitles and audio metadata from the active OnDemandDash resolution */
     @Volatile private var currentOnDemandSubtitles: List<OnDemandDash.SubtitleTrack> = emptyList()
     @Volatile private var currentOnDemandSessionAddress: String? = null
     @Volatile private var currentOnDemandAudioMeta: Map<String, OnDemandDash.AudioTrack> = emptyMap()
 
-    /** Counts loads: a manifest read ahead for an older load does not start it any more */
-    private var loadGeneration = 0
+    /** Counts loads: a manifest read ahead or async init for an older load does not start it any more */
+    private val loadGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private var rangeTried = false
     @Volatile
     private var lastHttpStatus = 0
@@ -631,6 +663,19 @@ open class MpvPlayer internal constructor(
     @Volatile
     private var fileGeneration = 0
     private var currentLink: ExtractorLink? = null
+    @Volatile
+    private var currentClearKeyCacheKey: ClearKeyLicense.CacheKey? = null
+
+    private fun invalidateClearKeyCache(link: ExtractorLink?) {
+        val activeKey = currentClearKeyCacheKey
+        if (activeKey != null) {
+            ClearKeyLicense.invalidate(activeKey)
+            return
+        }
+        val drm = link as? com.lagradost.cloudstream3.utils.DrmExtractorLink ?: return
+        val headers = VideoProxyRouter.normalizeHeaders(drm, defaultUserAgent)
+        clearKeyCacheKey(drm, headers, isDash(drm))?.let { ClearKeyLicense.invalidate(it) }
+    }
     private var currentUri: ExtractorUri? = null
     private var currentContext: Context? = null
     private var startPositionMs: Long? = null
@@ -729,25 +774,50 @@ open class MpvPlayer internal constructor(
     }
 
     @Synchronized
-    internal fun initMpvIfNeeded() {
+    internal fun initMpvIfNeeded(
+        expectedGeneration: Int? = null,
+        lifecycleFuture: java.util.concurrent.CompletableFuture<Unit>? = null,
+    ): Boolean {
         // like CS3IPlayer, a released player makes a new core on the next load
-        if (hasActiveCore) return
+        if (hasActiveCore) {
+            if (lifecycleFuture != null && destroyed !== lifecycleFuture) {
+                lifecycleFuture.complete(Unit)
+            }
+            return true
+        }
+        fun isAborted(): Boolean = isReleased || (expectedGeneration != null && loadGeneration.get() != expectedGeneration)
+        if (expectedGeneration == null) {
+            isReleased = false
+        } else if (isAborted()) {
+            lifecycleFuture?.complete(Unit)
+            return false
+        }
         active = this
-        isReleased = false
         fileLoaded = false
-        val ctx = mpv.mpv_create() ?: throw RuntimeException("Failed to create mpv context")
         val gpuVideoAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
         val wid = if (headless || !gpuVideoAllowed) 0L else runCatching { nativeWindow?.invoke() ?: 0L }.getOrDefault(0L)
+        if (isAborted()) {
+            lifecycleFuture?.complete(Unit)
+            return false
+        }
+        val ctx = mpv.mpv_create() ?: throw RuntimeException("Failed to create mpv context")
         val isNativeCore = wid != 0L
         native = isNativeCore
+        val fellBackToSoftware = !headless && !isNativeCore && gpuVideoAllowed && (nativeWindow != null || com.lagradost.desktop.ui.screens.player.NativeVideo.available())
         // a future of its own for this core: the first release (before any core, when the page asks for its sources) completed the shared one and
         // leaving a GPU-player page no longer waited for the core to close
-        val core = CoreLease(ctx, isNativeCore)
+        val core = CoreLease(ctx, isNativeCore, lifecycleFuture ?: java.util.concurrent.CompletableFuture())
+        fun destroyUnpublishedCore() {
+            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
+            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
+            if (isNativeCore) runCatching { mpv.mpv_set_property_string(ctx, "wid", "0") }
+            runCatching { mpv.mpv_terminate_destroy(ctx) }
+            core.destroyed.complete(Unit)
+        }
         try {
-            if (!headless && !isNativeCore && nativeWindow != null && gpuVideoAllowed) {
-                // the page asked for the native player but its window is not there: the standard player takes over (the page switches to it)
-                Log.w(TAG, "native video window not ready: using the standard player")
-                com.lagradost.desktop.ui.screens.player.NativeVideo.broken = true
+            if (fellBackToSoftware) {
+                // transient canvas readiness miss: fall back to software rendering for this core without permanently disabling NativeVideo
+                Log.w(TAG, "native video window not ready: falling back to software rendering (vo=libmpv) for this load")
             }
             val hwdec = resolveHwdec(com.lagradost.desktop.ui.fluent.Appearance.videoDecoder, isNativeCore)
             if (isNativeCore) {
@@ -832,27 +902,36 @@ open class MpvPlayer internal constructor(
             mpv.mpv_observe_property(ctx, 13, "seeking", Mpv.MPV_FORMAT_FLAG)
             mpv.mpv_observe_property(ctx, 14, "seekable", Mpv.MPV_FORMAT_FLAG)
         } catch (t: Throwable) {
-            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
-            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
-            runCatching { mpv.mpv_terminate_destroy(ctx) }
-            core.destroyed.complete(Unit)
+            destroyUnpublishedCore()
             throw t
         }
-        if (isReleased) {
-            val render = synchronized(renderLock) { val r = core.renderContext; core.renderContext = null; r }
-            if (render != null) runCatching { mpv.mpv_render_context_set_update_callback(render, null, null); mpv.mpv_render_context_free(render) }
-            runCatching { mpv.mpv_terminate_destroy(ctx) }
-            core.destroyed.complete(Unit)
-            return
+        val queuedStyle: SaveCaptionStyle?
+        synchronized(pendingPropsLock) {
+            if (isAborted()) {
+                destroyUnpublishedCore()
+                return false
+            }
+            for ((k, v) in pendingProperties) {
+                runCatching { mpv.mpv_command_async(ctx, 0L, arrayOf("set", k, v, null)) }
+            }
+            pendingProperties.clear()
+            queuedStyle = pendingSubtitleStyle
+            pendingSubtitleStyle = null
+            destroyed = core.destroyed
+            activeCore.set(core)
+            com.lagradost.desktop.runtime.DesktopAudio.addListener(volumeListener)
+            com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent += styleListener
         }
-        destroyed = core.destroyed
-        activeCore.set(core)
-        com.lagradost.desktop.runtime.DesktopAudio.addListener(volumeListener)
+        if (java.awt.EventQueue.isDispatchThread()) {
+            softwareFallback = fellBackToSoftware
+        } else {
+            mainHandler.post { if (!isReleased && activeCore.get() === core) softwareFallback = fellBackToSoftware }
+        }
         startEventLoop(core)
         postEvent(PlayerAttachedEvent(exoPlayer))
         // the saved subtitle look (settings, Player, Subtitles), and later changes of it
-        runCatching { updateSubtitleStyle(com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
-        com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent += styleListener
+        runCatching { SubtitleStyler.apply(this, queuedStyle ?: com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
+        return true
     }
 
     private val styleListener: (SaveCaptionStyle) -> Unit = { style -> updateSubtitleStyle(style) }
@@ -955,9 +1034,7 @@ open class MpvPlayer internal constructor(
                                 Regex("HTTP error (\\d{3})").find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { code -> lastHttpStatus = code }
                             }
                             if (text != null && (text.contains("decrypt", ignoreCase = true) || text.contains("cenc", ignoreCase = true)) && text.contains("error", ignoreCase = true)) {
-                                (currentLink as? com.lagradost.cloudstream3.utils.DrmExtractorLink)?.licenseUrl?.takeIf { it.isNotBlank() }?.let {
-                                    ClearKeyLicense.invalidate(it)
-                                }
+                                invalidateClearKeyCache(currentLink)
                             }
                         }
                     }
@@ -971,9 +1048,7 @@ open class MpvPlayer internal constructor(
                             // ExoPlayer reports a failed source as a PlaybackException; the player UI then tries the next link
                             val message = mpv.mpv_error_string(end.error) ?: "error ${end.error}"
                             val failed = currentLink
-                            (failed as? com.lagradost.cloudstream3.utils.DrmExtractorLink)?.licenseUrl?.takeIf { it.isNotBlank() }?.let {
-                                ClearKeyLicense.invalidate(it)
-                            }
+                            invalidateClearKeyCache(failed)
                             val wrapper = failed?.url?.contains("enc-dec.app/api/parse-", ignoreCase = true) == true
                             val detected = playingAddress?.let { RangeProxy.detectedType(it) }
                             if (failed != null && onDemand[failed.url]?.let { it !== NO_FILES } == true) {
@@ -1227,8 +1302,16 @@ open class MpvPlayer internal constructor(
 
     /** A new upscaling mode (scaling filters and shader chain) while a video plays: the picture is redrawn with it at once, the position stays */
     fun applyUpscaler() {
-        if (!native || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) return
-        for ((k, v) in Upscaling.settings(com.lagradost.desktop.ui.fluent.Appearance.upscaler)) setMpvProperty(k, v)
+        if (!native || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed || com.lagradost.desktop.ui.screens.player.NativeVideo.broken) return
+        val mode = com.lagradost.desktop.ui.fluent.Appearance.upscaler
+        if (java.awt.EventQueue.isDispatchThread()) {
+            controlExecutor.execute {
+                if (!native || isReleased || !hasActiveCore) return@execute
+                for ((k, v) in Upscaling.settings(mode)) setMpvProperty(k, v)
+            }
+            return
+        }
+        for ((k, v) in Upscaling.settings(mode)) setMpvProperty(k, v)
     }
 
     /** The picture on screen as a PNG file, at the video's own size, without subtitles and controls (for reading the writing on it); false when mpv has none */
@@ -1270,8 +1353,27 @@ open class MpvPlayer internal constructor(
      * The same without waiting for mpv: the opening of a video (loadPlayer) runs on the window's thread, and a core still busy with the video before it (a
      * stalled stream being dropped) held each call there, once 1.4 s of frozen window. mpv runs one client's requests in the order they were sent, so the
      * "set"s before a "loadfile" still apply to it. For calls whose result is not needed.
+     * When the core is still initializing asynchronously, property updates are queued and flushed once the core publishes.
      */
-    fun setMpvPropertyAsync(name: String, value: String) = mpvCommandAsync("set", name, value)
+    fun setMpvPropertyAsync(name: String, value: String) {
+        val sent = withCoreLease { ctx ->
+            mpv.mpv_command_async(ctx, 0L, arrayOf("set", name, value, null))
+        }
+        if (sent != null) return
+        synchronized(pendingPropsLock) {
+            if (isReleased) return
+            val core = activeCore.get()
+            if (core != null && core.tryAcquire()) {
+                try {
+                    mpv.mpv_command_async(core.handle, 0L, arrayOf("set", name, value, null))
+                } finally {
+                    core.releaseLease()
+                }
+                return
+            }
+            pendingProperties[name] = value
+        }
+    }
 
     private fun mpvCommandAsync(vararg args: String) {
         withCoreLease { ctx ->
@@ -1600,8 +1702,14 @@ open class MpvPlayer internal constructor(
         return true
     }
 
-    // property checks triggered by timers run here so synchronous mpv calls never block the UI thread or wait behind subtitle downloads
+    // property checks and off-EDT style/upscaler writes run here so synchronous mpv calls never block the UI thread or wait behind subtitle downloads
     private val controlExecutor = idlePool(1, "MpvPlayer-Control")
+
+    internal fun runOffUi(task: () -> Unit) {
+        controlExecutor.execute {
+            if (!isReleased) runCatching(task).onFailure { Log.w(TAG, "off-UI task failed: ${it.message}") }
+        }
+    }
 
     /** Not paused by the user, the file is open and mpv is paused anyway: play */
     private fun ensurePlaying() {
@@ -1637,7 +1745,16 @@ open class MpvPlayer internal constructor(
     }
 
     override fun updateSubtitleStyle(style: SaveCaptionStyle) {
-        if (!hasActiveCore) return
+        if (isReleased) return
+        if (!hasActiveCore) {
+            synchronized(pendingPropsLock) {
+                if (isReleased) return
+                if (!hasActiveCore) {
+                    pendingSubtitleStyle = style
+                    return
+                }
+            }
+        }
         SubtitleStyler.apply(this, style)
     }
 
@@ -1657,7 +1774,26 @@ open class MpvPlayer internal constructor(
         subtitle: SubtitleData?,
         autoPlay: Boolean?,
         preview: Boolean
+    ) = loadPlayerInternal(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview, resumedFromGeneration = null)
+
+    private fun loadPlayerInternal(
+        context: Context,
+        sameEpisode: Boolean,
+        link: ExtractorLink?,
+        data: ExtractorUri?,
+        startPosition: Long?,
+        subtitles: Set<SubtitleData>,
+        subtitle: SubtitleData?,
+        autoPlay: Boolean?,
+        preview: Boolean,
+        resumedFromGeneration: Int?,
     ) {
+        if (resumedFromGeneration != null) {
+            val stale = synchronized(pendingPropsLock) {
+                isReleased || loadGeneration.get() != resumedFromGeneration
+            }
+            if (stale) return
+        }
         if (link != null) {
             // a source that answers with a web page instead of a video address (JIO TV's playlist service sends a decoy video page when it refuses
             // a request): mpv would take the page for a file name and sit there for 30 s, so the player says what happened at once
@@ -1677,13 +1813,112 @@ open class MpvPlayer internal constructor(
                 return
             }
         }
+        if (!hasActiveCore && !headless) {
+            if (resumedFromGeneration != null) return
+            currentContext = context
+            currentLink = link
+            currentUri = data
+            startPositionMs = startPosition
+            activeSubtitles = subtitles.toMutableSet()
+            preferredSubtitle = subtitle
+            val initFuture = java.util.concurrent.CompletableFuture<Unit>()
+            val generation = synchronized(pendingPropsLock) {
+                isReleased = false
+                destroyed = initFuture
+                loadGeneration.incrementAndGet()
+            }
+            initInFlightCount.incrementAndGet()
+            initExecutor.execute {
+                var published = false
+                try {
+                    published = initMpvIfNeeded(expectedGeneration = generation, lifecycleFuture = initFuture)
+                    if (published && generation == loadGeneration.get() && !isReleased) {
+                        mainHandler.post {
+                            loadPlayerInternal(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview, resumedFromGeneration = generation)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Async mpv initialization failed: ${t.message}", t)
+                    if (generation == loadGeneration.get() && !isReleased) {
+                        postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Failed to initialize player: ${t.message}", t, androidx.media3.common.PlaybackException.ERROR_CODE_UNSPECIFIED)))
+                    }
+                } finally {
+                    if (!published) {
+                        initFuture.complete(Unit)
+                    }
+                    initInFlightCount.decrementAndGet()
+                }
+            }
+            return
+        }
+        if (resumedFromGeneration != null) {
+            val stale = synchronized(pendingPropsLock) {
+                isReleased || loadGeneration.get() != resumedFromGeneration || !hasActiveCore
+            }
+            if (stale) return
+        }
         initMpvIfNeeded()
         currentContext = context
         // a DASH manifest is looked at first, off this thread: an on-demand one (one file per quality) is played as its files, which
         // can be seeked; ffmpeg's DASH reader cannot seek in them (OnDemandDash)
-        val generation = ++loadGeneration
+        val generation = loadGeneration.incrementAndGet()
         // count this load right away so a stale END_FILE from the previous file cannot fail the new source while a DASH probe or license fetch runs
         if (link != null || data != null) loadsRequested.incrementAndGet()
+        val currentKey = link?.let(::linkKey)
+        val mainProbeEligible = link != null && currentKey != null &&
+            link !is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList &&
+            !VideoProxyRouter.isHls(link) &&
+            !VideoProxyRouter.isDash(link) &&
+            !VideoProxyRouter.isKnownDirectMediaUrl(link.url) &&
+            link.type != com.lagradost.cloudstream3.utils.ExtractorLinkType.TORRENT &&
+            link.type != com.lagradost.cloudstream3.utils.ExtractorLinkType.MAGNET &&
+            com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url))
+        val cachedMainProbe = if (mainProbeEligible) probedManifests[currentKey] else null
+        val needMainProbe = mainProbeEligible && cachedMainProbe == null
+        val unprobedAudio = link?.audioTracks.orEmpty().filter { track ->
+            val enc = com.lagradost.desktop.net.UrlFix.encode(track.url)
+            !VideoProxyRouter.isDashUrl(enc) &&
+                !VideoProxyRouter.isHlsUrl(enc) &&
+                !VideoProxyRouter.isKnownDirectMediaUrl(enc) &&
+                com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(enc) &&
+                !probedManifests.containsKey(track.url)
+        }
+        if (needMainProbe || unprobedAudio.isNotEmpty()) {
+            val l = link!!
+            val headers = VideoProxyRouter.normalizeHeaders(l, defaultUserAgent)
+            val interceptor = videoInterceptor(l)
+            fun runProbes(): com.lagradost.cloudstream3.utils.ExtractorLinkType? {
+                val mainProbed = if (needMainProbe && currentKey != null) {
+                    VideoProxyRouter.probeManifestType(l, headers, interceptor).also {
+                        probedManifests[currentKey] = it?.name ?: "NONE"
+                    }
+                } else null
+                for (track in unprobedAudio) {
+                    val audioHeaders = VideoProxyRouter.normalizeAudioHeaders(l, track, defaultUserAgent)
+                    val audioProbed = VideoProxyRouter.probeManifestType(track.url, audioHeaders, interceptor)
+                    probedManifests[track.url] = audioProbed?.name ?: "NONE"
+                }
+                return mainProbed
+            }
+            if (headless) {
+                val probed = runProbes()
+                if (probed != null && currentKey != null) detectedManifestType = currentKey to probed
+            } else {
+                Thread({
+                    val probed = runProbes()
+                    mainHandler.post {
+                        if (generation == loadGeneration.get() && !isReleased) {
+                            if (probed != null && currentKey != null) detectedManifestType = currentKey to probed
+                            loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
+                        }
+                    }
+                }, "manifest-probe").apply { isDaemon = true }.start()
+                return
+            }
+        } else if (mainProbeEligible && cachedMainProbe != null && cachedMainProbe != "NONE" && currentKey != null && detectedManifestType?.first != currentKey) {
+            val probed = runCatching { com.lagradost.cloudstream3.utils.ExtractorLinkType.valueOf(cachedMainProbe) }.getOrNull()
+            if (probed != null) detectedManifestType = currentKey to probed
+        }
         if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
             com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url)) &&
             !onDemand.containsKey(link.url)
@@ -1695,7 +1930,7 @@ open class MpvPlayer internal constructor(
                     .onFailure { Log.w(TAG, "DASH manifest not read ahead: ${it.message}") }.getOrNull()
                 onDemand[link.url] = files ?: NO_FILES
                 mainHandler.post {
-                    if (generation == loadGeneration && !isReleased) {
+                    if (generation == loadGeneration.get() && !isReleased) {
                         loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
                     } else if (files != null) {
                         onDemand.remove(link.url, files)
@@ -1706,10 +1941,9 @@ open class MpvPlayer internal constructor(
             return
         }
         val onDemandFiles = link?.let { onDemand[it.url] }?.takeIf { it !== NO_FILES }
-        val currentKey = link?.let(::linkKey)
         if (link != null && currentKey != lastLinkUrl) {
             lastLinkUrl = currentKey
-            detectedManifestType = null
+            if (detectedManifestType?.first != currentKey) detectedManifestType = null
             // HLS goes through the local playlist server: it loads the many playlists of a master at the same time (ffmpeg asks
             // for them one after the other, ~10 s for a service that lists dozens of subtitle playlists) and repairs wrappers;
             // DASH goes through DashProxy, which keeps live channels from repeating a segment (the "2 second loop")
@@ -1747,10 +1981,13 @@ open class MpvPlayer internal constructor(
         // (off this thread, then the load starts again with the key in hand, see ClearKeyLicense)
         var licensed: List<Pair<String, String>>? = null
         val licenseUrl = drm?.licenseUrl
+        currentClearKeyCacheKey = null
         if (drm != null && shouldFetchClearKeyLicense(drm) && !licenseUrl.isNullOrBlank()) {
-            licensed = ClearKeyLicense.cached(licenseUrl)
+            val manifestHeaders = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
+            val cacheKey = clearKeyCacheKey(drm, manifestHeaders, isDash(link))!!
+            currentClearKeyCacheKey = cacheKey
+            licensed = ClearKeyLicense.cached(cacheKey)
             if (licensed == null) {
-                val manifestHeaders = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
                 val licenseHeaders = buildMap {
                     putAll(manifestHeaders)
                     for ((k, v) in drm.keyRequestParameters) {
@@ -1763,7 +2000,7 @@ open class MpvPlayer internal constructor(
                     val keys = runCatching {
                         ClearKeyLicense.fetch(
                             licenseUrl = licenseUrl,
-                            manifestUrl = link.url.takeIf { isDash(link) && it.startsWith("http", ignoreCase = true) },
+                            manifestUrl = cacheKey.manifestUrl,
                             manifestHeaders = manifestHeaders,
                             licenseHeaders = licenseHeaders,
                             interceptor = interceptor,
@@ -1771,9 +2008,9 @@ open class MpvPlayer internal constructor(
                         )
                     }.onFailure { Log.w(TAG, "license server not asked: ${it.message}") }.getOrDefault(emptyList())
                     Log.i(TAG, "license server ${licenseUrl.substringBefore('?').takeLast(40)}: ${keys.size} key(s)")
-                    ClearKeyLicense.remember(licenseUrl, keys)
+                    ClearKeyLicense.remember(cacheKey, keys)
                     mainHandler.post {
-                        if (generation == loadGeneration && !isReleased) {
+                        if (generation == loadGeneration.get() && !isReleased) {
                             if (keys.isEmpty()) postEvent(ErrorEvent(androidx.media3.common.PlaybackException("The license server gave no key (a channel can be blocked on this network)", null, androidx.media3.common.PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED)))
                             else loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
                         }
@@ -1900,7 +2137,10 @@ open class MpvPlayer internal constructor(
                         val interceptor = videoInterceptor(l)
                         for (track in l.audioTracks) {
                             if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(track.url)) continue
-                            add(VideoProxyRouter.wrapAudioTrack(l, track, interceptor = interceptor, defaultUserAgent = defaultUserAgent))
+                            val cachedAudioType = probedManifests[track.url]?.takeIf { it != "NONE" }?.let {
+                                runCatching { com.lagradost.cloudstream3.utils.ExtractorLinkType.valueOf(it) }.getOrNull()
+                            }
+                            add(VideoProxyRouter.wrapAudioTrack(l, track, interceptor = interceptor, defaultUserAgent = defaultUserAgent, forcedType = cachedAudioType, allowProbe = headless))
                         }
                     }
                 }
@@ -2092,6 +2332,7 @@ open class MpvPlayer internal constructor(
         val all = hlsSubs + extraOnDemandSubs
         if (all.isEmpty()) return
         val sessionAddress = address ?: currentOnDemandSessionAddress
+        val linkHeaders = currentLink?.let { VideoProxyRouter.normalizeHeaders(it, defaultUserAgent) }.orEmpty()
         val subs = all.filter(isWanted) + all.filterNot(isWanted)
         val firstOthers = subs.indexOfFirst { !isWanted(it) }
         val pool = java.util.concurrent.Executors.newFixedThreadPool(8) { r -> Thread(r, "stream-subtitles").apply { isDaemon = true } }
@@ -2101,7 +2342,7 @@ open class MpvPlayer internal constructor(
             pool.submit<String?> {
                 val t0 = System.currentTimeMillis()
                 try {
-                    if (sub.url.contains("/gen/")) sub.url else shiftedStreamSubtitle(sub.url, sessionAddress)
+                    if (sub.url.contains("/gen/")) sub.url else shiftedStreamSubtitle(sub.url, sessionAddress, linkHeaders)
                 } finally {
                     fetchMs.addAndGet(System.currentTimeMillis() - t0)
                 }
@@ -2134,8 +2375,13 @@ open class MpvPlayer internal constructor(
      * audio (Netflix Squid Game: 0.71-0.93 s over 5 lines, Prime Sardar 2: 0.75-1.0 s; the same with the previous libmpv). The file is fetched once
      * through the guarded HTTP client and saved locally (with cues shifted when needed); null = blocked or could not be fetched (never passed raw to mpv).
      */
-    internal fun shiftedStreamSubtitle(url: String, sessionAddress: String? = null): String? {
-        val sessionKey = sessionAddress?.let { HlsProxy.sessionId(it) ?: RangeProxy.sessionId(it) }.orEmpty()
+    internal fun shiftedStreamSubtitle(
+        url: String,
+        sessionAddress: String? = null,
+        headers: Map<String, String> = currentLink?.let { VideoProxyRouter.normalizeHeaders(it, defaultUserAgent) }.orEmpty(),
+    ): String? {
+        val sessionKey = sessionAddress?.let { HlsProxy.sessionId(it) ?: RangeProxy.sessionId(it) }
+            ?: headers.entries.sortedBy { it.key.lowercase() }.joinToString("&") { "${it.key.lowercase()}=${it.value}" }
         val cacheKey = "$sessionKey|$url"
         return shiftedStreamSubs.getOrPut(cacheKey) {
             runCatching {
@@ -2147,7 +2393,7 @@ open class MpvPlayer internal constructor(
                     else -> {
                         val httpUrl = com.lagradost.desktop.net.PrivateNetworkHttp.requireAllowedHttpUrl(url)
                         val client = subtitleHttpClient(timeoutSeconds = 15)
-                        client.newCall(buildSubtitleRequest(httpUrl)).execute().use { response ->
+                        client.newCall(buildSubtitleRequest(httpUrl, headers)).execute().use { response ->
                             if (!response.isSuccessful) return@runCatching ""
                             val read = response.body.byteStream().use { it.readNBytes(SUBTITLE_DOWNLOAD_LIMIT + 1) }
                             if (read.isEmpty() || read.size > SUBTITLE_DOWNLOAD_LIMIT) return@runCatching ""
@@ -2637,7 +2883,13 @@ open class MpvPlayer internal constructor(
     override fun onResume(context: Context) {}
 
     override fun release() {
-        isReleased = true
+        val core = synchronized(pendingPropsLock) {
+            isReleased = true
+            loadGeneration.incrementAndGet()
+            pendingProperties.clear()
+            pendingSubtitleStyle = null
+            activeCore.getAndSet(null)
+        }
         eventGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent -= styleListener
@@ -2665,12 +2917,18 @@ open class MpvPlayer internal constructor(
         currentOnDemandSessionAddress = null
         currentOnDemandAudioMeta = emptyMap()
         detectedManifestType = null
+        probedManifests.clear()
+        currentClearKeyCacheKey = null
+        if (java.awt.EventQueue.isDispatchThread()) {
+            softwareFallback = false
+        } else {
+            java.awt.EventQueue.invokeLater { if (isReleased) softwareFallback = false }
+        }
         // Only this player's own stream (above): the page of the next video is made before the one that is left is let go of, and cancelling every stream
         // here cancelled the new video's first requests and took its playlist server away (it then played plain: no live start, no repairs).
 
         // Detach everything from the caller's thread at once; tearing the core down can block for seconds on a
         // stuck network read, which froze the whole window when leaving a video.
-        val core = activeCore.getAndSet(null)
         fileLoaded = false
         // without a core there is nothing to wait for: [destroyed] stays what it was (done, or the close of the core before still under way)
         if (core == null) return

@@ -1,23 +1,34 @@
 package com.lagradost.desktop.ui.screens.extensions
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.plugins.PluginWrapper
 import com.lagradost.cloudstream3.ui.settings.extensions.PluginViewData
+import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.isolate.Isolation
 import com.lagradost.desktop.net.ExtensionIcons
 import com.lagradost.desktop.sandbox.PluginSandbox
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val EXTENSION_SUFFIX_REGEX = Regex("""(\.-?\d+)?\.(cs3|jar)$""", RegexOption.IGNORE_CASE)
 
@@ -262,6 +273,126 @@ internal class TrustActionController(
                 }
             } finally {
                 inFlightCards.remove(cardKey)
+            }
+        }
+        return true
+    }
+}
+
+/**
+ * Coordinates screen-level extension mutations ("Update all", per-repository "Install all", and
+ * per-card install/uninstall) with concurrency guards, Compose-observable busy state, and header
+ * stats refresh on completion.
+ */
+internal class ExtensionsActionController(
+    private val updateAllPlugins: suspend () -> Unit = {},
+    private val downloadAllForRepo: (RepositoryData) -> Job = { CompletableDeferred(Unit) },
+    private val runPluginAction: (List<RepositoryData>, PluginWrapper, Boolean) -> Job = { _, _, _ -> CompletableDeferred(Unit) },
+    private val loadStats: () -> Unit = {},
+    private val onError: (Throwable) -> Unit = { logError(it) },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+) {
+    private val updatingAllGuard = AtomicBoolean(false)
+    private val installingReposGuard = ConcurrentHashMap.newKeySet<String>()
+    private val busyCardsGuard = ConcurrentHashMap.newKeySet<String>()
+
+    var isUpdatingAll by mutableStateOf(false)
+        private set
+
+    private var installingRepos by mutableStateOf<Set<String>>(emptySet())
+    private var busyCards by mutableStateOf<Set<String>>(emptySet())
+
+    fun isInstallingRepo(repoUrl: String): Boolean = repoUrl in installingRepos
+
+    fun isCardBusy(cardKey: String): Boolean = cardKey in busyCards
+
+    /**
+     * Runs a serialized "Update all" pass on [ioDispatcher], then refreshes stats and invokes
+     * [onAfterUpdate] on [mainDispatcher]. Returns `false` if an update is already running.
+     */
+    fun updateAll(
+        scope: CoroutineScope,
+        onAfterUpdate: () -> Unit = {},
+    ): Boolean {
+        if (!scope.isActive || !updatingAllGuard.compareAndSet(false, true)) return false
+        isUpdatingAll = true
+        scope.launch(mainDispatcher) {
+            try {
+                withContext(ioDispatcher) {
+                    updateAllPlugins()
+                }
+                loadStats()
+                onAfterUpdate()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onError(t)
+            } finally {
+                updatingAllGuard.set(false)
+                isUpdatingAll = false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Runs a per-repository "Install all" batch job, waits for it to finish, and refreshes header
+     * stats. Returns `false` if an install batch is already running for [repo].
+     */
+    fun installAll(
+        repo: RepositoryData,
+        scope: CoroutineScope,
+    ): Boolean {
+        val repoUrl = repo.url
+        if (!scope.isActive || !installingReposGuard.add(repoUrl)) return false
+        installingRepos = installingReposGuard.toSet()
+        scope.launch(mainDispatcher) {
+            try {
+                val job = withContext(ioDispatcher) {
+                    downloadAllForRepo(repo)
+                }
+                job.join()
+                loadStats()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onError(t)
+            } finally {
+                installingReposGuard.remove(repoUrl)
+                installingRepos = installingReposGuard.toSet()
+            }
+        }
+        return true
+    }
+
+    /**
+     * Runs a per-card install or uninstall job, waits for completion, and refreshes header stats.
+     * Returns `false` if an action is already running for [cardKey].
+     */
+    fun runCardAction(
+        cardKey: String,
+        repos: List<RepositoryData>,
+        pluginWrapper: PluginWrapper,
+        local: Boolean,
+        scope: CoroutineScope,
+    ): Boolean {
+        if (!scope.isActive || !busyCardsGuard.add(cardKey)) return false
+        busyCards = busyCardsGuard.toSet()
+        scope.launch(mainDispatcher) {
+            try {
+                val job = withContext(ioDispatcher) {
+                    runPluginAction(repos, pluginWrapper, local)
+                }
+                job.join()
+                loadStats()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onError(t)
+            } finally {
+                busyCardsGuard.remove(cardKey)
+                busyCards = busyCardsGuard.toSet()
             }
         }
         return true

@@ -125,4 +125,102 @@ class UpscalerStatusTest {
         )
         assertFalse(lightStatus.heavyOnLowEnd)
     }
+
+    @Test
+    fun nonWindowsReportsUnsupportedPlatformAcrossAllInputs() {
+        val nonWindows = UpscalerStatus.evaluate(
+            upscaler = Upscaler.Anime4kA,
+            gpuVideoAllowed = true,
+            nativePlayerPref = true,
+            activeSessionNative = true,
+            lowEndActive = false,
+            isWindows = false,
+            nativeBroken = false,
+        )
+        assertEquals(UpscalerEffectiveState.UnsupportedPlatform, nonWindows.state)
+        assertEquals("Windows only", nonWindows.playerMenuSummary())
+        assertTrue(nonWindows.performanceLinkSummary().contains("Windows"))
+        assertFalse(nonWindows.canApplyLive)
+
+        val nonWindowsEvenWhenSafeGraphicsAndBroken = UpscalerStatus.evaluate(
+            upscaler = Upscaler.Off,
+            gpuVideoAllowed = false,
+            nativePlayerPref = false,
+            activeSessionNative = false,
+            lowEndActive = true,
+            fellBack = true,
+            isWindows = false,
+            nativeBroken = true,
+        )
+        assertEquals(UpscalerEffectiveState.UnsupportedPlatform, nonWindowsEvenWhenSafeGraphicsAndBroken.state)
+        assertFalse(nonWindowsEvenWhenSafeGraphicsAndBroken.canApplyLive)
+    }
+
+    @Test
+    fun brokenNativePlayerBlocksUpscalingAfterSafeGraphicsAndBeforeModeStates() {
+        val brokenActive = UpscalerStatus.evaluate(
+            upscaler = Upscaler.Anime4kA,
+            gpuVideoAllowed = true,
+            nativePlayerPref = true,
+            activeSessionNative = true,
+            lowEndActive = false,
+            isWindows = true,
+            nativeBroken = true,
+        )
+        assertEquals(UpscalerEffectiveState.BlockedByNativeFailure, brokenActive.state)
+        assertEquals("Off (GPU player failed)", brokenActive.playerMenuSummary())
+        assertTrue(brokenActive.performanceLinkSummary().contains("paused for this run"))
+        assertFalse(brokenActive.canApplyLive)
+
+        val brokenWhenOff = UpscalerStatus.evaluate(
+            upscaler = Upscaler.Off,
+            gpuVideoAllowed = true,
+            nativePlayerPref = false,
+            activeSessionNative = false,
+            lowEndActive = false,
+            isWindows = true,
+            nativeBroken = true,
+        )
+        assertEquals(UpscalerEffectiveState.BlockedByNativeFailure, brokenWhenOff.state)
+        assertFalse(brokenWhenOff.canApplyLive)
+
+        val safeGraphicsStillTakesPrecedenceOverBroken = UpscalerStatus.evaluate(
+            upscaler = Upscaler.Anime4kA,
+            gpuVideoAllowed = false,
+            nativePlayerPref = true,
+            activeSessionNative = false,
+            lowEndActive = false,
+            isWindows = true,
+            nativeBroken = true,
+        )
+        assertEquals(UpscalerEffectiveState.BlockedBySafeGraphics, safeGraphicsStillTakesPrecedenceOverBroken.state)
+    }
+
+    @Test
+    fun performanceLinkSummaryUsesEvaluatedNativePlayerPrefForOffState() {
+        val prevNative = Appearance.nativePlayer
+        try {
+            Appearance.nativePlayer = false
+            val withPrefOn = UpscalerStatus.evaluate(
+                upscaler = Upscaler.Off,
+                gpuVideoAllowed = true,
+                nativePlayerPref = true,
+                activeSessionNative = null,
+                lowEndActive = false,
+            )
+            assertEquals("Native GPU player is on · Upscaling is off", withPrefOn.performanceLinkSummary())
+
+            Appearance.nativePlayer = true
+            val withPrefOff = UpscalerStatus.evaluate(
+                upscaler = Upscaler.Off,
+                gpuVideoAllowed = true,
+                nativePlayerPref = false,
+                activeSessionNative = null,
+                lowEndActive = false,
+            )
+            assertEquals("Standard player · Upscaling is off", withPrefOff.performanceLinkSummary())
+        } finally {
+            Appearance.nativePlayer = prevNative
+        }
+    }
 }

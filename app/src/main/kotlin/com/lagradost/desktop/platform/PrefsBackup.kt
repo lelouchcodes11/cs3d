@@ -42,8 +42,14 @@ object PrefsBackup {
                 // what is still waiting for its delayed write belongs in the copy
                 SharedPreferencesImpl.flushAll()
                 val data = AndroidRuntime.dataDir
-                val source = File(data, "shared_prefs")
-                val files = source.listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return@Supplier
+                val filesByName = LinkedHashMap<String, File>()
+                File(data, "shared_prefs")
+                    .listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { filesByName[it.name.lowercase(Locale.ROOT)] = it }
+                File(data, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                    .listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { filesByName[it.name.lowercase(Locale.ROOT)] = it }
+                val files = filesByName.values.toList()
                 if (files.isEmpty()) return@Supplier
                 val root = File(data, "backups").apply { mkdirs() }
                 val folder = File(root, "prefs-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date(now)))

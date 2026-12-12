@@ -412,39 +412,64 @@ fun Modifier.lightShadow(shape: androidx.compose.ui.graphics.Shape, elevation: D
  * (the frosted one is white text on a see-through black: unreadable on the light page of Light mode)
  */
 @Composable
-fun PillButton(text: String, glyph: String?, primary: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, height: Dp = 44.dp, onImage: Boolean = true, onArt: Boolean = false) {
+fun PillButton(
+    text: String,
+    glyph: String?,
+    primary: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    height: Dp = 44.dp,
+    onImage: Boolean = true,
+    onArt: Boolean = false,
+    enabled: Boolean = true,
+    busy: Boolean = false,
+) {
     val c = Fluent.colors
+    val active = enabled && !busy
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.97f else 1f, FluentMotion.tweenIn(120))
+    val scale by animateFloatAsState(if (pressed && active) 0.97f else 1f, FluentMotion.tweenIn(120))
     val shape = FluentShapes.pill
     val plain = !primary && !onImage
     // a primary button over a billboard or hero picture: white with dark text in the light theme too (it was a dark pill on the dark picture)
     val white = primary && onArt && c.whiteOverArt()
-    val fg = if (white) Color(0xFF0B0B0F) else if (primary) c.primaryContent() else if (plain) c.text else Color.White
-    val fill: androidx.compose.ui.graphics.Brush = if (white) {
-        SolidColor(Color.White.copy(alpha = if (pressed) 0.82f else if (hovered) 0.92f else 1f))
-    } else if (primary) {
-        c.primaryFill(hovered, pressed)
-    } else if (plain) {
-        SolidColor(if (hovered) c.controlHover else c.control)
-    } else {
-        // over artwork: translucent grey, as Apple TV draws its second buttons, with nothing round it
-        SolidColor(if (hovered) Color(0x99505058) else Color(0x80505058))
+    val fg = when {
+        !active -> if (white || (!primary && onImage)) Color.White.copy(alpha = 0.45f) else c.textDisabled
+        white -> Color(0xFF0B0B0F)
+        primary -> c.primaryContent()
+        plain -> c.text
+        else -> Color.White
     }
-    val stroke = if (primary) c.primaryBorder(hovered) else Color.Transparent
+    val fill: androidx.compose.ui.graphics.Brush = when {
+        !active -> if (white || (!primary && onImage)) SolidColor(Color(0x55505058)) else SolidColor(c.controlDisabled)
+        white -> SolidColor(Color.White.copy(alpha = if (pressed) 0.82f else if (hovered) 0.92f else 1f))
+        primary -> c.primaryFill(hovered, pressed)
+        plain -> SolidColor(if (hovered) c.controlHover else c.control)
+        else -> {
+            // over artwork: translucent grey, as Apple TV draws its second buttons, with nothing round it
+            SolidColor(if (hovered) Color(0x99505058) else Color(0x80505058))
+        }
+    }
+    val stroke = when {
+        !active -> if (plain || primary) c.stroke else Color.Transparent
+        primary -> c.primaryBorder(hovered)
+        else -> Color.Transparent
+    }
     Row(
         modifier.height(height).graphicsLayer { scaleX = scale; scaleY = scale }
             .background(fill, shape)
             .hairBorder(stroke, shape)
             .focusRing(source, shape)
-            .fluentClickable(source, true, shape, Role.Button, onClick)
+            .fluentClickable(source, active, shape, Role.Button, onClick)
             .padding(horizontal = 24.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (glyph != null) {
+        if (busy) {
+            ProgressRing(size = 15.dp, strokeWidth = 2.dp, color = c.accent)
+            Box(Modifier.width(10.dp))
+        } else if (glyph != null) {
             Icon(glyph, size = 16.dp, tint = fg)
             Box(Modifier.width(10.dp))
         }

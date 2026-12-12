@@ -352,4 +352,232 @@ class EntryStateStoreTest {
         val afterClear = (vm.pages.value as Resource.Success).value.first().items.map { it.name }
         assertEquals(listOf("Alpha", "Naruto", "Zeta"), afterClear)
     }
+
+    @Test
+    fun produceEntryStateCachesAcrossReentryAndPreservesLazyListScroll() {
+        val entryA = Entry(Route.Person(1, "Ada", null))
+        val entryB = Entry(Route.Details("https://example.invalid/1", "TestExt", "Film"))
+        var current by mutableStateOf(entryA)
+        val calls = AtomicInteger(0)
+        val observedValuesOnReentry = mutableListOf<List<Int>?>()
+        var trackingReentry = false
+        var lastScrollIndex = -1
+        var scrollAction: ((Int) -> Unit)? = null
+
+        compose.setContent {
+            val holder = rememberSaveableStateHolder()
+            holder.SaveableStateProvider(current.id) {
+                CompositionLocalProvider(LocalNavEntry provides current) {
+                    if (current === entryA) {
+                        val items by produceEntryState<List<Int>?>("test:items", null, 1) {
+                            calls.incrementAndGet()
+                            value = (0 until 40).toList()
+                        }
+                        if (trackingReentry) observedValuesOnReentry.add(items)
+                        val listState = rememberLazyListState()
+                        val scope = rememberCoroutineScope()
+                        lastScrollIndex = listState.firstVisibleItemIndex
+                        scrollAction = { idx -> scope.launch { listState.scrollToItem(idx) } }
+                        if (items != null) {
+                            LazyColumn(Modifier.size(300.dp, 200.dp), state = listState) {
+                                items(items!!, key = { it }) {
+                                    Box(Modifier.height(40.dp))
+                                }
+                            }
+                        } else {
+                            Box(Modifier.size(300.dp, 200.dp))
+                        }
+                    } else {
+                        Box(Modifier.fillMaxSize())
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(1, calls.get())
+
+        // Scroll down to item 15
+        scrollAction!!.invoke(15)
+        compose.waitForIdle()
+        assertEquals(15, lastScrollIndex)
+
+        // Navigate away (disposes entryA's composition)
+        current = entryB
+        compose.waitForIdle()
+
+        // Return via Back: frame 1 must already have the retained list (no null flash) and keep scroll index 15
+        trackingReentry = true
+        current = entryA
+        compose.waitForIdle()
+        assertEquals(1, calls.get(), "Expected produceEntryState to skip reloading on Back when keys match")
+        assertTrue(observedValuesOnReentry.isNotEmpty())
+        assertTrue(observedValuesOnReentry.all { it != null && it.size == 40 }, "Expected no null loading flash on Back re-entry")
+        assertEquals(15, lastScrollIndex, "Expected LazyListState scroll position to survive Back without clamping")
+    }
+
+    @Test
+    fun produceEntryStateReloadsWhenKeysChangeAndUpdatesRetainedValue() {
+        val entryA = Entry(Route.FullCast("Show", 10, false, listOf(1, 2), null))
+        val entryB = Entry(Route.Person(2, "Bob", null))
+        var current by mutableStateOf(entryA)
+        var season by mutableStateOf<Int?>(1)
+        var tries by mutableStateOf(0)
+        val calls = AtomicInteger(0)
+        var observed: String? = null
+
+        compose.setContent {
+            CompositionLocalProvider(LocalNavEntry provides current) {
+                if (current === entryA) {
+                    val data by produceEntryState<String?>("test:credits", null, season, tries) {
+                        val n = calls.incrementAndGet()
+                        value = "s=$season,t=$tries,c=$n"
+                    }
+                    observed = data
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertEquals("s=1,t=0,c=1", observed)
+        assertEquals(1, calls.get())
+
+        // Changing season invalidates key and reloads
+        season = 2
+        compose.waitForIdle()
+        assertEquals("s=2,t=0,c=2", observed)
+        assertEquals(2, calls.get())
+
+        // Navigate away and back with unchanged keys: retained value restored without reload
+        current = entryB
+        compose.waitForIdle()
+        current = entryA
+        compose.waitForIdle()
+        assertEquals("s=2,t=0,c=2", observed)
+        assertEquals(2, calls.get())
+
+        // Incrementing tries invalidates key and reloads
+        tries = 1
+        compose.waitForIdle()
+        assertEquals("s=2,t=1,c=3", observed)
+        assertEquals(3, calls.get())
+    }
+
+    @Test
+    fun produceEntryStateRetriesInterruptedLoadOnReentry() {
+        val entryA = Entry(Route.Schedule)
+        val entryB = Entry(Route.Details("https://example.invalid/2", "TestExt", "Two"))
+        var current by mutableStateOf(entryA)
+        val calls = AtomicInteger(0)
+        val firstCallGate = CompletableDeferred<Unit>()
+        var observed: String? = null
+
+        compose.setContent {
+            CompositionLocalProvider(LocalNavEntry provides current) {
+                if (current === entryA) {
+                    val data by produceEntryState<String?>("test:schedule", null, "week1") {
+                        val attempt = calls.incrementAndGet()
+                        if (attempt == 1) {
+                            firstCallGate.await()
+                        }
+                        value = "loaded-attempt-$attempt"
+                    }
+                    observed = data
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(1, calls.get())
+        assertNull(observed)
+
+        // Leave while first load is still suspended
+        current = entryB
+        compose.waitForIdle()
+
+        // Return: incomplete load must re-run and complete
+        current = entryA
+        compose.waitForIdle()
+        assertEquals(2, calls.get())
+        assertEquals("loaded-attempt-2", observed)
+
+        // Subsequent leave and return: completed load is now cached
+        current = entryB
+        compose.waitForIdle()
+        current = entryA
+        compose.waitForIdle()
+        assertEquals(2, calls.get())
+        assertEquals("loaded-attempt-2", observed)
+    }
+
+    @Test
+    fun produceEntryStateBypassesEntryStateDuringWarmup() {
+        val liveEntry = Entry(Route.Person(99, "Live", null))
+        var warming by mutableStateOf(false)
+        val liveCalls = AtomicInteger(0)
+        val warmupCalls = AtomicInteger(0)
+        var observedLive: String? = null
+        var observedWarmup: String? = null
+
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalNavEntry provides liveEntry,
+                LocalWarmup provides warming,
+            ) {
+                if (!warming) {
+                    val data by produceEntryState<String?>("person:loaded", null, 99) {
+                        liveCalls.incrementAndGet()
+                        value = "live-person"
+                    }
+                    observedLive = data
+                } else {
+                    val data by produceEntryState<String?>("person:loaded", null, 99) {
+                        warmupCalls.incrementAndGet()
+                        value = "warmup-person"
+                    }
+                    val extra by produceEntryState<String?>("warmup:asyncOnly", null, 99) {
+                        value = "should-not-store"
+                    }
+                    observedWarmup = "$data|$extra"
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertEquals("live-person", observedLive)
+        assertEquals(1, liveCalls.get())
+        assertTrue("person:loaded" in liveEntry.uiState)
+
+        // Warmup runs isolated without reading or mutating liveEntry.uiState
+        warming = true
+        compose.waitForIdle()
+        assertEquals(1, warmupCalls.get())
+        assertEquals("warmup-person|should-not-store", observedWarmup)
+        assertFalse("warmup:asyncOnly" in liveEntry.uiState)
+
+        // Returning to live composition still has original live value without reloading
+        warming = false
+        compose.waitForIdle()
+        assertEquals("live-person", observedLive)
+        assertEquals(1, liveCalls.get())
+    }
+
+    @Test
+    fun produceEntryStateClearedWhenEntryPopsFromNavigator() {
+        setStack(Route.Home)
+        Navigator.go(Route.Person(7, "Popped", null))
+        flushEdt()
+        val personEntry = Navigator.current
+
+        compose.setContent {
+            CompositionLocalProvider(LocalNavEntry provides personEntry) {
+                produceEntryState<String?>("person:loaded", null, 7) {
+                    value = "person-7"
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertTrue("person:loaded" in personEntry.uiState)
+
+        assertTrue(Navigator.back())
+        flushEdt()
+        assertFalse("person:loaded" in personEntry.uiState)
+        assertEquals(0, personEntry.uiState.size)
+    }
 }

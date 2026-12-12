@@ -444,10 +444,11 @@ object IsolatedHost {
             ExtensionKeyRegistry.isAllowed("rebuild_preference", it) || (!ExtensionKeyRegistry.isAppReserved(it) && !appStoreKey.containsMatchIn(it))
         })
         val files = mapper.createObjectNode()
-        val appFiles = setOf("com.lagradost.cloudstream3_preferences", "rebuild_preference")
-        AndroidRuntime.sharedPrefsDir().listFiles { f -> f.isFile && f.name.endsWith(".xml") }?.forEach { f ->
-            val name = f.name.removeSuffix(".xml")
-            if (name !in appFiles && Regex("[A-Za-z0-9._-]{1,120}").matches(name)) files.set<JsonNode>(name, typed(ctx.getSharedPreferences(name, 0).all) { true })
+        AndroidRuntime.sharedPrefsDir().listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }?.forEach { f ->
+            val name = f.name.dropLast(4)
+            if (!com.lagradost.desktop.runtime.SharedPreferencesImpl.isHostPreferenceName(name) && Regex("[A-Za-z0-9._-]{1,120}").matches(name)) {
+                files.set<JsonNode>(name, typed(ctx.getSharedPreferences(name, 0).all) { true })
+            }
         }
         root.set<JsonNode>("files", files)
         root.put("userAgent", runCatching { WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent }.getOrNull())
@@ -504,9 +505,35 @@ object IsolatedHost {
             if (hash == settingsHash) return
             // only what changed since the last copy, and what was removed: the whole copy each time put back keys the user had cleared and wrote the
             // app's older value over one the extension had changed in the sandbox
-            rpc.call("settings", settingsDelta(lastSentSettings, snapshot), 30_000)
+            val reply = rpc.call("settings", settingsDelta(lastSentSettings, snapshot), 30_000)
             lastSentSettings = snapshot
             settingsHash = hash
+            applyProviderMainPages(reply)
+        }
+    }
+
+    internal fun applyProviderMainPages(reply: JsonNode?) {
+        val providersNode = reply?.get("providers")?.takeIf { it.isArray } ?: return
+        val byKey = HashMap<Pair<String, String>, List<com.lagradost.cloudstream3.MainPageData>>()
+        for (entry in providersNode.take(256)) {
+            val path = entry.get("path")?.asText()?.takeIf { it.isNotBlank() } ?: continue
+            val name = entry.get("name")?.asText()?.takeIf { it.isNotBlank() } ?: continue
+            val pagesNode = entry.get("mainPage")?.takeIf { it.isArray } ?: continue
+            val pages = pagesNode.take(256).mapNotNull { node ->
+                runCatching {
+                    val desc = mapper.treeToValue(node, ProviderDescriptor.MainPageDescriptor::class.java)
+                    com.lagradost.cloudstream3.MainPageData(desc.name, desc.data, desc.horizontal)
+                }.getOrNull()
+            }
+            byKey[path to name] = pages
+        }
+        if (byKey.isEmpty()) return
+        for (api in com.lagradost.cloudstream3.APIHolder.allProviders.toList()) {
+            if (api !is RemoteMainAPI) continue
+            val updated = byKey[api.providerPath to api.providerName]
+                ?: api.cloneParentName?.let { parent -> byKey[api.providerPath to parent] }
+                ?: continue
+            api.updateMainPage(updated)
         }
     }
 
@@ -838,13 +865,15 @@ object IsolatedHost {
         fun currentVisitedHosts(): Set<String> = synchronized(visitedHosts) { visitedHosts.toSet() }
         fun clearanceMap(hosts: Set<String>): Map<String, String> =
             cookiesForVisitedHosts(hosts).filter { it.name == "cf_clearance" }.associate { it.key to it.value }
-        val clearanceBefore = if (cloudflareSolve) {
-            WebCookies.all().filter { it.name == "cf_clearance" }.associate { it.key to it.value }
-        } else emptyMap()
         try {
             return browsers.withPermit {
                 // re-validate and pre-resolve off the UI thread right before WebView navigation
                 require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
+                runCatching { WebCookies.freshHeader(url) }
+                val cookiesBefore = WebCookies.all().associateBy { it.key }
+                val clearanceBefore = if (cloudflareSolve) {
+                    cookiesBefore.values.filter { it.name == "cf_clearance" }.associate { it.key to it.value }
+                } else emptyMap()
                 val watcher = if (!cloudflareSolve) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     val tested = HashSet<String>()
                     while (true) {
@@ -885,12 +914,10 @@ object IsolatedHost {
                 val hostsFinal = currentVisitedHosts()
                 for (h in hostsFinal) runCatching { WebCookies.freshHeader("https://$h/") }
                 val initialCookies = cookiesForVisitedHosts(setOf(host))
-                val redirectClearance = if (cloudflareSolve) {
-                    cookiesForVisitedHosts(hostsFinal - host).filter {
-                        it.name == "cf_clearance" && clearanceBefore[it.key] != it.value
-                    }
-                } else emptyList()
-                val cookies = (initialCookies + redirectClearance).distinctBy { it.key }
+                val redirectCookies = cookiesForVisitedHosts(hostsFinal - host.lowercase()).filter {
+                    cookiesBefore[it.key] != it
+                }
+                val cookies = (initialCookies + redirectCookies).distinctBy { it.key }
                 if (cloudflareSolve) {
                     // no clearance at all (a clearance that was already there and is still good gives none that is new, and is no failure)
                     if (clearanceMap(hostsFinal).isEmpty()) {

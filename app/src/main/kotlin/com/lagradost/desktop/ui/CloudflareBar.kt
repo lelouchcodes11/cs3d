@@ -77,12 +77,8 @@ fun CloudflareSolveBar() {
     val onRetry = {
         CloudflareGate.clearRetryCooldowns()
         CloudflareGate.dismissNotice()
-        if (com.lagradost.desktop.core.Navigator.current.route is com.lagradost.desktop.core.Route.Home) {
-            runCatching {
-                com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.home.HomeViewModel>()
-                    .loadAndCancel(com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage, forceReload = true, fromUI = false)
-            }
-        }
+        runCatching { com.lagradost.desktop.core.Navigator.retryCurrent() }
+        Unit
     }
     val onOpenSettings = {
         CloudflareGate.dismissNotice()

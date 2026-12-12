@@ -91,9 +91,11 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.isMovieType
@@ -179,10 +181,11 @@ fun PlayerScreen(entry: Entry, route: Route.Player) {
         )
     }
     // automatic subtitle timing (when it is on): once per video and subtitle, see SubtitleSync
-    androidx.compose.runtime.LaunchedEffect(session) {
+    androidx.compose.runtime.LaunchedEffect(session, SubtitleSync.automatic) {
+        if (!SubtitleSync.automatic) return@LaunchedEffect
         while (true) {
             kotlinx.coroutines.delay(1500)
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { SubtitleSync.tick(session) }
+            SubtitleSync.tick(session)
         }
     }
     DisposableEffect(session) {
@@ -321,7 +324,7 @@ private fun PlayerContent(s: PlayerSession) {
     // the native video player (beta) is decided when the page opens (the setting applies to the next video: a core that is already playing
     // has no native window); it is given up for the standard player when it can not start
     val nativeRequested = remember { NativeVideo.available() }
-    val native = nativeRequested && !NativeVideo.broken
+    val native = nativeRequested && !NativeVideo.broken && !s.player.softwareFallback
     // a native video that fills the window (maximised or full screen): the window's own picture is behind it, so the trim for whole pixels would
     // only leave a one pixel strip at the right and bottom edge that no window covers (see EvenPixels.hold)
     val fillsWindow = native && (fullscreen || com.lagradost.desktop.platform.WinChrome.maximized)
@@ -619,9 +622,9 @@ private fun PlayerContent(s: PlayerSession) {
         com.lagradost.desktop.platform.WindowsTouch.holdListener = { start, sx, sy ->
             if (!start) s.endBoost()
             else if (s.showsPause && !s.live && !pip && menuPage == null && !showEpisodes && !hasPlayerModalDialog()) {
-                val origin = (NativeVideo.overlayWindow ?: com.lagradost.desktop.ui.DesktopUiHost.window)?.let { runCatching { it.locationOnScreen }.getOrNull() }
-                val local = origin?.let { androidx.compose.ui.geometry.Offset((sx - it.x).toFloat(), (sy - it.y).toFloat()) }
-                val onControls = local != null && (topBounds?.contains(local) == true || bottomBounds?.contains(local) == true)
+                val window = NativeVideo.overlayWindow ?: com.lagradost.desktop.ui.DesktopUiHost.window
+                val local = resolveTouchClientPoint(window, sx, sy)
+                val onControls = isTouchPointOnControls(local, topBounds, bottomBounds)
                 if (!onControls) s.beginBoost()
             }
         }
@@ -1884,9 +1887,84 @@ private fun SeekBar(s: PlayerSession) {
         stampLabelAt = { ms -> s.stampLabelAt(ms) },
         barLabelAt = { f -> s.barLabelAt(f) },
         stillAt = { f -> s.seekThumbs?.frameAt(f) },
+        stillCrop = { s.seekThumbs?.content() },
         pointerInputModifier = { width, onHoverX, dragFraction, onDragFraction ->
             Modifier.seekBarPointerInput(s, width, onHoverX, dragFraction, onDragFraction)
         },
+    )
+}
+
+internal data class StillCropSpec(
+    val srcOffset: androidx.compose.ui.unit.IntOffset,
+    val srcSize: androidx.compose.ui.unit.IntSize,
+    val aspectRatio: Float,
+)
+
+internal fun resolveClassicStillCrop(bitmapWidth: Int, bitmapHeight: Int, crop: IntArray?): StillCropSpec {
+    val safeW = bitmapWidth.coerceAtLeast(1)
+    val safeH = bitmapHeight.coerceAtLeast(1)
+    val (ox, oy, sw, sh) = if (crop != null && crop.size >= 4) {
+        val left = crop[0].coerceIn(0, safeW)
+        val top = crop[1].coerceIn(0, safeH)
+        val right = crop[2].coerceIn(0, safeW)
+        val bottom = crop[3].coerceIn(0, safeH)
+        val cw = right - left
+        val ch = bottom - top
+        if (cw > 0 && ch > 0) intArrayOf(left, top, cw, ch)
+        else intArrayOf(0, 0, safeW, safeH)
+    } else {
+        intArrayOf(0, 0, safeW, safeH)
+    }
+    val aspect = (sw.toFloat() / sh.coerceAtLeast(1)).coerceIn(1.2f, 2.45f)
+    return StillCropSpec(
+        srcOffset = androidx.compose.ui.unit.IntOffset(ox, oy),
+        srcSize = androidx.compose.ui.unit.IntSize(sw, sh),
+        aspectRatio = aspect,
+    )
+}
+
+internal fun touchScreenToClientFallback(
+    screenX: Int,
+    screenY: Int,
+    windowOriginX: Int,
+    windowOriginY: Int,
+    insetLeft: Int,
+    insetTop: Int,
+    scaleX: Double,
+    scaleY: Double,
+): Offset {
+    val sx = if (scaleX.isFinite() && scaleX > 0.0) scaleX else 1.0
+    val sy = if (scaleY.isFinite() && scaleY > 0.0) scaleY else 1.0
+    return Offset(
+        (screenX - (windowOriginX + insetLeft) * sx).toFloat(),
+        (screenY - (windowOriginY + insetTop) * sy).toFloat(),
+    )
+}
+
+internal fun isTouchPointOnControls(
+    local: Offset?,
+    topBounds: Rect?,
+    bottomBounds: Rect?,
+): Boolean = local != null && (topBounds?.contains(local) == true || bottomBounds?.contains(local) == true)
+
+private fun resolveTouchClientPoint(window: java.awt.Window?, sx: Int, sy: Int): Offset? {
+    if (window == null) return null
+    val handle = com.lagradost.desktop.platform.WinProbe.handleOf(window)
+    com.lagradost.desktop.platform.WinProbe.screenToClient(handle, sx, sy)?.let {
+        return Offset(it[0].toFloat(), it[1].toFloat())
+    }
+    val origin = runCatching { window.locationOnScreen }.getOrNull() ?: return null
+    val insets = runCatching { window.insets }.getOrNull()
+    val tx = runCatching { window.graphicsConfiguration?.defaultTransform }.getOrNull()
+    return touchScreenToClientFallback(
+        screenX = sx,
+        screenY = sy,
+        windowOriginX = origin.x,
+        windowOriginY = origin.y,
+        insetLeft = insets?.left ?: 0,
+        insetTop = insets?.top ?: 0,
+        scaleX = tx?.scaleX ?: 1.0,
+        scaleY = tx?.scaleY ?: 1.0,
     )
 }
 
@@ -1900,6 +1978,7 @@ internal fun ClassicSeekBar(
     stampLabelAt: (Long) -> String? = { null },
     barLabelAt: (Float) -> String = { "" },
     stillAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap? = { null },
+    stillCrop: () -> IntArray? = { null },
     pointerInputModifier: (
         width: () -> Float,
         onHoverX: (Float?) -> Unit,
@@ -1961,14 +2040,35 @@ internal fun ClassicSeekBar(
             val label = barLabelAt(f)
             // the still of the scene (SeekThumbs), when there is one
             val still = if (isLive) null else stillAt(f)
-            val stillW = if (still != null) 160f else 88f
-            Box(Modifier.align(Alignment.TopStart).offset { androidx.compose.ui.unit.IntOffset(((x - stillW / 2).coerceIn(0f, (width - stillW).coerceAtLeast(0f))).toInt(), if (still != null) -(40.dp.roundToPx() + 92.dp.roundToPx()) else -40) }) {
+            val crop = if (still != null) stillCrop() else null
+            val gap = 12.dp
+            Box(
+                Modifier.align(Alignment.TopStart).layout { measurable, _ ->
+                    // measured without the bar's height as a limit (the bar is 26 dp, the bubble is taller and stands above it)
+                    val p = measurable.measure(androidx.compose.ui.unit.Constraints())
+                    layout(p.width, 0) {
+                        val left = (x - p.width / 2f).coerceIn(0f, (width - p.width).coerceAtLeast(0f)).toInt()
+                        p.place(left, -p.height - gap.roundToPx())
+                    }
+                },
+            ) {
                 Column(
-                    Modifier.background(PlayerSurface, RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.small)).padding(horizontal = 10.dp, vertical = 4.dp),
+                    Modifier.testTag("classic-seek-preview").background(PlayerSurface, RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.small)).padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (still != null) {
-                        androidx.compose.foundation.Image(still, null, Modifier.width(144.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(4.dp)), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                        val spec = resolveClassicStillCrop(still.width, still.height, crop)
+                        androidx.compose.foundation.Canvas(
+                            Modifier.testTag("classic-seek-preview-still").width(144.dp).aspectRatio(spec.aspectRatio).clip(RoundedCornerShape(4.dp)),
+                        ) {
+                            drawImage(
+                                still,
+                                srcOffset = spec.srcOffset,
+                                srcSize = spec.srcSize,
+                                dstSize = androidx.compose.ui.unit.IntSize(size.width.toInt().coerceAtLeast(1), size.height.toInt().coerceAtLeast(1)),
+                                filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                            )
+                        }
                         Box(Modifier.height(4.dp))
                     }
                     if (stamp != null) FText(stamp, style = Fluent.type.caption, color = Color(0xFFFFD54F), maxLines = 1, softWrap = false)

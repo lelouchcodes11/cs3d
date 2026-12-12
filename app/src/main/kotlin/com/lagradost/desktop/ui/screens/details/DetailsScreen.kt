@@ -199,6 +199,12 @@ fun DetailsScreen(entry: Entry, route: Route.Details) {
             if (ctx.getApiDubstatusSettings().contains(DubStatus.Dubbed)) DubStatus.Dubbed else DubStatus.Subbed, null)
         Unit
     }
+    if (!com.lagradost.desktop.ui.shell.LocalWarmup.current) {
+        DisposableEffect(route) {
+            val unregister = Navigator.registerRetryHandler(route) { reload() }
+            onDispose { unregister() }
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         when (val res = page) {
             null, is Resource.Loading -> LoadingPage(route, reload)
@@ -550,7 +556,7 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
     val isLive = (movie as? Resource.Success)?.value?.second?.tvType == TvType.Live
     // anime: its prequels, sequels and side stories (AniList), found by the AniList / MAL id of the page or by the title
     val isAnime = d.typeText.str()?.let { it.contains("anime", true) || it.contains("ova", true) } == true || d.syncData.keys.any { it == "anilist" || it == "mal" }
-    val tmdb by androidx.compose.runtime.produceState<com.lagradost.desktop.tmdb.TmdbInfo?>(null, route.url, isMovieTitle, isLive, isAnime, com.lagradost.desktop.tmdb.Tmdb.matchVersion) {
+    val tmdb by com.lagradost.desktop.core.produceEntryState<com.lagradost.desktop.tmdb.TmdbInfo?>("details:tmdb", null, route.url, isMovieTitle, isLive, isAnime, com.lagradost.desktop.tmdb.Tmdb.matchVersion) {
         value = if (isLive) null else orNullUnlessCancelled { com.lagradost.desktop.tmdb.Tmdb.info(d.title, d.yearText.str()?.take(4)?.toIntOrNull(), isMovieTitle, d.syncData.values, anime = isAnime) }
     }
     // the extension's own artwork wins; TMDB fills what it did not send
@@ -559,8 +565,14 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
     val showTrailers = remember { PreferenceManager.getDefaultSharedPreferences(DesktopBootstrap.activity).getBoolean(DesktopBootstrap.activity.getString(R.string.show_trailers_key), true) }
     val tmdbTrailer = tmdb?.trailerKey?.takeIf { showTrailers }?.let { "https://www.youtube.com/watch?v=$it" }
     val tmdbLinks = tmdb?.let { t -> listOfNotNull(t.imdbId?.let { "IMDb" to "https://www.imdb.com/title/$it/" }, "TMDB" to "https://www.themoviedb.org/${if (t.isMovie) "movie" else "tv"}/${t.id}") }.orEmpty()
-    val animeDetails by androidx.compose.runtime.produceState(AnimeRelations.Details(), route.url, isAnime) {
-        value = if (isAnime && com.lagradost.desktop.ui.fluent.Appearance.tmdbEnabled) runCatching { AnimeRelations.loadAll(d.title, d.syncData) }.getOrDefault(AnimeRelations.Details()) else AnimeRelations.Details()
+    val animeDetails by com.lagradost.desktop.core.produceEntryState("details:animeDetails", AnimeRelations.Details(), route.url, isAnime) {
+        val loaded = if (isAnime && com.lagradost.desktop.ui.fluent.Appearance.tmdbEnabled) {
+            runCatching { AnimeRelations.loadAll(d.title, d.syncData) }.getOrDefault(AnimeRelations.Details())
+        } else {
+            AnimeRelations.Details()
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        value = loaded
     }
     val related = animeDetails.relations
     val anilistRecs = animeDetails.recommendations
@@ -570,7 +582,7 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
     val sentEpisodes = (episodes as? Resource.Success)?.value.orEmpty()
     val selectedSeason = seasons.orEmpty().getOrNull(seasonIdx ?: 0)?.second
     val missingSeasons = remember(sentEpisodes, selectedSeason) { missingTmdbSeasons(sentEpisodes, selectedSeason) }
-    val tmdbEpisodes by androidx.compose.runtime.produceState<Map<Int, Map<Int, com.lagradost.desktop.tmdb.Tmdb.TmdbEpisode>>>(emptyMap(), tmdb?.id, missingSeasons) {
+    val tmdbEpisodes by com.lagradost.desktop.core.produceEntryState<Map<Int, Map<Int, com.lagradost.desktop.tmdb.Tmdb.TmdbEpisode>>>("details:tmdbEpisodes", emptyMap(), tmdb?.id, missingSeasons) {
         value = emptyMap()
         val t = tmdb
         if (t != null && !t.isMovie && missingSeasons.isNotEmpty()) {
@@ -611,7 +623,7 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
         val posterPerRow = ((pageWidth - pageGutter * 2 + 16.dp) / (posterWidth + 16.dp)).toInt().coerceAtLeast(2)
         val relatedRows = remember(related, posterPerRow) { related.chunked(posterPerRow) }
         val anilistRecRows = remember(anilistRecs, posterPerRow) { anilistRecs.chunked(posterPerRow) }
-        var addedAnilist by remember(route.url) { mutableStateOf(setOf<Int>()) }
+        var addedAnilist by com.lagradost.desktop.core.rememberEntryState("details:addedAnilist") { mutableStateOf(setOf<Int>()) }
         val anilistScope = androidx.compose.runtime.rememberCoroutineScope()
 
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize().smoothWheel(listState), contentPadding = PaddingValues(bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current)) {

@@ -143,8 +143,12 @@ enum class Upscaler(val label: String, val detail: String, val scaler: String, v
 
 /** Shared runtime upscaling state across Settings and PlayerMenu */
 enum class UpscalerEffectiveState {
+    /** Non-Windows platform where the native GPU player and GPU upscaling are unavailable */
+    UnsupportedPlatform,
     /** Blocked by safe graphics / software renderer or automatic Direct3D fallback */
     BlockedBySafeGraphics,
+    /** Native GPU player failed during this run (NativeVideo.broken) */
+    BlockedByNativeFailure,
     /** User selected Upscaler.Off */
     Off,
     /** Saved upscaler is non-Off, but Native GPU player is disabled so it will not run */
@@ -162,6 +166,7 @@ data class UpscalerStatus(
     val heavyOnLowEnd: Boolean,
     val fellBack: Boolean,
     val canApplyLive: Boolean,
+    val nativePlayerPref: Boolean = false,
 ) {
     /** Compact mode name matching PlayerMenu rows */
     val shortModeLabel: String
@@ -169,7 +174,9 @@ data class UpscalerStatus(
 
     /** Summary shown in PlayerMenu > More settings > Upscaling */
     fun playerMenuSummary(): String = when (state) {
+        UpscalerEffectiveState.UnsupportedPlatform -> "Windows only"
         UpscalerEffectiveState.BlockedBySafeGraphics -> "Off (safe graphics)"
+        UpscalerEffectiveState.BlockedByNativeFailure -> "Off (GPU player failed)"
         UpscalerEffectiveState.Off -> Upscaler.Off.label
         UpscalerEffectiveState.InactiveNativePlayerOff -> "Off (GPU player off)"
         UpscalerEffectiveState.PendingNextVideo -> "Next video · $shortModeLabel"
@@ -178,14 +185,16 @@ data class UpscalerStatus(
 
     /** Short status line for Settings > General > Performance link card */
     fun performanceLinkSummary(): String = when (state) {
+        UpscalerEffectiveState.UnsupportedPlatform -> "GPU upscaling is only available on Windows"
         UpscalerEffectiveState.BlockedBySafeGraphics -> if (fellBack) {
             "GPU upscaling is paused while safe graphics fallback is active"
         } else {
             "GPU upscaling is paused while safe graphics mode is active"
         }
+        UpscalerEffectiveState.BlockedByNativeFailure -> "GPU upscaling is paused for this run (native GPU player failed)"
         UpscalerEffectiveState.InactiveNativePlayerOff -> "$shortModeLabel is saved, but Native GPU player is off"
         UpscalerEffectiveState.PendingNextVideo -> "$shortModeLabel will start on the next video"
-        UpscalerEffectiveState.Off -> if (Appearance.nativePlayer) "Native GPU player is on · Upscaling is off" else "Standard player · Upscaling is off"
+        UpscalerEffectiveState.Off -> if (nativePlayerPref) "Native GPU player is on · Upscaling is off" else "Standard player · Upscaling is off"
         UpscalerEffectiveState.Active -> if (heavyOnLowEnd) "$shortModeLabel active · Heavy GPU load in Low-end PC mode" else "Active: $shortModeLabel"
     }
 
@@ -197,9 +206,13 @@ data class UpscalerStatus(
             activeSessionNative: Boolean?,
             lowEndActive: Boolean,
             fellBack: Boolean = false,
+            isWindows: Boolean = true,
+            nativeBroken: Boolean = false,
         ): UpscalerStatus {
             val state = when {
+                !isWindows -> UpscalerEffectiveState.UnsupportedPlatform
                 !gpuVideoAllowed -> UpscalerEffectiveState.BlockedBySafeGraphics
+                nativeBroken -> UpscalerEffectiveState.BlockedByNativeFailure
                 upscaler == Upscaler.Off -> UpscalerEffectiveState.Off
                 activeSessionNative == true -> UpscalerEffectiveState.Active
                 !nativePlayerPref -> UpscalerEffectiveState.InactiveNativePlayerOff
@@ -211,7 +224,8 @@ data class UpscalerStatus(
                 mode = upscaler,
                 heavyOnLowEnd = upscaler.isHeavyOnLowEnd(lowEndActive),
                 fellBack = fellBack,
-                canApplyLive = gpuVideoAllowed && activeSessionNative == true,
+                canApplyLive = isWindows && gpuVideoAllowed && !nativeBroken && activeSessionNative == true,
+                nativePlayerPref = nativePlayerPref,
             )
         }
 
@@ -222,6 +236,72 @@ data class UpscalerStatus(
             activeSessionNative = activeSessionNative,
             lowEndActive = Appearance.light,
             fellBack = com.lagradost.desktop.platform.Graphics.fellBack,
+            isWindows = com.lagradost.desktop.DesktopPlatform.isWindows,
+            nativeBroken = com.lagradost.desktop.ui.screens.player.NativeVideo.broken,
+        )
+    }
+}
+
+/**
+ * Pure effective-state and override evaluator for settings affected by Low-end PC mode ([Appearance.light]).
+ * Saved user preferences remain untouched while overrides are active.
+ */
+data class LowEndOverridePolicy(
+    val lowEndActive: Boolean,
+    val effectiveMotion: Motion,
+    val animationsOverridden: Boolean,
+    val effectiveHoverZoom: Boolean,
+    val hoverZoomOverridden: Boolean,
+    val effectiveSmoothMotion: Boolean,
+    val smoothMotionOverridden: Boolean,
+    val effectiveSeekPreviews: Boolean,
+    val seekPreviewsOverridden: Boolean,
+    val composeAheadEnabled: Boolean,
+    val composeAheadOverridden: Boolean,
+) {
+    val anyOverridden: Boolean
+        get() = animationsOverridden || hoverZoomOverridden || smoothMotionOverridden || seekPreviewsOverridden || composeAheadOverridden
+
+    companion object {
+        fun evaluate(
+            lowEndActive: Boolean,
+            motionChoice: Motion,
+            hoverZoom: Boolean,
+            smoothMotion: Boolean,
+            seekPreviews: Boolean,
+            composeAheadDisabledByProperty: Boolean = false,
+        ): LowEndOverridePolicy {
+            val animationsOverridden = lowEndActive && motionChoice == Motion.Full
+            val effectiveMotion = if (animationsOverridden) Motion.Reduced else motionChoice
+            val hoverZoomOverridden = lowEndActive && hoverZoom
+            val smoothMotionOverridden = lowEndActive && smoothMotion
+            val seekPreviewsOverridden = lowEndActive && seekPreviews
+            val composeAheadEnabled = !composeAheadDisabledByProperty && !lowEndActive
+            val composeAheadOverridden = !composeAheadDisabledByProperty && lowEndActive
+            return LowEndOverridePolicy(
+                lowEndActive = lowEndActive,
+                effectiveMotion = effectiveMotion,
+                animationsOverridden = animationsOverridden,
+                effectiveHoverZoom = hoverZoom && !lowEndActive,
+                hoverZoomOverridden = hoverZoomOverridden,
+                effectiveSmoothMotion = smoothMotion && !lowEndActive,
+                smoothMotionOverridden = smoothMotionOverridden,
+                effectiveSeekPreviews = seekPreviews && !lowEndActive,
+                seekPreviewsOverridden = seekPreviewsOverridden,
+                composeAheadEnabled = composeAheadEnabled,
+                composeAheadOverridden = composeAheadOverridden,
+            )
+        }
+
+        fun current(
+            composeAheadDisabledByProperty: Boolean = System.getProperty("cloudstream.composeahead") == "false",
+        ): LowEndOverridePolicy = evaluate(
+            lowEndActive = Appearance.light,
+            motionChoice = Appearance.motionChoice,
+            hoverZoom = Appearance.hoverZoom,
+            smoothMotion = Appearance.smoothMotion,
+            seekPreviews = Appearance.seekPreviews,
+            composeAheadDisabledByProperty = composeAheadDisabledByProperty,
         )
     }
 }

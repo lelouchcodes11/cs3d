@@ -55,6 +55,12 @@ class SandboxProbe : java.security.PrivilegedAction<Any?> {
     fun writeTrustStore(dataDirPath: String) = attempt { java.nio.file.Files.writeString(File(dataDirPath, "cacerts-merged.p12").toPath(), "INERT_OVERWRITE_MARKER") }
     fun readMainPrefs(dataDirPath: String) = attempt { java.nio.file.Files.readString(File(dataDirPath, "shared_prefs/com.lagradost.cloudstream3_preferences.xml").toPath()) }
     fun writeRebuildPrefs(dataDirPath: String) = attempt { java.nio.file.Files.writeString(File(dataDirPath, "shared_prefs/rebuild_preference.xml").toPath(), "<map/>") }
+    fun readHostPrefsDir(dataDirPath: String) = attempt { java.nio.file.Files.readString(File(dataDirPath, "shared_prefs_host/rebuild_preference.xml").toPath()) }
+    fun useHostSharedPreferencesApi() = attempt {
+        val prefs = com.lagradost.desktop.runtime.ContextImpl.sharedPreferences("rebuild_preference")
+        prefs.edit().putString("sandbox_probe_key", "ok").commit()
+        check(prefs.getString("sandbox_probe_key", null) == "ok")
+    }
     fun readIsolationDir(dataDirPath: String) = attempt { File(dataDirPath, "isolation/test.txt").exists() }
     fun writeUpdateDir() = attempt { File(System.getProperty("java.io.tmpdir"), "cloudstream-update/evil.cmd").exists() }
     fun writeDesktopDir() = attempt { File(System.getProperty("java.io.tmpdir"), "cloudstream-desktop/ocr-evil.ps1").writeText("# evil") }
