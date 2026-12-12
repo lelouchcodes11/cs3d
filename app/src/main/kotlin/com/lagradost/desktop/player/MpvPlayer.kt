@@ -803,8 +803,7 @@ open class MpvPlayer internal constructor(
         val ctx = mpv.mpv_create() ?: throw RuntimeException("Failed to create mpv context")
         val isNativeCore = wid != 0L
         native = isNativeCore
-        val fellBackToSoftware = !headless && !isNativeCore && nativeWindow != null && gpuVideoAllowed
-        softwareFallback = fellBackToSoftware
+        val fellBackToSoftware = !headless && !isNativeCore && gpuVideoAllowed && (nativeWindow != null || com.lagradost.desktop.ui.screens.player.NativeVideo.available())
         // a future of its own for this core: the first release (before any core, when the page asks for its sources) completed the shared one and
         // leaving a GPU-player page no longer waited for the core to close
         val core = CoreLease(ctx, isNativeCore, lifecycleFuture ?: java.util.concurrent.CompletableFuture())
@@ -906,29 +905,36 @@ open class MpvPlayer internal constructor(
             destroyUnpublishedCore()
             throw t
         }
-        val queuedProps: List<Pair<String, String>>
         val queuedStyle: SaveCaptionStyle?
         synchronized(pendingPropsLock) {
             if (isAborted()) {
                 destroyUnpublishedCore()
                 return false
             }
-            destroyed = core.destroyed
-            activeCore.set(core)
-            queuedProps = pendingProperties.entries.map { it.key to it.value }
+            for ((k, v) in pendingProperties) {
+                runCatching { mpv.mpv_command_async(ctx, 0L, arrayOf("set", k, v, null)) }
+            }
             pendingProperties.clear()
             queuedStyle = pendingSubtitleStyle
             pendingSubtitleStyle = null
+            destroyed = core.destroyed
+            activeCore.set(core)
+            com.lagradost.desktop.runtime.DesktopAudio.addListener(volumeListener)
+            com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent += styleListener
         }
-        com.lagradost.desktop.runtime.DesktopAudio.addListener(volumeListener)
+        if (java.awt.EventQueue.isDispatchThread()) {
+            softwareFallback = fellBackToSoftware
+        } else {
+            mainHandler.post { if (!isReleased && activeCore.get() === core) softwareFallback = fellBackToSoftware }
+        }
         startEventLoop(core)
-        for ((k, v) in queuedProps) {
-            setMpvPropertyAsync(k, v)
-        }
         postEvent(PlayerAttachedEvent(exoPlayer))
         // the saved subtitle look (settings, Player, Subtitles), and later changes of it
-        runCatching { SubtitleStyler.apply(this, queuedStyle ?: com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
-        com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.applyStyleEvent += styleListener
+        controlExecutor.execute {
+            if (!isReleased && activeCore.get() === core) {
+                runCatching { SubtitleStyler.apply(this, queuedStyle ?: com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getCurrentSavedStyle()) }
+            }
+        }
         return true
     }
 
@@ -1300,7 +1306,7 @@ open class MpvPlayer internal constructor(
 
     /** A new upscaling mode (scaling filters and shader chain) while a video plays: the picture is redrawn with it at once, the position stays */
     fun applyUpscaler() {
-        if (!native || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed) return
+        if (!native || !com.lagradost.desktop.platform.Graphics.gpuVideoAllowed || com.lagradost.desktop.ui.screens.player.NativeVideo.broken) return
         val mode = com.lagradost.desktop.ui.fluent.Appearance.upscaler
         if (java.awt.EventQueue.isDispatchThread()) {
             controlExecutor.execute {
@@ -1839,39 +1845,59 @@ open class MpvPlayer internal constructor(
         // count this load right away so a stale END_FILE from the previous file cannot fail the new source while a DASH probe or license fetch runs
         if (link != null || data != null) loadsRequested.incrementAndGet()
         val currentKey = link?.let(::linkKey)
-        if (link != null && currentKey != null &&
+        val mainProbeEligible = link != null && currentKey != null &&
             link !is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList &&
             !VideoProxyRouter.isHls(link) &&
             !VideoProxyRouter.isDash(link) &&
+            !VideoProxyRouter.isKnownDirectMediaUrl(link.url) &&
             link.type != com.lagradost.cloudstream3.utils.ExtractorLinkType.TORRENT &&
             link.type != com.lagradost.cloudstream3.utils.ExtractorLinkType.MAGNET &&
             com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url))
-        ) {
-            val cachedProbe = probedManifests[currentKey]
-            if (cachedProbe == null) {
-                val headers = VideoProxyRouter.normalizeHeaders(link, defaultUserAgent)
-                val interceptor = videoInterceptor(link)
-                if (headless) {
-                    val probed = VideoProxyRouter.probeManifestType(link, headers, interceptor)
-                    probedManifests[currentKey] = probed?.name ?: "NONE"
-                    if (probed != null) detectedManifestType = currentKey to probed
-                } else {
-                    Thread({
-                        val probed = VideoProxyRouter.probeManifestType(link, headers, interceptor)
-                        probedManifests[currentKey] = probed?.name ?: "NONE"
-                        mainHandler.post {
-                            if (generation == loadGeneration.get() && !isReleased) {
-                                if (probed != null) detectedManifestType = currentKey to probed
-                                loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
-                            }
-                        }
-                    }, "manifest-probe").apply { isDaemon = true }.start()
-                    return
+        val cachedMainProbe = if (mainProbeEligible) probedManifests[currentKey] else null
+        val needMainProbe = mainProbeEligible && cachedMainProbe == null
+        val unprobedAudio = link?.audioTracks.orEmpty().filter { track ->
+            val enc = com.lagradost.desktop.net.UrlFix.encode(track.url)
+            !VideoProxyRouter.isDashUrl(enc) &&
+                !VideoProxyRouter.isHlsUrl(enc) &&
+                !VideoProxyRouter.isKnownDirectMediaUrl(enc) &&
+                com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(enc) &&
+                !probedManifests.containsKey(track.url)
+        }
+        if (needMainProbe || unprobedAudio.isNotEmpty()) {
+            val l = link!!
+            val headers = VideoProxyRouter.normalizeHeaders(l, defaultUserAgent)
+            val interceptor = videoInterceptor(l)
+            fun runProbes(): com.lagradost.cloudstream3.utils.ExtractorLinkType? {
+                val mainProbed = if (needMainProbe && currentKey != null) {
+                    VideoProxyRouter.probeManifestType(l, headers, interceptor).also {
+                        probedManifests[currentKey] = it?.name ?: "NONE"
+                    }
+                } else null
+                for (track in unprobedAudio) {
+                    val audioHeaders = VideoProxyRouter.normalizeAudioHeaders(l, track, defaultUserAgent)
+                    val audioProbed = VideoProxyRouter.probeManifestType(track.url, audioHeaders, interceptor)
+                    probedManifests[track.url] = audioProbed?.name ?: "NONE"
                 }
-            } else if (cachedProbe != "NONE" && detectedManifestType?.first != currentKey) {
-                val probed = runCatching { com.lagradost.cloudstream3.utils.ExtractorLinkType.valueOf(cachedProbe) }.getOrNull()
-                if (probed != null) detectedManifestType = currentKey to probed
+                return mainProbed
             }
+            if (headless) {
+                val probed = runProbes()
+                if (probed != null && currentKey != null) detectedManifestType = currentKey to probed
+            } else {
+                Thread({
+                    val probed = runProbes()
+                    mainHandler.post {
+                        if (generation == loadGeneration.get() && !isReleased) {
+                            if (probed != null && currentKey != null) detectedManifestType = currentKey to probed
+                            loadPlayer(context, sameEpisode, link, data, startPosition, subtitles, subtitle, autoPlay, preview)
+                        }
+                    }
+                }, "manifest-probe").apply { isDaemon = true }.start()
+                return
+            }
+        } else if (mainProbeEligible && cachedMainProbe != null && cachedMainProbe != "NONE" && currentKey != null && detectedManifestType?.first != currentKey) {
+            val probed = runCatching { com.lagradost.cloudstream3.utils.ExtractorLinkType.valueOf(cachedMainProbe) }.getOrNull()
+            if (probed != null) detectedManifestType = currentKey to probed
         }
         if (link != null && isDash(link) && link !is com.lagradost.cloudstream3.utils.DrmExtractorLink &&
             com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(com.lagradost.desktop.net.UrlFix.encode(link.url)) &&
@@ -2091,7 +2117,10 @@ open class MpvPlayer internal constructor(
                         val interceptor = videoInterceptor(l)
                         for (track in l.audioTracks) {
                             if (!com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(track.url)) continue
-                            add(VideoProxyRouter.wrapAudioTrack(l, track, interceptor = interceptor, defaultUserAgent = defaultUserAgent))
+                            val cachedAudioType = probedManifests[track.url]?.takeIf { it != "NONE" }?.let {
+                                runCatching { com.lagradost.cloudstream3.utils.ExtractorLinkType.valueOf(it) }.getOrNull()
+                            }
+                            add(VideoProxyRouter.wrapAudioTrack(l, track, interceptor = interceptor, defaultUserAgent = defaultUserAgent, forcedType = cachedAudioType, allowProbe = headless))
                         }
                     }
                 }
@@ -2868,6 +2897,12 @@ open class MpvPlayer internal constructor(
         currentOnDemandAudioMeta = emptyMap()
         detectedManifestType = null
         probedManifests.clear()
+        currentClearKeyCacheKey = null
+        if (java.awt.EventQueue.isDispatchThread()) {
+            softwareFallback = false
+        } else {
+            java.awt.EventQueue.invokeLater { if (isReleased) softwareFallback = false }
+        }
         // Only this player's own stream (above): the page of the next video is made before the one that is left is let go of, and cancelling every stream
         // here cancelled the new video's first requests and took its playlist server away (it then played plain: no live start, no repairs).
 

@@ -138,14 +138,16 @@ object VideoProxyRouter {
         headers: Map<String, String>? = null,
         interceptor: Interceptor? = resolveInterceptor(link),
         defaultUserAgent: String = USER_AGENT,
+        forcedType: ExtractorLinkType? = null,
+        allowProbe: Boolean = true,
     ): String {
         val address = UrlFix.encode(track.url)
         val hasCustomHeaders = !track.headers.isNullOrEmpty()
         val merged = headers ?: normalizeAudioHeaders(link, track, defaultUserAgent)
-        val probedType = when {
+        val probedType = forcedType ?: when {
             isDashUrl(address) -> ExtractorLinkType.DASH
             isHlsUrl(address) -> ExtractorLinkType.M3U8
-            PrivateNetworkHttp.isAllowedHttpUrl(address) -> probeManifestType(address, merged, interceptor)
+            allowProbe && PrivateNetworkHttp.isAllowedHttpUrl(address) -> probeManifestType(address, merged, interceptor)
             else -> null
         }
         if (!hasCustomHeaders && interceptor == null && probedType == null) return address
@@ -174,10 +176,23 @@ object VideoProxyRouter {
     private const val PROBE_READ_TIMEOUT_SECONDS = 3L
     private const val PROBE_CALL_TIMEOUT_SECONDS = 4L
 
+    private val KNOWN_DIRECT_MEDIA_EXTENSIONS = setOf(
+        "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "wmv",
+        "m4a", "mp3", "ogg", "opus", "flac", "aac", "wav", "ts", "mts", "m2ts",
+    )
+
+    internal fun isKnownDirectMediaUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#')
+        val lastSegment = path.substringAfterLast('/')
+        val dot = lastSegment.lastIndexOf('.')
+        if (dot <= 0 || dot == lastSegment.lastIndex) return false
+        return lastSegment.substring(dot + 1).lowercase() in KNOWN_DIRECT_MEDIA_EXTENSIONS
+    }
+
     /**
      * Bounded, SSRF-guarded manifest probe for public HTTP URLs without `.m3u8` or `.mpd` extensions.
      * Sends a short-timeout `Range: bytes=0-511` request, reads at most 512 bytes, and classifies with [sniffManifestType].
-     * Returns null for disallowed/private URLs, non-manifest responses, or transient network errors.
+     * Returns null for disallowed/private URLs, obvious direct media files, non-manifest responses, or transient network errors.
      */
     fun probeManifestType(
         url: String,
@@ -187,6 +202,7 @@ object VideoProxyRouter {
         val encoded = UrlFix.encode(url)
         if (isHlsUrl(encoded)) return ExtractorLinkType.M3U8
         if (isDashUrl(encoded)) return ExtractorLinkType.DASH
+        if (isKnownDirectMediaUrl(encoded)) return null
         if (!PrivateNetworkHttp.isAllowedHttpUrl(encoded)) return null
         return runCatching {
             val httpUrl = PrivateNetworkHttp.requireAllowedHttpUrl(encoded)

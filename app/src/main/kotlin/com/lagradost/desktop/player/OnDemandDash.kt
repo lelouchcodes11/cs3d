@@ -369,7 +369,7 @@ object OnDemandDash {
                         periodPlaylistData(rep, set, repBase, periodDuration) ?: return null
                     } else {
                         val fileUrl = rep.baseUrl()?.let { resolveAllowedUrl(setBase, it) } ?: return null
-                        val dur = (periodDuration ?: 10.0).coerceAtLeast(0.001)
+                        val dur = periodDuration?.takeIf { it > 0.0 } ?: return null
                         HlsPeriod(initUrl = null, segments = listOf(fileUrl to dur), maxDurationSec = dur)
                     }
                     val lang = rep.getAttribute("lang").trim().takeIf { it.isNotEmpty() } ?: setLang

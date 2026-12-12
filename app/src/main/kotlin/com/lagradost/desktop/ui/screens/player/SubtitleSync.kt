@@ -112,7 +112,7 @@ object SubtitleSync {
                 if (job?.isActive != true && state != State.Idle) assignState(State.Idle)
             }
         }
-        if (!automatic || key == null) return
+        if (!automatic || key == null || job?.isActive == true) return
         if (key != doneFor) start(target)
     }
 
