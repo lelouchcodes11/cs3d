@@ -72,8 +72,15 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
         }
     }
 
-    LaunchedEffect(text) { vm.fetchSuggestions(text) }
-    LaunchedEffect(focused) { if (focused) vm.updateHistory() }
+    // Navigation also changes the title bar text. Only an active input needs
+    // suggestions, and only an empty input displays recent searches.
+    if (focused && !warming) {
+        LaunchedEffect(text) {
+            vm.fetchSuggestions(text)
+            if (text.isEmpty()) vm.updateHistory()
+        }
+        DisposableEffect(vm) { onDispose { vm.clearSuggestions() } }
+    }
 
     fun submit(q: String) {
         val query = q.trim()
@@ -85,6 +92,7 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
     }
 
     val rows: List<Pair<String, Boolean>> = when {
+        !focused || warming -> emptyList()
         text.length >= 2 -> suggestions.orEmpty().take(8).map { it to false }
         text.isEmpty() -> history.orEmpty().take(6).map { it.searchText to true }
         else -> emptyList()

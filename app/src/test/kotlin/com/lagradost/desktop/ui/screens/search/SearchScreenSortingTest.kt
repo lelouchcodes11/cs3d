@@ -222,6 +222,55 @@ class SearchScreenSortingTest {
     }
 
     @Test
+    fun incrementalRankingAndMergingOnlyScoreNewProviderLists() {
+        val query = "breaking bad"
+        val ranks = SearchRankCache(query)
+        val providers = buildDeterministicDataset(20, 50)
+        val current = linkedMapOf<String, ExpandableSearchList>()
+        var calls = 0
+        val score = { name: String?, words: List<String>, typed: String ->
+            calls++
+            titleTier(name, words, typed)
+        }
+        fun verify(home: String?, pins: List<String>) {
+            val snapshot = current.mapValues { it.value.copy() }
+            val actual = rankSearchResults(snapshot, query, null, home, pins, ranks, score)
+            val expected = rankSearchResults(snapshot, query, null, home, pins)
+            assertEquals(expected.keys.toList(), actual.keys.toList())
+            assertEquals(expected, actual)
+            assertEquals(buildMergedSearchResults(expected, query), buildMergedSearchResults(actual, query, ranks, score))
+        }
+        for ((key, page) in providers) {
+            current[key] = page
+            verify("Provider-15", listOf("Provider-03"))
+        }
+        verify(null, listOf("Provider-04", "Provider-01"))
+        assertEquals(1_000, calls)
+        val key = current.keys.first()
+        current[key] = ExpandableSearchList(current.getValue(key).list + item("Breaking Bad", "extra"), 2, false)
+        verify(key, emptyList())
+        assertEquals(1_051, calls)
+        current.clear()
+        verify(null, emptyList())
+        assertTrue(ranks.rows.isEmpty())
+    }
+
+    @Test
+    fun mergedGridKeepsFirstProviderForDuplicateUrlsAcrossMixedLengths() {
+        val pages = linkedMapOf(
+            "One" to listOfItems(item("Other", "same", "One")),
+            "Two" to listOfItems(item("Breaking Bad", "same", "Two"), item("Breaking Bad live", "next")),
+            "Three" to listOfItems(item("Breaking Bad", "exact"), item("Other", "last"), item("Bad Breaking", "tail")),
+        )
+        val cache = SearchRankCache("breaking bad")
+        val ranked = rankSearchResults(pages, cache.query, null, null, listOf("One"), cache)
+        val merged = buildMergedSearchResults(ranked, cache.query, cache)
+        assertEquals(listOf("exact", "next", "tail", "same", "last"), merged.map { it.url })
+        assertEquals("One", merged.single { it.url == "same" }.apiName)
+        assertEquals(buildMergedSearchResults(ranked, "other"), buildMergedSearchResults(ranked, "other", cache))
+    }
+
+    @Test
     fun benchmarkBeforeAndAfterAcrossStreamingUpdates() {
         val providerCount = 20
         val itemsPerProvider = 50

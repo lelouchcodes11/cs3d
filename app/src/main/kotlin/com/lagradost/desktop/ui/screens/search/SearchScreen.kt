@@ -1,5 +1,7 @@
 package com.lagradost.desktop.ui.screens.search
 
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.ui.search.ExpandableSearchList
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import com.lagradost.desktop.ui.fluent.smoothWheel
@@ -172,7 +174,7 @@ fun SearchScreen(route: Route.Search) {
         // built off-screen by the warm-up: the real Search page's text and results are left as they are
         if (warming) return@LaunchedEffect
         ShellState.searchText = query
-        vm.updateHistory()
+        if (query.isEmpty()) vm.updateHistory()
         // coming back to this page (Back from a title that was opened from it) shows the results it already has: the search is not made again
         if (pageState.initialized && query.isNotEmpty() && vm.lastQuery == query) {
             android.util.Log.i("SearchScreen", "back on the results of \"$query\": not searched again")
@@ -221,8 +223,9 @@ fun SearchScreen(route: Route.Search) {
         val homeProvider = com.lagradost.desktop.ui.shell.selectedHomeProvider()
         val pinnedNames = com.lagradost.desktop.net.ExtensionPriority.names
         // every extension shows up as soon as it answers; the ones without results are left out
+        val ranks = remember(query) { SearchRankCache(query) }
         val results = remember(current, query, route.only, homeProvider, pinnedNames) {
-            rankSearchResults(current.orEmpty(), query, route.only, homeProvider, pinnedNames)
+            rankSearchResults(current.orEmpty(), query, route.only, homeProvider, pinnedNames, ranks)
         }
         val searched = (total - pending.size).coerceAtLeast(0)
         val header: @Composable (androidx.compose.ui.unit.Dp) -> Unit = { inset ->
@@ -231,8 +234,8 @@ fun SearchScreen(route: Route.Search) {
 
         // one grid of every extension: titles named as typed first, then those with every word in them, then the rest (each group keeps the
         // extensions' turn-about order); in answer order alone an unrelated first answer of the first extension led the grid
-        val mergedList = remember(merged, results, query) {
-            if (merged) buildMergedSearchResults(results, query) else emptyList()
+        val mergedList = remember(merged, results, query, route.only, homeProvider, pinnedNames) {
+            if (merged) buildMergedSearchResults(results, query, ranks) else emptyList()
         }
         if (merged && mergedList.isNotEmpty()) {
             // all extensions in one grid: each card says which extension it is from (the same title came five times, "ONE PIECE · Anime", with no way to tell them apart)
@@ -250,12 +253,12 @@ fun SearchScreen(route: Route.Search) {
                 item(key = "header") { header(gutter) }
                 // extensions that found only one or two titles (a search for one film: most of them) sit side by side, a run of them in one area;
                 // each had a full-width row with one poster in it, and the page was mostly empty space to scroll through
-                val runs = ArrayList<List<Map.Entry<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>>>()
+                val runs = ArrayList<MutableList<Map.Entry<String, ExpandableSearchList>>>()
                 results.entries.forEach { e ->
                     val small = e.value.list.size <= 2
                     val last = runs.lastOrNull()
                     val lastSmall = last?.first()?.value?.let { it.list.size <= 2 } == true
-                    if (small && lastSmall) runs[runs.lastIndex] = last!! + e else runs += listOf(e)
+                    if (small && lastSmall) last.add(e) else runs.add(mutableListOf(e))
                 }
                 runs.forEach { run ->
                     if (run.size >= 2) item(key = "pack-${run.first().key}") {
@@ -274,7 +277,7 @@ fun SearchScreen(route: Route.Search) {
                                 name, Modifier.padding(horizontal = gutter),
                                 subtitle = "${list.list.size}${if (list.hasNext) "+" else ""} result${if (list.list.size == 1) "" else "s"}",
                                 onSeeAll = {
-                                    val more: (suspend () -> Pair<List<com.lagradost.cloudstream3.SearchResponse>, Boolean>)? = if (!list.hasNext) null else ({
+                                    val more: (suspend () -> Pair<List<SearchResponse>, Boolean>)? = if (!list.hasNext) null else ({
                                         // the query this page shows: a "See all" reached with Back after another search pages no further
                                         val expanded = vm.expandAndReturn(name, query)
                                         (expanded?.list?.list ?: list.list).toList() to (expanded?.hasNext ?: (vm.lastQuery == query))
@@ -317,19 +320,6 @@ fun SearchScreen(route: Route.Search) {
             }
         }
     }
-}
-
-/** Results of several extensions as one list, best matches first (the first of each extension, then the second of each, ...) */
-private fun interleave(lists: List<List<com.lagradost.cloudstream3.SearchResponse>>): List<com.lagradost.cloudstream3.SearchResponse> {
-    val out = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
-    var index = 0
-    while (true) {
-        var added = 0
-        for (sub in lists) if (sub.size > index) { out.add(sub[index]); added++ }
-        if (added == 0) break
-        index++
-    }
-    return out.distinctBy { it.url }
 }
 
 @Composable
@@ -643,11 +633,20 @@ internal fun titleTier(name: String?, words: List<String>, typed: String): Int {
     }
 }
 
-private data class RankedProvider(
+// ViewModel snapshots copy page metadata but keep each unchanged list by identity.
+// Limit reuse to the current query and the providers still in its latest snapshot.
+internal class SearchRankCache(val query: String) {
+    val rows = HashMap<String, RankedProvider>()
+}
+
+internal class RankedProvider(
     val name: String,
-    val list: com.lagradost.cloudstream3.ui.search.ExpandableSearchList,
+    val list: ExpandableSearchList,
     val bestTier: Int,
     val firstMatchIndex: Int,
+    val source: List<SearchResponse> = list.list,
+    val exactCount: Int = 0,
+    val matchCount: Int = 0,
 )
 
 /**
@@ -656,13 +655,16 @@ private data class RankedProvider(
  * and places pinned extensions first in their configured priority order.
  */
 internal fun rankSearchResults(
-    current: Map<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>,
+    current: Map<String, ExpandableSearchList>,
     query: String,
     only: String?,
     homeProvider: String?,
     pinnedNames: List<String>,
+    cache: SearchRankCache? = null,
     tierEvaluator: (name: String?, words: List<String>, typed: String) -> Int = ::titleTier,
-): Map<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList> {
+): Map<String, ExpandableSearchList> {
+    val previous = cache?.takeIf { it.query == query }?.rows
+    previous?.keys?.retainAll(current.keys)
     if (current.isEmpty()) return emptyMap()
     val words = searchWords(query)
     val typed = words.joinToString(" ")
@@ -671,14 +673,23 @@ internal fun rankSearchResults(
     var boostedHome: String? = null
     for ((providerName, expandable) in current) {
         val items = expandable.list
-        if (items.isEmpty()) continue
-        if (words.isEmpty()) {
+        if (items.isEmpty()) {
+            previous?.remove(providerName)
+            continue
+        }
+        val cached = previous?.get(providerName)
+        if (cached != null && cached.source === items &&
+            cached.list.currentPage == expandable.currentPage && cached.list.hasNext == expandable.hasNext
+        ) {
+            ranked.add(cached)
+            if (only == null && providerName == homeProvider && cached.bestTier < 2) boostedHome = providerName
+        } else if (words.isEmpty()) {
             ranked.add(RankedProvider(providerName, expandable, bestTier = 0, firstMatchIndex = 0))
             if (only == null && providerName == homeProvider) boostedHome = providerName
         } else {
-            val tier0 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
-            val tier1 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
-            val tier2 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
+            val tier0 = ArrayList<SearchResponse>()
+            val tier1 = ArrayList<SearchResponse>()
+            val tier2 = ArrayList<SearchResponse>()
             var bestTier = 2
             var firstMatchIndex = Int.MAX_VALUE
             items.forEachIndexed { index, item ->
@@ -691,12 +702,17 @@ internal fun rankSearchResults(
                     else -> tier2.add(item)
                 }
             }
-            val sortedItems = ArrayList<com.lagradost.cloudstream3.SearchResponse>(items.size).apply {
+            val sortedItems = ArrayList<SearchResponse>(items.size).apply {
                 addAll(tier0)
                 addAll(tier1)
                 addAll(tier2)
             }
-            ranked.add(RankedProvider(providerName, expandable.copy(list = sortedItems), bestTier, firstMatchIndex))
+            val row = RankedProvider(
+                providerName, expandable.copy(list = sortedItems), bestTier, firstMatchIndex,
+                items, tier0.size, tier0.size + tier1.size,
+            )
+            ranked.add(row)
+            previous?.put(providerName, row)
             if (only == null && providerName == homeProvider && bestTier < 2) boostedHome = providerName
         }
     }
@@ -719,7 +735,7 @@ internal fun rankSearchResults(
         )
     }
 
-    return LinkedHashMap<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>(sorted.size).apply {
+    return LinkedHashMap<String, ExpandableSearchList>(sorted.size).apply {
         for (provider in sorted) put(provider.name, provider.list)
     }
 }
@@ -729,31 +745,52 @@ internal fun rankSearchResults(
  * items into exact-match, all-word-match, and remaining buckets in a single linear pass.
  */
 internal fun buildMergedSearchResults(
-    results: Map<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>,
+    results: Map<String, ExpandableSearchList>,
     query: String,
+    cache: SearchRankCache? = null,
     tierEvaluator: (name: String?, words: List<String>, typed: String) -> Int = ::titleTier,
-): List<com.lagradost.cloudstream3.SearchResponse> {
+): List<SearchResponse> {
     if (results.isEmpty()) return emptyList()
-    val interleaved = interleave(results.values.map { it.list })
-    if (interleaved.isEmpty()) return emptyList()
     val words = searchWords(query)
-    if (words.isEmpty()) return interleaved
     val typed = words.joinToString(" ")
-    val tier0 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
-    val tier1 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
-    val tier2 = ArrayList<com.lagradost.cloudstream3.SearchResponse>()
-    for (item in interleaved) {
-        when (tierEvaluator(item.name, words, typed)) {
-            0 -> tier0.add(item)
-            1 -> tier1.add(item)
-            else -> tier2.add(item)
+    val ranked = cache?.takeIf { it.query == query }?.rows
+    val active = results.entries.filterTo(ArrayList()) { it.value.list.isNotEmpty() }
+    val seen = HashSet<String>()
+    val exact = ArrayList<SearchResponse>()
+    val matches = ArrayList<SearchResponse>()
+    val others = ArrayList<SearchResponse>()
+    // Visit each URL in round-robin order before grouping by relevance. A
+    // duplicate must keep the first provider's artwork and playback target.
+    var index = 0
+    while (active.isNotEmpty()) {
+        var remaining = 0
+        for (i in active.indices) {
+            val entry = active[i]
+            val items = entry.value.list
+            if (index + 1 < items.size) active[remaining++] = entry
+            val item = items[index]
+            if (!seen.add(item.url)) continue
+            val row = ranked?.get(entry.key)
+            val tier = when {
+                words.isEmpty() -> 0
+                row == null || row.list.list !== items -> tierEvaluator(item.name, words, typed)
+                index < row.exactCount -> 0
+                index < row.matchCount -> 1
+                else -> 2
+            }
+            when (tier) {
+                0 -> exact.add(item)
+                1 -> matches.add(item)
+                else -> others.add(item)
+            }
         }
+        if (remaining < active.size) active.subList(remaining, active.size).clear()
+        index++
     }
-    return ArrayList<com.lagradost.cloudstream3.SearchResponse>(interleaved.size).apply {
-        addAll(tier0)
-        addAll(tier1)
-        addAll(tier2)
-    }
+    exact.ensureCapacity(seen.size)
+    exact.addAll(matches)
+    exact.addAll(others)
+    return exact
 }
 
 /**
@@ -763,12 +800,12 @@ internal fun buildMergedSearchResults(
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun SmallResults(
-    run: List<Pair<String, com.lagradost.cloudstream3.ui.search.ExpandableSearchList>>,
+    run: List<Pair<String, ExpandableSearchList>>,
     query: String,
     cardWidth: androidx.compose.ui.unit.Dp,
     gutter: androidx.compose.ui.unit.Dp,
     seen: MutableSet<String>,
-    more: (String) -> (suspend () -> Pair<List<com.lagradost.cloudstream3.SearchResponse>, Boolean>),
+    more: (String) -> (suspend () -> Pair<List<SearchResponse>, Boolean>),
 ) {
     androidx.compose.foundation.layout.FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 30.dp),
