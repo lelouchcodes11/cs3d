@@ -24,9 +24,11 @@ class CloudflareKiller : Interceptor {
         private val ERROR_CODES = listOf(403, 503)
         private val CLOUDFLARE_SERVERS = listOf("cloudflare-nginx", "cloudflare")
         fun parseCookieMap(cookie: String): Map<String, String> {
-            return cookie.split(";").associate {
-                val split = it.split("=")
-                (split.getOrNull(0)?.trim() ?: "") to (split.getOrNull(1)?.trim() ?: "")
+            return cookie.split(";").associate { entry ->
+                val eq = entry.indexOf('=')
+                val name = if (eq >= 0) entry.substring(0, eq).trim() else ""
+                val value = if (eq >= 0) entry.substring(eq + 1).trim() else ""
+                name to value
             }.filter { it.key.isNotBlank() && it.value.isNotBlank() }
         }
     }
