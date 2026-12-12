@@ -152,23 +152,39 @@ fun ExternalTitleBar() {
 /** The bar of a maximized or fullscreen window: over the app while the pointer is at the top edge, gone the moment it leaves */
 @Composable
 fun BoxScope.RevealedTitleBar() {
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        while (true) {
-            WinChrome.pollReveal()
-            // 50 times a second only while it matters: a maximized or fullscreen window that is in front, or shows the bar. Each look is half a dozen
-            // Windows calls and a wake-up of the UI thread, and it ran at that pace for every window all the time (a window in the background:
-            // 34 ms of CPU a second, most of it this). Behind other windows the bar still comes when the pointer rests on the top edge, up to
-            // 120 ms later; a window with no hidden bar only notices being maximized within a quarter second.
-            kotlinx.coroutines.delay(
-                when {
-                    !WinChrome.autoHides -> 250L
-                    WinChrome.revealed || com.lagradost.desktop.DesktopLifecycle.windowActive -> 20L
-                    else -> 120L
+    val autoHides = WinChrome.autoHides
+    val windowActive = com.lagradost.desktop.DesktopLifecycle.windowActive
+    val activeRef = androidx.compose.runtime.remember { java.util.concurrent.atomic.AtomicBoolean(windowActive) }
+    androidx.compose.runtime.SideEffect {
+        activeRef.set(windowActive)
+    }
+    androidx.compose.runtime.LaunchedEffect(autoHides) {
+        if (!autoHides) {
+            WinChrome.resetReveal()
+            return@LaunchedEffect
+        }
+        WinChrome.invalidateGeometry()
+        val uiDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] ?: kotlinx.coroutines.Dispatchers.Main
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            while (true) {
+                val eval = WinChrome.evaluateReveal()
+                if (eval.desiredRevealed != WinChrome.revealedSnapshot()) {
+                    kotlinx.coroutines.withContext(uiDispatcher) {
+                        WinChrome.applyRevealed(eval.desiredRevealed)
+                    }
                 }
-            )
+                kotlinx.coroutines.delay(
+                    WinChrome.revealPollDelayMs(
+                        revealed = eval.desiredRevealed,
+                        nearTop = eval.nearTop,
+                        debugActive = eval.debugActive,
+                        windowActive = activeRef.get(),
+                    )
+                )
+            }
         }
     }
-    if (!WinChrome.enabled || WinChrome.pip || !WinChrome.autoHides) return
+    if (!WinChrome.enabled || WinChrome.pip || !autoHides) return
     val enter = androidx.compose.animation.slideInVertically(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(120)) { -it } + androidx.compose.animation.fadeIn(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(100))
     val exit = androidx.compose.animation.slideOutVertically(androidx.compose.animation.core.tween(70)) { -it } + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(60))
     androidx.compose.animation.AnimatedVisibility(WinChrome.revealed, Modifier.align(Alignment.TopStart).fillMaxWidth(), enter = enter, exit = exit) {
