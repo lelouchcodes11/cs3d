@@ -55,6 +55,7 @@ import com.lagradost.desktop.ui.fluent.FluentSettings
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.Icons
+import com.lagradost.desktop.ui.fluent.LowEndOverridePolicy
 import com.lagradost.desktop.ui.fluent.Motion
 import com.lagradost.desktop.ui.fluent.NavPosition
 import com.lagradost.desktop.ui.fluent.NavStyle
@@ -72,6 +73,57 @@ import com.lagradost.desktop.ui.fluent.Upscaler
 import com.lagradost.desktop.ui.fluent.contrastText
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
+
+internal var upscalerLiveDispatchOverride: (() -> Unit)? = null
+
+internal fun applyUpscalerChoice(mode: Upscaler) {
+    Appearance.upscaler = mode
+    Appearance.save()
+    val override = upscalerLiveDispatchOverride
+    if (override != null) {
+        override()
+    } else {
+        com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
+    }
+}
+
+@Composable
+private fun LowEndOverrideBelow(note: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        CautionNote(note)
+        Button(
+            "Open Performance settings",
+            { SettingsNav.page = "general" },
+            kind = ButtonKind.Standard,
+            height = 30.dp,
+        )
+    }
+}
+
+private fun GroupBuilder.lowEndCard(
+    title: String,
+    about: String,
+    keywords: String,
+    isOverridden: () -> Boolean,
+    badgeText: String,
+    noteText: String,
+    control: @Composable () -> Unit,
+) {
+    items += SettingItem(title, title, about, keywords) {
+        val overridden = isOverridden()
+        SettingsCard(
+            title = title,
+            subtitle = about,
+            titleBadge = if (overridden) {
+                { CautionBadge(badgeText) }
+            } else null,
+            below = if (overridden) {
+                { LowEndOverrideBelow(noteText) }
+            } else null,
+            trailing = control,
+        )
+    }
+}
 
 /** Settings > Appearance > Layout: where the navigation sits, corners, sizes, motion */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -146,10 +198,24 @@ fun GroupBuilder.layoutItems() {
     card("Touchscreen swipes", "Auto detects a touchscreen. Choose On if yours is not detected.", "touch finger swipe tablet scroll") {
         ComboBox(com.lagradost.desktop.ui.fluent.TouchSwipes.entries.toList(), Appearance.touchSwipes, { it.label }, { Appearance.touchSwipes = it; changed() }, minWidth = 230.dp)
     }
-    card("Animations", "Page transitions and hover effects.", "motion transitions reduce") {
+    lowEndCard(
+        title = "Animations",
+        about = "Page transitions and hover effects.",
+        keywords = "motion transitions reduce",
+        isOverridden = { LowEndOverridePolicy.current().animationsOverridden },
+        badgeText = "Reduced (Low-end PC)",
+        noteText = "Low-end PC mode is active: animations are reduced even while Full is selected.",
+    ) {
         ComboBox(Motion.entries.toList(), Appearance.motionChoice, { it.label }, { Appearance.motion = it; changed() }, minWidth = 230.dp)
     }
-    card("Zoom on hover", "Posters and dock items grow a little under the pointer.", "hover") {
+    lowEndCard(
+        title = "Zoom on hover",
+        about = "Posters and dock items grow a little under the pointer.",
+        keywords = "hover",
+        isOverridden = { LowEndOverridePolicy.current().hoverZoomOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: zoom on hover is paused while this preference stays saved.",
+    ) {
         ToggleSwitch(Appearance.hoverZoom, { Appearance.hoverZoom = it; changed() })
     }
 }
@@ -272,7 +338,7 @@ fun GroupBuilder.videoItems() {
             }
         } else null,
     ) {
-        ComboBox(Upscaler.entries.toList(), Appearance.upscaler, { it.label }, { Appearance.upscaler = it; changed() }, minWidth = 230.dp)
+        ComboBox(Upscaler.entries.toList(), Appearance.upscaler, { it.label }, { applyUpscalerChoice(it) }, minWidth = 230.dp)
     }
     card("Hardware decoding", "${Appearance.videoDecoder.detail}$hwdecNote", "green flicker glitch decoder hwdec gpu intel dxva") {
         ComboBox(com.lagradost.desktop.ui.fluent.VideoDecoder.entries.toList(), Appearance.videoDecoder, { it.label }, {
@@ -280,7 +346,14 @@ fun GroupBuilder.videoItems() {
             com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyVideoDecoder() }
         }, minWidth = 230.dp)
     }
-    card("Smooth motion", "Stops 24 and 25 fps video from juddering on a 60 Hz screen", "interpolation judder fps") {
+    lowEndCard(
+        title = "Smooth motion",
+        about = "Stops 24 and 25 fps video from juddering on a 60 Hz screen",
+        keywords = "interpolation judder fps",
+        isOverridden = { LowEndOverridePolicy.current().smoothMotionOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: smooth motion is paused while this preference stays saved.",
+    ) {
         ToggleSwitch(Appearance.smoothMotion, { Appearance.smoothMotion = it; changed() })
     }
 }
@@ -323,7 +396,14 @@ fun GroupBuilder.controlItems() {
     card("Controls safety net", "Shows the controls when they fail to appear on some PCs", "controls missing not visible hidden stuck black fail-safe fallback") {
         ToggleSwitch(Appearance.controlsGuard, { Appearance.controlsGuard = it; changed() })
     }
-    card("Seek preview", "A picture of the scene when you point at the seek bar", "thumbnail scrub bar") {
+    lowEndCard(
+        title = "Seek preview",
+        about = "A picture of the scene when you point at the seek bar",
+        keywords = "thumbnail scrub bar",
+        isOverridden = { LowEndOverridePolicy.current().seekPreviewsOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: seek preview is paused while this preference stays saved.",
+    ) {
         ToggleSwitch(Appearance.seekPreviews, { Appearance.seekPreviews = it; changed() })
     }
     card("Live TV window", "Shows how far behind live you are on the seek bar", "live tv channel rewind timeshift dvr seek bar") {

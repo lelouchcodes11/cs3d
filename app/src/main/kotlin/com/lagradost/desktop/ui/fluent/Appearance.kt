@@ -227,6 +227,70 @@ data class UpscalerStatus(
 }
 
 /**
+ * Pure effective-state and override evaluator for settings affected by Low-end PC mode ([Appearance.light]).
+ * Saved user preferences remain untouched while overrides are active.
+ */
+data class LowEndOverridePolicy(
+    val lowEndActive: Boolean,
+    val effectiveMotion: Motion,
+    val animationsOverridden: Boolean,
+    val effectiveHoverZoom: Boolean,
+    val hoverZoomOverridden: Boolean,
+    val effectiveSmoothMotion: Boolean,
+    val smoothMotionOverridden: Boolean,
+    val effectiveSeekPreviews: Boolean,
+    val seekPreviewsOverridden: Boolean,
+    val composeAheadEnabled: Boolean,
+    val composeAheadOverridden: Boolean,
+) {
+    val anyOverridden: Boolean
+        get() = animationsOverridden || hoverZoomOverridden || smoothMotionOverridden || seekPreviewsOverridden || composeAheadOverridden
+
+    companion object {
+        fun evaluate(
+            lowEndActive: Boolean,
+            motionChoice: Motion,
+            hoverZoom: Boolean,
+            smoothMotion: Boolean,
+            seekPreviews: Boolean,
+            composeAheadDisabledByProperty: Boolean = false,
+        ): LowEndOverridePolicy {
+            val animationsOverridden = lowEndActive && motionChoice == Motion.Full
+            val effectiveMotion = if (animationsOverridden) Motion.Reduced else motionChoice
+            val hoverZoomOverridden = lowEndActive && hoverZoom
+            val smoothMotionOverridden = lowEndActive && smoothMotion
+            val seekPreviewsOverridden = lowEndActive && seekPreviews
+            val composeAheadEnabled = !composeAheadDisabledByProperty && !lowEndActive
+            val composeAheadOverridden = !composeAheadDisabledByProperty && lowEndActive
+            return LowEndOverridePolicy(
+                lowEndActive = lowEndActive,
+                effectiveMotion = effectiveMotion,
+                animationsOverridden = animationsOverridden,
+                effectiveHoverZoom = hoverZoom && !lowEndActive,
+                hoverZoomOverridden = hoverZoomOverridden,
+                effectiveSmoothMotion = smoothMotion && !lowEndActive,
+                smoothMotionOverridden = smoothMotionOverridden,
+                effectiveSeekPreviews = seekPreviews && !lowEndActive,
+                seekPreviewsOverridden = seekPreviewsOverridden,
+                composeAheadEnabled = composeAheadEnabled,
+                composeAheadOverridden = composeAheadOverridden,
+            )
+        }
+
+        fun current(
+            composeAheadDisabledByProperty: Boolean = System.getProperty("cloudstream.composeahead") == "false",
+        ): LowEndOverridePolicy = evaluate(
+            lowEndActive = Appearance.light,
+            motionChoice = Appearance.motionChoice,
+            hoverZoom = Appearance.hoverZoom,
+            smoothMotion = Appearance.smoothMotion,
+            seekPreviews = Appearance.seekPreviews,
+            composeAheadDisabledByProperty = composeAheadDisabledByProperty,
+        )
+    }
+}
+
+/**
  * User customisation of the look (Settings > Appearance > Layout and style). Every value is Compose state, so the whole UI
  * follows a change at once, and is saved in the app preferences.
  */

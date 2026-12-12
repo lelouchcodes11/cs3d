@@ -43,12 +43,18 @@ fun lazyPadding(extra: State<Dp>?, top: Dp = 0.dp, bottom: Dp = 0.dp): PaddingVa
     override fun calculateBottomPadding(): Dp = bottom + (extra?.value ?: 0.dp)
 }
 
-/** How far below the window a page composes ahead: nothing at first, [step] and then twice [step] once the page has been open for a moment. Null when off (weak PC, the switch) */
+/** Whether off-screen shelf look-ahead composition should run for the current low-end mode and system property. */
+internal fun shouldComposeAhead(
+    light: Boolean = Appearance.light,
+    disabledByProperty: Boolean = System.getProperty("cloudstream.composeahead") == "false",
+): Boolean = !disabledByProperty && !light
+
+/** How far below the window a page composes ahead: nothing at first, [step] and then twice [step] once the page has been open for a moment. Null when off (Low-end PC mode, the switch) */
 @Composable
 fun rememberComposeAhead(step: Dp = 450.dp): State<Dp>? {
     // High performance: on whatever the PC, sooner, and a screenful further (the rows are ready before the wheel gets there)
     val smooth = Appearance.highPerformance
-    if (System.getProperty("cloudstream.composeahead") == "false" || (com.lagradost.desktop.platform.LowEnd.detected && !smooth)) return null
+    if (!shouldComposeAhead()) return null
     val ahead = remember { mutableStateOf(0.dp) }
     LaunchedEffect(smooth) {
         // after the page's first frames and its pictures, in steps so that the extra composition does not come as one long frame

@@ -1,0 +1,212 @@
+package com.lagradost.desktop.ui.fluent
+
+import androidx.compose.runtime.State
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.lagradost.desktop.platform.PerformanceMode
+import org.junit.After
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class LowEndOverridePolicyTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private var savedPerformance: PerformanceMode = PerformanceMode.Auto
+    private var savedMotionChoice: Motion = Motion.Full
+    private var savedHoverZoom: Boolean = true
+    private var savedSmoothMotion: Boolean = true
+    private var savedSeekPreviews: Boolean = true
+    private var savedComposeAheadProp: String? = null
+
+    @Before
+    fun saveState() {
+        savedPerformance = Appearance.performance
+        savedMotionChoice = Appearance.motionChoice
+        savedHoverZoom = Appearance.hoverZoom
+        savedSmoothMotion = Appearance.smoothMotion
+        savedSeekPreviews = Appearance.seekPreviews
+        savedComposeAheadProp = System.getProperty("cloudstream.composeahead")
+    }
+
+    @After
+    fun restoreState() {
+        Appearance.performance = savedPerformance
+        Appearance.motionChoice = savedMotionChoice
+        Appearance.hoverZoom = savedHoverZoom
+        Appearance.smoothMotion = savedSmoothMotion
+        Appearance.seekPreviews = savedSeekPreviews
+        if (savedComposeAheadProp == null) {
+            System.clearProperty("cloudstream.composeahead")
+        } else {
+            System.setProperty("cloudstream.composeahead", savedComposeAheadProp!!)
+        }
+    }
+
+    @Test
+    fun fullModeDoesNotOverrideAnyPreferences() {
+        val policy = LowEndOverridePolicy.evaluate(
+            lowEndActive = false,
+            motionChoice = Motion.Full,
+            hoverZoom = true,
+            smoothMotion = true,
+            seekPreviews = true,
+        )
+        assertFalse(policy.lowEndActive)
+        assertEquals(Motion.Full, policy.effectiveMotion)
+        assertFalse(policy.animationsOverridden)
+        assertTrue(policy.effectiveHoverZoom)
+        assertFalse(policy.hoverZoomOverridden)
+        assertTrue(policy.effectiveSmoothMotion)
+        assertFalse(policy.smoothMotionOverridden)
+        assertTrue(policy.effectiveSeekPreviews)
+        assertFalse(policy.seekPreviewsOverridden)
+        assertTrue(policy.composeAheadEnabled)
+        assertFalse(policy.composeAheadOverridden)
+        assertFalse(policy.anyOverridden)
+    }
+
+    @Test
+    fun animationsAreOverriddenOnlyWhenLightAndMotionFull() {
+        val full = LowEndOverridePolicy.evaluate(
+            lowEndActive = true,
+            motionChoice = Motion.Full,
+            hoverZoom = false,
+            smoothMotion = false,
+            seekPreviews = false,
+        )
+        assertTrue(full.animationsOverridden)
+        assertEquals(Motion.Reduced, full.effectiveMotion)
+
+        val reduced = LowEndOverridePolicy.evaluate(
+            lowEndActive = true,
+            motionChoice = Motion.Reduced,
+            hoverZoom = false,
+            smoothMotion = false,
+            seekPreviews = false,
+        )
+        assertFalse(reduced.animationsOverridden)
+        assertEquals(Motion.Reduced, reduced.effectiveMotion)
+
+        val off = LowEndOverridePolicy.evaluate(
+            lowEndActive = true,
+            motionChoice = Motion.Off,
+            hoverZoom = false,
+            smoothMotion = false,
+            seekPreviews = false,
+        )
+        assertFalse(off.animationsOverridden)
+        assertEquals(Motion.Off, off.effectiveMotion)
+    }
+
+    @Test
+    fun booleanPreferencesAreOverriddenOnlyWhenLightAndSavedTrue() {
+        val allOn = LowEndOverridePolicy.evaluate(
+            lowEndActive = true,
+            motionChoice = Motion.Reduced,
+            hoverZoom = true,
+            smoothMotion = true,
+            seekPreviews = true,
+        )
+        assertTrue(allOn.hoverZoomOverridden)
+        assertFalse(allOn.effectiveHoverZoom)
+        assertTrue(allOn.smoothMotionOverridden)
+        assertFalse(allOn.effectiveSmoothMotion)
+        assertTrue(allOn.seekPreviewsOverridden)
+        assertFalse(allOn.effectiveSeekPreviews)
+        assertFalse(allOn.composeAheadEnabled)
+        assertTrue(allOn.composeAheadOverridden)
+
+        val allOff = LowEndOverridePolicy.evaluate(
+            lowEndActive = true,
+            motionChoice = Motion.Off,
+            hoverZoom = false,
+            smoothMotion = false,
+            seekPreviews = false,
+            composeAheadDisabledByProperty = true,
+        )
+        assertFalse(allOff.hoverZoomOverridden)
+        assertFalse(allOff.smoothMotionOverridden)
+        assertFalse(allOff.seekPreviewsOverridden)
+        assertFalse(allOff.composeAheadEnabled)
+        assertFalse(allOff.composeAheadOverridden)
+        assertFalse(allOff.anyOverridden)
+    }
+
+    @Test
+    fun togglingLowEndModePreservesSavedAppearancePreferences() {
+        Appearance.motionChoice = Motion.Full
+        Appearance.hoverZoom = true
+        Appearance.smoothMotion = true
+        Appearance.seekPreviews = true
+
+        Appearance.performance = PerformanceMode.Light
+        val lightPolicy = LowEndOverridePolicy.current(composeAheadDisabledByProperty = false)
+        assertTrue(lightPolicy.lowEndActive)
+        assertTrue(lightPolicy.animationsOverridden)
+        assertTrue(lightPolicy.hoverZoomOverridden)
+        assertTrue(lightPolicy.smoothMotionOverridden)
+        assertTrue(lightPolicy.seekPreviewsOverridden)
+        assertEquals(Motion.Reduced, Appearance.motion)
+        assertFalse(Appearance.hoverZoomOn)
+        assertFalse(Appearance.smoothMotionOn)
+        assertFalse(Appearance.seekPreviewsOn)
+
+        // Saved preferences must remain intact
+        assertEquals(Motion.Full, Appearance.motionChoice)
+        assertTrue(Appearance.hoverZoom)
+        assertTrue(Appearance.smoothMotion)
+        assertTrue(Appearance.seekPreviews)
+
+        Appearance.performance = PerformanceMode.Full
+        val fullPolicy = LowEndOverridePolicy.current(composeAheadDisabledByProperty = false)
+        assertFalse(fullPolicy.lowEndActive)
+        assertFalse(fullPolicy.anyOverridden)
+        assertEquals(Motion.Full, Appearance.motion)
+        assertTrue(Appearance.hoverZoomOn)
+        assertTrue(Appearance.smoothMotionOn)
+        assertTrue(Appearance.seekPreviewsOn)
+    }
+
+    @Test
+    fun shouldComposeAheadGatesOnAppearanceLightAndSystemProperty() {
+        assertFalse(shouldComposeAhead(light = true, disabledByProperty = false))
+        assertTrue(shouldComposeAhead(light = false, disabledByProperty = false))
+        assertFalse(shouldComposeAhead(light = false, disabledByProperty = true))
+        assertFalse(shouldComposeAhead(light = true, disabledByProperty = true))
+    }
+
+    @Test
+    fun rememberComposeAheadRespondsToManualPerformanceModeAndProperty() {
+        System.clearProperty("cloudstream.composeahead")
+        Appearance.performance = PerformanceMode.Light
+
+        var latestState: State<Dp>? = null
+        compose.setContent {
+            latestState = rememberComposeAhead(step = 300.dp)
+        }
+
+        compose.waitForIdle()
+        assertNull(latestState, "PerformanceMode.Light must disable compose-ahead regardless of hardware")
+
+        Appearance.performance = PerformanceMode.Full
+        compose.waitForIdle()
+        assertNotNull(latestState, "PerformanceMode.Full must enable compose-ahead regardless of hardware")
+
+        Appearance.performance = PerformanceMode.Smooth
+        compose.waitForIdle()
+        assertNotNull(latestState, "PerformanceMode.Smooth must keep compose-ahead enabled")
+
+        System.setProperty("cloudstream.composeahead", "false")
+        Appearance.performance = PerformanceMode.Full
+        compose.waitForIdle()
+        assertNull(latestState, "-Dcloudstream.composeahead=false must disable compose-ahead")
+    }
+}
