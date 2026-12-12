@@ -193,4 +193,17 @@ class CloudflareGateHandoffTest {
             com.lagradost.desktop.runtime.AndroidRuntime.host = prevHost
         }
     }
+
+    @Test
+    fun jcefInitFailedNoticeSetsFailedPhaseAndDistinguishesFromWebView2() {
+        assertEquals(CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED, CloudflareGate.browserInitFailureReason(usesWebView2 = true))
+        assertEquals(CloudflareGate.NoticeReason.JCEF_INIT_FAILED, CloudflareGate.browserInitFailureReason(usesWebView2 = false))
+
+        assertTrue(CloudflareGate.publishNotice("linux-site.example", CloudflareGate.NoticeReason.JCEF_INIT_FAILED, "libcef.so missing"))
+        val notice = CloudflareGate.activeNotice
+        assertNotNull(notice)
+        assertEquals(CloudflareGate.NoticeReason.JCEF_INIT_FAILED, notice.reason)
+        assertEquals("libcef.so missing", notice.detail)
+        assertEquals(CloudflareGate.Phase.FAILED, CloudflareGate.phaseOf("linux-site.example"))
+    }
 }

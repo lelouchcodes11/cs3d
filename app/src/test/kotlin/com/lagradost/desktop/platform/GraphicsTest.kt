@@ -264,4 +264,36 @@ class GraphicsTest {
             Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
         }
     }
+
+    @Test
+    fun safeGraphicsAndGpuVideoAllowedWireIntoJcefRuntimeGpuPolicy() {
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        val prevProp = System.getProperty("skiko.renderApi")
+        try {
+            System.setProperty("skiko.renderApi", "OPENGL")
+            Graphics.applyAtStart(explicitProperty = true, fromArgs = null)
+            assertTrue(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+
+            // --safe-graphics disables JCEF GPU even if explicitProperty is set
+            Graphics.applyAtStart(explicitProperty = true, fromArgs = Graphics.choiceFromArgs(arrayOf("--safe-graphics")))
+            assertFalse(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+
+            // --software also disables JCEF GPU
+            Graphics.applyAtStart(explicitProperty = true, fromArgs = Graphics.choiceFromArgs(arrayOf("--software")))
+            assertFalse(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+
+            // Automatic fallback (gpuVideoAllowed == false) disables JCEF GPU
+            Graphics.setRuntimeStateForTest("OPENGL", didFallBack = true)
+            assertFalse(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+
+            // Restoring healthy renderer re-enables JCEF GPU
+            Graphics.setRuntimeStateForTest("OPENGL", didFallBack = false)
+            assertTrue(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+            if (prevProp == null) System.clearProperty("skiko.renderApi") else System.setProperty("skiko.renderApi", prevProp)
+        }
+    }
 }

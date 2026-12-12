@@ -26,7 +26,9 @@ import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.Vector
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -38,11 +40,22 @@ internal class JcefHeadless(
     private val userAgent: String?,
     private val onRequest: (HeadlessBrowser.Request) -> HeadlessBrowser.Decision,
     private val onPageFinished: ((String) -> Unit)? = null,
+    private val clientFactory: () -> CefClient = { JcefRuntime.createClient() },
+    private val browserFactory: (CefClient, String) -> CefBrowser = { c, url -> CefBrowserHeadlessOsr(c, url) },
+    private val initExecutor: Executor = executor,
 ) : HeadlessBrowser.Impl {
     companion object {
         private const val TAG = "HeadlessBrowser"
         private const val MAX_REQUEST_BODY_BYTES = 1_048_576
         private val executor = Executors.newCachedThreadPool { r -> Thread(r, "headless-browser").also { it.isDaemon = true } }
+
+        internal fun formatInitFailure(t: Throwable): String {
+            var current: Throwable = t
+            while ((current is ExecutionException || current is CompletionException) && current.cause != null) {
+                current = current.cause!!
+            }
+            return current.message?.takeIf { it.isNotBlank() } ?: current.javaClass.simpleName
+        }
 
         internal fun applyInitialEmulation(
             userAgent: String?,
@@ -339,20 +352,22 @@ internal class JcefHeadless(
     private val created = CompletableFuture<CefBrowser>()
     @Volatile override var destroyed = false
         private set
+    @Volatile override var failedReason: String? = null
+        private set
     @Volatile override var lastHttpStatusCode: Int = 0
         private set
     private val pendingHeaders = ConcurrentHashMap<String, Map<String, String>>()
     private val activeCancels: MutableSet<HeadlessBrowser.Decision.CancelToken>? = ConcurrentHashMap.newKeySet()
 
     init {
-        executor.execute {
+        initExecutor.execute {
             try {
-                val c = JcefRuntime.createClient()
+                val c = clientFactory()
                 client = c
                 c.addLifeSpanHandler(object : CefLifeSpanHandlerAdapter() {
                     override fun onAfterCreated(b: CefBrowser) {
                         if (b !== browser) return
-                        executor.execute {
+                        initExecutor.execute {
                             applyInitialEmulation(userAgent) { method, params -> devTools(b, method, params) }
                             created.complete(b)
                         }
@@ -361,11 +376,12 @@ internal class JcefHeadless(
                     override fun onBeforePopup(b: CefBrowser?, frame: CefFrame?, targetUrl: String?, targetFrameName: String?): Boolean = true
                 })
                 c.addLoadHandler(createLoadHandler({ browser }, { status -> lastHttpStatusCode = status }, onPageFinished))
-                c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, executor, activeCancels ?: ConcurrentHashMap.newKeySet(), { destroyed }, onRequest))
-                val b = CefBrowserHeadlessOsr(c, "about:blank")
+                c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, initExecutor, activeCancels ?: ConcurrentHashMap.newKeySet(), { destroyed }, onRequest))
+                val b = browserFactory(c, "about:blank")
                 browser = b
                 b.createImmediately()
             } catch (t: Throwable) {
+                failedReason = formatInitFailure(t)
                 Log.e(TAG, "Failed to create headless browser: ${Log.getStackTraceString(t)}")
                 created.completeExceptionally(t)
             }
@@ -399,12 +415,13 @@ internal class JcefHeadless(
     /** Evaluate JavaScript in the page, [callback] gets the JSON encoded result */
     override fun evaluate(script: String, callback: ((String) -> Unit)?, onError: ((String) -> Unit)?) {
         if (destroyed) {
-            if (onError != null) runCatching { onError("Headless browser destroyed") } else runCatching { callback?.invoke("null") }
+            val why = failedReason ?: "Headless browser destroyed"
+            if (onError != null) runCatching { onError(why) } else runCatching { callback?.invoke("null") }
             return
         }
         created.whenCompleteAsync({ b, err ->
             if (err != null || b == null || destroyed) {
-                val why = err?.message ?: "Headless browser unavailable"
+                val why = failedReason ?: err?.let(::formatInitFailure) ?: "Headless browser unavailable"
                 if (onError != null) runCatching { onError(why) } else runCatching { callback?.invoke("null") }
                 return@whenCompleteAsync
             }

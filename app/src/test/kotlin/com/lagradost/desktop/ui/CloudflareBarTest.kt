@@ -104,6 +104,37 @@ class CloudflareBarTest {
     }
 
     @Test
+    fun recoveryChipShowsChromiumCopyForJcefInitFailedInsteadOfWebView2() {
+        var retried = false
+        var openedSettings = false
+        val jcefNotice = CloudflareGate.HandoffNotice(
+            host = "www.animepahe.ru",
+            reason = CloudflareGate.NoticeReason.JCEF_INIT_FAILED,
+            detail = "libcef.so missing",
+        )
+        val message = recoveryChipMessage(jcefNotice)
+        assertEquals("Embedded browser (Chromium) failed to start for animepahe.ru", message)
+        assertTrue(!message.contains("WebView2", ignoreCase = true), "JCEF notice must not mention WebView2: $message")
+
+        compose.setContent {
+            FluentTheme {
+                CloudflareRecoveryChip(
+                    notice = jcefNotice,
+                    onRetry = { retried = true },
+                    onOpenSettings = { openedSettings = true },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        compose.onNodeWithText("Embedded browser (Chromium) failed to start for animepahe.ru").assertIsDisplayed()
+        compose.onNodeWithText("Retry now").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Settings").assertIsDisplayed().performClick()
+        assertTrue(retried, "Retry now must invoke onRetry for JCEF_INIT_FAILED")
+        assertTrue(openedSettings, "Settings must invoke onOpenSettings for JCEF_INIT_FAILED")
+    }
+
+    @Test
     fun cloudflareSolveBarSuppressesNoticeDuringCompletingPhase() {
         CloudflareGate.publishNotice("animepahe.ru", CloudflareGate.NoticeReason.FAILED_COOLDOWN)
         CloudflareGate.markCompleting("animepahe.ru")
@@ -213,7 +244,7 @@ class CloudflareBarTest {
     @Test
     fun renderRecoveryChipPreviewWhenRequested() {
         val outPath = System.getenv("CLOUDFLARE_SCREENSHOT_OUT") ?: System.getProperty("cloudflare.screenshot.out") ?: return
-        val scene = ImageComposeScene(width = 860, height = 280, density = Density(1f)) {
+        val scene = ImageComposeScene(width = 860, height = 340, density = Density(1f)) {
             FluentTheme {
                 Box(
                     Modifier
@@ -240,6 +271,12 @@ class CloudflareBarTest {
                         )
                         CloudflareRecoveryChip(
                             notice = CloudflareGate.HandoffNotice("animepahe.ru", CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED),
+                            onRetry = {},
+                            onOpenSettings = {},
+                            onDismiss = {},
+                        )
+                        CloudflareRecoveryChip(
+                            notice = CloudflareGate.HandoffNotice("animepahe.ru", CloudflareGate.NoticeReason.JCEF_INIT_FAILED),
                             onRetry = {},
                             onOpenSettings = {},
                             onDismiss = {},

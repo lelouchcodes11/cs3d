@@ -26,6 +26,7 @@ import com.lagradost.desktop.runtime.web.CloudflareGate
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.lagradost.desktop.runtime.web.WebCookie
 import com.lagradost.desktop.runtime.web.WebCookies
+import com.lagradost.desktop.runtime.web.WebRuntime
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -223,6 +224,7 @@ object RemoteBrowserHost {
     }
 
     @Volatile internal var viewFactory: () -> WebView = { WebView(DesktopBootstrap.activity) }
+    @Volatile internal var usesWebView2Provider: () -> Boolean = { WebRuntime.usesWebView2 }
 
     private suspend fun open(id: String, path: String): JsonNode {
         val ok = owns(path) && pages.size < MAX_PAGES && pages.values.count { it.path == path } < MAX_PER_EXTENSION && !pages.containsKey(id)
@@ -249,7 +251,7 @@ object RemoteBrowserHost {
             page.shutdown()
             val label = runCatching { APIHolder.allProviders.toList().firstOrNull { it.sourcePlugin == path }?.name }.getOrNull()
                 ?: File(path).nameWithoutExtension.ifBlank { "extension" }
-            CloudflareGate.publishNotice(label, CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED)
+            CloudflareGate.publishNotice(label, CloudflareGate.browserInitFailureReason(usesWebView2Provider()))
         }
         return mapper.createObjectNode().put("ok", made)
     }

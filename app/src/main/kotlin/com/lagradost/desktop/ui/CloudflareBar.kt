@@ -138,6 +138,8 @@ internal fun recoveryChipMessage(notice: CloudflareGate.HandoffNotice): String {
             com.lagradost.desktop.i18n.Tr.f("Edge WebView2 is unavailable for {0} — install WebView2 Runtime", site)
         CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED ->
             com.lagradost.desktop.i18n.Tr.f("Edge WebView2 failed to start for {0}", site)
+        CloudflareGate.NoticeReason.JCEF_INIT_FAILED ->
+            com.lagradost.desktop.i18n.Tr.f("Embedded browser (Chromium) failed to start for {0}", site)
     }
 }
 
@@ -151,7 +153,8 @@ internal fun CloudflareRecoveryChip(
     val c = Fluent.colors
     val shape = RoundedCornerShape(50)
     val isFailure = notice.reason == CloudflareGate.NoticeReason.WEBVIEW2_MISSING ||
-        notice.reason == CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED
+        notice.reason == CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED ||
+        notice.reason == CloudflareGate.NoticeReason.JCEF_INIT_FAILED
     val iconGlyph = if (isFailure) Icons.Error else Icons.Warning
     val iconTint = if (isFailure) c.critical else c.caution
     val labelStyle = Fluent.type.caption.copy(fontWeight = FontWeight.Medium)
@@ -187,7 +190,8 @@ internal fun CloudflareRecoveryChip(
             }
             CloudflareGate.NoticeReason.CANCELLED_COOLDOWN,
             CloudflareGate.NoticeReason.FAILED_COOLDOWN,
-            CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED -> {
+            CloudflareGate.NoticeReason.WEBVIEW2_INIT_FAILED,
+            CloudflareGate.NoticeReason.JCEF_INIT_FAILED -> {
                 ButtonBase(
                     onClick = onRetry,
                     kind = ButtonKind.Accent,
