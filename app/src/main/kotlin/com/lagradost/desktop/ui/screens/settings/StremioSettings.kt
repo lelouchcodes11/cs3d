@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.DesktopPlatform
+import com.lagradost.desktop.iptv.IptvPlaylists
 import com.lagradost.desktop.stremio.StremioAddon
 import com.lagradost.desktop.stremio.StremioAddons
 import com.lagradost.desktop.stremio.StremioClient
@@ -58,10 +59,11 @@ import kotlinx.coroutines.withContext
 @Composable
 fun StremioPage() {
     val c = Fluent.colors
-    // load saved add-on manifests and torrent preferences off the UI thread instead of during composition
+    // load saved add-on manifests, IPTV playlists, and torrent preferences off the UI thread instead of during composition
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             StremioAddons.load()
+            IptvPlaylists.load()
             TorrentEngine.load()
         }
     }

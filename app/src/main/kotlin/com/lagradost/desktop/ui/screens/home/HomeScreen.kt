@@ -252,6 +252,7 @@ fun HomeScreen() {
             val bookmarksShown = bookmarks?.second?.isNotEmpty() == true
             if (resumeShown) {
                 item(key = "resume") {
+                    LaunchedEffect(Unit) { com.lagradost.desktop.stats.ResumeExtras.loadAsync() }
                     Column(Modifier.let { if (resumeShown) it.climb() else it }.reveal("home/$apiName/resume", 60).padding(bottom = space)) {
                         if (skin != null) com.lagradost.desktop.ui.fluent.SkinRowHeader(skin, "Continue watching", Modifier.padding(horizontal = gutter), onSeeAll = { Navigator.go(Route.History) })
                         else com.lagradost.desktop.ui.fluent.RichSectionHeader("Continue watching", Modifier.padding(horizontal = gutter), onSeeAll = { Navigator.go(Route.History) })
