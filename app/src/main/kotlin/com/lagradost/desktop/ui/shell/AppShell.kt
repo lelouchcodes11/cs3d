@@ -964,9 +964,7 @@ internal fun ToastLayer() {
     }
 }
 
-internal val brandLogo by lazy {
-    runCatching { androidx.compose.ui.graphics.painter.BitmapPainter(Thread.currentThread().contextClassLoader.getResourceAsStream("app-icon.png")!!.use { androidx.compose.ui.res.loadImageBitmap(it) }, filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium) }.getOrNull()
-}
+internal val brandLogo get() = com.lagradost.desktop.ui.components.brandLogo()
 
 /** The app's mark at the top of the rail; the name joins it when the rail is open */
 @Composable

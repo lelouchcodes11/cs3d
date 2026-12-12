@@ -13,12 +13,9 @@ import javax.imageio.ImageIO
 object AppIcon {
     private val SIZES = intArrayOf(16, 20, 24, 32, 40, 48, 64, 128, 256)
 
-    @Volatile
-    private var prepared: List<BufferedImage>? = null
-
-    private val logoLock = Any()
-    @Volatile
-    private var logoFuture: CompletableFuture<ImageBitmap?>? = null
+    private val started = java.util.concurrent.atomic.AtomicBoolean()
+    private val logo = CompletableFuture<ImageBitmap?>()
+    private val icons = CompletableFuture<List<BufferedImage>?>()
 
     /** Own identity for the taskbar (not "java"), so the window shows its own icon and groups under it */
     fun setAppId() {
@@ -31,33 +28,18 @@ object AppIcon {
      * during first composition stalled StartupReveal.
      */
     fun prepareAsync() {
-        val future = synchronized(logoLock) {
-            logoFuture ?: CompletableFuture<ImageBitmap?>().also { logoFuture = it }
-        }
-        if (future.isDone) return
+        if (!started.compareAndSet(false, true)) return
         Thread({
             val bytes = runCatching { readIconBytes() }.getOrNull()
-            if (bytes == null) {
-                future.complete(null)
-                return@Thread
-            }
-            future.complete(runCatching { decodeBitmap(bytes) }.getOrNull())
-            prepared = runCatching { buildFromBytes(bytes) }.getOrNull()
+            logo.complete(bytes?.let { runCatching { decodeBitmap(it) }.getOrNull() })
+            icons.complete(bytes?.let { runCatching { buildFromBytes(it) }.getOrNull() })
         }, "app-icon").apply { isDaemon = true }.start()
     }
 
-    /** Returns the pre-decoded Compose logo bitmap, waiting on the in-flight async decode or decoding once on demand. */
+    /** Splash, caption and navigation share a single decoded bitmap. */
     fun logoBitmap(): ImageBitmap? {
-        val existing = logoFuture
-        if (existing != null) return runCatching { existing.get() }.getOrNull()
-        val decoded = runCatching {
-            val bytes = readIconBytes() ?: return null
-            decodeBitmap(bytes)
-        }.getOrNull()
-        val future = synchronized(logoLock) {
-            logoFuture ?: CompletableFuture.completedFuture(decoded).also { logoFuture = it }
-        }
-        return runCatching { future.get() }.getOrNull()
+        prepareAsync()
+        return runCatching { logo.get() }.getOrNull()
     }
 
     private fun readIconBytes(): ByteArray? =
@@ -66,21 +48,14 @@ object AppIcon {
     private fun decodeBitmap(bytes: ByteArray): ImageBitmap =
         ByteArrayInputStream(bytes).use { loadImageBitmap(it) }
 
-    private fun build(): List<BufferedImage>? {
-        val bytes = readIconBytes() ?: return null
-        return buildFromBytes(bytes)
-    }
-
     private fun buildFromBytes(bytes: ByteArray): List<BufferedImage>? {
         val source = ByteArrayInputStream(bytes).use { ImageIO.read(it) } ?: return null
-        return SIZES.map { scale(source, it) }
-    }
-
-    /** Halving steps and a final bicubic one: no jagged edges at 16 px, and fast */
-    private fun scale(source: BufferedImage, size: Int): BufferedImage {
+        // Each smaller size uses the same halving steps. Build those intermediate images only once.
         var current = source
-        while (current.width / 2 >= size) current = draw(current, current.width / 2)
-        return draw(current, size)
+        return SIZES.reversed().map { size ->
+            while (current.width / 2 >= size) current = draw(current, current.width / 2)
+            draw(current, size)
+        }.asReversed()
     }
 
     private fun draw(source: BufferedImage, size: Int): BufferedImage = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB).also { out ->
@@ -92,9 +67,11 @@ object AppIcon {
     }
 
     fun install(window: Window) {
-        runCatching {
-            val images = prepared ?: build() ?: return
-            window.iconImages = images
+        prepareAsync()
+        icons.thenAccept { images ->
+            if (images != null) java.awt.EventQueue.invokeLater {
+                runCatching { window.iconImages = images }
+            }
         }
     }
 }

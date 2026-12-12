@@ -2,6 +2,7 @@ package com.lagradost.desktop
 
 import android.util.Log
 import androidx.preference.PreferenceManager
+import kotlinx.coroutines.delay
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.desktop.runtime.AndroidRuntime
@@ -28,13 +29,16 @@ object Warmups {
             val prefs = PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
             val usedLastRun = prefs.getBoolean(KEY_JCEF_USED, false)
             // JcefRuntime sets it again when it starts in this run
-            prefs.edit().putBoolean(KEY_JCEF_USED, false).apply()
+            if (usedLastRun) prefs.edit().putBoolean(KEY_JCEF_USED, false).apply()
             if (usedLastRun && System.getProperty("cloudstream.jcefearly") == "true" && !com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) {
                 Log.i(TAG, "Chromium was needed in the last run: starting it now")
                 JcefRuntime.startAsync()
             }
         }
-        Thread({ runCatching { work() } }, "warm-up-start").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1; start() }
+        ioSafe {
+            com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame()
+            work()
+        }
     }
 
     /** Remembers that Chromium was needed in this run (called by JcefRuntime when it starts) */
@@ -49,10 +53,9 @@ object Warmups {
     }
 
     private fun work() {
-        kotlinx.coroutines.runBlocking { com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame() }
         // the bundled Chromium of older versions left about 560 MB in the data folder (its files and its profile); with WebView2 they are unused
-        if (com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) Thread({
-            Thread.sleep(20_000)
+        if (com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) ioSafe {
+            delay(20_000)
             for (name in listOf("jcef", "webview")) {
                 val dir = java.io.File(AndroidRuntime.dataDir, name)
                 if (dir.isDirectory) {
@@ -60,9 +63,12 @@ object Warmups {
                     Log.i(TAG, "old Chromium folder $name removed: $ok")
                 }
             }
-        }, "old-chromium-cleanup").apply { isDaemon = true; priority = Thread.MIN_PRIORITY; start() }
+        }
         // the GPU player's video window class gets its black background before the first video (else that opens with a white flash)
-        Thread({ runCatching { Thread.sleep(2_500); com.lagradost.desktop.ui.screens.player.NativeVideo.warmUp() } }, "video-window-warm-up").apply { isDaemon = true; priority = Thread.MIN_PRIORITY; start() }
+        if (DesktopPlatform.isWindows) ioSafe {
+            delay(2_500)
+            com.lagradost.desktop.ui.screens.player.NativeVideo.warmUp()
+        }
         // the subtitle fonts (copied out and their family names read from the files): the first video did this on the UI thread, ~30 % of its stall
         timed("subtitle fonts") { com.lagradost.desktop.player.SubtitleStyler.prepareFonts() }
         // the configured upscaler's GLSL shaders (unpacked to disk ahead of the first video)
@@ -88,13 +94,11 @@ object Warmups {
             for (read in reads) runCatching { read() }
         }
         // extension files that the list of installed extensions lost (see PluginManager.adoptDownloadedPlugins) come back a little after the start
-        Thread({
-            runCatching {
-                Thread.sleep(25_000)
-                val n = kotlinx.coroutines.runBlocking { com.lagradost.cloudstream3.plugins.PluginManager.adoptUnlistedPlugins(DesktopBootstrap.activity) }
-                if (n > 0) android.util.Log.i("Warmups", "$n extensions taken back into the list of installed ones")
-            }
-        }, "adopt-plugins").apply { isDaemon = true; priority = Thread.MIN_PRIORITY; start() }
+        ioSafe {
+            delay(25_000)
+            val n = com.lagradost.cloudstream3.plugins.PluginManager.adoptUnlistedPlugins(DesktopBootstrap.activity)
+            if (n > 0) Log.i(TAG, "$n extensions taken back into the list of installed ones")
+        }
         // new episodes of the titles with the bell on (looked for after startup reveal, then every few hours)
         if (com.lagradost.desktop.platform.MultiInstance.number == 1) {
             ioSafe {

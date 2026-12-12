@@ -120,7 +120,9 @@ fun UiImageView(
 
 
 private val appLogo by lazy {
-    runCatching { androidx.compose.ui.graphics.painter.BitmapPainter(Thread.currentThread().contextClassLoader.getResourceAsStream("app-icon.png")!!.use { androidx.compose.ui.res.loadImageBitmap(it) }, filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium) }.getOrNull()
+    com.lagradost.desktop.platform.AppIcon.logoBitmap()?.let {
+        androidx.compose.ui.graphics.painter.BitmapPainter(it, filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium)
+    }
 }
 
 /** The app's logo as a painter (null if the resource is missing) */

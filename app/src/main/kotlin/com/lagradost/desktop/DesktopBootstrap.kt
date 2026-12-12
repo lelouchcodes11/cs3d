@@ -67,6 +67,12 @@ import java.security.Security
  * of the upstream MainActivity.onCreate (network clients, provider settings, plugin loading).
  */
 object DesktopBootstrap {
+    internal fun installConscrypt() {
+        runCatching {
+            if (Security.getProvider("Conscrypt") == null) Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1)
+        }
+    }
+
     private const val TAG = "DesktopBootstrap"
 
     @Volatile
@@ -123,7 +129,7 @@ object DesktopBootstrap {
     /** Initialise the runtime and the application object (no activity yet) */
     fun initApplication(dataDir: File? = null) {
         if (!appInitialised.compareAndSet(false, true)) return
-        runCatching { Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) } // before OkHttp is first used, see main()
+        installConscrypt() // before OkHttp is first used, see main()
         if (dataDir != null) AndroidRuntime.init(dataDir) else AndroidRuntime.init()
         // a new data folder after an update (a fresh portable copy, a wiped install folder) gets the settings of the last version back
         if (dataDir == null) {
@@ -136,15 +142,15 @@ object DesktopBootstrap {
         // Chromium (WebView) is needed by few extensions and its start takes the UI thread for about two seconds (it pumps its message loop there),
         // so it starts when an extension first asks for it (JcefRuntime.await), not in the background of every session.
         // libmpv is loaded early (the first Play must not wait for it).
-        Thread({
-            Thread.sleep(5_000)
+        ioSafe {
+            kotlinx.coroutines.delay(5_000)
             // libmpv (115 MB of code, then its own memory) is loaded ahead of the first Play, unless the PC is short of memory: with little free
             // memory Windows compresses and pages, which is what freezes every window; then it loads when a video is first opened
             val freeMb = runCatching { (java.lang.management.ManagementFactory.getOperatingSystemMXBean() as com.sun.management.OperatingSystemMXBean).freeMemorySize / 1_048_576 }.getOrDefault(Long.MAX_VALUE)
             if (freeMb >= 1500) runCatching { com.lagradost.desktop.player.Mpv.INSTANCE } else android.util.Log.i("Startup", "libmpv is not preloaded: only $freeMb MB of memory free")
             // the answer needs a PowerShell run (0.5 to 3 s): asked first by the Accounts settings page on the UI thread, it froze the window
             runCatching { com.lagradost.desktop.WindowsHello.isAvailable() }
-        }, "warm-up-delayed").apply { isDaemon = true }.start()
+        }
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
             Security.addProvider(BouncyCastleProvider())
         }
@@ -165,7 +171,7 @@ object DesktopBootstrap {
 
     /** Headless tools (ExtensionHarness): the runtime, the application and a MainActivity instance */
     fun init(dataDir: File? = null): MainActivity {
-        runCatching { Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) } // before OkHttp is first used, see main()
+        installConscrypt() // before OkHttp is first used, see main()
         if (dataDir != null) AndroidRuntime.init(dataDir) else AndroidRuntime.init()
         TrustStore.installAsync(AndroidRuntime.dataDir)
         // Bundled Chromium (JCEF) starts lazily on first HeadlessBrowser or WebView demand;
@@ -252,7 +258,7 @@ object DesktopBootstrap {
      * security providers, application, and activity context without synchronously constructing [IndexedResourceTable].
      */
     fun initWorker(dataDir: File): MainActivity {
-        runCatching { Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) }
+        installConscrypt()
         AndroidRuntime.init(dataDir)
         TrustStore.installAsync(AndroidRuntime.dataDir)
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {

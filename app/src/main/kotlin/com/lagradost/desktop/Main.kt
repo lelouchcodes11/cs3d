@@ -63,16 +63,6 @@ fun main(args: Array<String>) {
     // device is a known cause of the whole screen flickering for a moment when a Java window opens on a PC with an old graphics driver. Must be set
     // before the first AWT class is touched; `-Dsun.java2d.d3d=true` on the command line brings it back.
     if (System.getProperty("sun.java2d.d3d") == null) System.setProperty("sun.java2d.d3d", "false")
-    // Conscrypt must be the first TLS provider before OkHttp is touched for the first time: OkHttp picks its platform (and with it the way
-    // HTTP/2 is negotiated) once. Otherwise every connection of the app stayed on HTTP/1.1 (also the DoH lookups: "Incorrect protocol: http/1.1")
-    runCatching { java.security.Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) }
-    com.lagradost.desktop.platform.AppIcon.setAppId()
-    com.lagradost.desktop.platform.AppIcon.prepareAsync()
-    // the engine's start (UI thread) would otherwise initialise this one after the other: the JSON mappers
-    Thread({
-        runCatching { Class.forName("com.lagradost.cloudstream3.MainAPIKt") }
-    }, "warm-up").apply { isDaemon = true }.start()
-    DesktopBootstrap.preloadResourceIndexAsync()
     val startedAt = System.currentTimeMillis()
     com.lagradost.desktop.platform.StartupProfile.mark("main() entered")
     // a restarted instance waits for the previous process to exit (lock, data directory, ports)
@@ -92,6 +82,18 @@ fun main(args: Array<String>) {
             exitProcess(1)
         }
     }
+
+    // Forwarded links exit above without loading the UI, TLS provider, JSON mappers or resource table.
+    // Conscrypt must be the first TLS provider before OkHttp is touched for the first time: OkHttp picks its platform (and with it the way
+    // HTTP/2 is negotiated) once. Otherwise every connection of the app stayed on HTTP/1.1 (also the DoH lookups: "Incorrect protocol: http/1.1")
+    DesktopBootstrap.installConscrypt()
+    com.lagradost.desktop.platform.AppIcon.setAppId()
+    com.lagradost.desktop.platform.AppIcon.prepareAsync()
+    // the engine's start (UI thread) would otherwise initialise this one after the other: the JSON mappers
+    Thread({
+        runCatching { Class.forName("com.lagradost.cloudstream3.MainAPIKt") }
+    }, "warm-up").apply { isDaemon = true }.start()
+    DesktopBootstrap.preloadResourceIndexAsync()
 
     // "Reset app" (Settings > Updates & backup): the reset the last run asked for happens before a setting, the log or an extension is opened
     if (com.lagradost.desktop.platform.MultiInstance.number == 1) com.lagradost.desktop.platform.ResetApp.applyPending()

@@ -186,7 +186,7 @@ fun StartupReveal(content: @Composable () -> Unit) {
         val first = withFrameNanos { it }
         var previous = first
         var lastPause = first
-        while (true) {
+        while (!gone) {
             val now = withFrameNanos { it }
             frames++
             val gapMs = (now - previous) / 1_000_000
