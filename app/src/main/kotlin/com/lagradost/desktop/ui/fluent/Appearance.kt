@@ -136,8 +136,39 @@ enum class Upscaler(val label: String, val detail: String, val scaler: String, v
 
     fun isHeavyOnLowEnd(lowEndActive: Boolean = Appearance.light): Boolean = lowEndActive && load >= HEAVY_UPSCALER_LOAD
 
+    /** Effective upscaler when Low-end PC mode is active: heavy modes (load >= 2) are capped without mutating saved preferences */
+    fun effectiveForLowEnd(lowEndActive: Boolean = Appearance.light): Upscaler =
+        if (isHeavyOnLowEnd(lowEndActive)) LOW_END_CAP else this
+
+    /** Effective upscaler after both Low-end PC mode capping and any runtime GPU governor step-down */
+    fun resolveEffective(
+        lowEndActive: Boolean = Appearance.light,
+        governorCap: Upscaler? = null,
+    ): Upscaler {
+        val lowEndEffective = effectiveForLowEnd(lowEndActive)
+        val cap = governorCap ?: return lowEndEffective
+        return if (tier(cap) < tier(lowEndEffective)) cap else lowEndEffective
+    }
+
     companion object {
         const val HEAVY_UPSCALER_LOAD = 2
+        val LOW_END_CAP: Upscaler = Sharp
+
+        internal fun tier(mode: Upscaler): Int = when (mode) {
+            Off -> 0
+            Sharp -> 1
+            Quality, Fsr -> 2
+            Anime4kA, Anime4kB, Anime4kC -> 3
+            Anime4kAHq -> 4
+        }
+
+        internal fun stepDown(mode: Upscaler): Upscaler? = when (mode) {
+            Anime4kAHq -> Anime4kA
+            Anime4kA, Anime4kB, Anime4kC -> Fsr
+            Fsr, Quality -> Sharp
+            Sharp -> Off
+            Off -> null
+        }
     }
 }
 
@@ -167,10 +198,17 @@ data class UpscalerStatus(
     val fellBack: Boolean,
     val canApplyLive: Boolean,
     val nativePlayerPref: Boolean = false,
+    val effectiveMode: Upscaler = mode,
+    val cappedByLowEnd: Boolean = false,
+    val cappedByGovernor: Boolean = false,
 ) {
     /** Compact mode name matching PlayerMenu rows */
     val shortModeLabel: String
         get() = mode.label.substringBefore(" (").substringBefore(", ")
+
+    /** Compact name of the active/effective mode after any low-end or governor cap */
+    val effectiveShortModeLabel: String
+        get() = effectiveMode.label.substringBefore(" (").substringBefore(", ")
 
     /** Summary shown in PlayerMenu > More settings > Upscaling */
     fun playerMenuSummary(): String = when (state) {
@@ -180,7 +218,11 @@ data class UpscalerStatus(
         UpscalerEffectiveState.Off -> Upscaler.Off.label
         UpscalerEffectiveState.InactiveNativePlayerOff -> "Off (GPU player off)"
         UpscalerEffectiveState.PendingNextVideo -> "Next video · $shortModeLabel"
-        UpscalerEffectiveState.Active -> shortModeLabel
+        UpscalerEffectiveState.Active -> when {
+            cappedByGovernor -> "$effectiveShortModeLabel (GPU load)"
+            cappedByLowEnd -> "$effectiveShortModeLabel (Low-end PC)"
+            else -> shortModeLabel
+        }
     }
 
     /** Short status line for Settings > General > Performance link card */
@@ -195,7 +237,12 @@ data class UpscalerStatus(
         UpscalerEffectiveState.InactiveNativePlayerOff -> "$shortModeLabel is saved, but Native GPU player is off"
         UpscalerEffectiveState.PendingNextVideo -> "$shortModeLabel will start on the next video"
         UpscalerEffectiveState.Off -> if (nativePlayerPref) "Native GPU player is on · Upscaling is off" else "Standard player · Upscaling is off"
-        UpscalerEffectiveState.Active -> if (heavyOnLowEnd) "$shortModeLabel active · Heavy GPU load in Low-end PC mode" else "Active: $shortModeLabel"
+        UpscalerEffectiveState.Active -> when {
+            cappedByGovernor -> "$effectiveShortModeLabel active · $shortModeLabel capped for GPU load"
+            cappedByLowEnd -> "$effectiveShortModeLabel active · $shortModeLabel capped in Low-end PC mode"
+            heavyOnLowEnd -> "$shortModeLabel active · Heavy GPU load in Low-end PC mode"
+            else -> "Active: $shortModeLabel"
+        }
     }
 
     companion object {
@@ -208,6 +255,7 @@ data class UpscalerStatus(
             fellBack: Boolean = false,
             isWindows: Boolean = true,
             nativeBroken: Boolean = false,
+            governorCap: Upscaler? = null,
         ): UpscalerStatus {
             val state = when {
                 !isWindows -> UpscalerEffectiveState.UnsupportedPlatform
@@ -219,6 +267,10 @@ data class UpscalerStatus(
                 activeSessionNative == false -> UpscalerEffectiveState.PendingNextVideo
                 else -> UpscalerEffectiveState.Active
             }
+            val lowEndEffective = upscaler.effectiveForLowEnd(lowEndActive)
+            val effectiveMode = upscaler.resolveEffective(lowEndActive = lowEndActive, governorCap = governorCap)
+            val cappedByLowEnd = lowEndEffective != upscaler
+            val cappedByGovernor = effectiveMode != lowEndEffective
             return UpscalerStatus(
                 state = state,
                 mode = upscaler,
@@ -226,6 +278,9 @@ data class UpscalerStatus(
                 fellBack = fellBack,
                 canApplyLive = isWindows && gpuVideoAllowed && !nativeBroken && activeSessionNative == true,
                 nativePlayerPref = nativePlayerPref,
+                effectiveMode = effectiveMode,
+                cappedByLowEnd = cappedByLowEnd,
+                cappedByGovernor = cappedByGovernor,
             )
         }
 
@@ -238,6 +293,7 @@ data class UpscalerStatus(
             fellBack = com.lagradost.desktop.platform.Graphics.fellBack,
             isWindows = com.lagradost.desktop.DesktopPlatform.isWindows,
             nativeBroken = com.lagradost.desktop.ui.screens.player.NativeVideo.broken,
+            governorCap = com.lagradost.desktop.player.PlaybackGovernor.upscalerCap,
         )
     }
 }
@@ -258,9 +314,11 @@ data class LowEndOverridePolicy(
     val seekPreviewsOverridden: Boolean,
     val composeAheadEnabled: Boolean,
     val composeAheadOverridden: Boolean,
+    val effectiveUpscaler: Upscaler = Upscaler.Off,
+    val upscalerOverridden: Boolean = false,
 ) {
     val anyOverridden: Boolean
-        get() = animationsOverridden || hoverZoomOverridden || smoothMotionOverridden || seekPreviewsOverridden || composeAheadOverridden
+        get() = animationsOverridden || hoverZoomOverridden || smoothMotionOverridden || seekPreviewsOverridden || composeAheadOverridden || upscalerOverridden
 
     companion object {
         fun evaluate(
@@ -270,6 +328,7 @@ data class LowEndOverridePolicy(
             smoothMotion: Boolean,
             seekPreviews: Boolean,
             composeAheadDisabledByProperty: Boolean = false,
+            upscaler: Upscaler = Upscaler.Off,
         ): LowEndOverridePolicy {
             val animationsOverridden = lowEndActive && motionChoice == Motion.Full
             val effectiveMotion = if (animationsOverridden) Motion.Reduced else motionChoice
@@ -278,6 +337,8 @@ data class LowEndOverridePolicy(
             val seekPreviewsOverridden = lowEndActive && seekPreviews
             val composeAheadEnabled = !composeAheadDisabledByProperty && !lowEndActive
             val composeAheadOverridden = !composeAheadDisabledByProperty && lowEndActive
+            val effectiveUpscaler = upscaler.effectiveForLowEnd(lowEndActive)
+            val upscalerOverridden = effectiveUpscaler != upscaler
             return LowEndOverridePolicy(
                 lowEndActive = lowEndActive,
                 effectiveMotion = effectiveMotion,
@@ -290,6 +351,8 @@ data class LowEndOverridePolicy(
                 seekPreviewsOverridden = seekPreviewsOverridden,
                 composeAheadEnabled = composeAheadEnabled,
                 composeAheadOverridden = composeAheadOverridden,
+                effectiveUpscaler = effectiveUpscaler,
+                upscalerOverridden = upscalerOverridden,
             )
         }
 
@@ -302,6 +365,7 @@ data class LowEndOverridePolicy(
             smoothMotion = Appearance.smoothMotion,
             seekPreviews = Appearance.seekPreviews,
             composeAheadDisabledByProperty = composeAheadDisabledByProperty,
+            upscaler = Appearance.upscaler,
         )
     }
 }

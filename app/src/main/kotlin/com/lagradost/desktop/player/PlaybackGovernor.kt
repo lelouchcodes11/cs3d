@@ -27,6 +27,8 @@ class PlaybackGovernor(
     private val onStillSlow: () -> Unit,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onUpscalerStep: ((com.lagradost.desktop.ui.fluent.Upscaler) -> Unit)? = null,
+    private val clockNs: () -> Long = System::nanoTime,
 ) {
     companion object {
         private const val TAG = "PlaybackGovernor"
@@ -38,12 +40,33 @@ class PlaybackGovernor(
         /** The step reached in this run of the app; a new video starts there (never below 1 on a PC with the light look: no frame blending, frames may be dropped) */
         val level: Int get() = maxOf(stepped, if (com.lagradost.desktop.ui.fluent.Appearance.light) 1 else 0)
 
+        /** True when low-end mode or a runtime governor step-down signals background workers to defer/pause */
+        val isOverloaded: Boolean get() = level > 0
+
+        /** Runtime upscaler ceiling set after consecutive frame-drop windows on a native GPU core (never mutates Appearance.upscaler) */
+        @Volatile
+        var upscalerCap: com.lagradost.desktop.ui.fluent.Upscaler? = null
+            private set
+
         @Volatile
         private var suggested = false
+
+        /** Effective upscaler after both Low-end PC mode capping and any native GPU governor step-down */
+        fun effectiveUpscaler(
+            requested: com.lagradost.desktop.ui.fluent.Upscaler = com.lagradost.desktop.ui.fluent.Appearance.upscaler,
+            lowEndActive: Boolean = com.lagradost.desktop.ui.fluent.Appearance.light,
+        ): com.lagradost.desktop.ui.fluent.Upscaler = requested.resolveEffective(
+            lowEndActive = lowEndActive,
+            governorCap = upscalerCap,
+        )
 
         /** Dev: set the step by hand (`/player?perf=2`), 0 undoes them for the next video */
         fun force(value: Int) {
             stepped = value.coerceIn(0, MAX_LEVEL)
+            if (value <= 0) {
+                upscalerCap = null
+                suggested = false
+            }
         }
     }
 
@@ -55,6 +78,7 @@ class PlaybackGovernor(
     private var appliedLevel = -1
     private var lastSerial = -1
     private var lastDropped = -1L
+    private var lastNativeSampleNs = -1L
     private var slowWindows = 0
 
     /** The last decision, for the diagnostics */
@@ -103,6 +127,68 @@ class PlaybackGovernor(
         appliedLevel = l
     }
 
+    private suspend fun sampleMpv(p: MpvPlayer): MpvSample = withContext(ioDispatcher) {
+        val dropped = (p.getMpvPropertyString("frame-drop-count")?.toLongOrNull() ?: 0L) +
+            (p.getMpvPropertyString("decoder-frame-drop-count")?.toLongOrNull() ?: 0L)
+        val fps = p.getMpvPropertyString("container-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
+            ?: p.getMpvPropertyString("estimated-vf-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
+        val cache = p.getMpvPropertyString("paused-for-cache") == "yes"
+        MpvSample(dropped, fps, cache)
+    }
+
+    private suspend fun checkNative(p: MpvPlayer) {
+        val nowNs = clockNs()
+        val sample = sampleMpv(p)
+        val prevNs = lastNativeSampleNs
+        lastNativeSampleNs = nowNs
+        val before = lastDropped
+        lastDropped = sample.dropped
+        val fps = sample.fps
+        val cache = sample.cache
+        val secs = if (prevNs > 0L) (nowNs - prevNs) / 1_000_000_000.0 else 0.0
+        val playing = withContext(mainDispatcher) { isPlaying() }
+        // paused, loading, waiting for the network, or nothing to compare with: not a measure of GPU load
+        if (before < 0 || prevNs <= 0L || !playing || cache || fps == null || secs <= 0.0) {
+            slowWindows = 0
+            lastNote = "GPU player: not measured (playing=$playing cache=$cache fps=$fps)"
+            return
+        }
+        val dropDelta = (sample.dropped - before).coerceAtLeast(0L)
+        val dropRatio = dropDelta / (fps * secs)
+        val currentEffective = effectiveUpscaler()
+        val behind = dropRatio > 0.10
+        lastNote = "GPU player level $level (${currentEffective.name}): %.0f fps, %d dropped in %.1f s (%.0f %%)".format(fps, dropDelta, secs, dropRatio * 100)
+        if (!behind) { slowWindows = 0; return }
+        if (++slowWindows < 2) return
+        slowWindows = 0
+        val nextUpscaler = com.lagradost.desktop.ui.fluent.Upscaler.stepDown(currentEffective)
+        if (nextUpscaler != null) {
+            upscalerCap = nextUpscaler
+            if (level < MAX_LEVEL) stepped = level + 1
+            val newLevel = level
+            Log.w(TAG, "GPU playback overloaded ($lastNote): upscaler -> ${nextUpscaler.name}, level $newLevel")
+            withContext(ioDispatcher) {
+                p.applyUpscaler(nextUpscaler)
+                applyMpv(p, newLevel)
+            }
+            appliedLevel = newLevel
+            lastDropped = -1L
+            lastNativeSampleNs = -1L
+            withContext(mainDispatcher) {
+                if (onUpscalerStep != null) onUpscalerStep.invoke(nextUpscaler) else onStep(newLevel)
+            }
+        } else if (level < MAX_LEVEL) {
+            stepped = level + 1
+            val newLevel = level
+            Log.w(TAG, "GPU playback still overloaded at Off ($lastNote): level $newLevel")
+            withContext(ioDispatcher) { applyMpv(p, newLevel) }
+            appliedLevel = newLevel
+            lastDropped = -1L
+            lastNativeSampleNs = -1L
+            withContext(mainDispatcher) { onStep(newLevel) }
+        }
+    }
+
     /** Called about every five seconds while a video page is open */
     suspend fun check() {
         val p = MpvPlayer.active ?: return
@@ -113,21 +199,18 @@ class PlaybackGovernor(
             withContext(ioDispatcher) { applyMpv(p, l) }
             appliedLevel = l
             lastDropped = -1L
+            lastNativeSampleNs = -1L
             slowWindows = 0
         }
-        if (p.native) { lastNote = "GPU player: nothing to do"; return }
+        if (p.native) {
+            checkNative(p)
+            return
+        }
         val serial = surface.stats.windowSerial
         if (serial == lastSerial) return
         lastSerial = serial
 
-        val sample = withContext(ioDispatcher) {
-            val dropped = (p.getMpvPropertyString("frame-drop-count")?.toLongOrNull() ?: 0L) +
-                (p.getMpvPropertyString("decoder-frame-drop-count")?.toLongOrNull() ?: 0L)
-            val fps = p.getMpvPropertyString("container-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
-                ?: p.getMpvPropertyString("estimated-vf-fps")?.toDoubleOrNull()?.takeIf { it > 1.0 }
-            val cache = p.getMpvPropertyString("paused-for-cache") == "yes"
-            MpvSample(dropped, fps, cache)
-        }
+        val sample = sampleMpv(p)
         val before = lastDropped
         lastDropped = sample.dropped
         val fps = sample.fps

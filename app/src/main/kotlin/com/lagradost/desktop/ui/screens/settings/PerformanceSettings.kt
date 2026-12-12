@@ -61,6 +61,9 @@ internal fun setPerformanceMode(mode: PerformanceMode) {
     if (wasLight != Appearance.light || wasHigh != Appearance.highPerformance) {
         com.lagradost.desktop.platform.HighPerformance.applyMode(Appearance.light, Appearance.highPerformance)
     }
+    if (wasLight != Appearance.light) {
+        com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
+    }
 }
 
 /** Settings > General > Performance: the low-end PC mode and the renderer that draws the window. The lines of a description are translated one by one. */

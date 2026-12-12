@@ -36,6 +36,7 @@ object SubtitleSync {
     internal interface SyncTarget {
         val isReleased: Boolean
         val subtitleDelayMs: Long
+        val isPlaybackHealthy: Boolean get() = true
         fun setSubtitleDelay(ms: Long)
         fun showSubtitleNote(text: String)
     }
@@ -46,6 +47,8 @@ object SubtitleSync {
     private const val PREF = "desktop_sub_autosync"
     private const val BIN_MS = 100
     private const val MAX_SHIFT_BINS = 120 // 12 s
+    /** Minimum buffer headroom ahead of playback before automatic subtitle sync spawns a background reader */
+    internal const val MIN_AUTO_SYNC_BUFFER_MS = 15_000L
     /** How much sound is read ahead of the position (seconds of video) */
     private const val AHEAD_SECONDS = 150.0
 
@@ -54,6 +57,11 @@ object SubtitleSync {
     internal var mainImmediateDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
     internal var activePlayerProvider: () -> Any? = { MpvPlayer.active }
     internal var keyProvider: () -> String? = ::key
+    internal var lowEndActiveProvider: () -> Boolean = { com.lagradost.desktop.ui.fluent.Appearance.light }
+    internal var governorLevelProvider: () -> Int = { com.lagradost.desktop.player.PlaybackGovernor.level }
+    internal var pausedForCacheProvider: () -> Boolean = {
+        MpvPlayer.active?.getMpvPropertyString("paused-for-cache") == "yes"
+    }
     internal var readAheadProvider: suspend (Any, Long) -> Pair<Int?, String?> = { player, delayMs ->
         readAhead(player as MpvPlayer, delayMs)
     }
@@ -79,6 +87,10 @@ object SubtitleSync {
     private fun PlayerSession.asSyncTarget(): SyncTarget = object : SyncTarget {
         override val isReleased: Boolean get() = this@asSyncTarget.isReleased
         override val subtitleDelayMs: Long get() = this@asSyncTarget.subtitleDelayMs
+        override val isPlaybackHealthy: Boolean
+            get() = this@asSyncTarget.status == com.lagradost.cloudstream3.ui.player.CSPlayerLoading.IsPlaying &&
+                this@asSyncTarget.loadingText == null &&
+                (this@asSyncTarget.bufferedMs - this@asSyncTarget.positionMs) >= MIN_AUTO_SYNC_BUFFER_MS
         override fun setSubtitleDelay(ms: Long) = this@asSyncTarget.setSubtitleDelay(ms)
         override fun showSubtitleNote(text: String) = this@asSyncTarget.showSubtitleNote(text)
     }
@@ -112,8 +124,13 @@ object SubtitleSync {
                 if (job?.isActive != true && state != State.Idle) assignState(State.Idle)
             }
         }
-        if (!automatic || key == null || job?.isActive == true) return
-        if (key != doneFor) start(target)
+        if (!automatic || key == null || job?.isActive == true || key == doneFor) return
+        // defer automatic background audio read-ahead during low-end mode, governor overload, or unhealthy/buffering playback
+        if (lowEndActiveProvider() || governorLevelProvider() > 0) return
+        val healthy = withContext(mainImmediateDispatcher) { !target.isReleased && target.isPlaybackHealthy }
+        if (!healthy) return
+        if (withContext(ioDispatcher) { pausedForCacheProvider() }) return
+        start(target)
     }
 
     private fun key(): String? {
@@ -239,6 +256,9 @@ object SubtitleSync {
         mainImmediateDispatcher = Dispatchers.Main.immediate
         activePlayerProvider = { MpvPlayer.active }
         keyProvider = ::key
+        lowEndActiveProvider = { com.lagradost.desktop.ui.fluent.Appearance.light }
+        governorLevelProvider = { com.lagradost.desktop.player.PlaybackGovernor.level }
+        pausedForCacheProvider = { MpvPlayer.active?.getMpvPropertyString("paused-for-cache") == "yes" }
         readAheadProvider = { player, delayMs -> readAhead(player as MpvPlayer, delayMs) }
         onStateWrite = null
         automaticState = false

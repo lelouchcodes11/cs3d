@@ -114,7 +114,7 @@ class PlayerSession(
     val player = CS3IPlayer()
     val surface = MpvSurfaceView(ctx)
 
-    /** Lowers the cost of the picture, step by step, on a PC that can not keep up (standard player only) */
+    /** Lowers the cost of the picture, step by step, on a PC that can not keep up */
     val governor = com.lagradost.desktop.player.PlaybackGovernor(
         surface,
         isPlaying = { status == CSPlayerLoading.IsPlaying && loadingText == null },
@@ -160,6 +160,10 @@ class PlayerSession(
                     },
                 )
             }
+        },
+        onUpscalerStep = { mode ->
+            val shortLabel = mode.label.substringBefore(" (").substringBefore(", ")
+            showHud(Icons.Warning, "GPU overloaded: upscaling lowered to $shortLabel")
         },
     )
 
@@ -1114,7 +1118,13 @@ class PlayerSession(
     private var thumbsFor: String? = null
 
     private fun maybeStartThumbs(position: Long, duration: Long, meta: ResultEpisode?) {
-        if (!com.lagradost.desktop.ui.fluent.Appearance.seekPreviewsOn || com.lagradost.desktop.ui.fluent.Appearance.light || released) return
+        if (!shouldAllowSeekThumbsStart(
+                seekPreviewsOn = com.lagradost.desktop.ui.fluent.Appearance.seekPreviewsOn,
+                lowEndActive = com.lagradost.desktop.ui.fluent.Appearance.light,
+                governorLevel = com.lagradost.desktop.player.PlaybackGovernor.level,
+                released = released,
+            )
+        ) return
         val source = player.thumbSource ?: return
         if (source.url == thumbsFor) return
         // wait until playback itself has run smoothly for 10 s and built a 20 s buffer ahead (on resume, position is already > 8 s
@@ -1128,7 +1138,13 @@ class PlayerSession(
         seekThumbs = com.lagradost.desktop.player.SeekThumbs(
             source,
             duration,
-            shouldPause = { status != CSPlayerLoading.IsPlaying || (bufferedMs - positionMs) < 15_000L },
+            shouldPause = {
+                shouldPauseSeekThumbs(
+                    isPlaying = status == CSPlayerLoading.IsPlaying,
+                    bufferHeadroomMs = bufferedMs - positionMs,
+                    governorLevel = com.lagradost.desktop.player.PlaybackGovernor.level,
+                )
+            },
         ).also { it.start() }
     }
 
@@ -2775,6 +2791,19 @@ class PlayerSession(
 
         /** The position has come to a seek's place when the time behind the edge is within this of what it was to be */
         const val LIVE_LANDED_MS = 5_000L
+
+        internal fun shouldAllowSeekThumbsStart(
+            seekPreviewsOn: Boolean,
+            lowEndActive: Boolean,
+            governorLevel: Int,
+            released: Boolean,
+        ): Boolean = seekPreviewsOn && !lowEndActive && governorLevel <= 0 && !released
+
+        internal fun shouldPauseSeekThumbs(
+            isPlaying: Boolean,
+            bufferHeadroomMs: Long,
+            governorLevel: Int,
+        ): Boolean = !isPlaying || bufferHeadroomMs < 15_000L || governorLevel > 0
     }
 }
 

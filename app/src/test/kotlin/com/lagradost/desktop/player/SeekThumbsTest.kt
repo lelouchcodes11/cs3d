@@ -115,4 +115,78 @@ class SeekThumbsTest {
         assertTrue(ranOnEdt.get(), "Default SeekThumbs dispatcher should increment ready on the AWT EDT")
         thumbs.close()
     }
+
+    @Test
+    fun decodeFrameSingleDecodesLetterboxedJpegWithSkiaAndDetectsBars() {
+        // Encode a 160x90 JPEG with 20px black bars top/bottom and a bright center region
+        val bitmap = org.jetbrains.skia.Bitmap().apply {
+            allocN32Pixels(160, 90)
+        }
+        val canvas = org.jetbrains.skia.Canvas(bitmap)
+        val black = org.jetbrains.skia.Paint().apply { color = 0xFF000000.toInt() }
+        val bright = org.jetbrains.skia.Paint().apply { color = 0xFFE0E0E0.toInt() }
+        try {
+            canvas.drawRect(org.jetbrains.skia.Rect.makeXYWH(0f, 0f, 160f, 90f), black)
+            canvas.drawRect(org.jetbrains.skia.Rect.makeXYWH(0f, 20f, 160f, 50f), bright)
+        } finally {
+            black.close()
+            bright.close()
+            canvas.close()
+        }
+        val jpegBytes = org.jetbrains.skia.Image.makeFromBitmap(bitmap).use { img ->
+            img.encodeToData(org.jetbrains.skia.EncodedImageFormat.JPEG, 90)!!.bytes
+        }
+        bitmap.close()
+
+        val thumbs = SeekThumbs(
+            source = source(),
+            durationMs = 120_000L,
+            dispatchUi = { it.run() },
+        )
+        val decoded = thumbs.decodeFrame(jpegBytes)
+        assertEquals(160, decoded.width)
+        assertEquals(90, decoded.height)
+        assertEquals(160 to 90, thumbs.frameSize())
+        val content = thumbs.content()
+        assertNotNull(content, "Letterboxed JPEG must report cropped content bounds")
+        assertTrue(content[1] in 16..24, "Expected top bar around y=20, got ${content[1]}")
+        assertTrue(content[3] in 66..74, "Expected bottom bar around y=70, got ${content[3]}")
+        thumbs.close()
+    }
+
+    @Test
+    fun seekThumbsGatingDefersAndPausesWhenGovernorIsOverloaded() {
+        assertTrue(
+            com.lagradost.desktop.ui.screens.player.PlayerSession.shouldAllowSeekThumbsStart(
+                seekPreviewsOn = true,
+                lowEndActive = false,
+                governorLevel = 0,
+                released = false,
+            ),
+        )
+        assertTrue(
+            !com.lagradost.desktop.ui.screens.player.PlayerSession.shouldAllowSeekThumbsStart(
+                seekPreviewsOn = true,
+                lowEndActive = false,
+                governorLevel = 1,
+                released = false,
+            ),
+            "Overloaded governor must defer starting SeekThumbs",
+        )
+        assertTrue(
+            !com.lagradost.desktop.ui.screens.player.PlayerSession.shouldPauseSeekThumbs(
+                isPlaying = true,
+                bufferHeadroomMs = 20_000L,
+                governorLevel = 0,
+            ),
+        )
+        assertTrue(
+            com.lagradost.desktop.ui.screens.player.PlayerSession.shouldPauseSeekThumbs(
+                isPlaying = true,
+                bufferHeadroomMs = 20_000L,
+                governorLevel = 1,
+            ),
+            "Overloaded governor must pause active SeekThumbs",
+        )
+    }
 }

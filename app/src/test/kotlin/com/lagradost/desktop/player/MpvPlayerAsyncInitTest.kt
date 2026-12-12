@@ -606,4 +606,122 @@ class MpvPlayerAsyncInitTest {
             assertTrue(fake.useAfterFreeErrors.isEmpty())
         }
     }
+
+    @Test
+    fun initMpvIfNeededConfiguresShaderCacheAndCapsHeavyUpscalerInLowEndMode() {
+        val prevPerf = Appearance.performance
+        val prevApi = com.lagradost.desktop.platform.Graphics.api
+        val prevFellBack = com.lagradost.desktop.platform.Graphics.fellBack
+        val prevNote = com.lagradost.desktop.platform.Graphics.note
+        try {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
+            PlaybackGovernor.force(0)
+            Appearance.performance = com.lagradost.desktop.platform.PerformanceMode.Light
+
+            withAsyncGlobals(nativeWindow = { 0xCAFE1L }, upscaler = Upscaler.Anime4kA) {
+                val fake = AsyncFakeMpv()
+                val player = MpvPlayer(fake)
+                assertTrue(player.initMpvIfNeeded())
+
+                val opts = fake.optionSetCalls.associate { it.second to it.third }
+                assertEquals("yes", opts["gpu-shader-cache"])
+                val cacheDirPath = opts["gpu-shader-cache-dir"]
+                assertTrue(!cacheDirPath.isNullOrBlank(), "gpu-shader-cache-dir must be configured")
+                val cacheDir = java.io.File(cacheDirPath)
+                assertTrue(cacheDir.isDirectory && cacheDir.canWrite(), "shader cache dir must exist and be writable: $cacheDir")
+                assertTrue(
+                    cacheDir.toPath().normalize().startsWith(com.lagradost.desktop.runtime.AndroidRuntime.dataDir.toPath().normalize()),
+                    "shader cache dir must live under AndroidRuntime.dataDir",
+                )
+
+                // Low-end mode caps Anime4kA to Sharp (no Anime4K GLSL shaders) without mutating saved preference
+                assertEquals("spline36", opts["scale"])
+                assertEquals("", opts["glsl-shaders"], "Low-end mode must not load Anime4K GLSL shaders")
+                assertEquals(Upscaler.Anime4kA, Appearance.upscaler, "Saved Appearance.upscaler must stay Anime4kA")
+
+                player.release()
+                player.destroyed.get(5, TimeUnit.SECONDS)
+            }
+
+            // Full mode preserves Anime4K GLSL shaders
+            Appearance.performance = com.lagradost.desktop.platform.PerformanceMode.Full
+            withAsyncGlobals(nativeWindow = { 0xCAFE2L }, upscaler = Upscaler.Anime4kA) {
+                val fake = AsyncFakeMpv()
+                val player = MpvPlayer(fake)
+                assertTrue(player.initMpvIfNeeded())
+
+                val opts = fake.optionSetCalls.associate { it.second to it.third }
+                assertTrue(opts["glsl-shaders"].orEmpty().contains("Anime4K_"), "Full mode must keep Anime4K shaders")
+
+                player.release()
+                player.destroyed.get(5, TimeUnit.SECONDS)
+            }
+        } finally {
+            PlaybackGovernor.force(0)
+            Appearance.performance = prevPerf
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
+
+    @Test
+    fun applyUpscalerSkipsUnchangedKeysOnSameCoreAndResetsOnNewCore() {
+        val prevPerf = Appearance.performance
+        val prevApi = com.lagradost.desktop.platform.Graphics.api
+        val prevFellBack = com.lagradost.desktop.platform.Graphics.fellBack
+        val prevNote = com.lagradost.desktop.platform.Graphics.note
+        try {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
+            PlaybackGovernor.force(0)
+            Appearance.performance = com.lagradost.desktop.platform.PerformanceMode.Full
+
+            withAsyncGlobals(nativeWindow = { 0xBEEF1L }, upscaler = Upscaler.Off) {
+                val fake = AsyncFakeMpv()
+                val player = MpvPlayer(fake)
+                assertTrue(player.initMpvIfNeeded())
+                fake.propertySetCalls.clear()
+
+                // First apply sets all 6 keys
+                player.applyUpscaler(Upscaler.Anime4kA)
+                assertEquals(6, fake.propertySetCalls.size)
+
+                // Re-applying the same mode skips all unchanged keys
+                fake.propertySetCalls.clear()
+                player.applyUpscaler(Upscaler.Anime4kA)
+                assertEquals(emptyList(), fake.propertySetCalls)
+
+                // Stepping from Anime4kA -> Fsr only changes glsl-shaders
+                fake.propertySetCalls.clear()
+                player.applyUpscaler(Upscaler.Fsr)
+                assertEquals(listOf("glsl-shaders"), fake.propertySetCalls.map { it.second })
+
+                // Stepping from Fsr -> Sharp only clears glsl-shaders
+                fake.propertySetCalls.clear()
+                player.applyUpscaler(Upscaler.Sharp)
+                assertEquals(listOf("glsl-shaders" to ""), fake.propertySetCalls.map { it.second to it.third })
+
+                // Stepping from Sharp -> Off updates the 5 filter keys and skips unchanged glsl-shaders=""
+                fake.propertySetCalls.clear()
+                player.applyUpscaler(Upscaler.Off)
+                assertEquals(
+                    setOf("scale", "cscale", "dscale", "correct-downscaling", "sigmoid-upscaling"),
+                    fake.propertySetCalls.map { it.second }.toSet(),
+                )
+
+                // After release + new core, tracked keys reset so apply writes all 6 keys again
+                player.release()
+                player.destroyed.get(5, TimeUnit.SECONDS)
+                assertTrue(player.initMpvIfNeeded())
+                fake.propertySetCalls.clear()
+                player.applyUpscaler(Upscaler.Off)
+                assertEquals(6, fake.propertySetCalls.size)
+
+                player.release()
+                player.destroyed.get(5, TimeUnit.SECONDS)
+            }
+        } finally {
+            PlaybackGovernor.force(0)
+            Appearance.performance = prevPerf
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
 }

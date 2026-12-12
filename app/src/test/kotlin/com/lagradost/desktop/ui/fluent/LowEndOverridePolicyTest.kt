@@ -24,6 +24,7 @@ class LowEndOverridePolicyTest {
     private var savedHoverZoom: Boolean = true
     private var savedSmoothMotion: Boolean = true
     private var savedSeekPreviews: Boolean = true
+    private var savedUpscaler: Upscaler = Upscaler.Off
     private var savedComposeAheadProp: String? = null
 
     @Before
@@ -33,6 +34,7 @@ class LowEndOverridePolicyTest {
         savedHoverZoom = Appearance.hoverZoom
         savedSmoothMotion = Appearance.smoothMotion
         savedSeekPreviews = Appearance.seekPreviews
+        savedUpscaler = Appearance.upscaler
         savedComposeAheadProp = System.getProperty("cloudstream.composeahead")
     }
 
@@ -43,6 +45,7 @@ class LowEndOverridePolicyTest {
         Appearance.hoverZoom = savedHoverZoom
         Appearance.smoothMotion = savedSmoothMotion
         Appearance.seekPreviews = savedSeekPreviews
+        Appearance.upscaler = savedUpscaler
         if (savedComposeAheadProp == null) {
             System.clearProperty("cloudstream.composeahead")
         } else {
@@ -208,5 +211,52 @@ class LowEndOverridePolicyTest {
         Appearance.performance = PerformanceMode.Full
         compose.waitForIdle()
         assertNull(latestState, "-Dcloudstream.composeahead=false must disable compose-ahead")
+    }
+
+    @Test
+    fun heavyUpscalersAreCappedInLowEndModeWithoutMutatingSavedPreference() {
+        for (mode in Upscaler.entries) {
+            val full = LowEndOverridePolicy.evaluate(
+                lowEndActive = false,
+                motionChoice = Motion.Off,
+                hoverZoom = false,
+                smoothMotion = false,
+                seekPreviews = false,
+                composeAheadDisabledByProperty = true,
+                upscaler = mode,
+            )
+            assertEquals(mode, full.effectiveUpscaler)
+            assertFalse(full.upscalerOverridden)
+
+            val light = LowEndOverridePolicy.evaluate(
+                lowEndActive = true,
+                motionChoice = Motion.Off,
+                hoverZoom = false,
+                smoothMotion = false,
+                seekPreviews = false,
+                composeAheadDisabledByProperty = true,
+                upscaler = mode,
+            )
+            if (mode.load >= Upscaler.HEAVY_UPSCALER_LOAD) {
+                assertEquals(Upscaler.LOW_END_CAP, light.effectiveUpscaler)
+                assertTrue(light.upscalerOverridden)
+                assertTrue(light.anyOverridden)
+            } else {
+                assertEquals(mode, light.effectiveUpscaler)
+                assertFalse(light.upscalerOverridden)
+            }
+        }
+
+        Appearance.upscaler = Upscaler.Anime4kA
+        Appearance.performance = PerformanceMode.Light
+        val currentLight = LowEndOverridePolicy.current(composeAheadDisabledByProperty = true)
+        assertEquals(Upscaler.Sharp, currentLight.effectiveUpscaler)
+        assertTrue(currentLight.upscalerOverridden)
+        assertEquals(Upscaler.Anime4kA, Appearance.upscaler, "Saved Appearance.upscaler must remain intact")
+
+        Appearance.performance = PerformanceMode.Full
+        val currentFull = LowEndOverridePolicy.current(composeAheadDisabledByProperty = true)
+        assertEquals(Upscaler.Anime4kA, currentFull.effectiveUpscaler)
+        assertFalse(currentFull.upscalerOverridden)
     }
 }
