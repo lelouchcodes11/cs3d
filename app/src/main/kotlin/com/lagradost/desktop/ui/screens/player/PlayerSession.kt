@@ -340,8 +340,6 @@ class PlayerSession(
     private var released = false
     /** Still being built: set until the last line of the class has run (see the init block at its end) */
     private var constructing = true
-    /** The first source of this page has been handed to the player (see loadLink) */
-    private var firstBeginDone = false
     val isReleased: Boolean get() = released
     private var audioApplied = false
     private val removers = mutableListOf<() -> Unit>()
@@ -764,12 +762,7 @@ class PlayerSession(
             playingTorrent = false
             torrentStatus = null
             TorrentEngine.release(this)
-            // the first video of the page: mpv starts in an event of its own, after the frame that shows the page. Together they made one frame of
-            // 70-170 ms right as the page changed (the shake of the first video after a start); the later sources load at once
-            if (!firstBeginDone) {
-                firstBeginDone = true
-                java.awt.EventQueue.invokeLater { if (!released && selectedLink == link) begin(url) }
-            } else begin(url)
+            begin(url)
             return
         }
         // a magnet / torrent source: the engine finds the peers and gives the player an address on this PC to play
@@ -2674,14 +2667,14 @@ class PlayerSession(
      * 20 s). Returns false when this is not a native page, there is nothing to wait for.
      */
     fun closeThen(done: () -> Unit): Boolean {
-        if (!player.native || released) return false
+        if ((!player.native && !player.isInitializing) || released) return false
         if (closing) return true
         closing = true
         val fired = java.util.concurrent.atomic.AtomicBoolean(false)
         val go = { if (fired.compareAndSet(false, true)) java.awt.EventQueue.invokeLater(done) }
         Thread({ runCatching { Thread.sleep(20_000) }; go() }, "player-close-timeout").apply { isDaemon = true; start() }
-        player.destroyed.thenRun { go() }
         runCatching { release() }.onFailure { android.util.Log.w("PlayerSession", "release failed: $it") }
+        player.destroyed.thenRun { go() }
         return true
     }
 

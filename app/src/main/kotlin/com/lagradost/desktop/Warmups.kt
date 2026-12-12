@@ -63,6 +63,13 @@ object Warmups {
         Thread({ runCatching { Thread.sleep(2_500); com.lagradost.desktop.ui.screens.player.NativeVideo.warmUp() } }, "video-window-warm-up").apply { isDaemon = true; priority = Thread.MIN_PRIORITY; start() }
         // the subtitle fonts (copied out and their family names read from the files): the first video did this on the UI thread, ~30 % of its stall
         timed("subtitle fonts") { com.lagradost.desktop.player.SubtitleStyler.prepareFonts() }
+        // the configured upscaler's GLSL shaders (unpacked to disk ahead of the first video)
+        timed("upscaling shaders") {
+            val mode = com.lagradost.desktop.ui.fluent.Appearance.upscaler
+            if (mode != com.lagradost.desktop.ui.fluent.Upscaler.Off) {
+                com.lagradost.desktop.player.Upscaling.shaders(mode)
+            }
+        }
         // the XML files of the app's strings (a page's first string waited for them)
         timed("resources") { DesktopBootstrap.resourceIndex().warm(AndroidRuntime.context.resources.configuration) }
         // the saved lists the first pages read: parsing their JSON the first time includes setting up Jackson for the classes
