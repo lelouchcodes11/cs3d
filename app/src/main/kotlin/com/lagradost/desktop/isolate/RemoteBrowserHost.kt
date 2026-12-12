@@ -668,10 +668,18 @@ object RemoteBrowserHost {
         if (pages.remove(page.id, page).not()) return
         page.closed = true
         main.post {
-            hideWindow(page)
             runCatching { page.view.destroy() }
+            hideWindow(page)
             page.shutdown()
         }
+    }
+
+    internal fun registerPageForTest(id: String, path: String, view: WebView, dialog: CheckDialog) {
+        val page = Page(id, path).apply {
+            this.view = view
+            this.dialog = dialog
+        }
+        pages[id] = page
     }
 
     @Volatile private var sweeping = false
