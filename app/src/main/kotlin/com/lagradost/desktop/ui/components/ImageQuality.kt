@@ -14,6 +14,9 @@ import coil3.request.Options
 import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Precision
+import com.lagradost.desktop.platform.HighPerformance
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.Codec
@@ -44,9 +47,11 @@ internal object ImageQuality {
         try {
             while (current.width >= w * 2 && current.height >= h * 2) {
                 val half = draw(current, current.width / 2, current.height / 2, SamplingMode.LINEAR)
-                half.setImmutable()
-                val next = Image.makeFromBitmap(half)
-                half.close()
+                if (half.width == w && half.height == h) return half
+                val next = half.use {
+                    it.setImmutable()
+                    Image.makeFromBitmap(it)
+                }
                 if (owned) current.close()
                 current = next
                 owned = true
@@ -66,7 +71,7 @@ internal object ImageQuality {
      * The picture of [codec] decoded at 1/2, 1/4 or 1/8 of its size (the codec scales while it decodes) as long as that is still at least [w] x [h];
      * null when it is not worth it or the format cannot (the caller then decodes it whole). Same look as the halving loop: a box average, made by the decoder.
      */
-    fun reducedDecode(codec: org.jetbrains.skia.Codec, srcW: Int, srcH: Int, w: Int, h: Int): Image? {
+    fun reducedDecode(codec: Codec, srcW: Int, srcH: Int, w: Int, h: Int): Bitmap? {
         var denom = 1
         while (denom < 8 && srcW / (denom * 2) >= w && srcH / (denom * 2) >= h) denom *= 2
         if (denom == 1) return null
@@ -75,24 +80,50 @@ internal object ImageQuality {
             bitmap.allocN32Pixels((srcW + denom - 1) / denom, (srcH + denom - 1) / denom, false)
             codec.readPixels(bitmap)
             bitmap.setImmutable()
-            Image.makeFromBitmap(bitmap)
-        } catch (_: Throwable) {
-            null
-        } finally {
+            bitmap
+        } catch (_: Exception) {
             bitmap.close()
+            null
         }
     }
 
     private fun draw(image: Image, w: Int, h: Int, sampling: SamplingMode): Bitmap {
         val bitmap = Bitmap()
-        bitmap.allocN32Pixels(w, h, false)
-        val canvas = Canvas(bitmap)
         try {
-            canvas.drawImageRect(image, Rect.makeWH(image.width.toFloat(), image.height.toFloat()), Rect.makeWH(w.toFloat(), h.toFloat()), sampling, null, true)
-        } finally {
-            canvas.close()
+            bitmap.allocN32Pixels(w, h, false)
+            Canvas(bitmap).use { canvas ->
+                canvas.drawImageRect(image, Rect.makeWH(image.width.toFloat(), image.height.toFloat()), Rect.makeWH(w.toFloat(), h.toFloat()), sampling, null, true)
+            }
+            return bitmap
+        } catch (t: Throwable) {
+            bitmap.close()
+            throw t
         }
-        return bitmap
+    }
+
+    /** Reuse an exact-size decoder result directly. Release temporary native buffers before
+     * the fallback allocates its own copy of the encoded image.
+     */
+    fun decode(bytes: ByteArray, target: (Int, Int) -> Pair<Int, Int>): DecodeResult {
+        Data.makeFromBytes(bytes).use { data ->
+            runCatching { Codec.makeFromData(data) }.getOrNull()?.use { codec ->
+                val (w, h) = target(codec.width, codec.height)
+                val reduced = reducedDecode(codec, codec.width, codec.height, w, h)
+                if (reduced != null) {
+                    val output = if (reduced.width == w && reduced.height == h) reduced else reduced.use {
+                        Image.makeFromBitmap(it).use { image -> scaled(image, w, h) }
+                    }
+                    output.setImmutable()
+                    return DecodeResult(output.asImage(), isSampled = true)
+                }
+            }
+        }
+        return Image.makeFromEncoded(bytes).use { image ->
+            val (w, h) = target(image.width, image.height)
+            val output = scaled(image, w, h)
+            output.setImmutable()
+            DecodeResult(output.asImage(), isSampled = w < image.width || h < image.height)
+        }
     }
 
     private val tmdb = Regex("""(image\.tmdb\.org/t/p/)(w\d+|original)(/)""")
@@ -135,36 +166,20 @@ internal object ImageQuality {
 }
 
 private class CrispDecoder(private val source: ImageSource, private val options: Options) : Decoder {
-    override suspend fun decode(): DecodeResult {
-        val bytes = source.source().use { it.readByteArray() }
-        // a JPEG (or WebP) is decoded at a half, a quarter or an eighth of its size when the card needs no more: the decoder skips the work that the
-        // halving loop below used to do on the whole picture (a 2000 x 3000 poster was decoded in full and then scaled down three times on the processor)
-        val data = Data.makeFromBytes(bytes)
-        val codec = runCatching { Codec.makeFromData(data) }.getOrNull()
-        val srcW = codec?.width ?: 0
-        val srcH = codec?.height ?: 0
-        val image: Image = try {
-            codec?.let { c ->
-                val (tw, th) = target(srcW, srcH)
-                ImageQuality.reducedDecode(c, srcW, srcH, tw, th)
-            } ?: Image.makeFromEncoded(bytes)
-        } catch (t: Throwable) {
-            codec?.close()
-            data.close()
-            throw t
+    companion object {
+        // Limit simultaneous native pixel buffers separately from network concurrency.
+        private val slots by lazy {
+            val limit = when {
+                HighPerformance.lightAtStart -> 2
+                HighPerformance.atStart -> 8
+                else -> 4
+            }
+            Semaphore(minOf(limit, Runtime.getRuntime().availableProcessors()))
         }
-        try {
-            val fullW = if (srcW > 0) srcW else image.width
-            val fullH = if (srcH > 0) srcH else image.height
-            val (w, h) = target(fullW, fullH)
-            val bitmap = ImageQuality.scaled(image, w, h)
-            bitmap.setImmutable()
-            return DecodeResult(bitmap.asImage(), isSampled = w < fullW || h < fullH)
-        } finally {
-            image.close()
-            codec?.close()
-            data.close()
-        }
+    }
+
+    override suspend fun decode(): DecodeResult = slots.withPermit {
+        ImageQuality.decode(source.source().use { it.readByteArray() }, ::target)
     }
 
     /** The size Coil's own decoder would make (same rules, so the memory cache treats the result as before) */

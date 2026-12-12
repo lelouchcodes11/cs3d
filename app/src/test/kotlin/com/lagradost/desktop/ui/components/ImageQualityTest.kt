@@ -90,7 +90,13 @@ class ImageQualityTest {
         assertEquals(300, reduced.height)
         // a card as large as the picture needs the whole of it
         assertNull(ImageQuality.reducedDecode(codec, w, h, 700, 1000))
-        val viaReduced = ImageQuality.scaled(reduced, 200, 300)
+        val viaReduced = reduced
+        for ((width, height) in listOf(200 to 300, 190 to 285, 800 to 1200)) {
+            val result = ImageQuality.decode(jpeg.bytes) { _, _ -> width to height }
+            assertEquals(width, result.image.width)
+            assertEquals(height, result.image.height)
+            assertEquals(width < w, result.isSampled)
+        }
         val whole = ImageQuality.scaled(Image.makeFromEncoded(jpeg.bytes), 200, 300)
         val a = assertNotNull(viaReduced.readPixels(ImageInfo.makeN32(200, 300, ColorAlphaType.OPAQUE), 800, 0, 0))
         val b = assertNotNull(whole.readPixels(ImageInfo.makeN32(200, 300, ColorAlphaType.OPAQUE), 800, 0, 0))
