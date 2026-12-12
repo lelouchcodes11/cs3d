@@ -566,7 +566,13 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
     val tmdbTrailer = tmdb?.trailerKey?.takeIf { showTrailers }?.let { "https://www.youtube.com/watch?v=$it" }
     val tmdbLinks = tmdb?.let { t -> listOfNotNull(t.imdbId?.let { "IMDb" to "https://www.imdb.com/title/$it/" }, "TMDB" to "https://www.themoviedb.org/${if (t.isMovie) "movie" else "tv"}/${t.id}") }.orEmpty()
     val animeDetails by com.lagradost.desktop.core.produceEntryState("details:animeDetails", AnimeRelations.Details(), route.url, isAnime) {
-        value = if (isAnime && com.lagradost.desktop.ui.fluent.Appearance.tmdbEnabled) runCatching { AnimeRelations.loadAll(d.title, d.syncData) }.getOrDefault(AnimeRelations.Details()) else AnimeRelations.Details()
+        val loaded = if (isAnime && com.lagradost.desktop.ui.fluent.Appearance.tmdbEnabled) {
+            runCatching { AnimeRelations.loadAll(d.title, d.syncData) }.getOrDefault(AnimeRelations.Details())
+        } else {
+            AnimeRelations.Details()
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        value = loaded
     }
     val related = animeDetails.relations
     val anilistRecs = animeDetails.recommendations

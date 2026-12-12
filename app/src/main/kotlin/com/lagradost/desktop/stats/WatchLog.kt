@@ -213,7 +213,7 @@ object WatchLog {
         runCatching { file.delete() }
     }
 
-    suspend fun resetAsync() = withContext(Dispatchers.IO) { reset() }
+    suspend fun resetAsync() = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { reset() }
 
     // ------------------------------------------------------------------ reading
 

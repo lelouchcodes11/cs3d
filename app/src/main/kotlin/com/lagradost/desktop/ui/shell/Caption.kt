@@ -163,7 +163,7 @@ fun BoxScope.RevealedTitleBar() {
             WinChrome.resetReveal()
             return@LaunchedEffect
         }
-        WinChrome.invalidateGeometry()
+        WinChrome.beginAutoHideReveal()
         val uiDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] ?: kotlinx.coroutines.Dispatchers.Main
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             while (true) {

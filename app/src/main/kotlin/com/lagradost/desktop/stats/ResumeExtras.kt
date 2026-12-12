@@ -35,6 +35,14 @@ object ResumeExtras {
         Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "resume-extras-flush"))
     }
 
+    private fun bumpRevision() {
+        if (java.awt.EventQueue.isDispatchThread()) {
+            revision++
+        } else {
+            java.awt.EventQueue.invokeLater { revision++ }
+        }
+    }
+
     private fun loadFromDisk() {
         if (loaded) return
         val changed = synchronized(loadLock) {
@@ -50,25 +58,40 @@ object ResumeExtras {
             }.onFailure { Log.w(TAG, "load: $it") }
             synchronized(lock) {
                 var updated = false
-                for ((k, v) in diskThumbs) {
-                    if (!thumbs.containsKey(k)) {
-                        thumbs[k] = v
-                        updated = true
+                if (diskThumbs.isNotEmpty()) {
+                    val mergedThumbs = LinkedHashMap<Int, String>(diskThumbs.size + thumbs.size)
+                    for ((k, v) in diskThumbs) {
+                        mergedThumbs[k] = v
+                        if (!thumbs.containsKey(k)) updated = true
                     }
-                }
-                for ((k, v) in diskSources) {
-                    if (!sources.containsKey(k)) {
-                        sources[k] = v
-                        updated = true
+                    // Overlay in-memory writes on top so newest writes stay at the tail and are never evicted first.
+                    for ((k, v) in thumbs) {
+                        mergedThumbs.remove(k)
+                        mergedThumbs[k] = v
                     }
+                    while (mergedThumbs.size > 300) mergedThumbs.remove(mergedThumbs.keys.first())
+                    thumbs.clear()
+                    thumbs.putAll(mergedThumbs)
                 }
-                while (thumbs.size > 300) thumbs.remove(thumbs.keys.first())
-                while (sources.size > 300) sources.remove(sources.keys.first())
+                if (diskSources.isNotEmpty()) {
+                    val mergedSources = LinkedHashMap<Int, String>(diskSources.size + sources.size)
+                    for ((k, v) in diskSources) {
+                        mergedSources[k] = v
+                        if (!sources.containsKey(k)) updated = true
+                    }
+                    for ((k, v) in sources) {
+                        mergedSources.remove(k)
+                        mergedSources[k] = v
+                    }
+                    while (mergedSources.size > 300) mergedSources.remove(mergedSources.keys.first())
+                    sources.clear()
+                    sources.putAll(mergedSources)
+                }
                 loaded = true
                 updated
             }
         }
-        if (changed) revision++
+        if (changed) bumpRevision()
     }
 
     /** Loads saved episode stills and source labels off the UI thread and notifies Compose observers when entries arrive */
@@ -101,7 +124,7 @@ object ResumeExtras {
             true
         }
         if (changed) {
-            revision++
+            bumpRevision()
             scope.launch { flush() }
         }
     }
@@ -117,7 +140,7 @@ object ResumeExtras {
             true
         }
         if (changed) {
-            revision++
+            bumpRevision()
             scope.launch { flush() }
         }
     }
@@ -149,6 +172,6 @@ object ResumeExtras {
                 }
             }
         }
-        revision++
+        bumpRevision()
     }
 }

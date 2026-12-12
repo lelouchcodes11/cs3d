@@ -101,6 +101,7 @@ import androidx.compose.ui.focus.FocusRequester
 
 private const val INSTALLED = "__installed__"
 private const val STREMIO = "__stremio__"
+private val extensionsActionScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
 
 @Composable
 fun ExtensionsScreen() {
@@ -120,9 +121,9 @@ fun ExtensionsScreen() {
     val iconVersion = com.lagradost.desktop.net.ExtensionIcons.version.intValue
     var snapshot by remember { mutableStateOf(ExtensionsScreenSnapshot()) }
     val trustScope = rememberCoroutineScope()
-    val actionScope = rememberCoroutineScope()
+    val actionScope = extensionsActionScope
     val trustController = remember { TrustActionController() }
-    val actionController = remember(ctx, ext, plugins) {
+    val actionController = rememberEntryState("extensions:actionController") {
         ExtensionsActionController(
             updateAllPlugins = {
                 PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_manuallyReloadAndUpdatePlugins(ctx)
@@ -731,22 +732,32 @@ internal fun addRepositoryDialog(
             error = "Enter a repository address or short code"
             return
         }
+        val customName = name
         busy = true
         error = null
         launchWork {
             try {
-                val result = submitRepo(input, name)
-                if (result.success) {
-                    result.toastMessage?.let { onToast(it, false) }
-                    Overlays.dismiss(dialog)
-                } else {
-                    error = result.error ?: "Could not add repository. Check the address and try again."
+                val result = submitRepo(input, customName)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                    if (result.success) {
+                        result.toastMessage?.let { onToast(it, false) }
+                        Overlays.dismiss(dialog)
+                    } else {
+                        error = result.error ?: "Could not add repository. Check the address and try again."
+                    }
+                    busy = false
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) {
+                    busy = false
+                }
+                throw ce
             } catch (t: Throwable) {
                 logError(t)
-                error = t.message?.takeIf { it.isNotBlank() } ?: "Could not add repository. Check the address and try again."
-            } finally {
-                busy = false
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                    error = t.message?.takeIf { it.isNotBlank() } ?: "Could not add repository. Check the address and try again."
+                    busy = false
+                }
             }
         }
     }

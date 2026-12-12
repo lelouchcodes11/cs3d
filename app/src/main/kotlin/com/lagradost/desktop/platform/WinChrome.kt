@@ -159,6 +159,8 @@ object WinChrome {
     private val revealedState = mutableStateOf(false)
     @Volatile
     private var revealedShadow = false
+    @Volatile
+    private var autoHideActive = false
 
     /** Compose: the hidden caption bar is shown now (the pointer is at the top edge of the maximized window) */
     var revealed: Boolean
@@ -175,9 +177,17 @@ object WinChrome {
         if (revealed != value) revealed = value
     }
 
+    internal fun beginAutoHideReveal() {
+        synchronized(revealLock) {
+            autoHideActive = true
+            geometryDirty = true
+        }
+    }
+
     internal fun resetReveal() {
         if (revealed) revealed = false
         synchronized(revealLock) {
+            autoHideActive = false
             captionHidden = false
             hotSince = 0L
             nearTopSince = 0L
@@ -244,18 +254,18 @@ object WinChrome {
 
     private fun refreshGeometryLocked(api: User32Ex, hwnd: WinDef.HWND) {
         if (!geometryDirty && cachedClientWidth > 0) return
-        geometryDirty = false
         revealOriginBuf[0] = 0
         revealOriginBuf[1] = 0
-        api.ClientToScreen(hwnd, revealOriginBuf)
+        val gotOrigin = api.ClientToScreen(hwnd, revealOriginBuf)
         revealClientBuf[0] = 0
         revealClientBuf[1] = 0
         revealClientBuf[2] = 0
         revealClientBuf[3] = 0
-        api.GetClientRect(hwnd, revealClientBuf)
+        val gotClient = api.GetClientRect(hwnd, revealClientBuf)
         cachedOriginX = revealOriginBuf[0]
         cachedOriginY = revealOriginBuf[1]
         cachedClientWidth = (revealClientBuf[2] - revealClientBuf[0]).coerceAtLeast(0)
+        geometryDirty = !(gotOrigin && gotClient && cachedClientWidth > 0)
         val dpi = try { api.GetDpiForWindow(hwnd) } catch (_: Throwable) { 96 }
         cachedDpi = if (dpi > 0) dpi else 96
         cachedMonitorTop = try {
@@ -345,6 +355,10 @@ object WinChrome {
         val api = user ?: return RevealEvaluation.of(desiredRevealed = false, nearTop = false, debugActive = debugPointer != null)
         val hwnd = topHwnd ?: return RevealEvaluation.of(desiredRevealed = false, nearTop = false, debugActive = debugPointer != null)
         synchronized(revealLock) {
+            if (!autoHideActive) {
+                captionHidden = false
+                return RevealEvaluation.of(desiredRevealed = false, nearTop = false, debugActive = debugPointer != null)
+            }
             val currentRevealed = revealedShadow
             val fake = debugPointer
             if (moveArmed && currentRevealed) {
@@ -379,6 +393,7 @@ object WinChrome {
             hotSince = 0L
             nearTopSince = 0L
             lastRevealLog = 0L
+            autoHideActive = false
             captionHidden = false
             geometryDirty = true
             cachedOriginX = 0
@@ -642,11 +657,15 @@ object WinChrome {
                     return result
                 }
                 WM_SIZE -> {
+                    val result = api.CallWindowProcW(prev, hwnd, msg, wParam, lParam)
                     maximized = api.IsZoomed(hwnd)
                     invalidateGeometry()
+                    return result
                 }
                 WM_MOVE, WM_WINDOWPOSCHANGED, WM_DPICHANGED, WM_DISPLAYCHANGE -> {
+                    val result = api.CallWindowProcW(prev, hwnd, msg, wParam, lParam)
                     invalidateGeometry()
+                    return result
                 }
                 // the small window keeps the video's shape while an edge or a corner is dragged
                 WM_SIZING -> if (pip && pipAspect > 0f) {
