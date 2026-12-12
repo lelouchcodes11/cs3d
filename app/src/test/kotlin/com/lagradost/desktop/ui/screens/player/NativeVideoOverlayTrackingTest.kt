@@ -19,6 +19,69 @@ import kotlin.test.assertTrue
 
 class NativeVideoOverlayTrackingTest {
     @Test
+    fun videoCanvasHandleTracksPeerLifetimeAndReuse() {
+        EventQueue.invokeAndWait {
+            val frame = Frame()
+            try {
+                val canvas = Canvas()
+                var next = 70L
+                val handles = VideoCanvasHandles { next++ }
+                handles.watch(canvas)
+                assertEquals(0L, handles.handle(canvas))
+                frame.add(canvas)
+                frame.addNotify()
+                assertEquals(70L, handles.handle(canvas))
+                assertTrue(70L in handles)
+                frame.remove(canvas)
+                assertFalse(70L in handles)
+                frame.add(canvas)
+                assertEquals(71L, handles.handle(canvas))
+                frame.dispose()
+                assertFalse(71L in handles)
+            } finally {
+                frame.dispose()
+            }
+        }
+    }
+
+    @Test
+    fun prewarmedOverlayExpiresAndCheckoutCancelsPendingHide() {
+        val pool = IdleOverlay<Frame>(idleMs = 50, warmMs = 30)
+        val expired = CountDownLatch(1)
+        val playing = Frame()
+        val unused = Frame()
+        try {
+            EventQueue.invokeAndWait {
+                playing.setSize(64, 64)
+                playing.isVisible = true
+                pool.keep(playing, warming = true)
+                assertTrue(pool.take() === playing)
+                assertFalse(playing.isVisible)
+                playing.isVisible = true
+
+                unused.addWindowListener(object : java.awt.event.WindowAdapter() {
+                    override fun windowClosed(e: java.awt.event.WindowEvent) { expired.countDown() }
+                })
+                unused.setSize(64, 64)
+                unused.isVisible = true
+                pool.keep(unused, warming = true)
+            }
+            assertTrue(expired.await(5, TimeUnit.SECONDS))
+            EventQueue.invokeAndWait {
+                assertFalse(pool.occupied)
+                assertFalse(unused.isDisplayable)
+                assertTrue(playing.isVisible, "a stale timer hid the active controls")
+            }
+        } finally {
+            EventQueue.invokeAndWait {
+                pool.take()?.dispose()
+                unused.dispose()
+                playing.dispose()
+            }
+        }
+    }
+
+    @Test
     fun overlayOwnerPausedStateTracksVisibilityAndIconification() {
         assertTrue(isOverlayOwnerPaused(null))
         EventQueue.invokeAndWait {

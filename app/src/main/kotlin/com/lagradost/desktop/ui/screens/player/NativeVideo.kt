@@ -32,6 +32,38 @@ import com.sun.jna.Pointer
 import kotlinx.coroutines.delay
 import java.awt.Canvas
 
+/** Windows can reuse an HWND. Protect each canvas from chrome hooks through
+ * player teardown, then forget it when AWT actually destroys its native peer.
+ */
+internal class VideoCanvasHandles(private val read: (Canvas) -> Long) {
+    private val handles = java.util.concurrent.ConcurrentHashMap<Canvas, Long>()
+
+    fun watch(c: Canvas) {
+        c.addHierarchyListener { event ->
+            if (event.changeFlags and java.awt.event.HierarchyEvent.DISPLAYABILITY_CHANGED.toLong() != 0L) {
+                if (c.isDisplayable) handle(c) else handles.remove(c)
+            }
+        }
+        if (c.isDisplayable) handle(c)
+    }
+
+    fun handle(c: Canvas): Long {
+        if (!c.isDisplayable) return 0L
+        handles[c]?.let { return it }
+        val value = read(c)
+        if (value == 0L) return 0L
+        handles.putIfAbsent(c, value)?.let { return it }
+        // The player worker can finish a lookup after an EDT removal.
+        if (!c.isDisplayable) {
+            handles.remove(c, value)
+            return 0L
+        }
+        return value
+    }
+
+    operator fun contains(value: Long): Boolean = handles.containsValue(value)
+}
+
 /**
  * The native video player (beta): mpv draws with its own GPU renderer into a window of its own (a canvas of the page, so it moves and resizes with
  * the app) and the controls are a second, transparent window above it, because a window of the graphics card can not be drawn over by the app's
@@ -41,12 +73,13 @@ object NativeVideo {
     /** The canvas mpv draws into while a native video page is open */
     var canvas by mutableStateOf<Canvas?>(null)
 
-    /** The window handle of [canvas] cached as soon as known */
-    @Volatile
-    var canvasHwnd: Long = 0L
+    private val canvasHandles = VideoCanvasHandles { c ->
+        runCatching { Pointer.nativeValue(Native.getComponentPointer(c)) }.getOrDefault(0L)
+    }
 
-    /** Persistent set of all native canvas HWNDs ever created for NativeVideo, so WinChrome never subclasses them even during/after teardown */
-    private val nativeCanvasHwnds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    val canvasHwnd: Long get() = canvas?.let(canvasHandles::handle) ?: 0L
+
+    internal fun watchCanvas(c: Canvas) = canvasHandles.watch(c)
 
     /** The video's window is on the page (it is added a moment after the page opens, see [NativeVideoHost]) and covers the window's own picture */
     var hostAdded by mutableStateOf(false)
@@ -99,12 +132,15 @@ object NativeVideo {
         java.awt.EventQueue.invokeLater {
             runCatching {
                 val w = javax.swing.JWindow()
-                val c = Canvas().apply { background = java.awt.Color.BLACK }
-                w.add(c)
-                w.setBounds(-32000, -32000, 1, 1)
-                w.addNotify() // the windows exist, nothing is shown
-                blackBrush(c)
-                w.dispose()
+                try {
+                    val c = Canvas().apply { background = java.awt.Color.BLACK }
+                    w.add(c)
+                    w.setBounds(-32000, -32000, 1, 1)
+                    w.addNotify() // the windows exist, nothing is shown
+                    blackBrush(c)
+                } finally {
+                    w.dispose()
+                }
             }
         }
     }
@@ -155,16 +191,7 @@ object NativeVideo {
     fun isNativeCanvas(h: com.sun.jna.platform.win32.WinDef.HWND?): Boolean {
         if (h == null) return false
         val hwndVal = Pointer.nativeValue(h.pointer)
-        if (hwndVal in nativeCanvasHwnds) return true
-        if (canvasHwnd != 0L && hwndVal == canvasHwnd) return true
-        val c = canvas ?: return false
-        val ptr = runCatching { Native.getComponentPointer(c) }.getOrNull() ?: return false
-        val value = Pointer.nativeValue(ptr)
-        if (value != 0L) {
-            canvasHwnd = value
-            nativeCanvasHwnds.add(value)
-        }
-        return hwndVal == value
+        return hwndVal != 0L && (hwndVal in canvasHandles || hwndVal == canvasHwnd)
     }
 
     private val win32Executor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -242,15 +269,8 @@ object NativeVideo {
     fun handle(): Long {
         val deadline = System.currentTimeMillis() + 3_000
         while (true) {
-            val c = canvas
-            if (c != null && c.isDisplayable) runCatching { Native.getComponentPointer(c) }.getOrNull()?.let {
-                val v = Pointer.nativeValue(it)
-                if (v != 0L) {
-                    canvasHwnd = v
-                    nativeCanvasHwnds.add(v)
-                    return v
-                }
-            }
+            val handle = canvasHwnd
+            if (handle != 0L) return handle
             if (System.currentTimeMillis() > deadline || java.awt.EventQueue.isDispatchThread()) return 0L
             Thread.sleep(50)
         }
@@ -267,6 +287,7 @@ fun NativeVideoHost(modifier: Modifier, visible: Boolean = true) {
         Canvas().apply {
             isVisible = false
             background = java.awt.Color.BLACK
+            NativeVideo.watchCanvas(this)
             addHierarchyListener { if (isDisplayable) NativeVideo.blackBrush(this) }
         }
     }
@@ -276,11 +297,10 @@ fun NativeVideoHost(modifier: Modifier, visible: Boolean = true) {
         onDispose {
             if (NativeVideo.canvas === canvas) {
                 NativeVideo.canvas = null
-                NativeVideo.canvasHwnd = 0L
+                // A replacement host may already own the active player during navigation.
+                MpvPlayer.nativeWindow = null
+                MpvPlayer.active?.detachNativeWindow()
             }
-            MpvPlayer.nativeWindow = null
-            // Proactively detach the canvas from mpv so VO stops rendering before Canvas peer is destroyed
-            MpvPlayer.active?.detachNativeWindow()
         }
     }
     // The video window exists from the start (mpv asks for its handle when the page opens, on the UI thread) but is not SHOWN until the page's first
@@ -408,6 +428,44 @@ private fun applyBounds(d: java.awt.Window, position: WindowPosition, size: DpSi
     if (w > 0 && h > 0 && (d.x != x || d.y != y || d.width != w || d.height != h)) d.setBounds(x, y, w, h)
 }
 
+/** EDT-only. A window being drawn off screen is already available for playback.
+ * Cancelling the timer on checkout prevents it from hiding live controls.
+ */
+internal class IdleOverlay<W : java.awt.Window>(
+    private val idleMs: Int = 10 * 60_000,
+    private val warmMs: Int = 400,
+) {
+    private var window: W? = null
+    private var timer: javax.swing.Timer? = null
+    val occupied get() = window != null
+
+    fun take(): W? {
+        timer?.stop()
+        timer = null
+        val result = window
+        window = null
+        if (result?.isVisible == true) result.isVisible = false
+        return result
+    }
+
+    fun keep(d: W, warming: Boolean = false) {
+        if (occupied || !d.isDisplayable) {
+            d.dispose()
+            return
+        }
+        window = d
+        timer = javax.swing.Timer(if (warming) warmMs else idleMs) { event ->
+            if (timer !== event.source) return@Timer
+            if (warming) {
+                take()
+                keep(d)
+            } else {
+                take()?.dispose()
+            }
+        }.apply { isRepeats = false; start() }
+    }
+}
+
 /**
  * The controls window is made once and kept, hidden, between videos. A new one for every video meant a new Direct3D device, swap chain and first
  * draw on the UI thread each time the video page opened: measured with the GPU player, 380 ms on the first video of a run, then 138 ms and 1.2 s
@@ -415,13 +473,10 @@ private fun applyBounds(d: java.awt.Window, position: WindowPosition, size: DpSi
  * -Dcloudstream.overlaypool=off makes a new window every time, as before.
  */
 internal object OverlayPool {
-    private var idle: androidx.compose.ui.awt.ComposeDialog? = null
-    private var letGo: javax.swing.Timer? = null
+    private val idle = IdleOverlay<androidx.compose.ui.awt.ComposeDialog>()
 
     fun acquire(owner: java.awt.Window?): androidx.compose.ui.awt.ComposeDialog {
-        letGo?.stop(); letGo = null
-        idle?.let { d ->
-            idle = null
+        idle.take()?.let { d ->
             if (d.isDisplayable && d.owner === owner) return d
             d.dispose()
         }
@@ -436,9 +491,7 @@ internal object OverlayPool {
         d.isVisible = false
         // the page's controls end with the page (their effects stop now); the window and its drawing surface stay
         runCatching { d.setContent { } }
-        if (idle != null || System.getProperty("cloudstream.overlaypool") == "off") { d.dispose(); return }
-        idle = d
-        letGo = javax.swing.Timer(10 * 60_000) { idle?.dispose(); idle = null; letGo = null }.apply { isRepeats = false; start() }
+        if (System.getProperty("cloudstream.overlaypool") == "off") d.dispose() else idle.keep(d)
     }
 
     /**
@@ -446,7 +499,7 @@ internal object OverlayPool {
      * the focus, so its Direct3D device and first frame are done, then kept hidden. Measured without it: 198 ms on the first video after a start.
      */
     fun prewarm(owner: java.awt.Window) {
-        if (idle != null || System.getProperty("cloudstream.overlaypool") == "off") return
+        if (idle.occupied || System.getProperty("cloudstream.overlaypool") == "off") return
         val d = acquire(owner)
         runCatching {
             d.focusableWindowState = false
@@ -455,10 +508,7 @@ internal object OverlayPool {
             d.setContent { }
             d.isVisible = true
         }.onFailure { d.dispose(); return }
-        javax.swing.Timer(400) {
-            d.isVisible = false
-            if (idle == null) idle = d else d.dispose()
-        }.apply { isRepeats = false; start() }
+        idle.keep(d, warming = true)
     }
 }
 
