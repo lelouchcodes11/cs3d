@@ -179,10 +179,11 @@ fun PlayerScreen(entry: Entry, route: Route.Player) {
         )
     }
     // automatic subtitle timing (when it is on): once per video and subtitle, see SubtitleSync
-    androidx.compose.runtime.LaunchedEffect(session) {
+    androidx.compose.runtime.LaunchedEffect(session, SubtitleSync.automatic) {
+        if (!SubtitleSync.automatic) return@LaunchedEffect
         while (true) {
             kotlinx.coroutines.delay(1500)
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { SubtitleSync.tick(session) }
+            SubtitleSync.tick(session)
         }
     }
     DisposableEffect(session) {
