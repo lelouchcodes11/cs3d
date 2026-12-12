@@ -127,7 +127,12 @@ object DataStore {
     fun Context.getKeys(folder: String): List<String> {
         // Ensure that the folder ends with "/" to prevent matching with other folders
         val fixedFolder = folder.trimEnd('/') + "/"
-        return this.getSharedPrefs().all.keys.filter { it.startsWith(fixedFolder) }
+        val prefs = getSharedPrefs()
+        return if (prefs is com.lagradost.desktop.runtime.SharedPreferencesImpl) {
+            prefs.keysStartingWith(fixedFolder)
+        } else {
+            prefs.all.keys.filter { it.startsWith(fixedFolder) }
+        }
     }
 
     fun Context.removeKey(folder: String, path: String) {

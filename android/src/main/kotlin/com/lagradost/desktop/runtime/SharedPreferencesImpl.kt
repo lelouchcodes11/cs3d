@@ -383,6 +383,13 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
 
     private fun ensureLoaded() {
         if (loaded) return
+        loadOnce()
+    }
+
+    // Several startup threads can request the same store before the first XML and WAL read finishes.
+    @Synchronized
+    private fun loadOnce() {
+        if (loaded) return
         data class LoadState(
             val map: MutableMap<String, Any?>,
             val stamp: DiskStamp,
@@ -993,6 +1000,12 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             pendingWrite?.cancel(false)
             pendingWrite = writer.schedule({ writeToDiskIfDirty() }, 250, TimeUnit.MILLISECONDS)
         }
+    }
+
+    /** Return a detached list without copying unrelated values or exposing the live key set. */
+    fun keysStartingWith(prefix: String): List<String> {
+        ensureLoaded()
+        return lock.read { map.keys.filter { it.startsWith(prefix) } }
     }
 
     override fun getAll(): Map<String, *> {

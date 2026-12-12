@@ -12,6 +12,18 @@ class SharedPreferencesImplTest {
     private fun folder(): File = java.nio.file.Files.createTempDirectory("prefs-test").toFile().also { it.deleteOnExit() }
 
     @Test
+    fun folderKeysAreDetachedAndRespectAccountAndFolderBoundaries() {
+        val prefs = SharedPreferencesImpl(File(folder(), "library.xml"))
+        prefs.edit().putInt("0/watch/1", 1).putInt("0/watch/2", 2)
+            .putInt("0/watch_later/3", 3).putInt("1/watch/4", 4).commit()
+        val before = prefs.keysStartingWith("0/watch/")
+        prefs.edit().remove("0/watch/1").putInt("0/watch/5", 5).commit()
+        assertEquals(setOf("0/watch/1", "0/watch/2"), before.toSet())
+        assertEquals(setOf("0/watch/2", "0/watch/5"), prefs.keysStartingWith("0/watch/").toSet())
+        assertTrue(prefs.keysStartingWith("missing/").isEmpty())
+    }
+
+    @Test
     fun twoProcessesKeepEachOthersKeys() {
         val dir = File(folder(), "shared_prefs")
         val file = File(dir, "store.xml")
@@ -542,6 +554,8 @@ class SharedPreferencesImplTest {
             val mainPrefs = ctx.getSharedPreferences("com.lagradost.cloudstream3_preferences", 0)
             val rebuildPrefs = ctx.getSharedPreferences("Rebuild_Preference", 0)
             val extPrefs = ctx.getSharedPreferences("ultima_prefs", 0)
+            assertTrue(rebuildPrefs === ctx.getSharedPreferences("REBUILD_PREFERENCE.xml", 0))
+            assertTrue(extPrefs === ctx.getSharedPreferences("ultima_prefs", 0))
 
             mainPrefs.edit().putString("theme", "dark").commit()
             mainPrefs.edit().putString("theme", "amoled").commit()
