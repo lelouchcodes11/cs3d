@@ -71,10 +71,12 @@ import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.core.appVm
 import com.lagradost.desktop.core.observeAsState
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.ui.Toasts
 import com.lagradost.desktop.ui.components.RemoteImage
 import com.lagradost.desktop.ui.fluent.Badge
 import com.lagradost.desktop.ui.fluent.Button
+import com.lagradost.desktop.ui.fluent.ButtonBase
 import com.lagradost.desktop.ui.fluent.ButtonKind
 import com.lagradost.desktop.ui.fluent.Chip
 import com.lagradost.desktop.ui.fluent.ContextMenuArea
@@ -91,6 +93,7 @@ import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.fluent.ProgressRing
 import com.lagradost.desktop.ui.fluent.StremioLogo
 import com.lagradost.desktop.ui.fluent.TextBox
+import com.lagradost.desktop.ui.fluent.Tooltip
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.shell.TopBarHeight
@@ -110,15 +113,38 @@ fun ExtensionsScreen() {
     val list by plugins.filteredPlugins.observeAsState()
     val loadState by plugins.loadState.observeAsState()
     // the page opens on what is installed (it opened on the first repository when the list of repositories was already there, and showed that repository's one extension)
-    var selected by remember { mutableStateOf<String?>(INSTALLED) }
-    var query by remember { mutableStateOf("") }
+    var selected by rememberEntryState("extensions:selected") { mutableStateOf<String?>(INSTALLED) }
+    var query by rememberEntryState("extensions:query") { mutableStateOf("") }
     var retryNonce by remember(selected) { mutableStateOf(0) }
     var trustRevision by remember { mutableIntStateOf(0) }
     val iconVersion = com.lagradost.desktop.net.ExtensionIcons.version.intValue
     var snapshot by remember { mutableStateOf(ExtensionsScreenSnapshot()) }
     val trustScope = rememberCoroutineScope()
+    val actionScope = rememberCoroutineScope()
     val trustController = remember { TrustActionController() }
-    val listStates = remember { mutableMapOf<String, LazyListState>() }
+    val actionController = remember(ctx, ext, plugins) {
+        ExtensionsActionController(
+            updateAllPlugins = {
+                PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_manuallyReloadAndUpdatePlugins(ctx)
+            },
+            downloadAllForRepo = { repo ->
+                PluginsViewModel.downloadAll(ctx, repo, plugins)
+            },
+            runPluginAction = { repos, wrapper, local ->
+                plugins.handlePluginAction(ctx, repos, wrapper, local)
+            },
+            loadStats = { ext.loadStats() },
+        )
+    }
+    val listStates = rememberEntryState("extensions:listStates") { mutableMapOf<String, LazyListState>() }
+
+    val selectTab: (String) -> Unit = { next ->
+        if (selected != next) {
+            selected = next
+            query = ""
+            plugins.resetQuery()
+        }
+    }
 
     // Build installed count and per-card presentation models off the Compose UI thread;
     // LaunchedEffect automatically cancels superseded jobs when selection, filter, stats, or trust state changes.
@@ -141,19 +167,24 @@ fun ExtensionsScreen() {
     }
     val repoList = repos.orEmpty()
     LaunchedEffect(selected, repoList.size, retryNonce) {
-        query = ""
-        plugins.resetQuery()
         val sel = selected ?: return@LaunchedEffect
-        if (sel == INSTALLED) plugins.updatePluginListLocal()
-        else if (sel == STREMIO) {
+        if (sel == INSTALLED) {
+            plugins.search(query.ifBlank { null })
+            plugins.updatePluginListLocal()
+        } else if (sel == STREMIO) {
             plugins.cancelLoad()
             /* Stremio page manages its own data */
         } else {
             val repo = repoList.firstOrNull { it.url == sel }
-            if (repo != null) plugins.updatePluginList(ctx, listOf(repo), forceRefresh = retryNonce > 0)
+            if (repo != null) {
+                plugins.search(query.ifBlank { null })
+                plugins.updatePluginList(ctx, listOf(repo), forceRefresh = retryNonce > 0)
+            }
             // the shown repository was removed: the page goes back to what is installed
             else if (repos != null) {
                 plugins.cancelLoad()
+                query = ""
+                plugins.resetQuery()
                 selected = INSTALLED
             }
         }
@@ -165,16 +196,24 @@ fun ExtensionsScreen() {
             // ---- header with numbers
             // in a half-screen window the two buttons left the title ~160 dp ("Расш…" in Russian): they go under it
             val stacked = this@BoxWithConstraints.maxWidth < 820.dp
+            val updatingAll = actionController.isUpdatingAll
             val actions: @Composable () -> Unit = {
                 // the same as Settings > Updates & backup > Update Plugins: looks at every repository and installs newer versions of what is installed
-                com.lagradost.desktop.ui.fluent.PillButton("Update all", Icons.Refresh, primary = false, onImage = false, onClick = {
-                    ioTask {
-                        com.lagradost.cloudstream3.plugins.PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_manuallyReloadAndUpdatePlugins(ctx)
-                        // the Installed list kept showing the old versions after the update until the page was opened again
-                        ext.loadStats()
-                        if (selected == INSTALLED) plugins.updatePluginListLocal()
-                    }
-                }, height = 42.dp)
+                com.lagradost.desktop.ui.fluent.PillButton(
+                    text = if (updatingAll) "Updating…" else "Update all",
+                    glyph = Icons.Refresh,
+                    primary = false,
+                    onImage = false,
+                    enabled = !updatingAll,
+                    busy = updatingAll,
+                    onClick = {
+                        actionController.updateAll(actionScope) {
+                            // the Installed list kept showing the old versions after the update until the page was opened again
+                            if (selected == INSTALLED) plugins.updatePluginListLocal()
+                        }
+                    },
+                    height = 42.dp,
+                )
                 com.lagradost.desktop.ui.fluent.PillButton("Add repository", Icons.Add, primary = true, onClick = { addRepositoryDialog(ext) }, height = 42.dp)
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 36.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -198,17 +237,17 @@ fun ExtensionsScreen() {
                     val repoState = androidx.compose.foundation.lazy.rememberLazyListState()
                     LazyColumn(Modifier.weight(1f).smoothWheel(repoState), state = repoState, verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current)) {
                         item(key = INSTALLED) {
-                            RepoRow("Installed", "Everything downloaded or loaded locally", null, selected == INSTALLED, Icons.Download, { selected = INSTALLED }, null)
+                            RepoRow("Installed", "Everything downloaded or loaded locally", null, selected == INSTALLED, Icons.Download, { selectTab(INSTALLED) }, null)
                         }
                         item(key = STREMIO) {
-                            RepoRow("Stremio add-ons", "Add-ons, streams and torrents", null, selected == STREMIO, Icons.Link, { selected = STREMIO }, null, customIcon = { StremioLogo(size = 24.dp) })
+                            RepoRow("Stremio add-ons", "Add-ons, streams and torrents", null, selected == STREMIO, Icons.Link, { selectTab(STREMIO) }, null, customIcon = { StremioLogo(size = 24.dp) })
                         }
                         items(repoList.toList(), key = { it.url }) { repo ->
                             val isStremio = repo.name.contains("stremio", ignoreCase = true) || repo.url.contains("stremio", ignoreCase = true)
                             val customIcon: (@Composable () -> Unit)? = if (isStremio && repo.iconUrl == null) {
                                 { StremioLogo(size = 24.dp) }
                             } else null
-                            RepoRow(repo.name, repo.url, repo.iconUrl, selected == repo.url, Icons.Extensions, { selected = repo.url }, repo, customIcon = customIcon)
+                            RepoRow(repo.name, repo.url, repo.iconUrl, selected == repo.url, Icons.Extensions, { selectTab(repo.url) }, repo, customIcon = customIcon)
                         }
                         if (repoList.isEmpty()) item(key = "no-repos") {
                             FText("No repositories yet. Add one with its URL (or a short code), then install the providers you want.", color = c.textSecondary, style = Fluent.type.caption, modifier = Modifier.padding(8.dp))
@@ -246,7 +285,23 @@ fun ExtensionsScreen() {
                             TextBox(query, { query = it; plugins.search(it.ifBlank { null }) }, m, placeholder = "Filter extensions", leadingIcon = Icons.Search)
                         }
                         val installAll = @Composable {
-                            if (repo != null) Button("Install all", { PluginsViewModel.downloadAll(ctx, repo, plugins) }, icon = Icons.Download, height = 34.dp)
+                            if (repo != null) {
+                                val installingRepo = actionController.isInstallingRepo(repo.url)
+                                if (installingRepo) {
+                                    ButtonBase(
+                                        onClick = {},
+                                        kind = ButtonKind.Standard,
+                                        enabled = false,
+                                        height = 34.dp,
+                                    ) { color ->
+                                        ProgressRing(size = 14.dp, strokeWidth = 2.dp, color = c.accent)
+                                        Box(Modifier.width(8.dp))
+                                        FText("Installing…", style = Fluent.type.body, color = color, maxLines = 1, softWrap = false)
+                                    }
+                                } else {
+                                    Button("Install all", { actionController.installAll(repo, actionScope) }, icon = Icons.Download, height = 34.dp)
+                                }
+                            }
                         }
                         if (compact) {
                             Column(Modifier.fillMaxWidth().glass(FluentShapes.overlay).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -298,9 +353,10 @@ fun ExtensionsScreen() {
                                                             Box(Modifier.weight(1f)) {
                                                                 PluginCard(
                                                                     card = card,
-                                                                    vm = plugins,
                                                                     repos = repo?.let { listOf(it) } ?: emptyList(),
                                                                     local = sel == INSTALLED,
+                                                                    actionController = actionController,
+                                                                    actionScope = actionScope,
                                                                     trustController = trustController,
                                                                     trustScope = trustScope,
                                                                     onTrustUpdated = { trustRevision++ },
@@ -445,9 +501,10 @@ private fun PluginCardSurface(
 @Composable
 private fun PluginCard(
     card: PluginCardUiModel,
-    vm: PluginsViewModel,
     repos: List<RepositoryData>,
     local: Boolean,
+    actionController: ExtensionsActionController,
+    actionScope: CoroutineScope,
     trustController: TrustActionController,
     trustScope: CoroutineScope,
     onTrustUpdated: () -> Unit,
@@ -459,8 +516,7 @@ private fun PluginCard(
     val shape = RoundedCornerShape(FluentShapes.card)
     val settingsScope = rememberCoroutineScope()
     val repoList = if (repos.isEmpty()) listOf(item.pluginWrapper.repositoryData) else repos
-    var busy by remember(item) { mutableStateOf(false) }
-    LaunchedEffect(item) { busy = false }
+    val cardBusy = actionController.isCardBusy(card.key)
     val syncData = card.syncData
     val runs = when {
         !item.isDownloaded -> ""
@@ -552,9 +608,38 @@ private fun PluginCard(
         }, tooltip = "Extension settings", kind = ButtonKind.Standard, size = 34.dp)
         if (item.isDownloaded) {
             // a round button like the settings one beside it: two different shapes side by side looked unfinished
-            IconButton(Icons.Delete, { if (!busy) { busy = true; vm.handlePluginAction(ctx, repoList, item.pluginWrapper, local).invokeOnCompletion { busy = false } } }, tooltip = "Uninstall", kind = ButtonKind.Standard, size = 34.dp)
+            if (cardBusy) {
+                Tooltip("Uninstalling…") {
+                    ButtonBase(
+                        onClick = {},
+                        modifier = Modifier.width(34.dp),
+                        kind = ButtonKind.Standard,
+                        enabled = false,
+                        height = 34.dp,
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        ProgressRing(size = 16.dp, strokeWidth = 2.dp, color = c.accent)
+                    }
+                }
+            } else {
+                IconButton(
+                    Icons.Delete,
+                    { actionController.runCardAction(card.key, repoList, item.pluginWrapper, local, actionScope) },
+                    tooltip = "Uninstall",
+                    kind = ButtonKind.Standard,
+                    size = 34.dp,
+                )
+            }
         } else {
-            com.lagradost.desktop.ui.fluent.PillButton(if (busy) "Installing…" else "Install", Icons.Download, primary = true, onClick = { if (!busy) { busy = true; vm.handlePluginAction(ctx, repoList, item.pluginWrapper, false).invokeOnCompletion { busy = false } } }, height = 34.dp)
+            com.lagradost.desktop.ui.fluent.PillButton(
+                text = if (cardBusy) "Installing…" else "Install",
+                glyph = Icons.Download,
+                primary = true,
+                enabled = !cardBusy,
+                busy = cardBusy,
+                onClick = { actionController.runCardAction(card.key, repoList, item.pluginWrapper, false, actionScope) },
+                height = 34.dp,
+            )
         }
     }
 }
@@ -587,52 +672,125 @@ internal fun looksLikeRepository(text: String): Boolean {
     return text.length in 3..39 && text.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' }
 }
 
-private fun addRepositoryDialog(ext: ExtensionsViewModel) {
+internal data class AddRepositoryResult(
+    val success: Boolean,
+    val error: String? = null,
+    val toastMessage: String? = null,
+)
+
+private fun readClipboardString(): String? = runCatching {
+    java.awt.Toolkit.getDefaultToolkit().systemClipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor) as? String
+}.getOrNull()
+
+internal fun addRepositoryDialog(
+    ext: ExtensionsViewModel,
+    initialClip: String? = readClipboardString(),
+    submitRepo: suspend (input: String, customName: String) -> AddRepositoryResult = { input, customName ->
+        val parsed = RepositoryManager.parseRepoUrl(input)
+        if (parsed.isNullOrBlank()) {
+            AddRepositoryResult(false, error = "That does not look like a repository address")
+        } else {
+            val repository = RepositoryManager.parseRepository(parsed)
+            if (repository == null) {
+                AddRepositoryResult(false, error = "No repository was found at that address")
+            } else {
+                val data = RepositoryData(repository.iconUrl, customName.trim().ifBlank { repository.name }, parsed)
+                RepositoryManager.addRepository(data)
+                ext.loadStats()
+                ext.loadRepositories()
+                val found = RepositoryManager.getRepoPlugins(data)
+                val toast = if (found.isNullOrEmpty()) {
+                    "Repository added, but it lists no extensions"
+                } else {
+                    "Added “${data.name}” with ${com.lagradost.desktop.ui.counted(found.size, "extension")}"
+                }
+                AddRepositoryResult(true, toastMessage = toast)
+            }
+        }
+    },
+    onToast: (String, Boolean) -> Unit = { msg, isError -> Toasts.show(msg, isError) },
+    launchWork: (suspend () -> Unit) -> Unit = { block -> ioTask { block() } },
+) {
     var name by mutableStateOf("")
     var url by mutableStateOf("")
-    val clip = runCatching { java.awt.Toolkit.getDefaultToolkit().systemClipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor) as? String }.getOrNull()
-    if (!clip.isNullOrBlank() && clip.length < 400) {
+    var busy by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    if (!initialClip.isNullOrBlank() && initialClip.length < 400) {
         val sep = " : "
-        if (clip.contains(sep)) {
-            name = clip.substringBefore(sep).trim()
-            url = clip.substringAfter(sep).trim()
-        } else if (looksLikeRepository(clip.trim())) url = clip.trim()
+        if (initialClip.contains(sep)) {
+            name = initialClip.substringBefore(sep).trim()
+            url = initialClip.substringAfter(sep).trim()
+        } else if (looksLikeRepository(initialClip.trim())) url = initialClip.trim()
     }
-    Overlays.show(
-        Overlays.Dialog(
-            title = "Add repository", primary = "Add", close = "Cancel", width = 520.dp,
-            // Add with an empty box closed the window anyway (the name typed was lost)
-            primaryEnabled = { url.isNotBlank() },
-            onPrimary = {
-                val input = url.trim()
-                if (input.isEmpty()) {
-                    Toasts.show("Enter a repository address or short code", false)
-                    return@Dialog
+    lateinit var dialog: Overlays.Dialog
+
+    fun submit() {
+        if (busy) return
+        val input = url.trim()
+        if (input.isEmpty()) {
+            error = "Enter a repository address or short code"
+            return
+        }
+        busy = true
+        error = null
+        launchWork {
+            try {
+                val result = submitRepo(input, name)
+                if (result.success) {
+                    result.toastMessage?.let { onToast(it, false) }
+                    Overlays.dismiss(dialog)
+                } else {
+                    error = result.error ?: "Could not add repository. Check the address and try again."
                 }
-                ioTask {
-                    val parsed = RepositoryManager.parseRepoUrl(input)
-                    if (parsed.isNullOrBlank()) { Toasts.show("That does not look like a repository address", true); return@ioTask }
-                    val repository = RepositoryManager.parseRepository(parsed)
-                    if (repository == null) { Toasts.show("No repository was found at that address", true); return@ioTask }
-                    val data = RepositoryData(repository.iconUrl, name.trim().ifBlank { repository.name }, parsed)
-                    RepositoryManager.addRepository(data)
-                    ext.loadStats()
-                    ext.loadRepositories()
-                    val found = RepositoryManager.getRepoPlugins(data)
-                    Toasts.show(if (found.isNullOrEmpty()) "Repository added, but it lists no extensions" else "Added “${data.name}” with ${com.lagradost.desktop.ui.counted(found.size, "extension")}", false)
-                }
-            },
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                FText("Paste the address of a CloudStream repository (repo.json or its short code).", color = Fluent.colors.textSecondary)
-                val urlFocus = remember { FocusRequester() }
-                TextBox(url, { url = it }, Modifier.fillMaxWidth(), placeholder = "https://…/repo.json or short code", leadingIcon = Icons.Link, focusRequester = urlFocus)
-                // the address box has the keyboard when the window opens: paste and Enter
-                androidx.compose.runtime.LaunchedEffect(Unit) { kotlinx.coroutines.delay(50); runCatching { urlFocus.requestFocus() } }
-                TextBox(name, { name = it }, Modifier.fillMaxWidth(), placeholder = "Name (optional)")
+            } catch (t: Throwable) {
+                logError(t)
+                error = t.message?.takeIf { it.isNotBlank() } ?: "Could not add repository. Check the address and try again."
+            } finally {
+                busy = false
             }
-        },
-    )
+        }
+    }
+
+    dialog = Overlays.Dialog(title = "Add repository", primary = null, close = null, width = 520.dp) { dismiss ->
+        val c = Fluent.colors
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            FText("Paste the address of a CloudStream repository (repo.json or its short code).", color = c.textSecondary)
+            val urlFocus = remember { FocusRequester() }
+            TextBox(
+                url,
+                { url = it; error = null },
+                Modifier.fillMaxWidth(),
+                placeholder = "https://…/repo.json or short code",
+                leadingIcon = Icons.Link,
+                enabled = !busy,
+                onSubmit = ::submit,
+                focusRequester = urlFocus,
+            )
+            // the address box has the keyboard when the window opens: paste and Enter
+            LaunchedEffect(Unit) { kotlinx.coroutines.delay(50); runCatching { urlFocus.requestFocus() } }
+            TextBox(
+                name,
+                { name = it },
+                Modifier.fillMaxWidth(),
+                placeholder = "Name (optional)",
+                enabled = !busy,
+                onSubmit = ::submit,
+            )
+            error?.let { FText(it, color = c.critical, style = Fluent.type.caption, maxLines = 6) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    if (busy) "Adding…" else "Add",
+                    ::submit,
+                    Modifier.weight(1f),
+                    ButtonKind.Accent,
+                    enabled = !busy && url.isNotBlank(),
+                )
+                Button("Cancel", { dismiss() }, Modifier.weight(1f), enabled = !busy)
+                if (busy) Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) { ProgressRing(size = 20.dp, strokeWidth = 2.dp) }
+            }
+        }
+    }
+    Overlays.show(dialog)
 }
 
 /**
