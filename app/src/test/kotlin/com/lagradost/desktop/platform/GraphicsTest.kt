@@ -271,27 +271,39 @@ class GraphicsTest {
         val prevFellBack = Graphics.fellBack
         val prevNote = Graphics.note
         val prevProp = System.getProperty("skiko.renderApi")
+        val prevPerf = com.lagradost.desktop.ui.fluent.Appearance.performance
         try {
+            com.lagradost.desktop.ui.fluent.Appearance.performance = PerformanceMode.Full
             System.setProperty("skiko.renderApi", "OPENGL")
             Graphics.applyAtStart(explicitProperty = true, fromArgs = null)
             assertTrue(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+            assertTrue(com.lagradost.desktop.runtime.web.WebRuntime.policy.gpuAllowed)
+            assertFalse(com.lagradost.desktop.runtime.web.WebRuntime.policy.lowEnd)
 
-            // --safe-graphics disables JCEF GPU even if explicitProperty is set
+            // --safe-graphics disables JCEF and WebView2 GPU even if explicitProperty is set
             Graphics.applyAtStart(explicitProperty = true, fromArgs = Graphics.choiceFromArgs(arrayOf("--safe-graphics")))
             assertFalse(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+            assertFalse(com.lagradost.desktop.runtime.web.WebRuntime.policy.gpuAllowed)
 
-            // --software also disables JCEF GPU
+            // --software also disables browser GPU
             Graphics.applyAtStart(explicitProperty = true, fromArgs = Graphics.choiceFromArgs(arrayOf("--software")))
             assertFalse(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+            assertFalse(com.lagradost.desktop.runtime.web.WebRuntime.policy.gpuAllowed)
 
-            // Automatic fallback (gpuVideoAllowed == false) disables JCEF GPU
+            // Automatic fallback (gpuVideoAllowed == false) disables browser GPU
             Graphics.setRuntimeStateForTest("OPENGL", didFallBack = true)
             assertFalse(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+            assertFalse(com.lagradost.desktop.runtime.web.WebRuntime.policy.gpuAllowed)
 
-            // Restoring healthy renderer re-enables JCEF GPU
+            // Restoring healthy renderer re-enables browser GPU; Light mode toggles lowEnd
             Graphics.setRuntimeStateForTest("OPENGL", didFallBack = false)
             assertTrue(com.lagradost.desktop.runtime.web.JcefRuntime.gpuAllowedProvider())
+            assertTrue(com.lagradost.desktop.runtime.web.WebRuntime.policy.gpuAllowed)
+
+            com.lagradost.desktop.ui.fluent.Appearance.performance = PerformanceMode.Light
+            assertTrue(com.lagradost.desktop.runtime.web.WebRuntime.policy.lowEnd)
         } finally {
+            com.lagradost.desktop.ui.fluent.Appearance.performance = prevPerf
             Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
             if (prevProp == null) System.clearProperty("skiko.renderApi") else System.setProperty("skiko.renderApi", prevProp)
         }

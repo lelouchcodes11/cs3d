@@ -365,6 +365,7 @@ internal class JcefHeadless(
 
     init {
         initExecutor.execute {
+            if (destroyed) return@execute
             try {
                 val c = clientFactory()
                 client = c
@@ -383,8 +384,16 @@ internal class JcefHeadless(
                 c.addRequestHandler(createRequestHandler({ browser }, pendingHeaders, initExecutor, activeCancels ?: ConcurrentHashMap.newKeySet(), { destroyed }, onRequest))
                 val b = browserFactory(c, "about:blank")
                 browser = b
+                JcefRuntime.registerActivePage(this)
+                if (destroyed) {
+                    JcefRuntime.unregisterActivePage(this)
+                    runCatching { b.close(true) }
+                    runCatching { c.dispose() }
+                    return@execute
+                }
                 b.createImmediately()
             } catch (t: Throwable) {
+                JcefRuntime.unregisterActivePage(this)
                 failedReason = formatInitFailure(t)
                 Log.e(TAG, "Failed to create headless browser: ${Log.getStackTraceString(t)}")
                 created.completeExceptionally(t)
@@ -451,6 +460,7 @@ internal class JcefHeadless(
     override fun destroy() {
         if (destroyed) return
         destroyed = true
+        JcefRuntime.unregisterActivePage(this)
         pendingHeaders.clear()
         activeCancels?.let { set ->
             val tokens = set.toList()

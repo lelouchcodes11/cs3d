@@ -392,11 +392,25 @@ object Appearance {
         get() = if (light && motionChoice == Motion.Full) Motion.Reduced else motionChoice
         set(value) { motionChoice = value }
 
+    private val performanceState = mutableStateOf(PerformanceMode.Auto)
+    @Volatile internal var loaded: Boolean = false
+        private set
+    @Volatile private var performanceAssigned: Boolean = false
+
     /** Settings > General > Performance: whether this PC gets the light look (see LowEnd) */
-    var performance by mutableStateOf(PerformanceMode.Auto)
+    var performance: PerformanceMode
+        get() = performanceState.value
+        set(value) {
+            performanceState.value = value
+            performanceAssigned = true
+        }
 
     /** The light look is in force: shorter animations, no hover zoom or moving profile pictures, no seek preview, no frame blending in the video, smaller caches */
     val light: Boolean get() = com.lagradost.desktop.platform.LowEnd.active(performance)
+
+    /** Effective light mode: reads live [light] once UI preferences are loaded or [performance] was set, falling back to [fallback] or [lightFromPrefs] before UI load. */
+    fun effectiveLight(fallback: Boolean? = null): Boolean =
+        if (loaded || performanceAssigned) light else (fallback ?: lightFromPrefs())
     val hoverZoomOn: Boolean get() = hoverZoom && !light
 
     /** High performance: more memory and processor for the smoothest window (see platform/HighPerformance) */
@@ -614,6 +628,7 @@ object Appearance {
             autoSkipStamps = p.getBoolean(PREFIX + "auto_skip_stamps", false)
             autoSkipDelay5s = p.getBoolean(PREFIX + "auto_skip_delay_5s", false)
             showRemainingTime = p.getBoolean(PREFIX + "show_remaining_time", false)
+            loaded = true
             if (!cinema) save()
         }
     }

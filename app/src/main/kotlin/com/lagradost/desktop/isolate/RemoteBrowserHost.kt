@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.mapper
 import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.runtime.web.BrowserRuntimePolicy
 import com.lagradost.desktop.runtime.web.CloudflareGate
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.lagradost.desktop.runtime.web.WebCookie
@@ -48,11 +49,14 @@ import java.util.concurrent.Executors
  */
 object RemoteBrowserHost {
     private const val TAG = "RemoteBrowserHost"
-    private const val MAX_PAGES = 12
-    private const val MAX_PER_EXTENSION = 6
     private const val MAX_SCRIPT = 2_000_000
     private const val MAX_DATA = 4_000_000
     internal const val MAX_FIND_QUERY = 1_000
+
+    internal fun maxPages(policy: BrowserRuntimePolicy = WebRuntime.policy): Int = policy.maxRemotePages
+    internal fun maxPerExtension(policy: BrowserRuntimePolicy = WebRuntime.policy): Int = policy.maxRemotePagesPerExtension
+    internal fun pageIdleMs(policy: BrowserRuntimePolicy = WebRuntime.policy): Long = policy.remotePageIdleMs
+    internal fun sweepIntervalMs(policy: BrowserRuntimePolicy = WebRuntime.policy): Long = policy.remoteSweepIntervalMs
     private val idPattern = Regex("r[0-9]{1,9}")
     private val namePattern = Regex("[A-Za-z_\$][A-Za-z0-9_\$]{0,63}")
 
@@ -227,7 +231,11 @@ object RemoteBrowserHost {
     @Volatile internal var usesWebView2Provider: () -> Boolean = { WebRuntime.usesWebView2 }
 
     private suspend fun open(id: String, path: String): JsonNode {
-        val ok = owns(path) && pages.size < MAX_PAGES && pages.values.count { it.path == path } < MAX_PER_EXTENSION && !pages.containsKey(id)
+        val policy = WebRuntime.policy
+        val ok = owns(path) &&
+            pages.size < maxPages(policy) &&
+            pages.values.count { it.path == path } < maxPerExtension(policy) &&
+            !pages.containsKey(id)
         if (!ok) return mapper.createObjectNode().put("ok", false)
         val page = Page(id, path)
         val made = runCatching {
@@ -686,10 +694,17 @@ object RemoteBrowserHost {
         }
     }
 
-    internal fun registerPageForTest(id: String, path: String, view: WebView, dialog: CheckDialog) {
+    internal fun registerPageForTest(
+        id: String,
+        path: String,
+        view: WebView,
+        dialog: CheckDialog? = null,
+        lastUse: Long = System.currentTimeMillis(),
+    ) {
         val page = Page(id, path).apply {
             this.view = view
             this.dialog = dialog
+            this.lastUse = lastUse
         }
         pages[id] = page
     }
@@ -699,23 +714,31 @@ object RemoteBrowserHost {
     private fun startSweep() {
         if (sweeping) return
         sweeping = true
-        main.postDelayed(::sweepIdle, 60_000L)
+        main.postDelayed(::sweepIdle, sweepIntervalMs())
     }
 
     /**
-     * A hidden page that its extension has neither used nor heard from for [PAGE_IDLE_MS] is closed: an extension that made a page at start
+     * A hidden page that its extension has neither used nor heard from for [pageIdleMs] is closed: an extension that made a page at start
      * (a token from hexa.su) and never destroyed it kept the browser engine running for good (about 340 MB in its processes, with nothing on
      * screen). A page shown to the user (a check window) stays. Used again later, the extension gets "no page", as after the sandbox restarts.
      */
-    private fun sweepIdle() {
-        val now = System.currentTimeMillis()
+    internal fun sweepIdleAt(now: Long, policy: BrowserRuntimePolicy = WebRuntime.policy): Int {
+        val idleLimit = pageIdleMs(policy)
+        var evicted = 0
         for (p in pages.values.toList()) {
-            if (p.dialog == null && now - p.lastUse > PAGE_IDLE_MS) {
-                Log.i(TAG, "page ${p.id} of ${File(p.path).name} unused for ${(now - p.lastUse) / 60_000} min: closed")
+            if (p.dialog == null && now - p.lastUse > idleLimit) {
+                Log.i(TAG, "page ${p.id} of ${File(p.path).name} unused for ${(now - p.lastUse) / 1000} s: closed")
                 close(p)
+                evicted++
             }
         }
-        if (pages.isEmpty()) sweeping = false else main.postDelayed(::sweepIdle, 60_000L)
+        return evicted
+    }
+
+    private fun sweepIdle() {
+        val policy = WebRuntime.policy
+        sweepIdleAt(System.currentTimeMillis(), policy)
+        if (pages.isEmpty()) sweeping = false else main.postDelayed(::sweepIdle, sweepIntervalMs(policy))
     }
 
     /** The Reload button of Home: every check window that is up is closed, as if its Cancel was pressed */
@@ -732,7 +755,6 @@ object RemoteBrowserHost {
 
     /** A check that is still on this long after it appeared is shown to the user */
     private const val CHALLENGE_SHOW_MS = 6_000L
-    private const val PAGE_IDLE_MS = 5 * 60_000L
 
 }
 

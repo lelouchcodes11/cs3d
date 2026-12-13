@@ -175,6 +175,7 @@ fun main(args: Array<String>) {
     // poster of a screen (measured: about 100 MB less memory after browsing a few pages), 32 MB on a weak PC.
     com.lagradost.desktop.platform.Graphics.applyAtStart(renderApiOnCommandLine, com.lagradost.desktop.platform.Graphics.choiceFromArgs(args))
     val lightPc = com.lagradost.desktop.ui.fluent.Appearance.lightFromPrefs()
+    com.lagradost.desktop.platform.Graphics.installBrowserRuntimePolicy(lowEndFallback = lightPc)
     // High performance (Settings > General > Performance): more of this PC for a smooth window, see HighPerformance
     val highPc = !lightPc && com.lagradost.desktop.ui.fluent.Appearance.highPerformanceFromPrefs()
     System.setProperty("skiko.gpu.resourceCacheLimit", System.getProperty("skiko.gpu.resourceCacheLimit") ?: if (lightPc) "33554432" else if (highPc) "268435456" else "67108864")
