@@ -404,7 +404,7 @@ fun HomeScreen() {
                                     }
                                 }
                                 if (ranked) {
-                                    val shown = row.list.list.take(chart ?: 10)
+                                    val shown = row.list.list.take(chart)
                                     Shelf(shown, w, gutter = gutter, spacing = 6.dp, state = state, key = { it.url }) { card ->
                                         com.lagradost.desktop.ui.fluent.RankedPoster(shown.indexOf(card) + 1, w) {
                                             PosterCard(card, { openCard(card) }, null)

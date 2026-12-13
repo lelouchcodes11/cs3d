@@ -120,7 +120,7 @@ internal fun FloatingTopBar() {
                     IconButton(Icons.Refresh, a.reload, Modifier.noWindowDrag("reload"), tooltip = "Reload the home page", kind = ButtonKind.Subtle, size = 36.dp)
                     Box(Modifier.width(6.dp))
                 }
-                ProviderSelector(Modifier.widthIn(max = if (narrow) 150.dp else 200.dp).noWindowDrag("provider"))
+                ProviderSelector(Modifier.widthIn(max = if (narrow) 176.dp else 200.dp).noWindowDrag("provider"))
                 Box(Modifier.width(8.dp))
             }
             AccountAvatar()

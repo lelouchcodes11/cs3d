@@ -2080,7 +2080,11 @@ open class MpvPlayer internal constructor(
         // DRM: ClearKey keys go to ffmpeg's CENC decryption; other schemes need a CDM a desktop player
         // does not have, so they fail like an unsupported scheme and the UI moves to the next link
         val drm = link as? com.lagradost.cloudstream3.utils.DrmExtractorLink
-        Log.i(TAG, "load ${link?.type} ${link?.name}: drm=${drm?.uuid} key=${drm?.key != null} license=${drm?.licenseUrl != null} url=${link?.url?.take(1500)} referer=${link?.referer} headers=${link?.headers}")
+        if (link == null && data != null) {
+            Log.i(TAG, "load local ${data.name}: uri=${data.uri}")
+        } else {
+            Log.i(TAG, "load ${link?.type} ${link?.name}: drm=${drm?.uuid} key=${drm?.key != null} license=${drm?.licenseUrl != null} url=${link?.url?.take(1500)} referer=${link?.referer} headers=${link?.headers}")
+        }
         if (drm != null && drm.uuid != com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID) {
             postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Unsupported DRM scheme ${drm.uuid}", null, androidx.media3.common.PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED)))
             return
