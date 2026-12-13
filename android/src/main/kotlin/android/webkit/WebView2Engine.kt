@@ -21,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.awt.EventQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -44,6 +45,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             name = "JavaBridge",
             queueCapacity = 128,
         )
+        private val BRIDGE_SATURATED_BODY = """{"e":"JavaBridge executor saturated"}""".toByteArray(Charsets.UTF_8)
         private val interceptExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
             maxThreads = 12,
             name = "webview-intercept",
@@ -675,7 +677,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         handler.releaseOwn()
     }
 
-    private fun bridgeCall(a: Pointer, request: Pointer, url: String) {
+    internal fun bridgeCall(a: Pointer, request: Pointer, url: String, executor: Executor = bridgeExecutor) {
         lastActivity = System.currentTimeMillis()
         val (name, method) = JsBridge.target(url)
         val body = Com.getPtr(request, 7)?.let { stream ->
@@ -687,10 +689,32 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         } ?: ""
         val deferral = Com.getPtr(a, 6) ?: return
         Com.addRef(a)
-        bridgeExecutor.execute {
-            val answer = JsBridge.invoke(jsInterfaces, name, method, body).toByteArray(Charsets.UTF_8)
-            rt.post {
-                respond(a, 200, "OK", mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*"), answer)
+        val dispatchResult = runCatching {
+            executor.execute {
+                val answer = JsBridge.invoke(jsInterfaces, name, method, body).toByteArray(Charsets.UTF_8)
+                rt.post {
+                    try {
+                        respond(a, 200, "OK", mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*"), answer)
+                    } finally {
+                        Com.call(deferral, 3)
+                        Com.release(deferral)
+                        Com.release(a)
+                    }
+                }
+            }
+        }
+        if (dispatchResult.isFailure) {
+            val err = dispatchResult.exceptionOrNull()
+            Log.w(TAG, "$id bridgeExecutor rejected $name.$method: ${err?.message ?: err?.javaClass?.simpleName}")
+            try {
+                respond(
+                    a,
+                    503,
+                    "Service Unavailable",
+                    mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*"),
+                    BRIDGE_SATURATED_BODY,
+                )
+            } finally {
                 Com.call(deferral, 3)
                 Com.release(deferral)
                 Com.release(a)

@@ -371,6 +371,8 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         return out
     }
 
+    internal var respondForTest: ((args: Pointer, status: Int, reason: String, headers: List<Pair<String, String>>, body: ByteArray?) -> Unit)? = null
+
     /** Answers a WebResourceRequested event ([args] is ICoreWebView2WebResourceRequestedEventArgs) */
     protected fun respond(args: Pointer, status: Int, reason: String, headers: Map<String, String>, body: ByteArray?) {
         respond(args, status, reason, headers.entries.map { it.key to it.value }, body)
@@ -378,6 +380,10 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
 
     /** Answers a WebResourceRequested event ([args] is ICoreWebView2WebResourceRequestedEventArgs) preserving duplicate header names. */
     protected fun respond(args: Pointer, status: Int, reason: String, headers: List<Pair<String, String>>, body: ByteArray?) {
+        respondForTest?.let { hook ->
+            hook(args, status, reason, headers, body)
+            return
+        }
         val env = rt.environment ?: return
         val stream = body?.let { Com.memStream(it) }
         val headerText = formatResponseHeaders(headers)
