@@ -120,7 +120,7 @@ class DexConverterKeyEventBridgeTest {
 
     @Test
     fun versionIsBumpedTo8AndInvalidatesV7Cache() {
-        assertEquals(8, DexConverter.VERSION)
+        assertTrue(DexConverter.VERSION >= 8, "Expected DexConverter.VERSION >= 8, got ${DexConverter.VERSION}")
 
         val tempDir = Files.createTempDirectory("dex-cache-v8-test").toFile()
         try {
@@ -134,7 +134,10 @@ class DexConverterKeyEventBridgeTest {
             staleV7.writeBytes(byteArrayOf(0x01, 0x02, 0x03))
 
             val resolved = DexCache.jarFor(dexBytes, "keyevent-probe.dex")
-            assertTrue(resolved.name.contains("-v8"), "Expected v8 cached jar, got ${resolved.name}")
+            assertTrue(
+                resolved.name.contains("-v${DexConverter.VERSION}"),
+                "Expected v${DexConverter.VERSION} cached jar, got ${resolved.name}",
+            )
             assertTrue(resolved.isFile && resolved.length() > 0)
             assertFalse(resolved.absolutePath == staleV7.absolutePath)
         } finally {

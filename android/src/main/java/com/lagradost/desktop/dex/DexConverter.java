@@ -61,7 +61,7 @@ import java.util.zip.ZipOutputStream;
 public final class DexConverter {
 
     /** Bump when the conversion output changes, to invalidate cached jars */
-    public static final int VERSION = 8;
+    public static final int VERSION = 9;
 
     /** Test switch: aggressive register allocation for every method, not only oversized ones */
     public static final boolean FORCE_AGGRESSIVE = Boolean.getBoolean("cloudstream.dex.aggressive");
@@ -175,6 +175,32 @@ public final class DexConverter {
                                 "com/lagradost/desktop/runtime/ComposeKeyEventBridge",
                                 "unboxToAndroid",
                                 "(Landroidx/compose/ui/input/key/KeyEvent;)Landroid/view/KeyEvent;",
+                                false
+                        );
+                        return;
+                    }
+                    if (opcode == Opcodes.INVOKEVIRTUAL
+                            && "org/json/JSONObject".equals(owner)
+                            && "getString".equals(mName)
+                            && "(Ljava/lang/String;)Ljava/lang/String;".equals(mDesc)) {
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "com/lagradost/desktop/runtime/OrgJsonBridge",
+                                "getString",
+                                "(Lorg/json/JSONObject;Ljava/lang/String;)Ljava/lang/String;",
+                                false
+                        );
+                        return;
+                    }
+                    if (opcode == Opcodes.INVOKEVIRTUAL
+                            && "org/json/JSONArray".equals(owner)
+                            && "getString".equals(mName)
+                            && "(I)Ljava/lang/String;".equals(mDesc)) {
+                        super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                "com/lagradost/desktop/runtime/OrgJsonBridge",
+                                "getString",
+                                "(Lorg/json/JSONArray;I)Ljava/lang/String;",
                                 false
                         );
                         return;
