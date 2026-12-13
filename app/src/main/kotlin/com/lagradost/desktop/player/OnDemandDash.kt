@@ -57,10 +57,8 @@ object OnDemandDash {
         ).build()
     }
 
-    /** The highest video the screen can show (at least 1080 lines): a 4K file on a smaller screen only costs bandwidth */
-    private fun heightCap(): Int = runCatching {
-        java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.maxOf { it.displayMode.height }
-    }.getOrDefault(1080).coerceAtLeast(1080)
+    /** The highest video the policy allows for this PC */
+    internal fun heightCap(): Int = SoftwarePlaybackPolicy.autoHeightCap()
 
     private class Rep(
         val url: String,

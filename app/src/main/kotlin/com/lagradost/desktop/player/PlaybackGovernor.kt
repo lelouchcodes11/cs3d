@@ -37,8 +37,8 @@ class PlaybackGovernor(
         @Volatile
         private var stepped = 0
 
-        /** The step reached in this run of the app; a new video starts there (never below 1 on a PC with the light look: no frame blending, frames may be dropped) */
-        val level: Int get() = maxOf(stepped, if (com.lagradost.desktop.ui.fluent.Appearance.light) 1 else 0)
+        /** The step reached in this run of the app; a new video starts there (never below 1 on Low-end PC mode or restricted graphics: no frame blending, frames may be dropped) */
+        val level: Int get() = SoftwarePlaybackPolicy.effectiveGovernorLevel(stepped)
 
         /** True when low-end mode or a runtime governor step-down signals background workers to defer/pause */
         val isOverloaded: Boolean get() = level > 0
@@ -76,10 +76,15 @@ class PlaybackGovernor(
     private var appliedTo: MpvPlayer? = null
     private val appliedMpv = HashMap<String, String>()
     private var appliedLevel = -1
+    private var appliedPolicyKey: Triple<Int, Boolean, Boolean>? = null
     private var lastSerial = -1
     private var lastDropped = -1L
     private var lastNativeSampleNs = -1L
     private var slowWindows = 0
+
+    init {
+        applySurface(level)
+    }
 
     /** The last decision, for the diagnostics */
     @Volatile
@@ -88,12 +93,9 @@ class PlaybackGovernor(
 
     private fun applySurface(l: Int) {
         // the surface part first, it needs no core
-        surface.smoothAllowed = l < 1
-        surface.qualityCapPixels = when {
-            l >= 3 -> 560_000L
-            l >= 2 -> 1_100_000L
-            else -> 0L
-        }
+        val budget = SoftwarePlaybackPolicy.compute(governorLevel = l)
+        if (surface.smoothAllowed != budget.smoothAllowed) surface.smoothAllowed = budget.smoothAllowed
+        if (surface.qualityCapPixels != budget.qualityCapPixels) surface.qualityCapPixels = budget.qualityCapPixels
     }
 
     private fun setMpvOption(player: MpvPlayer, key: String, target: String, defaultValue: String) {
@@ -108,11 +110,17 @@ class PlaybackGovernor(
         if (player !== appliedTo) {
             appliedTo = player
             appliedMpv.clear()
+            appliedMpv.putAll(player.initialGovernorMpvOptions)
         }
+        val hwdec = MpvPlayer.resolveHwdec(
+            decoder = com.lagradost.desktop.ui.fluent.Appearance.videoDecoder,
+            useNative = player.native,
+        )
+        val budget = SoftwarePlaybackPolicy.compute(governorLevel = l, hwdec = hwdec)
         // an unchanged option is not set again: setting a decoder option makes mpv restart the decoder (a hitch in the picture)
-        setMpvOption(player, "framedrop", if (l >= 1) "decoder+vo" else "vo", "vo")
-        setMpvOption(player, "vd-lavc-fast", if (l >= 2) "yes" else "no", "no")
-        setMpvOption(player, "vd-lavc-skiploopfilter", if (l >= 3) "nonref" else "default", "default")
+        setMpvOption(player, "framedrop", budget.framedrop, "vo")
+        setMpvOption(player, "vd-lavc-fast", if (budget.vdLavcFast) "yes" else "no", "no")
+        setMpvOption(player, "vd-lavc-skiploopfilter", budget.vdLavcSkipLoopFilter, "default")
     }
 
     private fun apply(player: MpvPlayer?) {
@@ -125,6 +133,7 @@ class PlaybackGovernor(
             appliedMpv.clear()
         }
         appliedLevel = l
+        appliedPolicyKey = Triple(l, com.lagradost.desktop.ui.fluent.Appearance.light, com.lagradost.desktop.platform.Graphics.policy.restricted)
     }
 
     private suspend fun sampleMpv(p: MpvPlayer): MpvSample = withContext(ioDispatcher) {
@@ -192,12 +201,14 @@ class PlaybackGovernor(
     /** Called about every five seconds while a video page is open */
     suspend fun check() {
         val p = MpvPlayer.active ?: return
-        // a new core (another source, a reload) or a step set from outside: the state of the steps is put on it
-        if (p !== appliedTo || appliedLevel != level) {
-            val l = level
+        // a new core (another source, a reload) or a step/policy change from outside: the state of the steps is put on it
+        val l = level
+        val policyKey = Triple(l, com.lagradost.desktop.ui.fluent.Appearance.light, com.lagradost.desktop.platform.Graphics.policy.restricted)
+        if (p !== appliedTo || appliedLevel != l || appliedPolicyKey != policyKey) {
             withContext(mainDispatcher) { applySurface(l) }
             withContext(ioDispatcher) { applyMpv(p, l) }
             appliedLevel = l
+            appliedPolicyKey = policyKey
             lastDropped = -1L
             lastNativeSampleNs = -1L
             slowWindows = 0

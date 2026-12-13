@@ -201,11 +201,11 @@ object HlsProxy {
         return null
     }
 
-    /** The quality a player plays best on this PC: the highest up to the screen (at least 1080 lines), else the richest */
-    private fun bestFor(list: List<Variant>): Int? {
-        val cap = runCatching { java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.maxOf { it.displayMode.height } }.getOrDefault(1080).coerceAtLeast(1080)
+    /** The quality a player plays best on this PC: the highest up to the policy cap, else unknown-height richest or lowest above cap */
+    internal fun bestFor(list: List<Variant>, cap: Int = SoftwarePlaybackPolicy.autoHeightCap()): Int? {
         return (list.withIndex().filter { (it.value.height ?: 0) in 1..cap }.maxWithOrNull(compareBy({ it.value.height ?: 0 }, { it.value.bandwidth }))
-            ?: list.withIndex().maxByOrNull { it.value.bandwidth })?.index
+            ?: list.withIndex().filter { it.value.height == null }.maxByOrNull { it.value.bandwidth }
+            ?: list.withIndex().minWithOrNull(compareBy({ it.value.height ?: Int.MAX_VALUE }, { it.value.bandwidth })))?.index
     }
 
     internal const val MAX_INCOMING_BYTES = 16 * 1024 * 1024

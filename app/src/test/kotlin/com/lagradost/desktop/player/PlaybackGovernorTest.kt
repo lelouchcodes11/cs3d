@@ -583,4 +583,56 @@ class PlaybackGovernorTest {
             Appearance.upscaler = prevUpscaler
         }
     }
+
+    @Test
+    fun restrictedGraphicsFloorsLevelDisablesSmoothAndAppliesProactivePixelCapImmediately() = runBlocking {
+        val prevApi = com.lagradost.desktop.platform.Graphics.api
+        val prevFellBack = com.lagradost.desktop.platform.Graphics.fellBack
+        val prevNote = com.lagradost.desktop.platform.Graphics.note
+        try {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+            Appearance.performance = PerformanceMode.Full
+            PlaybackGovernor.force(0)
+
+            assertEquals(1, PlaybackGovernor.level, "Graphics.policy.restricted must floor governor level to 1")
+            assertTrue(PlaybackGovernor.isOverloaded)
+
+            val surface = createSurface()
+            // Proactive surface policy applies immediately upon PlaybackGovernor construction without waiting 10-15s
+            val governor = PlaybackGovernor(
+                surface = surface,
+                isPlaying = { true },
+                onStep = {},
+                onStillSlow = {},
+                mainDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            assertFalse(surface.smoothAllowed, "restricted graphics must immediately disable smoothAllowed")
+            assertEquals(
+                SoftwarePlaybackPolicy.PROACTIVE_QUALITY_CAP_PIXELS,
+                surface.qualityCapPixels,
+                "restricted graphics must immediately apply proactive pixel cap",
+            )
+
+            // When MpvPlayer already applied proactive options before mpv_initialize, governor must not re-write them
+            val preconfigured = FakeMpvPlayer().apply {
+                initialGovernorMpvOptions = mapOf("framedrop" to "decoder+vo", "vd-lavc-fast" to "yes")
+            }
+            MpvPlayer.active = preconfigured
+            governor.check()
+            assertEquals(
+                emptyList(),
+                preconfigured.setCalls,
+                "governor must not rewrite decoder options already set before mpv_initialize",
+            )
+
+            // Reactive step-down to level 3 still tightens pixel cap and enables skiploopfilter
+            PlaybackGovernor.force(3)
+            governor.check()
+            assertEquals(SoftwarePlaybackPolicy.LEVEL_3_QUALITY_CAP_PIXELS, surface.qualityCapPixels)
+            assertEquals(listOf("vd-lavc-skiploopfilter" to "nonref"), preconfigured.setCalls)
+        } finally {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
 }

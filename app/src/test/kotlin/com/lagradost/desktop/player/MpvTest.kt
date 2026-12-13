@@ -86,4 +86,34 @@ class MpvTest {
             mpv.mpv_terminate_destroy(handle)
         }
     }
+
+    @Test
+    fun testSoftwarePlaybackPolicyOptionsAcceptedBeforeMpvInitialize() {
+        val mpv = requireMpv()
+        val handle = mpv.mpv_create()
+        assertNotNull(handle, "mpv_create should return non-null handle")
+
+        try {
+            mpv.mpv_set_option_string(handle, "vo", "null")
+            mpv.mpv_set_option_string(handle, "ao", "null")
+            val budget = SoftwarePlaybackPolicy.compute(
+                light = true,
+                graphicsPolicy = com.lagradost.desktop.platform.Graphics.CapabilityPolicy(
+                    gpuVideoAllowed = false,
+                    hwdecAllowed = false,
+                ),
+                governorLevel = 1,
+                hwdec = "no",
+                logicalCpus = 2,
+                displayHeight = 1080,
+            )
+            for ((k, v) in MpvPlayer.resolveSoftwareVoOptions(budget)) {
+                val res = mpv.mpv_set_option_string(handle, k, v)
+                assertEquals(0, res, "libmpv should accept option $k=$v before mpv_initialize")
+            }
+            assertEquals(0, mpv.mpv_initialize(handle), "mpv_initialize should succeed with software policy options")
+        } finally {
+            mpv.mpv_terminate_destroy(handle)
+        }
+    }
 }

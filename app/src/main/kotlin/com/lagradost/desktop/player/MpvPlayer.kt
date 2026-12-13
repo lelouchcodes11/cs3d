@@ -182,6 +182,28 @@ open class MpvPlayer internal constructor(
             return if (useNative) decoder.native else decoder.copy
         }
 
+        /** Resolves proactive `vo=libmpv` options from [SoftwarePlaybackPolicy.PlaybackBudget] before `mpv_initialize`. */
+        internal fun resolveSoftwareVoOptions(
+            budget: SoftwarePlaybackPolicy.PlaybackBudget,
+        ): List<Pair<String, String>> = buildList {
+            budget.zimgScaler?.let { add("zimg-scaler" to it) }
+            budget.swsScaler?.let { add("sws-scaler" to it) }
+            budget.vdLavcThreads?.let { add("vd-lavc-threads" to it.toString()) }
+            if (budget.framedrop != "vo") add("framedrop" to budget.framedrop)
+            if (budget.vdLavcFast) add("vd-lavc-fast" to "yes")
+            if (budget.vdLavcSkipLoopFilter != "default") add("vd-lavc-skiploopfilter" to budget.vdLavcSkipLoopFilter)
+        }
+
+        /** Picks the automatic HLS edition index within [cap], returning null when [videoChosen] locks manual quality. */
+        internal fun selectEditionIndex(
+            variants: List<HlsProxy.Variant>,
+            videoChosen: Boolean,
+            cap: Int = SoftwarePlaybackPolicy.autoHeightCap(),
+        ): Int? {
+            if (videoChosen || variants.size <= 1) return null
+            return HlsProxy.bestFor(variants, cap)
+        }
+
         /** Whether a ClearKey link has no inline key (null, empty, or blank) and should query its [com.lagradost.cloudstream3.utils.DrmExtractorLink.licenseUrl]. */
         internal fun shouldFetchClearKeyLicense(drm: com.lagradost.cloudstream3.utils.DrmExtractorLink?): Boolean =
             drm != null && drm.key.isNullOrBlank() && !drm.licenseUrl.isNullOrBlank()
@@ -551,6 +573,10 @@ open class MpvPlayer internal constructor(
      */
     @Volatile private var zimgThreads = "2"
 
+    /** Governor-managed mpv options already applied before `mpv_initialize` so [PlaybackGovernor] avoids redundant writes. */
+    @Volatile
+    internal var initialGovernorMpvOptions: Map<String, String> = emptyMap()
+
     private fun zimgThreadsFor(pixels: Long): String = System.getProperty("cloudstream.zimgthreads")
         ?: minOf(if (pixels > 2_200_000L) 4 else 2, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)).toString()
 
@@ -910,6 +936,7 @@ open class MpvPlayer internal constructor(
                     ?.let { for ((k, v) in Upscaling.settings(it)) mpv.mpv_set_option_string(ctx, k, v) }
                 // testing: -Dcloudstream.mpvopts=force-window=immediate,d3d11-flip=no sets more mpv options of the native window
                 System.getProperty("cloudstream.mpvopts")?.split(',')?.forEach { kv -> kv.split('=', limit = 2).takeIf { it.size == 2 }?.let { mpv.mpv_set_option_string(ctx, it[0], it[1]) } }
+                initialGovernorMpvOptions = emptyMap()
             } else {
                 mpv.mpv_set_option_string(ctx, "vo", if (headless) "null" else "libmpv")
                 // decoded frames are read back for the software renderer (forced to "no" when Graphics.hwdecAllowed is false)
@@ -917,6 +944,12 @@ open class MpvPlayer internal constructor(
                 // few picture-conversion threads (see zimgThreadsFor)
                 zimgThreads = zimgThreadsFor(0L)
                 mpv.mpv_set_option_string(ctx, "zimg-threads", zimgThreads)
+                val swBudget = SoftwarePlaybackPolicy.compute(hwdec = hwdec)
+                val swOptions = resolveSoftwareVoOptions(swBudget)
+                for ((k, v) in swOptions) mpv.mpv_set_option_string(ctx, k, v)
+                initialGovernorMpvOptions = swOptions.filter { (k, _) ->
+                    k == "framedrop" || k == "vd-lavc-fast" || k == "vd-lavc-skiploopfilter"
+                }.toMap()
             }
             mpv.mpv_set_option_string(ctx, "audio-spdif", com.lagradost.desktop.ui.fluent.Appearance.audioDecoder.spdif)
             // stable volume and the compressor of the settings (both off leaves the sound alone)
@@ -3296,19 +3329,18 @@ open class MpvPlayer internal constructor(
     @Volatile private var videoChosen = false
     private var lastQualityUrl: String? = null
 
-    /** An HLS master opens on the variant mpv picks; the best one for the screen is chosen instead (as before: the highest up to the screen) */
+    /** An HLS master opens on the variant mpv picks; the best one for the policy cap is chosen instead (respecting manual [videoChosen]) */
     private fun chooseBestEdition() {
         if (videoChosen || getMpvPropertyString("file-format") != "hls") return
         val variants = HlsProxy.variants(hlsAddress)
         val editions = getMpvPropertyString("edition-list/count")?.toIntOrNull() ?: 0
         if (editions <= 1 || variants.size != editions) return
-        val cap = runCatching { java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.maxOf { it.displayMode.height } }.getOrDefault(1080).coerceAtLeast(1080)
-        val best = variants.withIndex().filter { (it.value.height ?: 0) in 1..cap }.maxWithOrNull(compareBy({ it.value.height ?: 0 }, { it.value.bandwidth }))
-            ?: variants.withIndex().maxByOrNull { it.value.bandwidth } ?: return
+        val bestIndex = selectEditionIndex(variants, videoChosen = videoChosen) ?: return
+        val best = variants.getOrNull(bestIndex) ?: return
         val current = getMpvPropertyString("current-edition")?.toIntOrNull()
-        if (current != best.index) {
-            Log.i(TAG, "HLS quality: ${best.value.height}p (variant ${best.index + 1} of ${variants.size}) instead of variant ${current?.plus(1)}")
-            setMpvProperty("edition", best.index.toString())
+        if (current != bestIndex) {
+            Log.i(TAG, "HLS quality: ${best.height}p (variant ${bestIndex + 1} of ${variants.size}) instead of variant ${current?.plus(1)}")
+            setMpvProperty("edition", bestIndex.toString())
         }
     }
 

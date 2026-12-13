@@ -57,6 +57,21 @@ open class MpvSurfaceView @JvmOverloads constructor(
     /** Smooth motion: the newest frames are kept and a refresh that falls between two of them shows a mix (see [pick]) */
     @Volatile
     var smoothMotion = false
+        set(value) {
+            val prev = field
+            field = value
+            if (prev && !value) {
+                trimFreeBuffers(freeBufferLimit(false))
+                val trimUi: () -> Unit = {
+                    if (!smoothMotion) {
+                        while (recent.size > 1) release(recent.removeFirst())
+                        if (blendUseful) blendUseful = false
+                        trimFreeBuffers(freeBufferLimit(false))
+                    }
+                }
+                if (EventQueue.isDispatchThread()) trimUi() else EventQueue.invokeLater(trimUi)
+            }
+        }
 
     /** True while the video's frame rate does not divide the screen's (24 or 25 fps on 60 Hz): then a mix of frames is worth drawing on every refresh */
     var blendUseful by androidx.compose.runtime.mutableStateOf(false)
@@ -150,6 +165,15 @@ open class MpvSurfaceView @JvmOverloads constructor(
         return Data.makeUninitialized(bytes)
     }
 
+    private fun freeBufferLimit(smooth: Boolean = smoothMotion): Int =
+        if (smooth) KEPT_BUFFERS_SMOOTH else KEPT_BUFFERS_STANDARD
+
+    private fun trimFreeBuffers(limit: Int) {
+        while (freeBuffers.size > limit) {
+            (freeBuffers.poll() ?: break).close()
+        }
+    }
+
     private fun drainFreeBuffers() {
         while (true) (freeBuffers.poll() ?: break).close()
     }
@@ -161,9 +185,11 @@ open class MpvSurfaceView @JvmOverloads constructor(
 
     /** A buffer the UI no longer draws from: kept for the next frame unless the size changed or enough are kept already */
     private fun giveBack(buffer: Data) {
-        if (!disposed.get() && buffer.size == bufferBytes && freeBuffers.size < KEPT_BUFFERS) {
+        val limit = freeBufferLimit()
+        if (!disposed.get() && buffer.size == bufferBytes && freeBuffers.size < limit) {
             freeBuffers.add(buffer)
             if (disposed.get()) drainFreeBuffers()
+            else trimFreeBuffers(freeBufferLimit())
         } else {
             buffer.close()
         }
@@ -349,8 +375,11 @@ open class MpvSurfaceView @JvmOverloads constructor(
         /** 2560 x 1440 by default; -Dcloudstream.rendercap=<pixels> changes it, 0 switches the limit off */
         val maxRenderPixels: Long = System.getProperty("cloudstream.rendercap")?.toLongOrNull() ?: 3_700_000L
 
-        /** Free frame buffers kept for reuse: smooth motion holds 3 frames, one is being rendered, one may wait for the UI */
-        private const val KEPT_BUFFERS = 4
+        /** Free frame buffers kept for reuse without smooth motion: 1 frame in UI, 1 being rendered */
+        private const val KEPT_BUFFERS_STANDARD = 1
+
+        /** Free frame buffers kept for reuse with smooth motion: 3 frames in UI, 1 being rendered, 1 may wait for the UI */
+        private const val KEPT_BUFFERS_SMOOTH = 4
 
         /** The size a frame is rendered at while [offScreen] */
         private const val OFF_SCREEN_W = 160

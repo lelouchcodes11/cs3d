@@ -142,4 +142,63 @@ class MpvSurfaceViewTest {
         assertEquals(0, view.recentFrameCount, "late frame must not be added to recent after dispose")
         assertEquals(0, view.freeBufferCount, "late frame buffer must be closed, not returned to freeBuffers")
     }
+
+    @Test
+    fun freeBufferLimitTracksSmoothMotionAndDrainsWhenDisabled() {
+        val view = MpvSurfaceView(ContextWrapper(null))
+        try {
+            view.setRenderSize(64, 64)
+            var renderLatch = CountDownLatch(0)
+            view.renderer = VideoFrameRenderer { _, _, _, _ ->
+                renderLatch.countDown()
+                true
+            }
+
+            // Wait for initial render triggered by setting renderer
+            awaitFrameVersion(view, 1)
+
+            fun renderBatchWhileEdtBlocked(count: Int) {
+                val edtEntered = CountDownLatch(1)
+                val releaseEdt = CountDownLatch(1)
+                EventQueue.invokeLater {
+                    edtEntered.countDown()
+                    releaseEdt.await(10, TimeUnit.SECONDS)
+                }
+                assertTrue(edtEntered.await(5, TimeUnit.SECONDS), "EDT blocker should start")
+                try {
+                    repeat(count) {
+                        renderLatch = CountDownLatch(1)
+                        view.requestRender()
+                        assertTrue(renderLatch.await(5, TimeUnit.SECONDS), "frame $it should render while EDT is blocked")
+                    }
+                } finally {
+                    releaseEdt.countDown()
+                }
+                flushEdt()
+            }
+
+            // smoothMotion = false: freeBufferCount must stay at most 1 even when many frames are released in a burst
+            view.smoothMotion = false
+            renderBatchWhileEdtBlocked(6)
+            assertEquals(1, view.recentFrameCount)
+            assertTrue(view.freeBufferCount <= 1, "expected freeBufferCount <= 1 when smoothMotion=false, got ${view.freeBufferCount}")
+
+            // smoothMotion = true: freeBufferCount can grow up to 4
+            view.smoothMotion = true
+            renderBatchWhileEdtBlocked(7)
+            assertEquals(3, view.recentFrameCount)
+            assertEquals(4, view.freeBufferCount, "expected freeBufferCount == 4 when smoothMotion=true")
+
+            // Turning smoothMotion off must drain excess free buffers down to 1 and trim recent to 1
+            view.smoothMotion = false
+            assertTrue(view.freeBufferCount <= 1, "disabling smoothMotion must immediately drain freeBuffers to <= 1, got ${view.freeBufferCount}")
+            flushEdt()
+            assertEquals(1, view.recentFrameCount, "disabling smoothMotion must trim recent frames to 1")
+            assertEquals(1, view.freeBufferCount, "disabling smoothMotion must keep at most 1 free buffer after EDT trim")
+        } finally {
+            view.dispose()
+            assertTrue(view.awaitExecutorTermination(5_000))
+            flushEdt()
+        }
+    }
 }
