@@ -62,6 +62,8 @@ internal fun setPerformanceMode(mode: PerformanceMode) {
         com.lagradost.desktop.platform.HighPerformance.applyMode(Appearance.light, Appearance.highPerformance)
     }
     if (wasLight != Appearance.light) {
+        com.lagradost.desktop.player.HlsProxy.syncResourceBudget()
+        com.lagradost.desktop.player.DashProxy.syncResourceBudget()
         com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
     }
 }

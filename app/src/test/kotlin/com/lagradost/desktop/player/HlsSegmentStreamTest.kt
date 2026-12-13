@@ -579,4 +579,55 @@ class HlsSegmentStreamTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun chunkedIncomingPreservesPriorChunksProbesAcrossChunkBoundaryAndDetectsOverflow() {
+        val chunkSize = HlsProxy.INCOMING_CHUNK_SIZE
+        // Place the disguised PNG prefix so MPEG-TS sync straddles the 64 KiB boundary
+        val prefixLen = chunkSize - 10
+        val payload = ts(400) // 75,200 bytes -> spans 2nd and 3rd 64 KiB chunks
+        val disguised = ByteArray(prefixLen) { 0x22 } + payload
+        val maxBytes = 200 * 1024
+        val incoming = HlsProxy.Incoming(System.currentTimeMillis(), maxBytes = maxBytes)
+        incoming.answered(200, disguised.size.toLong())
+
+        // Feed in 16 KiB slices and verify the first chunk array reference is never replaced or copied
+        var firstChunkRef: ByteArray? = null
+        val probe = HlsProxy.SegmentProbe()
+        var foundStart: Int? = null
+        var off = 0
+        while (off < disguised.size) {
+            val len = minOf(16 * 1024, disguised.size - off)
+            assertTrue(incoming.append(disguised.copyOfRange(off, off + len), len))
+            if (firstChunkRef == null) {
+                firstChunkRef = incoming.chunkReference(0)
+            } else {
+                assertTrue(firstChunkRef === incoming.chunkReference(0), "Prior 64 KiB chunk must never be copied or replaced")
+            }
+            val snap = incoming.await(-1, 0)
+            if (foundStart == null) {
+                foundStart = probe.scanChunks(snap.chunks, chunkSize, snap.size, snap.done)
+            }
+            off += len
+        }
+        incoming.finish()
+
+        assertEquals(3, incoming.chunkCount())
+        assertEquals(prefixLen, foundStart, "SegmentProbe.scanChunks must locate sync across 64 KiB chunk boundary")
+
+        val finalSnap = incoming.await(-1, 0)
+        val streamed = java.io.ByteArrayOutputStream()
+        finalSnap.writeTo(streamed, foundStart!!, finalSnap.size)
+        val outBytes = streamed.toByteArray()
+        assertEquals(payload.size, outBytes.size)
+        assertTrue(outBytes.contentEquals(payload), "Streamed bytes across chunk boundaries must match payload exactly")
+
+        // Overflow detection across chunk boundary
+        val overflowIncoming = HlsProxy.Incoming(System.currentTimeMillis(), maxBytes = chunkSize + 1024)
+        assertTrue(overflowIncoming.append(ByteArray(chunkSize) { 1 }, chunkSize))
+        assertTrue(!overflowIncoming.overflowed)
+        assertTrue(!overflowIncoming.append(ByteArray(2048) { 2 }, 2048))
+        assertTrue(overflowIncoming.overflowed)
+        assertEquals(chunkSize, overflowIncoming.currentSize())
+    }
 }
