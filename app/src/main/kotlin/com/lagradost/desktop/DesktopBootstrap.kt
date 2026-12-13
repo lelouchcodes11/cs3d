@@ -293,29 +293,24 @@ object DesktopBootstrap {
     /**
      * Minimal non-UI setup for [com.lagradost.desktop.isolate.ExtensionWorker] before RPC starts:
      * skips UI-only work (`loadThemes`, `updateTv`, `SafeFile.check`), skips redundant pre-settings `initClient()`,
-     * and defers heavy warmup to [warmWorkerAsync] after `RpcPeer.start()`.
+     * initializes `LoadResponse` sync prefixes and `NewPipe`, and defers heavy warmup to [warmWorkerAsync] after `RpcPeer.start()`.
      */
     fun onCreateWorker(act: MainActivity) {
         CommonActivity.setActivityInstance(act)
         com.lagradost.desktop.net.ActiveProviders.install()
+        com.lagradost.cloudstream3.syncproviders.AccountManager.initMainAPI()
+        org.schabi.newpipe.extractor.NewPipe.init(com.lagradost.cloudstream3.DownloaderTestImpl.getInstance())
     }
 
     /**
      * Background warmup executed after `RpcPeer.start()` in [com.lagradost.desktop.isolate.ExtensionWorker]
-     * so `ping` is answered immediately without blocking on [IndexedResourceTable] or provider/NewPipe warmup.
+     * so `ping` is answered immediately without blocking on [IndexedResourceTable] or cache warmup.
      */
     fun warmWorkerAsync(act: MainActivity): Thread = Thread({
         runCatching {
             val table = resourceIndex()
             ContextImpl.appResourceTable = table
             ContextImpl.invalidateResources()
-        }
-        runCatching {
-            initAll()
-            apis = allProviders.distinctBy { it }
-        }
-        runCatching {
-            org.schabi.newpipe.extractor.NewPipe.init(com.lagradost.cloudstream3.DownloaderTestImpl.getInstance())
         }
         runCatching { act.loadCache() }
     }, "worker-warmup").apply { isDaemon = true; start() }
