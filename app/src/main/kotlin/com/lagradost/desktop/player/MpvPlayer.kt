@@ -1443,6 +1443,7 @@ open class MpvPlayer internal constructor(
 
     /** Stops the file that is loading or playing (a load that follows replaces it anyway): its reads end now instead of going on in the background */
     fun stopFile() {
+        clearInterceptor()
         withCoreLease { ctx ->
             runCatching { mpv.mpv_command_async(ctx, 0L, arrayOf("stop", null)) }
         }
@@ -2049,7 +2050,10 @@ open class MpvPlayer internal constructor(
             return
         }
         val onDemandFiles = link?.let { onDemand[it.url] }?.takeIf { it !== NO_FILES }
-        if (link != null && currentKey != lastLinkUrl) {
+        if (link == null) {
+            clearInterceptor()
+        } else if (currentKey != lastLinkUrl) {
+            if (interceptorFor?.first != currentKey) clearInterceptor()
             lastLinkUrl = currentKey
             if (detectedManifestType?.first != currentKey) detectedManifestType = null
             // HLS goes through the local playlist server: it loads the many playlists of a master at the same time (ffmpeg asks
@@ -2329,7 +2333,19 @@ open class MpvPlayer internal constructor(
         }
     }
 
-    private var interceptorFor: Pair<String, okhttp3.Interceptor?>? = null
+    @Volatile private var interceptorFor: Pair<String, okhttp3.Interceptor?>? = null
+
+    /** True while this player holds an active sandboxed [com.lagradost.desktop.isolate.RemoteInterceptor] session. */
+    internal fun hasActiveRemoteInterceptor(): Boolean =
+        !isReleased && interceptorFor?.second is com.lagradost.desktop.isolate.RemoteInterceptor
+
+    private fun clearInterceptor() {
+        val previous = interceptorFor
+        interceptorFor = null
+        if (previous?.second is com.lagradost.desktop.isolate.RemoteInterceptor) {
+            com.lagradost.desktop.isolate.IsolatedHost.touchActivity()
+        }
+    }
 
     /** The video interceptor of the extension that made [link] (MainAPI.getVideoInterceptor), asked once per link like CS3IPlayer does */
     private fun videoInterceptor(link: ExtractorLink): okhttp3.Interceptor? {
@@ -2337,7 +2353,11 @@ open class MpvPlayer internal constructor(
         interceptorFor?.let { (url, interceptor) -> if (url == key) return interceptor }
         val interceptor = VideoProxyRouter.resolveInterceptor(link)
         if (interceptor != null) Log.i(TAG, "${link.source} has a video interceptor: its requests go through it")
+        val hadRemote = interceptorFor?.second is com.lagradost.desktop.isolate.RemoteInterceptor
         interceptorFor = key to interceptor
+        if (hadRemote && interceptor !is com.lagradost.desktop.isolate.RemoteInterceptor) {
+            com.lagradost.desktop.isolate.IsolatedHost.touchActivity()
+        }
         return interceptor
     }
 
@@ -3032,6 +3052,7 @@ open class MpvPlayer internal constructor(
         currentOnDemandSessionAddress = null
         currentOnDemandAudioMeta = emptyMap()
         detectedManifestType = null
+        clearInterceptor()
         probedManifests.clear()
         currentClearKeyCacheKey = null
         if (java.awt.EventQueue.isDispatchThread()) {
