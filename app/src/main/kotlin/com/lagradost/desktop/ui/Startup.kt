@@ -61,6 +61,10 @@ object Startup {
 
     const val MAX_MS = 3_000L
 
+    /** Bounded splash grace window so Home reveals immediately with skeleton + live extension loading indicator instead of a long blank splash */
+    const val REVEAL_MAX_MS = 500L
+    const val REVEAL_ONLINE_WAIT_MS = 350L
+
     internal val warmingFlow = MutableStateFlow(false)
 
     /** The main pages are being prepared off screen under the loader (see ScreenWarmup in AppShell): the loader may stay this much longer for it */
@@ -229,6 +233,8 @@ fun StartupReveal(content: @Composable () -> Unit) {
             warmingFlow = Startup.warmingFlow,
             homeReady = Startup.homeReady,
             engineReady = com.lagradost.desktop.DesktopBootstrap.engineReady,
+            maxMs = Startup.REVEAL_MAX_MS,
+            onlineWaitMs = Startup.REVEAL_ONLINE_WAIT_MS,
             onStage = { stage ->
                 if (stage != Startup.stage) {
                     android.util.Log.i("Startup", "waiting for: $stage (${System.currentTimeMillis() - started} ms)")

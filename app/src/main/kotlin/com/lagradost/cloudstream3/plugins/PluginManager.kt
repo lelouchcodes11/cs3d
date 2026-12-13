@@ -116,17 +116,38 @@ const val PLUGIN_VERSION_NOT_SET = Int.MIN_VALUE
 // This always updates
 const val PLUGIN_VERSION_ALWAYS_UPDATE = -1
 
+private fun normalizePluginMatchKey(raw: String): String =
+    raw.replace("provider", "", ignoreCase = true)
+        .lowercase()
+        .filter { it.isLetterOrDigit() }
+
+private fun extensionRelTail(path: String): String? =
+    path.replace('\\', '/').substringAfterLast("/files/${ONLINE_PLUGINS_FOLDER}/", "").takeIf { it.isNotEmpty() }
+
 internal fun findHomePlugin(
     apiName: String, hint: Map<String, String>?, online: Array<PluginData>, local: () -> Array<PluginData>,
 ): PluginData? {
     // The hint only prioritizes a known installation. Never load a path from preferences directly.
     val offline by lazy(local)
-    hint?.get(apiName)?.let { path ->
-        online.firstOrNull { it.filePath == path }?.let { return it }
-        offline.firstOrNull { it.filePath == path }?.let { return it }
+    val hintedPath = hint?.get(apiName)
+        ?: hint?.entries?.firstOrNull { it.key.equals(apiName, ignoreCase = true) }?.value
+    if (hintedPath != null) {
+        val tail = extensionRelTail(hintedPath)
+        fun pathMatches(data: PluginData): Boolean =
+            data.filePath == hintedPath || (tail != null && extensionRelTail(data.filePath) == tail)
+        online.firstOrNull(::pathMatches)?.let { return it }
+        offline.firstOrNull(::pathMatches)?.let { return it }
     }
-    fun matches(data: PluginData) = data.internalName.replace("provider", "", ignoreCase = true) == apiName
-    return online.firstOrNull(::matches) ?: offline.firstOrNull(::matches)
+    fun exactMatches(data: PluginData) = data.internalName.replace("provider", "", ignoreCase = true).equals(apiName, ignoreCase = true)
+    online.firstOrNull(::exactMatches)?.let { return it }
+    val targetKey = normalizePluginMatchKey(apiName)
+    if (targetKey.isNotEmpty()) {
+        fun looseMatches(data: PluginData) = normalizePluginMatchKey(data.internalName) == targetKey
+        online.firstOrNull(::looseMatches)?.let { return it }
+        offline.firstOrNull(::exactMatches)?.let { return it }
+        return offline.firstOrNull(::looseMatches)
+    }
+    return offline.firstOrNull(::exactMatches)
 }
 
 object PluginManager {
@@ -374,9 +395,25 @@ object PluginManager {
     }
 
     suspend fun loadSinglePlugin(context: Context, apiName: String): Boolean {
-        val saved = findHomePlugin(apiName, getKey(HOME_PLUGIN), getPluginsOnline(), ::getPluginsLocal)
+        // desktop: combine remembered Home hint with persisted provider catalog so any previously loaded extension loads first
+        val hints = buildMap {
+            putAll(com.lagradost.desktop.net.PluginLoadState.cachedHints())
+            getKey<Map<String, String>>(HOME_PLUGIN)?.let(::putAll)
+        }
+        val saved = findHomePlugin(apiName, hints.takeIf { it.isNotEmpty() }, getPluginsOnline(), ::getPluginsLocal)
             ?: return false
-        return loadPlugin(context, File(saved.filePath), saved)
+        return try {
+            loadPluginNow(context, File(saved.filePath), saved)
+        } finally {
+            com.lagradost.desktop.net.PluginLoadState.onPluginFinished(saved.filePath)
+        }
+    }
+
+    /** desktop: loads a user-selected extension immediately ahead of the background startup queue */
+    suspend fun prioritizePluginByName(context: Context, apiName: String): Boolean {
+        val loaded = loadSinglePlugin(context, apiName)
+        if (loaded) com.lagradost.cloudstream3.MainActivity.mainPluginsLoadedEvent.invoke(true)
+        return loaded
     }
 
     /**
@@ -612,13 +649,33 @@ object PluginManager {
                 }
             }
 
-            // Load all plugins as fast as possible!
-            (getPluginsOnline()).toList().amap { pluginData ->
-                loadPlugin(
-                    context,
-                    File(pluginData.filePath),
-                    pluginData
+            // desktop: skip already-loaded extensions (like the prioritized Home extension), load pinned ones first, and report live progress
+            val allOnline = getPluginsOnline().toList()
+            val pending = allOnline.filter { pluginData ->
+                val path = File(pluginData.filePath).absolutePath
+                val already = synchronized(plugins) { plugins.containsKey(path) } ||
+                    com.lagradost.desktop.isolate.IsolatedHost.owns(path)
+                if (already) {
+                    com.lagradost.desktop.net.PluginLoadState.onPluginFinished(path)
+                }
+                !already
+            }.sortedBy { pluginData ->
+                val base = pluginData.internalName.replace("provider", "", ignoreCase = true)
+                minOf(
+                    com.lagradost.desktop.net.ExtensionPriority.rank(pluginData.internalName),
+                    com.lagradost.desktop.net.ExtensionPriority.rank(base),
                 )
+            }
+            pending.amap { pluginData ->
+                try {
+                    loadPlugin(
+                        context,
+                        File(pluginData.filePath),
+                        pluginData
+                    )
+                } finally {
+                    com.lagradost.desktop.net.PluginLoadState.onPluginFinished(pluginData.filePath)
+                }
             }
         } catch (e: CancellationException) {
             cancelled = true
@@ -626,6 +683,7 @@ object PluginManager {
         } finally {
             if (!cancelled) {
                 loadedOnlinePlugins = true
+                com.lagradost.desktop.net.PluginLoadState.finishOnlineLoad()
                 afterPluginsLoadedEvent.invoke(false)
             }
         }
@@ -779,7 +837,27 @@ object PluginManager {
         com.lagradost.desktop.isolate.Isolation.tryLoad(file, data)
     }
 
+    /** desktop: coalesces concurrent loads of the same plugin file (e.g. user priority click racing startup bulk load) */
+    private val inFlightLoads = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
     private suspend fun loadPluginNow(context: Context, file: File, data: PluginData): Boolean {
+        val filePath = file.absolutePath
+        val mine = CompletableDeferred<Boolean>()
+        val existing = inFlightLoads.putIfAbsent(filePath, mine)
+        if (existing != null) return existing.await()
+        try {
+            val result = loadPluginNowInner(context, file, data)
+            mine.complete(result)
+            return result
+        } catch (t: Throwable) {
+            mine.complete(false)
+            throw t
+        } finally {
+            inFlightLoads.remove(filePath, mine)
+        }
+    }
+
+    private suspend fun loadPluginNowInner(context: Context, file: File, data: PluginData): Boolean {
         val fileName = file.nameWithoutExtension
         val filePath = file.absolutePath
         currentlyLoading = fileName
@@ -985,6 +1063,7 @@ object PluginManager {
         synchronized(loadedMeta) { loadedMeta.remove(absolutePath) }
         if (com.lagradost.desktop.isolate.IsolatedHost.owns(absolutePath)) {
             kotlinx.coroutines.runBlocking { com.lagradost.desktop.isolate.Isolation.unload(absolutePath) }
+            com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
             return
         }
         val plugin = plugins[absolutePath]
@@ -1027,6 +1106,7 @@ object PluginManager {
         synchronized(urlPlugins) {
             urlPlugins.values.removeIf { v -> v == plugin }
         }
+        com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
     }
 
     /**

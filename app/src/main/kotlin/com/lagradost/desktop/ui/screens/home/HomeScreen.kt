@@ -522,19 +522,24 @@ private fun SkeletonRow(cardWidth: Dp) {
 
 @Composable
 private fun HeroSkeleton(height: Dp, pending: SearchResponse?) {
-    // a dim lift of the page colour that fades out at the foot (a full-width shimmering slab was a big grey block on the black page), and the shapes of the text on it
-    Box(Modifier.fillMaxWidth().height(height).background(Fluent.colors.card.copy(alpha = 0.4f))) {
-        // A row already supplied a poster. Let Coil fetch it with the provider's
-        // headers while the other rows and title details are still in flight.
-        if (pending != null) {
-            RemoteImage(
-                pending.posterUrl, pending.posterHeaders, null,
-                Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(0.56f).fadeIntoPage(0.65f),
-                ContentScale.Fit, inexact = true,
-            )
+    // Soft full-bleed atmospheric backdrop while Home rows / hero details are loading — never a half-screen vertical poster.
+    val fadeStart = if (Fluent.colors.dark) 0.6f else 0.79f
+    Box(Modifier.fillMaxWidth().height(height)) {
+        Box(Modifier.fillMaxSize().fadeIntoPage(fadeStart)) {
+            Box(Modifier.fillMaxSize().background(Fluent.colors.card.copy(alpha = 0.4f)))
+            if (pending != null && !pending.posterUrl.isNullOrBlank()) {
+                com.lagradost.desktop.ui.components.SoftImage(
+                    pending.posterUrl, pending.posterHeaders,
+                    Modifier.fillMaxSize(), alpha = 0.55f,
+                )
+            }
             Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
-                0.35f to Fluent.colors.bg, 0.7f to Color.Transparent,
+                0f to Fluent.colors.artScrim.copy(alpha = 0.95f),
+                0.38f to Fluent.colors.artScrim.copy(alpha = 0.7f),
+                0.7f to Fluent.colors.artScrim.copy(alpha = 0.2f),
+                1f to Color.Transparent,
             )))
+            Box(Modifier.fillMaxWidth().height(120.dp).background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))))
         }
         Column(Modifier.align(Alignment.BottomStart).padding(start = gutter, bottom = 80.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Box(Modifier.size(90.dp, 22.dp).clip(RoundedCornerShape(50)).shimmer())
@@ -581,7 +586,9 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
     val art = rememberHeroArt(items, index, width, height, active)
     com.lagradost.desktop.ui.shell.AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
-        Crossfade(current, animationSpec = com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(900), label = "heroBackdrop") { item -> HeroBackdrop(item, art[item.url]?.backdrop, scroll) }
+        Crossfade(current, animationSpec = com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(900), label = "heroBackdrop") { item ->
+            HeroBackdrop(item, art[item.url]?.backdrop, scroll, tmdbPending = art.isPending(item.url))
+        }
         AnimatedContent(
             current,
             // the text leaves a little slower than the page and fades as it goes under the bar
@@ -675,9 +682,54 @@ internal fun HeroProgressSegment(active: Boolean, progress: () -> Float, modifie
     )
 }
 
+internal data class HeroBackdropPlan(
+    val backdropUrl: String?,
+    val usePosterHeaders: Boolean,
+    val showFallbackPoster: Boolean,
+)
+
+internal fun resolveHeroBackdrop(
+    own: String?,
+    posterUrl: String?,
+    tmdbBackdrop: String?,
+    tmdbPending: Boolean,
+    ownWidth: Int,
+    ownHeight: Int,
+    placeWidth: Int,
+    placeHeight: Int,
+    failed: Set<String>,
+): HeroBackdropPlan {
+    val ownPortrait = ownWidth > 0 && ownHeight > ownWidth
+    val ownSameAsPoster = own != null && !posterUrl.isNullOrBlank() && own == posterUrl
+    val deferOwnForTmdb = tmdbPending && (ownSameAsPoster || ownPortrait)
+    val lowResSmear = own != null && tmdbBackdrop != null && ownWidth > 0 && ownHeight > 0 &&
+        placeWidth > 0 && placeHeight > 0 &&
+        maxOf(placeWidth.toFloat() / ownWidth, placeHeight.toFloat() / ownHeight) > 1.8f
+    val usableOwn = own?.takeUnless { it in failed || ownPortrait || deferOwnForTmdb }
+    val usableTmdb = tmdbBackdrop?.takeUnless { it in failed }
+    val backdrop = when {
+        (lowResSmear || ownSameAsPoster) && usableTmdb != null -> usableTmdb
+        usableOwn != null -> usableOwn
+        usableTmdb != null -> usableTmdb
+        else -> null
+    }
+    return HeroBackdropPlan(
+        backdropUrl = backdrop,
+        usePosterHeaders = backdrop != null && backdrop == own,
+        showFallbackPoster = backdrop == null && !tmdbPending,
+    )
+}
+
 /** Backdrop of the hero: still artwork, text scrims, and a fade into the page at the bottom (any backdrop style) */
 @Composable
-internal fun HeroBackdrop(item: LoadResponse, tmdbBackdrop: String? = null, scroll: () -> Float = { 0f }, scrims: Boolean = true, fadeStart: Float = if (Fluent.colors.dark) 0.6f else 0.79f) {
+internal fun HeroBackdrop(
+    item: LoadResponse,
+    tmdbBackdrop: String? = null,
+    scroll: () -> Float = { 0f },
+    scrims: Boolean = true,
+    fadeStart: Float = if (Fluent.colors.dark) 0.6f else 0.79f,
+    tmdbPending: Boolean = false,
+) {
     val zoom: androidx.compose.runtime.State<Float>? = null
     var place by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     Box(
@@ -686,14 +738,20 @@ internal fun HeroBackdrop(item: LoadResponse, tmdbBackdrop: String? = null, scro
         // the extension's own picture, unless it must be enlarged a lot to cover the hero (a 640 px still over a 1920 px window, a 1900 x 400 banner) and TMDB has a wide one
         val own = item.backgroundPosterUrl
         var ownSize by remember(own) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-        val smear = own != null && tmdbBackdrop != null && ownSize.width > 0 && ownSize.height > 0 &&
-            (ownSize.height > ownSize.width || maxOf(place.width.toFloat() / ownSize.width, place.height.toFloat() / ownSize.height) > 1.8f)
         var failed by remember(item.url, own, tmdbBackdrop) { mutableStateOf(emptySet<String>()) }
-        val preferred = if (smear) tmdbBackdrop else own
-        val backdrop = preferred?.takeUnless { it in failed }
-            ?: tmdbBackdrop?.takeUnless { it in failed }
-            ?: own?.takeUnless { it in failed }
-        val sizeSeen: ((Int, Int) -> Unit)? = if (backdrop == own) { w, h -> ownSize = androidx.compose.ui.unit.IntSize(w, h) } else null
+        val plan = resolveHeroBackdrop(
+            own = own,
+            posterUrl = item.posterUrl,
+            tmdbBackdrop = tmdbBackdrop,
+            tmdbPending = tmdbPending,
+            ownWidth = ownSize.width,
+            ownHeight = ownSize.height,
+            placeWidth = place.width,
+            placeHeight = place.height,
+            failed = failed,
+        )
+        val backdrop = plan.backdropUrl
+        val sizeSeen: ((Int, Int) -> Unit)? = if (plan.usePosterHeaders) { w, h -> ownSize = androidx.compose.ui.unit.IntSize(w, h) } else null
         // the picture trails the page a little (parallax): it is shifted down by a part of the scroll, under the fade at the bottom
         Box(Modifier.fillMaxSize().graphicsLayer { val s = zoom?.value ?: 1f; scaleX = s; scaleY = s; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.7f, 0.4f); translationY = scroll().coerceAtMost(size.height) * 0.3f }) {
             // colour at once, never a black page while the wide picture is on its way: the poster, decoded tiny
@@ -701,14 +759,13 @@ internal fun HeroBackdrop(item: LoadResponse, tmdbBackdrop: String? = null, scro
                 com.lagradost.desktop.ui.components.SoftImage(item.posterUrl, item.posterHeaders, Modifier.fillMaxSize(), alpha = 0.55f)
             }
             if (backdrop != null) RemoteImage(
-                backdrop, if (backdrop == own) item.posterHeaders else null, null,
-                Modifier.fillMaxSize(), ContentScale.Crop, onSize = sizeSeen, inexact = backdrop == own,
+                backdrop, if (plan.usePosterHeaders) item.posterHeaders else null, null,
+                Modifier.fillMaxSize(), ContentScale.Crop, onSize = sizeSeen, inexact = plan.usePosterHeaders,
                 onError = { failed = failed + backdrop },
             )
         }
-        if (backdrop == null) BoxWithConstraints(Modifier.fillMaxSize()) {
-            // sharp poster on the right when the provider has no backdrop. It keeps to the right of the title and the buttons: in a narrow window
-            // (under ~1100 px) it lay over the end of the name ("DD Swayam Prabha 25" lost its "25"); with too little room it is left out
+        if (plan.showFallbackPoster) BoxWithConstraints(Modifier.fillMaxSize()) {
+            // sharp poster on the right only after TMDB confirms no wide backdrop is available
             val full = maxWidth
             val zoneStart = maxOf(full * 0.5f, gutter + 500.dp)
             val zone = full - 96.dp - zoneStart

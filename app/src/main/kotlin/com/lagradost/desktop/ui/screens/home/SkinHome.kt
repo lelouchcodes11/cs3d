@@ -102,7 +102,7 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
     AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
         Crossfade(current, animationSpec = FluentMotion.tweenStd(800), label = "skinHeroBackdrop") { item ->
-            HeroBackdrop(item, art[item.url]?.backdrop, scroll, scrims = false, fadeStart = 0.5f)
+            HeroBackdrop(item, art[item.url]?.backdrop, scroll, scrims = false, fadeStart = 0.5f, tmdbPending = art.isPending(item.url))
         }
         // the shade that keeps the white text readable: dark at the left, clear at the right
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.66f), 0.5f to Color.Black.copy(alpha = 0.2f), 0.85f to Color.Transparent)))

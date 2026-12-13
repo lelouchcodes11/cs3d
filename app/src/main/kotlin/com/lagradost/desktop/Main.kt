@@ -236,6 +236,15 @@ fun main(args: Array<String>) {
         // only 1.1 GB of memory free). The update state is read by the coroutines of the updater in the same way.
         com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive
         com.lagradost.desktop.update.UpdateCheck.status
+        // Pre-touch singletons holding Compose snapshot state that background startup threads (onCreate/updateLocale/plugins)
+        // can also touch concurrently with the first composition snapshot.
+        com.lagradost.desktop.i18n.Tr.rtl
+        com.lagradost.desktop.net.ExtensionIcons.version
+        com.lagradost.desktop.net.ExtensionPriority.names
+        com.lagradost.desktop.core.Kids.version
+        com.lagradost.desktop.ui.Toasts.current
+        com.lagradost.desktop.notify.UpdateNotices.unread
+        com.lagradost.desktop.ui.screens.home.HomeLayout.mixed()
         // A deep link on the command line is handled on the EDT like an intent
         args.firstOrNull(isLink)?.let { NativeLinks.open(it) }
     }

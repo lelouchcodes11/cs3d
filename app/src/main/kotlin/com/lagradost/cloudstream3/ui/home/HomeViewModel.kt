@@ -608,9 +608,13 @@ class HomeViewModel : ViewModel() {
                 if (fromUI) DataStoreHelper.currentHomePage = api.name
                 startHome(api.name, api, forceReload)
             } else {
-                // A missing provider may still be loading. If it stays missing,
-                // show the empty page without overwriting the saved selection.
+                // A missing provider may still be loading. If the user explicitly picked it while extensions are still loading,
+                // save the choice and prioritize loading its plugin immediately.
                 val finished = PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()
+                if (fromUI && !finished && name != noneApi.name && name != randomApi.name) {
+                    DataStoreHelper.currentHomePage = name
+                    context?.let { ctx -> ioSafe { PluginManager.prioritizePluginByName(ctx, name) } }
+                }
                 startHome(name, if (finished) noneApi else null, forceReload)
             }
             reloadAccount()

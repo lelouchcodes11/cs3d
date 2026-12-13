@@ -26,4 +26,11 @@ class HomePluginSelectionTest {
         assertSame(named, findHomePlugin("Cinema", hint, arrayOf(named)) { error("unexpected local lookup") })
         assertSame(named, findHomePlugin("Film", null, arrayOf(named)) { error("unexpected local lookup") })
     }
+
+    @Test fun matchesRebasedExtensionPathsAndCaseInsensitiveNames() {
+        val moved = PluginData("MultiMoviesProvider", "https://example.invalid/m.cs3", true, "D:/Portable/files/Extensions/repo/MultiMovies.cs3", 2)
+        val oldHint = mapOf("multimovies" to "C:/OldDir/files/Extensions/repo/MultiMovies.cs3")
+        assertSame(moved, findHomePlugin("MultiMovies", oldHint, arrayOf(moved)) { error("unexpected local lookup") })
+        assertSame(moved, findHomePlugin("Multi Movies", null, arrayOf(moved)) { error("unexpected local lookup") })
+    }
 }

@@ -390,6 +390,13 @@ object DesktopBootstrap {
 
         val settingsManager = PreferenceManager.getDefaultSharedPreferences(act)
         setLastError(act)
+        // desktop: prewarm provider catalog cache and AppContainer worker in parallel with theme/locale/addon setup
+        if (!worker && loadPlugins && !PluginManager.isSafeMode()) {
+            com.lagradost.desktop.net.PluginLoadState.initCacheAsync()
+            if (com.lagradost.desktop.isolate.Isolation.enabledSetting() && PluginManager.getPluginsOnline().isNotEmpty()) {
+                com.lagradost.desktop.isolate.IsolatedHost.prewarmAsync()
+            }
+        }
 
         val settingsForProvider = SettingsJson()
         settingsForProvider.enableAdult =
@@ -402,6 +409,7 @@ object DesktopBootstrap {
         if (!activityLifecycle) MainActivity.afterPluginsLoadedEvent += ::loadClonedSites
         // Stremio add-ons with catalogs are providers: made after every load of the extensions (which may rebuild the list) and at the start
         if (!worker) {
+            MainActivity.afterPluginsLoadedEvent += { com.lagradost.desktop.net.PluginLoadState.onPluginsChanged() }
             MainActivity.afterPluginsLoadedEvent += { ioSafe { com.lagradost.desktop.stremio.StremioAddons.syncProviders() } }
             com.lagradost.desktop.stremio.StremioAddons.start()
             // TV playlists (IPTV) the same way
@@ -521,6 +529,9 @@ object DesktopBootstrap {
             }
         } else if (lastError == null) {
             ioSafe {
+                com.lagradost.desktop.net.PluginLoadState.loadCacheSync()
+                val onlinePaths = PluginManager.getPluginsOnline().map { it.filePath }.toSet()
+                com.lagradost.desktop.net.PluginLoadState.beginStartupLoad(onlinePaths)
                 val loadedHome = try {
                     DataStoreHelper.currentHomePage?.let { loadSinglePlugin(act, it) } ?: false
                 } catch (e: kotlinx.coroutines.CancellationException) {

@@ -18,29 +18,37 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
+internal class HeroArtState(
+    private val entries: Map<String, TmdbInfo?>,
+    private val tmdbEnabled: Boolean,
+) {
+    operator fun get(url: String): TmdbInfo? = entries[url]
+    fun isPending(url: String): Boolean = tmdbEnabled && !entries.containsKey(url)
+}
+
 /** Keep the first slide's artwork when the remaining titles are appended.
  * Fetch optional metadata independently so it cannot delay the provider's images.
  */
 @Composable
 internal fun rememberHeroArt(
     items: List<LoadResponse>, index: Int, width: Dp, height: Dp, active: Boolean,
-): Map<String, TmdbInfo> {
+): HeroArtState {
     val current = items[index.coerceIn(items.indices)]
     val next = items.getOrNull((index + 1) % items.size)?.takeIf { it.url != current.url }
     val enabled = Tmdb.enabled
-    val art = remember(items.first().apiName, items.first().url, enabled) { mutableStateMapOf<String, TmdbInfo>() }
+    val art = remember(items.first().apiName, items.first().url, enabled) { mutableStateMapOf<String, TmdbInfo?>() }
     if (enabled) {
         for (item in listOfNotNull(current, next)) {
             androidx.compose.runtime.key(item.url) {
                 LaunchedEffect(item.url) {
                     if (art.containsKey(item.url)) return@LaunchedEffect
                     val found = try {
-                        Tmdb.info(item.name, item.year, item.type?.isMovieType() == true, item.syncData.values)
+                        Tmdb.info(item.name, item.year, item.type.isMovieType(), item.syncData.values)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) { null }
                     ensureActive()
-                    if (found != null && Tmdb.sameTitle(item.name, found.title)) art[item.url] = found
+                    art[item.url] = found?.takeIf { Tmdb.sameTitle(item.name, it.title) }
                 }
             }
         }
@@ -62,5 +70,5 @@ internal fun rememberHeroArt(
             SingletonImageLoader.get(context).execute(sized)
         }
     }
-    return art
+    return HeroArtState(art, enabled)
 }

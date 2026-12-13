@@ -356,6 +356,13 @@ object IsolatedHost {
         return if (startWorkerOverride != null) true else process?.isAlive() == true
     }
 
+    /** Starts the sandbox process in the background ahead of the first extension load so worker boot overlaps with engine setup. */
+    fun prewarmAsync() {
+        if (!AppContainerLauncher.available) return
+        if (ready?.takeIf { isWorkerAlive(it) } != null) return
+        startScope.launch { runCatching { ensureRunning() } }
+    }
+
     /** The sandbox process, started (or started again after it ended). Null when it cannot be started here: the extensions then run in the app. */
     private suspend fun ensureRunning(): RpcPeer? {
         ready?.takeIf { isWorkerAlive(it) }?.let { return it }
