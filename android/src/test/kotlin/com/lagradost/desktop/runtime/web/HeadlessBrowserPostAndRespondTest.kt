@@ -1,6 +1,7 @@
 package com.lagradost.desktop.runtime.web
 
 import com.lagradost.desktop.runtime.web.wv2.Com
+import com.lagradost.desktop.runtime.web.wv2.WebView2Runtime
 import com.lagradost.desktop.runtime.web.wv2.Wv2Browser
 import com.sun.jna.Callback
 import com.sun.jna.CallbackReference
@@ -22,7 +23,9 @@ import java.lang.reflect.Proxy
 import java.util.Vector
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -30,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -237,6 +241,7 @@ class HeadlessBrowserPostAndRespondTest {
         private val vtable = Memory(slotCount.toLong() * Native.POINTER_SIZE)
         private val obj = Memory(Native.POINTER_SIZE.toLong())
         val pointer: Pointer get() = obj
+        val addRefCount = AtomicInteger(0)
         val releaseCount = AtomicInteger(0)
 
         init {
@@ -245,7 +250,7 @@ class HeadlessBrowserPostAndRespondTest {
                 override fun invoke(self: Pointer?, riid: Pointer?, ppv: Pointer?): Int = Com.E_NOINTERFACE
             })
             setSlot(1, object : RefFn {
-                override fun invoke(self: Pointer?): Int = 1
+                override fun invoke(self: Pointer?): Int = addRefCount.incrementAndGet()
             })
             setSlot(2, object : RefFn {
                 override fun invoke(self: Pointer?): Int = releaseCount.incrementAndGet()
@@ -541,5 +546,104 @@ class HeadlessBrowserPostAndRespondTest {
         assertTrue(actual is HeadlessBrowser.Decision.Respond)
         assertEquals(listOf("Set-Cookie" to "a=1", "Set-Cookie" to "b=2"), actual.headerList)
         assertContentEquals("done".toByteArray(), actual.body)
+    }
+
+    @Test
+    fun wv2DispatchDeferredRequestFailsClosedWith403AndReleasesDeferralOnRejection() {
+        val wv2 = Wv2Headless(
+            userAgent = null,
+            onRequest = { HeadlessBrowser.Decision.Continue },
+            onPageFinished = null,
+        )
+        try {
+            val responses = mutableListOf<Triple<Int, String, ByteArray?>>()
+            wv2.respondForTest = { _, status, reason, _, body ->
+                responses.add(Triple(status, reason, body))
+            }
+
+            val completeCount = AtomicInteger(0)
+            val fakeDeferral = FakeComObject(4)
+            fakeDeferral.setSlot(3, object : RefFn {
+                override fun invoke(self: Pointer?): Int {
+                    completeCount.incrementAndGet()
+                    return Com.S_OK
+                }
+            })
+            val fakeArgs = FakeComObject(8)
+            val req = HeadlessBrowser.Request(
+                url = "http://127.0.0.1:8080/internal",
+                method = "GET",
+                headers = emptyMap(),
+                isMainFrame = false,
+                isNavigation = false,
+                resourceType = "XHR",
+            )
+
+            wv2.dispatchDeferredRequest(
+                a = fakeArgs.pointer,
+                r = req,
+                deferral = fakeDeferral.pointer,
+                executor = Executor { throw RejectedExecutionException("pool saturated") },
+            )
+
+            assertEquals(1, responses.size, "Rejected request must fail closed via respond()")
+            assertEquals(403, responses.single().first)
+            assertEquals("Blocked", responses.single().second)
+            assertNull(responses.single().third)
+            assertEquals(1, completeCount.get(), "Deferral must be completed on rejection")
+            assertEquals(1, fakeDeferral.releaseCount.get(), "Deferral COM reference must be released on rejection")
+            assertEquals(1, fakeArgs.addRefCount.get(), "Event args must be AddRef'd before dispatch")
+            assertEquals(1, fakeArgs.releaseCount.get(), "Event args COM reference must be released on rejection")
+        } finally {
+            WebView2Runtime.unregister(wv2)
+        }
+    }
+
+    @Test
+    fun wv2DispatchDeferredRequestReleasesComRefsEvenIfBlockRespondThrows() {
+        val wv2 = Wv2Headless(
+            userAgent = null,
+            onRequest = { HeadlessBrowser.Decision.Continue },
+            onPageFinished = null,
+        )
+        try {
+            wv2.respondForTest = { _, _, _, _, _ ->
+                throw IllegalStateException("WebView2 closing")
+            }
+
+            val completeCount = AtomicInteger(0)
+            val fakeDeferral = FakeComObject(4)
+            fakeDeferral.setSlot(3, object : RefFn {
+                override fun invoke(self: Pointer?): Int {
+                    completeCount.incrementAndGet()
+                    return Com.S_OK
+                }
+            })
+            val fakeArgs = FakeComObject(8)
+            val req = HeadlessBrowser.Request(
+                url = "https://blocked.example.test/resource",
+                method = "GET",
+                headers = emptyMap(),
+                isMainFrame = false,
+                isNavigation = false,
+                resourceType = "Fetch",
+            )
+
+            assertFailsWith<IllegalStateException> {
+                wv2.dispatchDeferredRequest(
+                    a = fakeArgs.pointer,
+                    r = req,
+                    deferral = fakeDeferral.pointer,
+                    executor = Executor { throw RejectedExecutionException("pool saturated") },
+                )
+            }
+
+            assertEquals(1, completeCount.get(), "Deferral must still complete in finally when respond throws")
+            assertEquals(1, fakeDeferral.releaseCount.get(), "Deferral must still release in finally when respond throws")
+            assertEquals(1, fakeArgs.addRefCount.get())
+            assertEquals(1, fakeArgs.releaseCount.get(), "Event args must still release in finally when respond throws")
+        } finally {
+            WebView2Runtime.unregister(wv2)
+        }
     }
 }

@@ -10,9 +10,13 @@ import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.platform.win32.WinDef
+import org.json.JSONObject
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -27,8 +31,13 @@ class WebView2EngineDetachTest {
         fun invoke(self: Pointer?, riid: Pointer?, ppv: Pointer?): Int
     }
 
+    private interface GetPtrFn : Callback {
+        fun invoke(self: Pointer?, out: Pointer?): Int
+    }
+
     /** Minimal in-memory COM object backed by JNA Memory + CallbackReference (no native DLLs required). */
     private class FakeComObject(slotCount: Int = 26) {
+        val addRefCalls = AtomicInteger()
         val releaseCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
         private val refs = AtomicInteger(1)
@@ -43,7 +52,10 @@ class WebView2EngineDetachTest {
                 override fun invoke(self: Pointer?, riid: Pointer?, ppv: Pointer?): Int = Com.E_NOINTERFACE
             })
             setSlot(1, object : RefFn {
-                override fun invoke(self: Pointer?): Int = refs.incrementAndGet()
+                override fun invoke(self: Pointer?): Int {
+                    addRefCalls.incrementAndGet()
+                    return refs.incrementAndGet()
+                }
             })
             setSlot(2, object : RefFn {
                 override fun invoke(self: Pointer?): Int {
@@ -62,7 +74,7 @@ class WebView2EngineDetachTest {
             obj.setPointer(0, vtable)
         }
 
-        private fun setSlot(index: Int, callback: Callback) {
+        fun setSlot(index: Int, callback: Callback) {
             keepAlive.add(callback)
             vtable.setPointer(index.toLong() * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(callback))
         }
@@ -341,6 +353,144 @@ class WebView2EngineDetachTest {
         } finally {
             WebView2Runtime.forgetHost(liveHwnd)
             WebView2Runtime.forgetHost(deadHwnd)
+            WebView2Runtime.unregister(engine)
+            WebView2Runtime.release(engine)
+        }
+    }
+
+    @Test
+    fun bridgeCallReturns503JsonErrorAndReleasesDeferralOnRejection() = withHooks {
+        val engine = newEngine()
+        try {
+            data class CapturedResponse(
+                val status: Int,
+                val reason: String,
+                val headers: List<Pair<String, String>>,
+                val body: ByteArray?,
+            )
+            val captured = mutableListOf<CapturedResponse>()
+            engine.respondForTest = { _, status, reason, headers, body ->
+                captured.add(CapturedResponse(status, reason, headers, body))
+            }
+
+            val completeCalls = AtomicInteger()
+            val fakeDeferral = FakeComObject(slotCount = 4)
+            fakeDeferral.setSlot(3, object : RefFn {
+                override fun invoke(self: Pointer?): Int {
+                    completeCalls.incrementAndGet()
+                    return Com.S_OK
+                }
+            })
+            val fakeArgs = FakeComObject(slotCount = 8)
+            fakeArgs.setSlot(6, object : GetPtrFn {
+                override fun invoke(self: Pointer?, out: Pointer?): Int {
+                    out?.setPointer(0, fakeDeferral.pointer)
+                    return Com.S_OK
+                }
+            })
+            val fakeRequest = FakeComObject(slotCount = 8)
+            fakeRequest.setSlot(7, object : GetPtrFn {
+                override fun invoke(self: Pointer?, out: Pointer?): Int {
+                    out?.setPointer(0, Pointer.NULL)
+                    return Com.S_OK
+                }
+            })
+
+            engine.bridgeCall(
+                a = fakeArgs.pointer,
+                request = fakeRequest.pointer,
+                url = "${JsBridge.ORIGIN}/w1/Bridge/ping",
+                executor = Executor { throw RejectedExecutionException("JavaBridge saturated") },
+            )
+
+            assertEquals(1, captured.size, "Rejected bridge call must respond with HTTP 503")
+            val resp = captured.single()
+            assertEquals(503, resp.status)
+            assertEquals("Service Unavailable", resp.reason)
+            val headersMap = resp.headers.toMap()
+            assertEquals("application/json; charset=utf-8", headersMap["Content-Type"])
+            assertEquals("*", headersMap["Access-Control-Allow-Origin"])
+            val bodyJson = JSONObject(String(assertNotNull(resp.body), Charsets.UTF_8))
+            assertEquals("JavaBridge executor saturated", bodyJson.getString("e"))
+
+            assertEquals(1, completeCalls.get(), "Deferral must be completed on rejection")
+            assertEquals(1, fakeDeferral.releaseCalls.get(), "Deferral must be released on rejection")
+            assertEquals(1, fakeArgs.addRefCalls.get(), "Event args must be AddRef'd before dispatch")
+            assertEquals(1, fakeArgs.releaseCalls.get(), "Event args must be released on rejection")
+        } finally {
+            WebView2Runtime.unregister(engine)
+            WebView2Runtime.release(engine)
+        }
+    }
+
+    @Test
+    fun bridgeCallReleasesComRefsEvenWhenRespondThrows() = withHooks {
+        val posted = ArrayDeque<() -> Unit>()
+        WebView2Runtime.postForTest = { posted.addLast(it) }
+
+        val engine = newEngine()
+        try {
+            engine.respondForTest = { _, _, _, _, _ ->
+                throw IllegalStateException("WebView2 closing")
+            }
+
+            fun newBridgeComObjects(): Triple<FakeComObject, FakeComObject, AtomicInteger> {
+                val completeCalls = AtomicInteger()
+                val deferral = FakeComObject(slotCount = 4)
+                deferral.setSlot(3, object : RefFn {
+                    override fun invoke(self: Pointer?): Int {
+                        completeCalls.incrementAndGet()
+                        return Com.S_OK
+                    }
+                })
+                val args = FakeComObject(slotCount = 8)
+                args.setSlot(6, object : GetPtrFn {
+                    override fun invoke(self: Pointer?, out: Pointer?): Int {
+                        out?.setPointer(0, deferral.pointer)
+                        return Com.S_OK
+                    }
+                })
+                return Triple(args, deferral, completeCalls)
+            }
+
+            val fakeRequest = FakeComObject(slotCount = 8)
+            fakeRequest.setSlot(7, object : GetPtrFn {
+                override fun invoke(self: Pointer?, out: Pointer?): Int {
+                    out?.setPointer(0, Pointer.NULL)
+                    return Com.S_OK
+                }
+            })
+
+            // 1) Rejection path throws during respond()
+            val (rejectArgs, rejectDeferral, rejectComplete) = newBridgeComObjects()
+            assertFailsWith<IllegalStateException> {
+                engine.bridgeCall(
+                    a = rejectArgs.pointer,
+                    request = fakeRequest.pointer,
+                    url = "${JsBridge.ORIGIN}/w1/Bridge/ping",
+                    executor = Executor { throw RejectedExecutionException("saturated") },
+                )
+            }
+            assertEquals(1, rejectComplete.get(), "Deferral must complete in finally on rejection respond failure")
+            assertEquals(1, rejectDeferral.releaseCalls.get(), "Deferral must release in finally on rejection respond failure")
+            assertEquals(1, rejectArgs.releaseCalls.get(), "Event args must release in finally on rejection respond failure")
+
+            // 2) Normal completion path throws during respond() inside rt.post
+            val (okArgs, okDeferral, okComplete) = newBridgeComObjects()
+            engine.bridgeCall(
+                a = okArgs.pointer,
+                request = fakeRequest.pointer,
+                url = "${JsBridge.ORIGIN}/w1/Bridge/ping",
+                executor = Executor { it.run() },
+            )
+            assertEquals(1, posted.size)
+            assertFailsWith<IllegalStateException> {
+                posted.removeFirst().invoke()
+            }
+            assertEquals(1, okComplete.get(), "Deferral must complete in finally when rt.post respond throws")
+            assertEquals(1, okDeferral.releaseCalls.get(), "Deferral must release in finally when rt.post respond throws")
+            assertEquals(1, okArgs.releaseCalls.get(), "Event args must release in finally when rt.post respond throws")
+        } finally {
             WebView2Runtime.unregister(engine)
             WebView2Runtime.release(engine)
         }

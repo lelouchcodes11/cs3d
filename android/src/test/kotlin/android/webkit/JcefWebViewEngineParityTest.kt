@@ -19,9 +19,13 @@ import java.awt.GraphicsEnvironment
 import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -149,5 +153,62 @@ class JcefWebViewEngineParityTest {
 
         val remJson = JSONObject(invokeViaHandler("${JcefRuntime.BRIDGE_ORIGIN}/7/Rem/echo", """["ping"]"""))
         assertEquals("""remote:echo:["ping"]""", remJson.getString("v"))
+    }
+
+    @Test fun bridgeResourceHandlerCancelsCallbackAndReturnsFalseOnExecutorRejection() {
+        val engine = JcefWebViewEngine(WebView(Activity()))
+        engine.bridgeExecutorForTest = Executor { throw RejectedExecutionException("JavaBridge saturated") }
+
+        val stubClient = allocateWithoutConstructor(CefClient::class.java)
+        val installHandlers = JcefWebViewEngine::class.java.getDeclaredMethod("installHandlers", CefClient::class.java)
+        installHandlers.isAccessible = true
+        installHandlers.invoke(engine, stubClient)
+
+        val proxyBrowser = Proxy.newProxyInstance(
+            CefBrowser::class.java.classLoader,
+            arrayOf(CefBrowser::class.java),
+        ) { proxy, method, args ->
+            when (method.name) {
+                "equals" -> proxy === args?.get(0)
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "ProxyCefBrowser"
+                else -> defaultReturn(method.returnType)
+            }
+        } as CefBrowser
+
+        val browserField = JcefWebViewEngine::class.java.getDeclaredField("browser")
+        browserField.isAccessible = true
+        browserField.set(engine, proxyBrowser)
+
+        val reqHandlerField = CefClient::class.java.getDeclaredField("requestHandler_")
+        reqHandlerField.isAccessible = true
+        val requestHandler = reqHandlerField.get(stubClient) as CefRequestHandler
+
+        val mainFrame = Proxy.newProxyInstance(
+            CefFrame::class.java.classLoader,
+            arrayOf(CefFrame::class.java),
+        ) { _, method, _ -> if (method.name == "isMain") true else defaultReturn(method.returnType) } as CefFrame
+
+        val req = FakeCefRequest(
+            url = "${JcefRuntime.BRIDGE_ORIGIN}/7/Priv/greet",
+            method = "POST",
+            resourceType = CefRequest.ResourceType.RT_XHR,
+            postDataValue = FakeCefPostData("""["linux"]"""),
+        )
+        val rrh = requestHandler.getResourceRequestHandler(proxyBrowser, mainFrame, req, false, false, null, BoolRef(false))
+        assertNotNull(rrh)
+        val rh = rrh.getResourceHandler(proxyBrowser, mainFrame, req)
+        assertNotNull(rh)
+
+        val continueCalls = AtomicInteger(0)
+        val cancelCalls = AtomicInteger(0)
+        val callback = object : CefCallback {
+            override fun Continue() { continueCalls.incrementAndGet() }
+            override fun cancel() { cancelCalls.incrementAndGet() }
+        }
+
+        assertFalse(rh.processRequest(req, callback), "processRequest must return false when bridgeExecutor rejects")
+        assertEquals(1, cancelCalls.get(), "CefCallback.cancel() must be invoked on bridgeExecutor rejection")
+        assertEquals(0, continueCalls.get(), "CefCallback.Continue() must not be invoked on bridgeExecutor rejection")
     }
 }

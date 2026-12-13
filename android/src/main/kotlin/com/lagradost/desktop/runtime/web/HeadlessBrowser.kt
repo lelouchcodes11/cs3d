@@ -8,6 +8,7 @@ import com.sun.jna.Pointer
 import com.sun.jna.WString
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -272,33 +273,7 @@ internal class Wv2Headless(
             }
             val deferral = Com.getPtr(a, 6)
             if (deferral != null) {
-                Com.addRef(a)
-                val dispatched = runCatching {
-                    interceptExecutor.execute {
-                        val cancelToken = HeadlessBrowser.Decision.CancelToken()
-                        activeCancels?.add(cancelToken)
-                        if (destroyed) cancelToken.cancel()
-                        val decision = try {
-                            evaluateRequest(r, cancelToken, onRequest)
-                        } finally {
-                            activeCancels?.remove(cancelToken)
-                        }
-                        rt.post {
-                            try {
-                                applyDecision(a, decision)
-                            } finally {
-                                Com.call(deferral, 3)
-                                Com.release(deferral)
-                                Com.release(a)
-                            }
-                        }
-                    }
-                }.isSuccess
-                if (!dispatched) {
-                    Com.call(deferral, 3)
-                    Com.release(deferral)
-                    Com.release(a)
-                }
+                dispatchDeferredRequest(a, r, deferral)
             } else {
                 applyDecision(a, evaluateRequest(r, onRequest = onRequest))
             }
@@ -348,6 +323,47 @@ internal class Wv2Headless(
             Com.release(c14)
         }
         devTools(core, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
+    }
+
+    internal fun dispatchDeferredRequest(
+        a: Pointer,
+        r: HeadlessBrowser.Request,
+        deferral: Pointer,
+        executor: Executor = interceptExecutor,
+    ) {
+        Com.addRef(a)
+        val dispatchResult = runCatching {
+            executor.execute {
+                val cancelToken = HeadlessBrowser.Decision.CancelToken()
+                activeCancels?.add(cancelToken)
+                if (destroyed) cancelToken.cancel()
+                val decision = try {
+                    evaluateRequest(r, cancelToken, onRequest)
+                } finally {
+                    activeCancels?.remove(cancelToken)
+                }
+                rt.post {
+                    try {
+                        applyDecision(a, decision)
+                    } finally {
+                        Com.call(deferral, 3)
+                        Com.release(deferral)
+                        Com.release(a)
+                    }
+                }
+            }
+        }
+        if (dispatchResult.isFailure) {
+            val err = dispatchResult.exceptionOrNull()
+            Log.w(TAG, "interceptExecutor rejected request for ${r.url.take(120)}; blocking: ${err?.message ?: err?.javaClass?.simpleName}")
+            try {
+                applyDecision(a, HeadlessBrowser.Decision.Block)
+            } finally {
+                Com.call(deferral, 3)
+                Com.release(deferral)
+                Com.release(a)
+            }
+        }
     }
 
     private fun applyDecision(a: Pointer, decision: HeadlessBrowser.Decision) {

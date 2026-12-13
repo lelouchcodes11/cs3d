@@ -45,6 +45,7 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -142,6 +143,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     @Volatile private var lastUrl: String? = null
     @Volatile private var navigating: String? = null
     @Volatile private var attached = false
+    internal var bridgeExecutorForTest: Executor? = null
 
     /** URLs whose next main frame navigation is initiated by loadUrl (no shouldOverrideUrlLoading) */
     private val programmatic = ConcurrentHashMap.newKeySet<String>()
@@ -1007,9 +1009,25 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                     sb.append(String(bytes, Charsets.UTF_8))
                 }
             }
-            bridgeExecutor.execute {
-                body = JsBridge.invoke(jsInterfaces, name, method, sb.toString()).toByteArray(Charsets.UTF_8)
-                callback.Continue()
+            val executor = bridgeExecutorForTest ?: bridgeExecutor
+            val dispatchResult = runCatching {
+                executor.execute {
+                    val result = try {
+                        JsBridge.invoke(jsInterfaces, name, method, sb.toString()).toByteArray(Charsets.UTF_8)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "BridgeResourceHandler failed for $name.$method: ${t.message ?: t.javaClass.simpleName}", t)
+                        runCatching { callback.cancel() }
+                        return@execute
+                    }
+                    body = result
+                    callback.Continue()
+                }
+            }
+            if (dispatchResult.isFailure) {
+                val err = dispatchResult.exceptionOrNull()
+                Log.w(TAG, "bridgeExecutor rejected $name.$method: ${err?.message ?: err?.javaClass?.simpleName}")
+                callback.cancel()
+                return false
             }
             return true
         }
