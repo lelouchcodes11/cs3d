@@ -7,7 +7,6 @@ import com.lagradost.desktop.ui.fluent.hairBorder
 import com.lagradost.desktop.ui.fluent.smoothWheel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -342,7 +341,7 @@ private fun ResultsHeader(
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = inset).padding(bottom = 22.dp)) {
         val subtitle = when {
-            only != null -> "Searching $only"
+            only != null -> "Only in $only"
             loading && total > 0 -> "Searched $searched of $total extensions"
             loading -> "Searching…"
             else -> null
@@ -351,6 +350,8 @@ private fun ResultsHeader(
             if (only == null) {
                 com.lagradost.desktop.ui.fluent.PillTabs(listOf("By extension", "All results"), if (merged) 1 else 0, { onMerged(it == 1) })
                 Button("Extensions", onProviders, icon = Icons.Filter, height = 36.dp)
+            } else {
+                Button("Search all extensions", onSearchAll, icon = Icons.Search, height = 36.dp)
             }
         }
         // the looks whose bar has no search box (the floating bar, the dock, the skins) show one here: the search is changed where its results are
@@ -366,14 +367,8 @@ private fun ResultsHeader(
                 ProgressBar(shown, Modifier.fillMaxWidth())
             }
         }
+        if (only != null) return
         Box(Modifier.height(14.dp))
-        if (only != null) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Chip("Only in $only", true, {})
-                Button("Search all extensions", onSearchAll, icon = Icons.Search, height = 36.dp)
-            }
-            return
-        }
         // "All" first: with every kind on, eight white chips in a row looked like eight buttons pressed at once. While All is on the kinds are plain, and a
         // click on one shows only that kind; taking the last kind off (or adding the last one) is All again
         val allOn = types.isEmpty() || validTypes.all { it in types }
@@ -567,7 +562,7 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
 
 /** The search box of the Search page: flat, no glow */
 @Composable
-private fun SearchField(text: String, onText: (String) -> Unit, focus: androidx.compose.ui.focus.FocusRequester, onSubmit: (String) -> Unit) {
+internal fun SearchField(text: String, onText: (String) -> Unit, focus: androidx.compose.ui.focus.FocusRequester, onSubmit: (String) -> Unit) {
     val c = Fluent.colors
     var focused by remember { mutableStateOf(false) }
     val shape = com.lagradost.desktop.ui.fluent.FluentShapes.pill
@@ -585,15 +580,27 @@ private fun SearchField(text: String, onText: (String) -> Unit, focus: androidx.
             androidx.compose.foundation.text.BasicTextField(
                 text, onText,
                 Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused }
-                    .onPreviewKeyEvent { e -> if (e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown && (e.key == androidx.compose.ui.input.key.Key.Enter || e.key == androidx.compose.ui.input.key.Key.NumPadEnter)) { onSubmit(text); true } else false },
+                    .onPreviewKeyEvent { e ->
+                        if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown ||
+                            (e.key != androidx.compose.ui.input.key.Key.Enter && e.key != androidx.compose.ui.input.key.Key.NumPadEnter)
+                        ) return@onPreviewKeyEvent false
+                        if (text.isNotBlank()) onSubmit(text)
+                        true
+                    },
                 singleLine = true,
                 textStyle = Fluent.type.bodyLarge.copy(color = c.text),
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(c.text),
             )
         }
-        // always there (invisible while empty), so the box does not change when typing starts
-        Box(Modifier.graphicsLayer { alpha = if (text.isEmpty()) 0f else 1f }) {
-            com.lagradost.desktop.ui.fluent.PillButton("Search", null, primary = true, onClick = { if (text.isNotEmpty()) onSubmit(text) }, height = 40.dp)
+        if (text.isNotEmpty()) {
+            IconButton(Icons.Close, {
+                onText("")
+                focus.requestFocus()
+            }, tooltip = "Clear", size = 32.dp, iconSize = 12.dp)
+        }
+        if (text.isNotBlank()) {
+            Box(Modifier.width(6.dp))
+            com.lagradost.desktop.ui.fluent.PillButton("Search", null, primary = true, onClick = { onSubmit(text) }, height = 40.dp)
         }
     }
 }
@@ -607,7 +614,7 @@ private fun HistoryChip(item: SearchHistoryItem, onOpen: () -> Unit, onRemove: (
     val shape = com.lagradost.desktop.ui.fluent.FluentShapes.pill
     Row(
         Modifier.height(36.dp).clip(shape).background(if (hovered) c.cardHover else c.card, shape).hairBorder(c.stroke, shape)
-            .hoverable(source).fluentClickable(source, true, shape, Role.Button, onOpen).padding(start = 14.dp, end = 4.dp),
+            .fluentClickable(source, true, shape, Role.Button, onOpen).padding(start = 14.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Icons.History, size = 13.dp, tint = c.textTertiary)

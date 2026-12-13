@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -128,16 +129,34 @@ fun SearchResponse.watchedFraction(): Float? {
 private val CardInfoScrim = Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color(0xB3000000))
 private val OverlayBadgeShape = RoundedCornerShape(8.dp)
 
+// A square cover can fill a portrait movie card. Keep wide artwork and channel logos intact.
+internal fun fitPoster(type: TvType?, picture: Float, slot: Float): Boolean {
+    if (slot <= 0f || picture <= slot * 1.4f) return false
+    if (picture !in 0.95f..1.05f || slot !in 0.62f..0.75f) return true
+    return when (type) {
+        TvType.Movie, TvType.TvSeries, TvType.AnimeMovie, TvType.Anime, TvType.AsianDrama, TvType.Cartoon -> false
+        else -> true
+    }
+}
+
 @Composable
 fun PosterImage(item: SearchResponse, modifier: Modifier = Modifier, scale: ContentScale = ContentScale.Crop) {
+    // A reused slot can have two titles with the same missing URL. Never carry a fallback or a
+    // failed request into another title, or an authenticated retry with different headers.
+    androidx.compose.runtime.key(item.name, item.type, item.posterUrl, item.posterHeaders) {
+        PosterArtwork(item, modifier, scale)
+    }
+}
+
+@Composable
+private fun PosterArtwork(item: SearchResponse, modifier: Modifier, scale: ContentScale) {
     val c = Fluent.colors
     // until the picture is there (a slow network, a title with none) the card says what it is, instead of a dark box with a camera in it
-    // a picture much wider than its place (a TV channel's square logo in a tall poster card) is shown whole: cropped to fill, "GEMINI COMEDY" read "GEMI COM"
     // picRatio and placeRatio are read inside derivedStateOf so onSizeChanged on initial layout never recomposes PosterImage unless `whole` actually flips
     var picRatio by androidx.compose.runtime.remember(item.posterUrl) { androidx.compose.runtime.mutableFloatStateOf(0f) }
     var placeRatio by androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     val whole by androidx.compose.runtime.remember(item.posterUrl, scale) {
-        androidx.compose.runtime.derivedStateOf { scale == ContentScale.Crop && picRatio > 0f && placeRatio > 0f && picRatio > placeRatio * 1.4f }
+        androidx.compose.runtime.derivedStateOf { scale == ContentScale.Crop && fitPoster(item.type, picRatio, placeRatio) }
     }
     var loaded by androidx.compose.runtime.remember(item.posterUrl) { androidx.compose.runtime.mutableStateOf(false) }
     Box(modifier.background(c.card).onSizeChanged { if (it.height > 0) placeRatio = it.width.toFloat() / it.height }, contentAlignment = Alignment.Center) {
@@ -250,13 +269,11 @@ fun PosterCard(
                     .hairBorder(edge, shape),
             ) {
                 PosterImage(item, Modifier.fillMaxSize())
-                // what the title is, at a glance: quality, sub / dub, episodes (they give way to the info panel)
-                Row(Modifier.align(Alignment.TopStart).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    qualityLabel(item.quality)?.let { Overlay(it) }
-                    dubLabel(item)?.let { Overlay(it) }
-                }
-                item.score.shown()?.let { s ->
-                    Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { Overlay("★ " + s.toString(10, 1, removeTrailingZeros = false)) }
+                val quality = qualityLabel(item.quality)
+                val audio = dubLabel(item)
+                val score = item.score.shown()
+                if (quality != null || audio != null || score != null) {
+                    PosterBadges(quality, audio, score?.let { "★ " + it.toString(10, 1, removeTrailingZeros = false) })
                 }
                 episodeCount(item)?.let { n ->
                     // it fades as the play / add buttons come up in the same corner (half of "6 eps" showed beside the play button)
@@ -292,6 +309,27 @@ fun PosterCard(
     if (menu != null) ContextMenuArea(menu) { body() }
     else if (item !is com.lagradost.desktop.tmdb.TmdbCard && item.url.isNotBlank() && item.apiName.isNotBlank()) CatalogCardMenu(item) { body() }
     else body()
+}
+
+/** Reserve room for the rating first. The language badge wraps on smaller posters. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+internal fun PosterBadges(quality: String?, audio: String?, rating: String?) {
+    if (quality == null && audio == null && rating != null) {
+        Box(Modifier.fillMaxWidth().padding(6.dp), contentAlignment = Alignment.TopEnd) { Overlay(rating) }
+        return
+    }
+    Row(Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        FlowRow(
+            Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (quality != null) Overlay(quality)
+            if (audio != null) Overlay(audio)
+        }
+        if (rating != null) Overlay(rating)
+    }
 }
 
 @Composable

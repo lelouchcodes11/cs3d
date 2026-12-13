@@ -46,6 +46,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import com.lagradost.desktop.ui.fluent.iconLabel
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -261,6 +264,8 @@ private fun CapsuleItem(
                 .height(38.dp)
                 .clip(shape)
                 .background(if (hovered && !selected) (if (light) c.subtleHover else Color(0x14FFFFFF)) else Color.Transparent, shape)
+                .iconLabel(if (showName) null else item.label)
+                .semantics { this.selected = selected }
                 .fluentClickable(source, true, shape, Role.Tab) { Navigator.goTab(tabOf(item.id)) }
                 .padding(horizontal = 13.dp),
             verticalAlignment = Alignment.CenterVertically,

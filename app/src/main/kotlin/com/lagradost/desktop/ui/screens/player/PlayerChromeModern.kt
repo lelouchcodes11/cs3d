@@ -95,6 +95,7 @@ import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Motion
 import com.lagradost.desktop.ui.fluent.Tooltip
 import com.lagradost.desktop.ui.fluent.fluentClickable
+import com.lagradost.desktop.ui.fluent.iconLabel
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.shell.noWindowDrag
 import java.time.LocalTime
@@ -434,6 +435,7 @@ private fun ToolButton(glyph: PlayerGlyph, label: String, showLabel: Boolean, to
                 .graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
                 .clip(PillShape)
                 .drawBehind { drawRect(bgState.value) }
+                .iconLabel(if (showLabel) null else tooltip)
                 .fluentClickable(source, true, PillShape, Role.Button) { onClick(bounds[0]) }.padding(horizontal = if (showLabel) 14.dp else 11.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -462,11 +464,11 @@ internal fun GlassButton(
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(if (pressed) 0.9f else if (hovered) 1.08f else 1f, glide(200))
+    val scaleState = animateFloatAsState(if (pressed) 0.95f else if (hovered) 1.045f else 1f, glide(160))
     val bgState = animateColorAsState(if (hovered) HoverFill else if (glass) GlassFill else Color.Transparent, glide(160))
     Tooltip(tooltip) {
         Box(
-            modifier.size(size)
+            modifier.size(size).iconLabel(tooltip)
                 .graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
                 .clip(CircleShape)
                 .drawBehind { drawRect(bgState.value) }
@@ -532,10 +534,11 @@ private fun PlayButton(s: PlayerSession) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(if (pressed) 0.92f else if (hovered) 1.07f else 1f, glide(200))
+    val scaleState = animateFloatAsState(if (pressed) 0.95f else if (hovered) 1.04f else 1f, glide(160))
     Tooltip("Play / Pause (Space)") {
         Box(
             Modifier.size(52.dp).graphicsLayer { val s0 = scaleState.value; scaleX = s0; scaleY = s0 }.clip(CircleShape).background(if (hovered) Color.White else Color(0xFFEDEDF0), CircleShape)
+                .iconLabel(if (playing) "Pause" else "Play")
                 .fluentClickable(source, true, CircleShape, Role.Button) { s.togglePlay() },
             contentAlignment = Alignment.Center,
         ) {

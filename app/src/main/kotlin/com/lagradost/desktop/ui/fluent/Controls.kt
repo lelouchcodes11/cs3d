@@ -90,6 +90,12 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.graphics.drawscope.inset
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
@@ -190,9 +196,13 @@ fun Modifier.focusRing(source: MutableInteractionSource, shape: Shape = RoundedC
     return this.drawWithContent {
         drawContent()
         if (show) {
-            val outline = shape.createOutline(size, layoutDirection, this)
-            drawOutline(outline, ringColor, style = Stroke(2.dp.toPx()))
-            drawOutline(outline, inner, style = Stroke(1.dp.toPx()))
+            // Keep both edges inside the clip, including on round buttons over bright video.
+            val margin = 2.dp.toPx().coerceAtMost(size.minDimension / 4f)
+            inset(margin) {
+                val outline = shape.createOutline(size, layoutDirection, this)
+                drawOutline(outline, inner, style = Stroke(margin * 2f))
+                drawOutline(outline, ringColor, style = Stroke(margin))
+            }
         }
     }
 }
@@ -387,6 +397,13 @@ object BackMetrics {
     val icon = 16.dp
 }
 
+/** Expose an icon's translated tooltip to keyboard and screen reader users. */
+internal fun Modifier.iconLabel(label: String?): Modifier {
+    if (label.isNullOrBlank()) return this
+    val translated = com.lagradost.desktop.i18n.Tr.t(label)
+    return semantics { contentDescription = translated }
+}
+
 /** Square icon-only button (subtle by default) */
 @Composable
 fun IconButton(
@@ -401,7 +418,7 @@ fun IconButton(
     tint: Color? = null,
 ) {
     val btn = @Composable {
-        ButtonBase(onClick, modifier.width(size), kind, enabled, size, PaddingValues(0.dp)) { color ->
+        ButtonBase(onClick, modifier.width(size).iconLabel(tooltip), kind, enabled, size, PaddingValues(0.dp)) { color ->
             Icon(glyph, size = iconSize, tint = tint ?: color)
         }
     }
@@ -463,6 +480,7 @@ fun ToggleSwitch(
             .size(40.dp, 20.dp)
             .background(fill, shape)
             .hairBorder(if (checked) Color.Transparent else if (enabled) c.textSecondary else c.textDisabled, shape)
+            .semantics { toggleableState = ToggleableState(checked) }
             .fluentClickable(source, enabled, shape, Role.Switch) { onCheckedChange(!checked) },
     ) {
         Box(
@@ -487,7 +505,7 @@ fun CheckBox(
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(FluentShapes.check)
     Row(
-        modifier.fluentClickable(source, enabled, shape, Role.Checkbox) { onCheckedChange(!checked) },
+        modifier.semantics { toggleableState = ToggleableState(checked) }.fluentClickable(source, enabled, shape, Role.Checkbox) { onCheckedChange(!checked) },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -865,6 +883,7 @@ fun Chip(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modifie
             // a grey pill with nothing round it; the chosen one is the white one
             .background(if (selected) c.primaryFill(hovered, pressed) else SolidColor(if (hovered) c.controlHover else c.control), shape)
             .hairBorder(if (selected) c.primaryBorder(hovered) else Color.Transparent, shape)
+            .semantics { this.selected = selected }
             .fluentClickable(source, true, shape, Role.Tab, onClick)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,

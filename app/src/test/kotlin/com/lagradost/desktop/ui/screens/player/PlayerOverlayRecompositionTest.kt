@@ -8,7 +8,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performSemanticsAction
+import com.lagradost.desktop.i18n.Tr
+import com.lagradost.desktop.ui.fluent.InputMode
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performMouseInput
@@ -76,6 +83,25 @@ class PlayerOverlayRecompositionTest {
             )
         }
         return session
+    }
+
+    @Test
+    fun keyboardFocusRevealsVolumeSliderWithoutHover() {
+        val session = createTestSession()
+        val keyboard = InputMode.keyboard
+        try {
+            InputMode.keyboard = true
+            compose.setContent { FluentTheme { VolumeControl(session) } }
+            val slider = compose.onNodeWithContentDescription(Tr.t("Volume"))
+            compose.onNodeWithContentDescription(Tr.t("Mute (M) · wheel: volume"))
+                .performSemanticsAction(SemanticsActions.RequestFocus)
+            slider.assertIsDisplayed()
+            slider.performSemanticsAction(SemanticsActions.RequestFocus)
+            slider.assertIsFocused().assertIsDisplayed()
+        } finally {
+            InputMode.keyboard = keyboard
+            EventQueue.invokeAndWait { session.release() }
+        }
     }
 
     @Test

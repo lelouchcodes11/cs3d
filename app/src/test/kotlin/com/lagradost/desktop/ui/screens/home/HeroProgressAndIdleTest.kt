@@ -196,6 +196,25 @@ class HeroProgressAndIdleTest {
     }
 
     @Test
+    fun compactHomeMarkersKeepTheirPositionsWhenSelected() {
+        val items = fakeHeroItems()
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            FluentTheme {
+                HomeHero(items, height = 440.dp, compact = true, width = 760.dp, scroll = { 0f })
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        val first = compose.onNodeWithContentDescription("First Hero Title")
+        val second = compose.onNodeWithContentDescription("Second Hero Title")
+        val original = first.assertIsSelected().getUnclippedBoundsInRoot()
+        second.performClick()
+        compose.mainClock.advanceTimeBy(360L)
+        second.assertIsSelected()
+        assertEquals(original, first.getUnclippedBoundsInRoot())
+    }
+
+    @Test
     fun skinHeroPausesWhileIdleAndResumesOnInput() {
         val spec = requireNotNull(Skins.specOf(Skin.Netflix))
         val items = fakeHeroItems()

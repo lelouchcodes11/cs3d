@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -137,6 +138,11 @@ import java.awt.Point
 import java.awt.Toolkit
 import java.awt.image.BufferedImage
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import com.lagradost.desktop.ui.fluent.InputMode
+import com.lagradost.desktop.ui.fluent.iconLabel
 
 private val blankCursor = PointerIcon(
     Toolkit.getDefaultToolkit().createCustomCursor(BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB), Point(0, 0), "blank"),
@@ -2329,21 +2335,26 @@ private fun PlayPauseButton(s: PlayerSession) {
     }
 }
 
-/** Mute button; the slider slides out while the pointer is on it */
+/** Keep the volume slider visible while tabbing between mute and the slider. */
 @Composable
 internal fun VolumeControl(s: PlayerSession) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     var dragging by remember { mutableStateOf(false) }
-    val open = hovered || dragging
-    val w by androidx.compose.animation.core.animateDpAsState(if (open) 104.dp else 0.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(220))
-    Row(Modifier.hoverable(source), verticalAlignment = Alignment.CenterVertically) {
+    var focused by remember { mutableStateOf(false) }
+    val open = hovered || dragging || (focused && InputMode.keyboard)
+    val w by androidx.compose.animation.core.animateDpAsState(if (open) 104.dp else 0.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(180))
+    Row(Modifier.hoverable(source).onFocusChanged { focused = it.hasFocus }.focusGroup(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(if (s.muted || s.volume == 0) Icons.Mute else Icons.Volume, { s.toggleMute() }, tooltip = "Mute (M) · wheel: volume", size = 40.dp, iconSize = 18.dp, tint = Color.White)
         Box(Modifier.width(w).clipToBounds()) {
             Row(Modifier.width(104.dp), verticalAlignment = Alignment.CenterVertically) {
+                val value = if (s.muted) 0f else s.volume.toFloat()
                 Slider(
-                    value = if (s.muted) 0f else s.volume.toFloat(), onValueChange = { dragging = true; s.changeVolume(it.toInt()) },
-                    valueRange = 0f..200f, modifier = Modifier.width(66.dp), onValueChangeFinished = { dragging = false },
+                    value = value, onValueChange = { dragging = true; s.changeVolume(it.toInt()) },
+                    valueRange = 0f..200f, onValueChangeFinished = { dragging = false },
+                    modifier = Modifier.width(66.dp).iconLabel("Volume").semantics {
+                        progressBarRangeInfo = ProgressBarRangeInfo(value, 0f..200f)
+                    },
                 )
                 FText("${s.volume}", style = Fluent.type.caption, color = Color(0xCCFFFFFF), modifier = Modifier.padding(start = 8.dp), maxLines = 1, softWrap = false)
             }

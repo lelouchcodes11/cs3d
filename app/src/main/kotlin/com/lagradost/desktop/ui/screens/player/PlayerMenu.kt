@@ -56,6 +56,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -370,6 +372,7 @@ private fun MenuChip(text: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier.height(28.dp).clip(shape)
             .background(if (selected) Color(0x33FFFFFF) else if (hovered) Color(0x1FFFFFFF) else Color(0x10FFFFFF), shape)
+            .semantics { this.selected = selected }
             .fluentClickable(source, true, shape, Role.RadioButton, onClick).padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) { FText(text, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), color = if (selected) MenuColors.text else MenuColors.secondary, maxLines = 1, softWrap = false) }
@@ -891,6 +894,7 @@ private fun rowModifier(onClick: () -> Unit, role: Role = Role.Button, selected:
     // the chosen row has a soft fill of its own, so the choice reads at a glance (the check mark alone was easy to miss in a long list)
     return Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 0.5.dp).clip(shape)
         .background(if (hovered) MenuColors.hover else if (selected) MenuColors.selected else Color.Transparent, shape)
+        .semantics { if (role == Role.RadioButton) this.selected = selected }
         .fluentClickable(source, true, shape, role, onClick)
 }
 
@@ -911,9 +915,9 @@ private fun NavRow(glyph: String, label: String, value: String?, onClick: () -> 
 /** A setting of the root page that is on or off: icon, name and a switch (the whole row is the click target) */
 @Composable
 private fun ToggleRow(glyph: String, label: String, on: Boolean, onChange: (Boolean) -> Unit) {
-    Row(rowModifier({ onChange(!on) }, Role.Switch).heightIn(min = ROW_HEIGHT).padding(start = 10.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(rowModifier({ onChange(!on) }, Role.Switch).semantics { toggleableState = ToggleableState(on) }.heightIn(min = ROW_HEIGHT).padding(start = 10.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(glyph, size = 16.dp, tint = MenuColors.secondary)
-        FText(label, Modifier.padding(start = 14.dp, end = 12.dp).weight(1f), color = MenuColors.text, maxLines = 1, softWrap = false)
+        FText(label, Modifier.padding(start = 14.dp, end = 12.dp, top = 6.dp, bottom = 6.dp).weight(1f), color = MenuColors.text, maxLines = 2)
         com.lagradost.desktop.ui.fluent.ToggleSwitch(on, { onChange(!on) })
     }
 }

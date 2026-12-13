@@ -161,6 +161,7 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, mo
                 Column(
                     Modifier
                         .onPlacedAt { x, w -> spots[i] = x to w }
+                        .semantics { this.selected = on }
                         .fluentClickable(source, true, FluentShapes.pill, Role.Tab) { onSelect(i) },
                 ) {
                     Row(verticalAlignment = Alignment.Bottom) {
@@ -242,6 +243,7 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
                     Modifier.height(34.dp)
                         .onPlacedAt { x, w -> spots[i] = x to w }
                         .background(bg, shape)
+                        .semantics { this.selected = on }
                         .fluentClickable(source, true, shape, Role.Tab) { onSelect(i) }.padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -388,7 +390,7 @@ fun GlassCircleButton(glyph: String, tooltip: String, onClick: () -> Unit, modif
     val glass by animateColorAsState(if (hovered) Color(0x99505058) else Color(0x80505058), FluentMotion.tweenStd(140))
     Tooltip(tooltip) {
         Box(
-            modifier.size(size)
+            modifier.size(size).iconLabel(tooltip)
                 .background(if (active) c.primaryFill(hovered, pressed) else SolidColor(glass), CircleShape)
                 .let { if (edge && active) it.hairBorder(c.primaryBorder(hovered), CircleShape) else it }
                 .fluentClickable(source, true, CircleShape, Role.Button, onClick),
@@ -475,7 +477,6 @@ fun PillButton(
         modifier.height(height).graphicsLayer { scaleX = scale; scaleY = scale }
             .background(fill, shape)
             .hairBorder(stroke, shape)
-            .focusRing(source, shape)
             .fluentClickable(source, active, shape, Role.Button, onClick)
             .padding(horizontal = 24.dp),
         horizontalArrangement = Arrangement.Center,

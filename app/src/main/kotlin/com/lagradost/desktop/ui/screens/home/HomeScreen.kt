@@ -30,8 +30,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.lagradost.desktop.ui.fluent.TouchLazyColumn as LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -55,6 +53,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
@@ -592,11 +593,25 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
         if (items.size > 1) {
             if (compact) {
                 // slim segments at the right: the shown one fills while it is on screen (hovering the banner holds it)
-                Row(Modifier.align(Alignment.BottomEnd).padding(end = 36.dp, bottom = 30.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    items.forEachIndexed { i, _ ->
-                        val w by androidx.compose.animation.core.animateDpAsState(if (i == index) 34.dp else 18.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(320), label = "seg")
-                        Box(Modifier.size(w, 14.dp).clickableNoRipple { progress.floatValue = 0f; index = i }, contentAlignment = Alignment.Center) {
-                            HeroProgressSegment(active = i == index, progress = { if (hovered) 1f else progress.floatValue })
+                Row(Modifier.align(Alignment.BottomEnd).padding(end = gutter, bottom = 22.dp)) {
+                    items.forEachIndexed { i, slide ->
+                        val activeSlide = i == index
+                        val interaction = rememberInteraction()
+                        val over by interaction.collectIsHoveredAsState()
+                        com.lagradost.desktop.ui.fluent.Tooltip(slide.name) {
+                            Box(
+                                Modifier.size(28.dp, 30.dp)
+                                    .semantics { contentDescription = slide.name; selected = activeSlide }
+                                    .fluentClickable(interaction) { progress.floatValue = 0f; index = i },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                HeroProgressSegment(
+                                    active = activeSlide || over,
+                                    progress = { if (hovered || over) 1f else progress.floatValue },
+                                    modifier = Modifier.width(if (activeSlide) 26.dp else 18.dp),
+                                    ink = Fluent.colors.text,
+                                )
+                            }
                         }
                     }
                 }
@@ -640,31 +655,27 @@ internal suspend fun waitWhileHeroIdle() {
 
 /** Slim 3 dp rounded hero progress bar whose active fill reads [progress] in the draw phase so 120 ms ticks do not recompose the hero. */
 @Composable
-internal fun HeroProgressSegment(active: Boolean, progress: () -> Float, modifier: Modifier = Modifier) {
+internal fun HeroProgressSegment(active: Boolean, progress: () -> Float, modifier: Modifier = Modifier, ink: Color = Color.White) {
     Box(
         modifier
             .fillMaxWidth()
             .height(3.dp)
             .drawBehind {
                 val radius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
-                drawRoundRect(Color(0x4DFFFFFF), cornerRadius = radius)
+                drawRoundRect(ink.copy(alpha = if (active) 0.55f else 0.30f), cornerRadius = radius)
                 if (active) {
                     val fraction = progress().coerceIn(0f, 1f)
                     if (fraction > 0f) {
-                        drawRoundRect(Color.White, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height), cornerRadius = radius)
+                        drawRoundRect(ink, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height), cornerRadius = radius)
                     }
                 }
             },
     )
 }
 
-@Composable
-private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =
-    this.clickable(remember { MutableInteractionSource() }, null, onClick = onClick)
-
 /** Backdrop of the hero: still artwork, text scrims, and a fade into the page at the bottom (any backdrop style) */
 @Composable
-internal fun HeroBackdrop(item: LoadResponse, tmdbBackdrop: String? = null, scroll: () -> Float = { 0f }, scrims: Boolean = true, fadeStart: Float = 0.6f) {
+internal fun HeroBackdrop(item: LoadResponse, tmdbBackdrop: String? = null, scroll: () -> Float = { 0f }, scrims: Boolean = true, fadeStart: Float = if (Fluent.colors.dark) 0.6f else 0.79f) {
     val zoom: androidx.compose.runtime.State<Float>? = null
     var place by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     Box(
