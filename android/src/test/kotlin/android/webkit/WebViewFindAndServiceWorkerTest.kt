@@ -191,6 +191,47 @@ class WebViewFindAndServiceWorkerTest {
     }
 
     @Test
+    fun remoteEngineSurvivesGcUntilDestroyedOrClosedByHost() {
+        val capturedId = AtomicReference<String?>()
+        val finished = CountDownLatch(1)
+        RemoteBrowsers.factory = object : RemoteBrowserFactory {
+            override fun create(id: String, view: WebView): RemoteBrowser {
+                capturedId.set(id)
+                return object : RemoteBrowser {
+                    override fun op(op: String, args: JSONObject) {}
+                    override fun evaluate(script: String, callback: (String?) -> Unit) = callback("null")
+                }
+            }
+        }
+
+        fun openUnreferencedView() {
+            val view = WebView(ContextWrapper(null))
+            view.setWebViewClient(object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    finished.countDown()
+                }
+            })
+            view.loadData("<html><body>ok</body></html>", "text/html", "utf-8")
+        }
+
+        openUnreferencedView()
+        val id = assertNotNull(capturedId.get())
+        try {
+            repeat(5) {
+                System.gc()
+                Thread.sleep(20)
+            }
+            RemoteBrowsers.deliver(id, "finished", JSONObject().put("url", "data:text/html,ok"))
+            assertTrue(finished.await(5, TimeUnit.SECONDS), "onPageFinished must still be delivered after GC while page is open")
+
+            RemoteBrowsers.deliver(id, "closed", JSONObject())
+            assertFalse(RemoteBrowsers.engines.containsKey(id), "host closed event must release the engine entry")
+        } finally {
+            RemoteBrowsers.engines.remove(id)
+        }
+    }
+
+    @Test
     fun jcefEngineConsultsServiceWorkerClientAndRespectsNetworkGuard() {
         val view = WebView(Activity())
         view.networkGuard = { url -> !url.contains("127.0.0.1") }

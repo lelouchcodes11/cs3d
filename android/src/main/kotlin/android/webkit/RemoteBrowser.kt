@@ -9,7 +9,6 @@ import com.lagradost.desktop.runtime.web.WebCookie
 import com.lagradost.desktop.runtime.web.WebCookies
 import org.json.JSONArray
 import org.json.JSONObject
-import java.lang.ref.WeakReference
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,12 +45,12 @@ object RemoteBrowsers {
     @Volatile
     var factory: RemoteBrowserFactory? = null
 
-    internal val engines = ConcurrentHashMap<String, WeakReference<RemoteEngine>>()
+    internal val engines = ConcurrentHashMap<String, RemoteEngine>()
     internal val serial = AtomicInteger()
 
     /** An event of the page [id] (from the app); the answer when the event asks for one (a request to look at, a question from the page) */
     @JvmStatic
-    fun deliver(id: String, event: String, data: JSONObject): JSONObject? = engines[id]?.get()?.event(event, data)
+    fun deliver(id: String, event: String, data: JSONObject): JSONObject? = engines[id]?.event(event, data)
 
     /** The remote pages that are in the view tree below [root] (a dialog's window): the app shows these to the user */
     @JvmStatic
@@ -84,7 +83,7 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
     }
 
     init {
-        RemoteBrowsers.engines[id] = WeakReference(this)
+        RemoteBrowsers.engines[id] = this
         clientChanged()
     }
 
@@ -365,6 +364,10 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
             "bridge" -> {
                 val json = JsBridge.invoke(interfaces, d.optString("name"), d.optString("method"), d.optString("args", "[]"))
                 return JSONObject(json)
+            }
+            "closed" -> {
+                destroyed = true
+                RemoteBrowsers.engines.remove(id, this)
             }
         }
         return null

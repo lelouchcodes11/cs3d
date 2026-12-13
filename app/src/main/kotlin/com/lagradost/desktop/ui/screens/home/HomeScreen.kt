@@ -243,8 +243,10 @@ fun HomeScreen() {
             val up = overlap.roundToPx().coerceAtMost(p.height)
             layout(p.width, p.height - up) { p.place(0, -up) }
         }
+        val heroItems = (preview as? Resource.Success)?.value?.second.orEmpty()
+        val hasTopHero = showBanner && (heroItems.isNotEmpty() || ((preview == null || preview is Resource.Loading) && page !is Resource.Failure))
         val scrolled by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 160 } }
-        TopBarOverlay(scrolled)
+        TopBarOverlay(scrolled || !hasTopHero)
         val cardWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)
         val space = com.lagradost.desktop.ui.fluent.Appearance.space(38.dp)
 

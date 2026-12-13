@@ -218,7 +218,7 @@ object RemoteBrowserHost {
                 onMain { page.view.evaluateJavascript(script) { result.complete(it) } }
                 mapper.createObjectNode().put("v", withTimeout(80_000) { result.await() })
             }
-            "destroy" -> { close(page); null }
+            "destroy" -> { close(page, notifyWorker = false); null }
             else -> error("unknown page operation $op")
         }
     }
@@ -673,8 +673,11 @@ object RemoteBrowserHost {
 
     // ---- ending ---------------------------------------------------------------------------------------------------------------------------------
 
-    private fun close(page: Page) {
+    private fun close(page: Page, notifyWorker: Boolean = true) {
         if (pages.remove(page.id, page).not()) return
+        if (notifyWorker) {
+            page.later { page.ask("closed", mapper.createObjectNode(), 2_000) }
+        }
         page.closed = true
         main.post {
             runCatching { page.view.destroy() }

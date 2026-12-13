@@ -16,9 +16,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator
+import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSubtitleMimeType
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
+import com.lagradost.cloudstream3.ui.player.VideoGenerator
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
@@ -129,8 +133,8 @@ object DropOpen {
             val videos = files.filter { it.isFile && it.ext() in videoExt }
             val subtitles = files.filter { it.isFile && it.ext() in subtitleExt }
             if (videos.isNotEmpty()) {
-                // file:///C:/... (Java's File.toURI gives file:/C:/..., which mpv takes for a relative path)
-                play(videos.first().nameWithoutExtension, videos.first().toPath().toUri().toString(), subtitles)
+                // Local dropped files are host-trusted ExtractorUris (ExtractorLink rejects file:// for extension safety)
+                playFile(videos.first(), subtitles)
                 return true
             }
             if (subtitles.isNotEmpty()) {
@@ -167,11 +171,58 @@ object DropOpen {
         return false
     }
 
+    internal class LocalFileGenerator(
+        private val item: ExtractorUri,
+        private val subs: List<SubtitleData>,
+    ) : VideoGenerator<ExtractorUri>(listOf(item)) {
+        override val hasCache = false
+        override val canSkipLoading = false
+        override fun getId(index: Int): Int? = null
+
+        override suspend fun generateLinks(
+            clearCache: Boolean,
+            sourceTypes: Set<ExtractorLinkType>,
+            callback: (Pair<ExtractorLink?, ExtractorUri?>) -> Unit,
+            subtitleCallback: (SubtitleData) -> Unit,
+            offset: Int,
+            isCasting: Boolean,
+        ): Boolean {
+            if (offset != 0) return false
+            callback(null to item)
+            subs.forEach(subtitleCallback)
+            return true
+        }
+    }
+
+    internal fun localFileGenerator(video: File, subtitles: List<File> = emptyList()): LocalFileGenerator {
+        // file:///C:/... (Java's File.toURI gives file:/C:/..., which mpv takes for a relative path)
+        val uri = ExtractorUri(
+            uri = android.net.Uri.parse(video.toPath().toUri().toString()),
+            name = video.nameWithoutExtension,
+            headerName = video.nameWithoutExtension,
+        )
+        val subs = subtitles.map {
+            SubtitleData(it.name, "", it.toPath().toUri().toString(), SubtitleOrigin.DOWNLOADED_FILE, it.name.toSubtitleMimeType(), emptyMap(), null)
+        }
+        return LocalFileGenerator(uri, subs)
+    }
+
+    /** Plays a dropped local video file via [ExtractorUri] (after the current player closes, if any). */
+    private fun playFile(video: File, subtitles: List<File>) {
+        openGenerator(localFileGenerator(video, subtitles))
+    }
+
     /** Plays [url] in the player (after the video that plays now, if any, has closed) */
     private fun play(name: String, url: String, subtitles: List<File>) {
         scope.launch {
             val link = newExtractorLink(name, name, url)
-            val subs = subtitles.map { SubtitleData(it.name, "", it.toURI().toString(), SubtitleOrigin.DOWNLOADED_FILE, it.name.toSubtitleMimeType(), emptyMap(), null) }
+            val subs = subtitles.map { SubtitleData(it.name, "", it.toPath().toUri().toString(), SubtitleOrigin.DOWNLOADED_FILE, it.name.toSubtitleMimeType(), emptyMap(), null) }
+            openGenerator(ExtractorLinkGenerator(listOf(link), subs))
+        }
+    }
+
+    private fun openGenerator(generator: VideoGenerator<*>) {
+        scope.launch {
             withContext(Dispatchers.Main) {
                 // a video that plays now closes first: its native player core is let go in order (two at once would fight over the window)
                 if (Navigator.current.route is Route.Player) {
@@ -179,7 +230,7 @@ object DropOpen {
                     var waited = 0
                     while (Navigator.current.route is Route.Player && waited < 5_000) { delay(50); waited += 50 }
                 }
-                Navigator.go(Route.Player(ExtractorLinkGenerator(listOf(link), subs), 0, null))
+                Navigator.go(Route.Player(generator, 0, null))
             }
         }
     }
