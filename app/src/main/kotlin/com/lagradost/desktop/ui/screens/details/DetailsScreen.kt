@@ -42,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.heightIn
 import com.lagradost.desktop.ui.fluent.Chip
 import com.lagradost.desktop.ui.fluent.FluentMotion
@@ -857,6 +858,39 @@ private fun dubLabel(list: List<Pair<UiText?, DubStatus>>, status: DubStatus): S
     list.firstOrNull { it.second == status }?.first.str() ?: status.name
 
 @Composable
+internal fun DetailsBackdrop(
+    poster: String?,
+    backdrop: String?,
+    headers: Map<String, String>?,
+    scroll: () -> Float = { 0f },
+    inexact: Boolean = false,
+    onSize: ((Int, Int) -> Unit)? = null,
+) {
+    var backdropLoaded by remember(backdrop) { mutableStateOf(false) }
+    // colour at once (the poster, decoded tiny) until the wide picture has come: on a slow connection the top of the page was black for seconds
+    if (!(backdrop != null && backdropLoaded)) {
+        com.lagradost.desktop.ui.components.SoftImage(
+            poster,
+            headers,
+            Modifier.fillMaxSize().testTag("details-soft-backdrop"),
+            alpha = 0.6f,
+        )
+    }
+    if (backdrop != null) RemoteImage(
+        backdrop,
+        headers,
+        null,
+        Modifier.fillMaxSize().graphicsLayer { translationY = scroll().coerceAtMost(size.height) * 0.3f },
+        ContentScale.Crop,
+        alignment = Alignment.TopCenter,
+        onSize = onSize,
+        inexact = inexact,
+        onSuccess = { backdropLoaded = true },
+        onError = { backdropLoaded = false },
+    )
+}
+
+@Composable
 private fun Header(
     vm: ResultViewModel2,
     d: ResultData,
@@ -894,11 +928,13 @@ private fun Header(
             Modifier.fillMaxSize().onSizeChanged { place = it }.fadeIntoPage(),
         ) {
             // the picture trails the page a little (parallax), under the fade at the bottom
-            // colour at once (the poster, decoded tiny) until the wide picture has come: on a slow connection the top of the page was black for seconds
-            com.lagradost.desktop.ui.components.SoftImage(poster, d.posterHeaders, Modifier.fillMaxSize(), alpha = 0.6f)
-            if (backdrop != null) RemoteImage(
-                backdrop, d.posterHeaders, null, Modifier.fillMaxSize().graphicsLayer { translationY = scroll().coerceAtMost(size.height) * 0.3f }, ContentScale.Crop, alignment = Alignment.TopCenter,
-                onSize = { w, h -> if (backdrop == own) { ownSize = androidx.compose.ui.unit.IntSize(w, h) } }, inexact = backdrop == own,
+            DetailsBackdrop(
+                poster = poster,
+                backdrop = backdrop,
+                headers = d.posterHeaders,
+                scroll = scroll,
+                inexact = backdrop == own,
+                onSize = { w, h -> if (backdrop == own) { ownSize = androidx.compose.ui.unit.IntSize(w, h) } },
             )
             // no backdrop from the extension: the poster stands at the right, sharp, instead of only a blurred tint
             if (backdrop == null && poster != null && wide) {

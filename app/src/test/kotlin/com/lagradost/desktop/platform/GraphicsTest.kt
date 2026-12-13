@@ -296,4 +296,23 @@ class GraphicsTest {
             if (prevProp == null) System.clearProperty("skiko.renderApi") else System.setProperty("skiko.renderApi", prevProp)
         }
     }
+
+    @Test
+    fun isSoftwareRendererMatchesSoftwareApisAndReactsToRuntimeState() {
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        try {
+            for (gpuApi in listOf("DIRECT3D", "OPENGL", "METAL", "direct3d", " opengl ")) {
+                Graphics.setRuntimeStateForTest(gpuApi, didFallBack = false)
+                assertFalse(Graphics.isSoftwareRenderer, "Expected GPU renderer for $gpuApi")
+            }
+            for (swApi in listOf("SOFTWARE", "software", "SOFTWARE_FAST", "software_fast", " SOFTWARE_COMPAT ")) {
+                Graphics.setRuntimeStateForTest(swApi, didFallBack = false)
+                assertTrue(Graphics.isSoftwareRenderer, "Expected software renderer for $swApi")
+            }
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
 }

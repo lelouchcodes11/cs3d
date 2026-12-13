@@ -53,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -567,8 +568,10 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
     // (a third of a core and the GPU for a thin line), and the pages are redrawn as a whole
     val progress = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    // and while the window is not the active one (minimised, another app in front): it carries on where it stopped
-    val active = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    // and while the window is not the active one (minimised, another app in front), or in Motion.Off/light/software mode: hold the slide
+    val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+    val active = policy.heroAutoRotateActive
+    val snapHero = policy.imageCrossfadeMs == 0
     LaunchedEffect(index, hovered, items.size, active) {
         if (items.size <= 1) return@LaunchedEffect
         if (hovered || !active) return@LaunchedEffect
@@ -586,7 +589,11 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
     val art = rememberHeroArt(items, index, width, height, active)
     com.lagradost.desktop.ui.shell.AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
-        Crossfade(current, animationSpec = com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(900), label = "heroBackdrop") { item ->
+        Crossfade(
+            current,
+            animationSpec = if (snapHero) androidx.compose.animation.core.snap() else com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(900),
+            label = "heroBackdrop",
+        ) { item ->
             HeroBackdrop(item, art[item.url]?.backdrop, scroll, tmdbPending = art.isPending(item.url))
         }
         AnimatedContent(
@@ -594,8 +601,12 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
             // the text leaves a little slower than the page and fades as it goes under the bar
             modifier = Modifier.graphicsLayer { val s = scroll().coerceAtMost(height.toPx()); translationY = s * 0.18f; alpha = (1f - s / (height.toPx() * 0.5f)).coerceIn(0f, 1f) },
             transitionSpec = {
-                (fadeIn(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(420)) + androidx.compose.animation.slideInHorizontally(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(520)) { -it / 14 }) togetherWith
-                    fadeOut(com.lagradost.desktop.ui.fluent.FluentMotion.tweenOut(160))
+                if (snapHero) {
+                    androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+                } else {
+                    (fadeIn(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(420)) + androidx.compose.animation.slideInHorizontally(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(520)) { -it / 14 }) togetherWith
+                        fadeOut(com.lagradost.desktop.ui.fluent.FluentMotion.tweenOut(160))
+                }
             },
             label = "heroText",
         ) { item -> HeroText(item, compact, height, art[item.url]?.logo) }
@@ -751,17 +762,27 @@ internal fun HeroBackdrop(
             failed = failed,
         )
         val backdrop = plan.backdropUrl
+        var backdropLoaded by remember(backdrop) { mutableStateOf(false) }
         val sizeSeen: ((Int, Int) -> Unit)? = if (plan.usePosterHeaders) { w, h -> ownSize = androidx.compose.ui.unit.IntSize(w, h) } else null
         // the picture trails the page a little (parallax): it is shifted down by a part of the scroll, under the fade at the bottom
         Box(Modifier.fillMaxSize().graphicsLayer { val s = zoom?.value ?: 1f; scaleX = s; scaleY = s; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.7f, 0.4f); translationY = scroll().coerceAtMost(size.height) * 0.3f }) {
             // colour at once, never a black page while the wide picture is on its way: the poster, decoded tiny
-            if (item.posterUrl != backdrop) {
-                com.lagradost.desktop.ui.components.SoftImage(item.posterUrl, item.posterHeaders, Modifier.fillMaxSize(), alpha = 0.55f)
+            if (item.posterUrl != backdrop && !(backdrop != null && backdropLoaded)) {
+                com.lagradost.desktop.ui.components.SoftImage(
+                    item.posterUrl,
+                    item.posterHeaders,
+                    Modifier.fillMaxSize().testTag("hero-soft-backdrop"),
+                    alpha = 0.55f,
+                )
             }
             if (backdrop != null) RemoteImage(
                 backdrop, if (plan.usePosterHeaders) item.posterHeaders else null, null,
                 Modifier.fillMaxSize(), ContentScale.Crop, onSize = sizeSeen, inexact = plan.usePosterHeaders,
-                onError = { failed = failed + backdrop },
+                onSuccess = { backdropLoaded = true },
+                onError = {
+                    backdropLoaded = false
+                    failed = failed + backdrop
+                },
             )
         }
         if (plan.showFallbackPoster) BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -925,9 +946,23 @@ private fun ResumeCard(card: SearchResponse, width: Dp, subtitle: String?, menu:
     com.lagradost.desktop.ui.fluent.ContextMenuArea(menu) {
         Column(Modifier.width(width).fluentClickable(source, true, shape, androidx.compose.ui.semantics.Role.Button) { openCard(card) }) {
             Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }.clip(shape).background(c.card)) {
-                // colour at once: the poster, decoded tiny; the wide picture crossfades over it when it has come
-                if (thumb != card.posterUrl) com.lagradost.desktop.ui.components.SoftImage(card.posterUrl, card.posterHeaders, Modifier.fillMaxSize(), alpha = 0.8f)
-                RemoteImage(thumb, if (thumb == card.posterUrl) card.posterHeaders else null, null, Modifier.fillMaxSize(), ContentScale.Crop, alignment = if (thumb == card.posterUrl) Alignment.TopCenter else Alignment.Center)
+                var thumbLoaded by remember(thumb) { mutableStateOf(false) }
+                // colour at once: the poster, decoded tiny; unmount once the opaque wide picture has loaded
+                if (thumb != card.posterUrl && !(thumb != null && thumbLoaded)) {
+                    com.lagradost.desktop.ui.components.SoftImage(
+                        card.posterUrl,
+                        card.posterHeaders,
+                        Modifier.fillMaxSize().testTag("resume-soft-backdrop"),
+                        alpha = 0.8f,
+                    )
+                }
+                RemoteImage(
+                    thumb, if (thumb == card.posterUrl) card.posterHeaders else null, null,
+                    Modifier.fillMaxSize(), ContentScale.Crop,
+                    alignment = if (thumb == card.posterUrl) Alignment.TopCenter else Alignment.Center,
+                    onSuccess = { thumbLoaded = true },
+                    onError = { thumbLoaded = false },
+                )
                 Box(Modifier.fillMaxSize().background(ResumeCardScrim))
                 // a quiet play disc on hover
                 if (hovered) Box(Modifier.align(Alignment.Center).size(46.dp).background(Color(0x66000000), CircleShape), contentAlignment = Alignment.Center) {

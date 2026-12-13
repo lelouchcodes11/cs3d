@@ -22,10 +22,13 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.desktop.DesktopLifecycle
+import com.lagradost.desktop.platform.Graphics
+import com.lagradost.desktop.platform.PerformanceMode
 import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.FeaturedStrip
 import com.lagradost.desktop.ui.fluent.FluentTheme
 import com.lagradost.desktop.ui.fluent.InputMode
+import com.lagradost.desktop.ui.fluent.Motion
 import com.lagradost.desktop.ui.fluent.Skin
 import com.lagradost.desktop.ui.fluent.Skins
 import kotlinx.coroutines.runBlocking
@@ -43,6 +46,11 @@ class HeroProgressAndIdleTest {
     private var savedHeroShownSince: Long = 0L
     private var savedLastInputAt: Long = 0L
     private var savedTmdbEnabled: Boolean = true
+    private var savedPerformance: PerformanceMode = PerformanceMode.Auto
+    private var savedMotionChoice: Motion = Motion.Full
+    private var savedGraphicsApi: String = "OPENGL"
+    private var savedGraphicsFellBack: Boolean = false
+    private var savedGraphicsNote: String = ""
 
     @Before
     fun saveState() {
@@ -50,10 +58,20 @@ class HeroProgressAndIdleTest {
         savedHeroShownSince = heroShownSince
         savedLastInputAt = InputMode.lastInputAt
         savedTmdbEnabled = Appearance.tmdbEnabled
+        savedPerformance = Appearance.performance
+        savedMotionChoice = Appearance.motionChoice
+        savedGraphicsApi = Graphics.api
+        savedGraphicsFellBack = Graphics.fellBack
+        savedGraphicsNote = Graphics.note
 
         // Keep tests offline, fast, and deterministic (10 ticks per slide instead of 125 software Skia frames)
         HERO_MS = HERO_TICK_MS * 10
         Appearance.tmdbEnabled = false
+        Appearance.performance = PerformanceMode.Full
+        Appearance.motionChoice = Motion.Full
+        Graphics.setRuntimeStateForTest("OPENGL", didFallBack = false)
+        DesktopLifecycle.windowFocus(true)
+        DesktopLifecycle.windowMinimized(false)
         assertTrue(DesktopLifecycle.windowActive, "Expected windowActive to be true in headless tests")
         heroShownSince = System.currentTimeMillis()
         InputMode.lastInputAt = heroShownSince
@@ -65,6 +83,11 @@ class HeroProgressAndIdleTest {
         heroShownSince = savedHeroShownSince
         InputMode.lastInputAt = savedLastInputAt
         Appearance.tmdbEnabled = savedTmdbEnabled
+        Appearance.performance = savedPerformance
+        Appearance.motionChoice = savedMotionChoice
+        Graphics.setRuntimeStateForTest(savedGraphicsApi, savedGraphicsFellBack, savedGraphicsNote)
+        DesktopLifecycle.windowFocus(true)
+        DesktopLifecycle.windowMinimized(false)
     }
 
     private fun fakeHeroItems(): List<LoadResponse> {
@@ -288,5 +311,148 @@ class HeroProgressAndIdleTest {
 
         assertEquals(1, compositions, "Updating progress must not trigger recomposition")
         assertTrue(drawReads > initialReads, "Updating progress must trigger draw phase reads")
+    }
+
+    @Test
+    fun homeHeroPausesInLightMotionOffAndSoftwareRendererWhileAllowingManualSelection() {
+        val items = fakeHeroItems()
+        var heroCompositions = 0
+
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            FluentTheme {
+                HomeHero(
+                    all = items,
+                    height = 520.dp,
+                    compact = true,
+                    width = 760.dp,
+                    scroll = { 0f },
+                    onCompose = { heroCompositions++ },
+                )
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+
+        // 1. PerformanceMode.Light -> paused
+        compose.runOnIdle { Appearance.performance = PerformanceMode.Light }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        val lightBaseline = heroCompositions
+        compose.mainClock.advanceTimeBy(HERO_MS.toLong() * 2, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+        compose.onNodeWithText("Second Hero Title").assertDoesNotExist()
+        assertEquals(lightBaseline, heroCompositions, "HomeHero must not tick or rotate in Light mode")
+
+        // Manual selection still works in Light mode (and snaps immediately)
+        compose.onNodeWithContentDescription("Second Hero Title").performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Second Hero Title").assertIsDisplayed()
+
+        // Return to slide 0 for Motion.Off check
+        compose.onNodeWithContentDescription("First Hero Title").performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+
+        // 2. Motion.Off -> paused
+        compose.runOnIdle {
+            Appearance.performance = PerformanceMode.Full
+            Appearance.motionChoice = Motion.Off
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        val motionOffBaseline = heroCompositions
+        compose.mainClock.advanceTimeBy(HERO_MS.toLong() * 2, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+        compose.onNodeWithText("Second Hero Title").assertDoesNotExist()
+        assertEquals(motionOffBaseline, heroCompositions, "HomeHero must not tick or rotate in Motion.Off")
+
+        // 3. SOFTWARE_FAST -> paused
+        compose.runOnIdle {
+            Appearance.motionChoice = Motion.Full
+            Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        val swBaseline = heroCompositions
+        compose.mainClock.advanceTimeBy(HERO_MS.toLong() * 2, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+        compose.onNodeWithText("Second Hero Title").assertDoesNotExist()
+        assertEquals(swBaseline, heroCompositions, "HomeHero must not tick or rotate in SOFTWARE_FAST")
+
+        // Manual selection still works in SOFTWARE_FAST
+        compose.onNodeWithContentDescription("Second Hero Title").performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Second Hero Title").assertIsDisplayed()
+    }
+
+    @Test
+    fun skinHeroPausesInLightMotionOffAndSoftwareRendererWhileAllowingManualSelection() {
+        val spec = requireNotNull(Skins.specOf(Skin.Netflix))
+        val items = fakeHeroItems()
+        var heroCompositions = 0
+
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            FluentTheme {
+                SkinHero(
+                    spec = spec,
+                    all = items,
+                    height = 520.dp,
+                    width = 1000.dp,
+                    scroll = { 0f },
+                    onCompose = { heroCompositions++ },
+                )
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+
+        // 1. PerformanceMode.Light -> paused
+        compose.runOnIdle { Appearance.performance = PerformanceMode.Light }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        val lightBaseline = heroCompositions
+        compose.mainClock.advanceTimeBy(HERO_MS.toLong() * 2, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+        compose.onNodeWithText("Second Hero Title").assertDoesNotExist()
+        assertEquals(lightBaseline, heroCompositions, "SkinHero must not tick or rotate in Light mode")
+
+        // 2. Motion.Off -> paused
+        compose.runOnIdle {
+            Appearance.performance = PerformanceMode.Full
+            Appearance.motionChoice = Motion.Off
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        val motionOffBaseline = heroCompositions
+        compose.mainClock.advanceTimeBy(HERO_MS.toLong() * 2, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+        compose.onNodeWithText("Second Hero Title").assertDoesNotExist()
+        assertEquals(motionOffBaseline, heroCompositions, "SkinHero must not tick or rotate in Motion.Off")
+
+        // 3. SOFTWARE_FAST -> paused
+        compose.runOnIdle {
+            Appearance.motionChoice = Motion.Full
+            Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        val swBaseline = heroCompositions
+        compose.mainClock.advanceTimeBy(HERO_MS.toLong() * 2, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("First Hero Title").assertIsDisplayed()
+        compose.onNodeWithText("Second Hero Title").assertDoesNotExist()
+        assertEquals(swBaseline, heroCompositions, "SkinHero must not tick or rotate in SOFTWARE_FAST")
+
+        // Manual marker selection still works in SOFTWARE_FAST
+        compose.onNodeWithContentDescription("Second Hero Title").performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Second Hero Title").assertIsDisplayed()
     }
 }

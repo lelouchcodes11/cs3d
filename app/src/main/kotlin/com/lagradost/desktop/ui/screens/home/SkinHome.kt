@@ -2,6 +2,9 @@ package com.lagradost.desktop.ui.screens.home
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -36,6 +39,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -85,8 +91,10 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val progress = remember { mutableFloatStateOf(0f) }
-    // paused while the window is not the active one (see DesktopLifecycle.windowActive / LocalUiMotionPolicy)
-    val active = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    // paused while the window is not active or Motion.Off / light / software renderer is active
+    val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+    val active = policy.heroAutoRotateActive
+    val snapHero = policy.imageCrossfadeMs == 0
     LaunchedEffect(index, hovered, items.size, active) {
         if (items.size <= 1 || hovered || !active) return@LaunchedEffect
         while (progress.floatValue < 1f) {
@@ -101,7 +109,7 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
     val art = rememberHeroArt(items, index, width, height, active)
     AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
-        Crossfade(current, animationSpec = FluentMotion.tweenStd(800), label = "skinHeroBackdrop") { item ->
+        Crossfade(current, animationSpec = if (snapHero) snap() else FluentMotion.tweenStd(800), label = "skinHeroBackdrop") { item ->
             HeroBackdrop(item, art[item.url]?.backdrop, scroll, scrims = false, fadeStart = 0.5f, tmdbPending = art.isPending(item.url))
         }
         // the shade that keeps the white text readable: dark at the left, clear at the right
@@ -111,7 +119,10 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
         AnimatedContent(
             current,
             modifier = Modifier.fillMaxSize().graphicsLayer { val s = scroll().coerceAtMost(height.toPx()); translationY = s * 0.18f; alpha = (1f - s / (height.toPx() * 0.5f)).coerceIn(0f, 1f) },
-            transitionSpec = { fadeIn(FluentMotion.tweenIn(420)) togetherWith fadeOut(FluentMotion.tweenOut(160)) },
+            transitionSpec = {
+                if (snapHero) EnterTransition.None togetherWith ExitTransition.None
+                else fadeIn(FluentMotion.tweenIn(420)) togetherWith fadeOut(FluentMotion.tweenOut(160))
+            },
             label = "skinHeroText",
         ) { item -> SkinHeroText(spec, item, gutter, art[item.url]?.logo, width, height) }
         // the age rating at the foot of the right edge, on a dark strip
@@ -129,9 +140,15 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
             Modifier.align(Alignment.BottomEnd).padding(end = 40.dp, bottom = SkinRowOverlap + 140.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
-            items.forEachIndexed { i, _ ->
-                Box(Modifier.size(width = if (i == index) 26.dp else 14.dp, height = 14.dp).clickableNoRipple { progress.floatValue = 0f; index = i }, contentAlignment = Alignment.Center) {
-                    HeroProgressSegment(active = i == index, progress = { if (hovered) 1f else progress.floatValue })
+            items.forEachIndexed { i, slide ->
+                val activeSlide = i == index
+                Box(
+                    Modifier.size(width = if (activeSlide) 26.dp else 14.dp, height = 14.dp)
+                        .semantics { contentDescription = slide.name; selected = activeSlide }
+                        .clickableNoRipple { progress.floatValue = 0f; index = i },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    HeroProgressSegment(active = activeSlide, progress = { if (hovered) 1f else progress.floatValue })
                 }
             }
         }

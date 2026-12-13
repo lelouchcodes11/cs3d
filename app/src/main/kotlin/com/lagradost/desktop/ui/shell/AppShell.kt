@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -42,6 +43,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -78,6 +80,7 @@ import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentMotion
 import com.lagradost.desktop.ui.fluent.FluentShapes
+import com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Icons
@@ -307,11 +310,24 @@ fun AppShell() {
 
 /** Artwork colours behind everything: the page's artwork decoded tiny and stretched, under a scrim */
 @Composable
-private fun AmbientBackdrop() {
+internal fun AmbientBackdrop() {
     val c = Fluent.colors
     if (Appearance.backdrop != Backdrop.Ambient) return
-    Crossfade(ShellState.ambientUrl, animationSpec = FluentMotion.tweenStd(700), label = "ambient") { url ->
-        if (url != null) SoftImage(url, ShellState.ambientHeaders, Modifier.fillMaxSize().graphicsLayer { scaleX = 1.3f; scaleY = 1.3f }, alpha = if (c.dark) 0.5f else 0.35f, tiny = true)
+    val policy = LocalUiMotionPolicy.current
+    if (!policy.light && !policy.softwareRenderer) {
+        Crossfade(
+            ShellState.ambientUrl,
+            animationSpec = if (policy.imageCrossfadeMs == 0) snap() else FluentMotion.tweenStd(700),
+            label = "ambient",
+        ) { url ->
+            if (url != null) SoftImage(
+                url,
+                ShellState.ambientHeaders,
+                Modifier.fillMaxSize().testTag("ambient-soft-backdrop").graphicsLayer { scaleX = 1.3f; scaleY = 1.3f },
+                alpha = if (c.dark) 0.5f else 0.35f,
+                tiny = true,
+            )
+        }
     }
     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(c.bg.copy(alpha = 0.5f), c.bg.copy(alpha = 0.8f), c.bg.copy(alpha = 0.92f)))))
 }

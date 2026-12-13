@@ -9,10 +9,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import com.lagradost.desktop.DesktopLifecycle
+import com.lagradost.desktop.platform.Graphics
 import com.lagradost.desktop.platform.PerformanceMode
 import com.lagradost.desktop.ui.StartupProgressLine
 import org.junit.After
@@ -32,17 +34,24 @@ class UiMotionPolicyTest {
     private var savedMotionChoice: Motion = Motion.Full
     private var savedPerformance: PerformanceMode = PerformanceMode.Auto
     private var savedLastInputAt: Long = 0L
+    private var savedGraphicsApi: String = "OPENGL"
+    private var savedGraphicsFellBack: Boolean = false
+    private var savedGraphicsNote: String = ""
 
     @Before
     fun saveState() {
         savedMotionChoice = Appearance.motionChoice
         savedPerformance = Appearance.performance
         savedLastInputAt = InputMode.lastInputAt
+        savedGraphicsApi = Graphics.api
+        savedGraphicsFellBack = Graphics.fellBack
+        savedGraphicsNote = Graphics.note
 
         DesktopLifecycle.windowFocus(true)
         DesktopLifecycle.windowMinimized(false)
         Appearance.performance = PerformanceMode.Full
         Appearance.motionChoice = Motion.Full
+        Graphics.setRuntimeStateForTest("OPENGL", didFallBack = false)
     }
 
     @After
@@ -52,6 +61,7 @@ class UiMotionPolicyTest {
         Appearance.motionChoice = savedMotionChoice
         Appearance.performance = savedPerformance
         InputMode.lastInputAt = savedLastInputAt
+        Graphics.setRuntimeStateForTest(savedGraphicsApi, savedGraphicsFellBack, savedGraphicsNote)
     }
 
     @Test
@@ -112,6 +122,70 @@ class UiMotionPolicyTest {
         )
         assertFalse(idlePolicy.isUserIdle(sinceMs = 1_000L, nowMs = 5_000L))
         assertTrue(idlePolicy.isUserIdle(sinceMs = 1_000L, nowMs = 15_000L))
+    }
+
+    @Test
+    fun motionPolicyDerivesRenderFlagsAcrossFullCombinationMatrix() {
+        for (windowActive in listOf(false, true)) {
+            for (motion in Motion.entries) {
+                for (light in listOf(false, true)) {
+                    for (softwareRenderer in listOf(false, true)) {
+                        val policy = UiMotionPolicy(
+                            windowActive = windowActive,
+                            motion = motion,
+                            light = light,
+                            softwareRenderer = softwareRenderer,
+                        )
+                        val desc = "windowActive=$windowActive, motion=$motion, light=$light, softwareRenderer=$softwareRenderer"
+                        assertEquals(windowActive, policy.timersActive, "timersActive ($desc)")
+                        assertEquals(
+                            windowActive && motion != Motion.Off && !light && !softwareRenderer,
+                            policy.heroAutoRotateActive,
+                            "heroAutoRotateActive ($desc)",
+                        )
+                        assertEquals(
+                            if (motion == Motion.Off || light || softwareRenderer) 0 else UiMotionPolicy.DEFAULT_IMAGE_CROSSFADE_MS,
+                            policy.imageCrossfadeMs,
+                            "imageCrossfadeMs ($desc)",
+                        )
+                        assertEquals(
+                            if (light || softwareRenderer) FilterQuality.Low else FilterQuality.High,
+                            policy.softImageFilterQuality,
+                            "softImageFilterQuality ($desc)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun fluentThemeWiresSoftwareRendererIntoLocalUiMotionPolicy() {
+        compose.mainClock.autoAdvance = false
+        var observed: UiMotionPolicy? = null
+
+        compose.setContent {
+            FluentTheme {
+                observed = LocalUiMotionPolicy.current
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+
+        val gpuPolicy = assertNotNull(observed)
+        assertFalse(gpuPolicy.softwareRenderer)
+        assertTrue(gpuPolicy.heroAutoRotateActive)
+        assertEquals(UiMotionPolicy.DEFAULT_IMAGE_CROSSFADE_MS, gpuPolicy.imageCrossfadeMs)
+        assertEquals(FilterQuality.High, gpuPolicy.softImageFilterQuality)
+
+        Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+        compose.mainClock.advanceTimeByFrame()
+
+        val swPolicy = assertNotNull(observed)
+        assertTrue(swPolicy.softwareRenderer)
+        assertFalse(swPolicy.heroAutoRotateActive)
+        assertTrue(swPolicy.timersActive)
+        assertEquals(0, swPolicy.imageCrossfadeMs)
+        assertEquals(FilterQuality.Low, swPolicy.softImageFilterQuality)
     }
 
     @Test
