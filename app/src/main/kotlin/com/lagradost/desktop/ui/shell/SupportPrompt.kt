@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -19,26 +20,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.AppInfo
 import com.lagradost.desktop.DesktopPlatform
@@ -49,15 +47,16 @@ import com.lagradost.desktop.ui.fluent.Badge
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentMotion
-import com.lagradost.desktop.ui.fluent.FluentScrollbar
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icon
-import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Overlays
+import com.lagradost.desktop.ui.fluent.hairBorder
+import com.lagradost.desktop.ui.fluent.hoverEdge
+import com.lagradost.desktop.ui.fluent.FluentScrollbar
+import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Tooltip
 import com.lagradost.desktop.ui.fluent.fluentClickable
-import com.lagradost.desktop.ui.fluent.hairBorder
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.fluent.tabletVerticalScroll
 import kotlinx.coroutines.delay
@@ -120,7 +119,7 @@ object SupportPrompt {
             title = null,
             primary = "★  Star on GitHub",
             close = "Later",
-            width = 620.dp,
+            width = 560.dp,
             bodyMax = 640.dp,
             enterPresses = false,
             onPrimary = { activeDialog = null; DesktopPlatform.openExternalBrowser(AppInfo.REPO_URL) },
@@ -134,99 +133,127 @@ object SupportPrompt {
 
     @Composable
     internal fun NoticeBody(close: () -> Unit) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val compact = maxHeight < 400.dp
-            val wide = maxWidth >= 490.dp
-            val scroll = rememberScrollState()
-            Column(
-                Modifier.fillMaxWidth().tabletVerticalScroll(scroll),
-                verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 18.dp),
-            ) {
-                BrandHeader(compact, close)
-                if (wide) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Community(Modifier.weight(1f))
-                        Support(Modifier.weight(1f))
+        val scroll = rememberScrollState()
+        val closeLabel = Tr.t("Close")
+        Box(Modifier.fillMaxWidth()) {
+            val c = Fluent.colors
+            val telegramColor = if (c.dark) Color(0xFF38B2EE) else Color(0xFF1A8EC9)
+            val discordColor = if (c.dark) Color(0xFF7B85FA) else Color(0xFF5865F2)
+            val heartColor = if (c.dark) Color(0xFFF26469) else Color(0xFFD9383E)
+            val coffeeColor = if (c.dark) Color(0xFFFFB84D) else Color(0xFFC47A00)
+            val telegramHandle = "@" + AppInfo.TELEGRAM_URL.substringAfterLast('/')
+
+            Column(Modifier.fillMaxWidth().tabletVerticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                // Header: product identity, version badge and short tagline
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    brandLogo?.let {
+                        Image(it, AppInfo.productName, Modifier.size(42.dp).clip(RoundedCornerShape(10.dp)))
                     }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Community(Modifier.fillMaxWidth())
-                        Support(Modifier.fillMaxWidth())
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FText(AppInfo.productName, Modifier.weight(1f, fill = false), style = Fluent.type.subtitle.copy(fontWeight = FontWeight.Bold), maxLines = 1)
+                            Badge("v${AppInfo.version}")
+                        }
+                        FText("Free, open-source, and ad-free.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 2)
+                    }
+                    IconButton(Icons.Close, close, Modifier.semantics { contentDescription = closeLabel }, tooltip = closeLabel)
+                }
+
+                // Community & updates: grouped Fluent card for Telegram and Discord
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Community & updates")
+                    val groupShape = RoundedCornerShape(FluentShapes.card)
+                    Column(
+                        Modifier.fillMaxWidth().clip(groupShape).background(c.card).hairBorder(c.stroke, groupShape),
+                    ) {
+                        CommunityRow(
+                            title = "Telegram channel",
+                            subtitle = Tr.f("New versions, news and fixes first · {0}", telegramHandle),
+                            badgeColor = telegramColor,
+                            pillText = "Join",
+                            icon = { TelegramMark(17.dp, telegramColor) },
+                            onClick = { DesktopPlatform.openExternalBrowser(AppInfo.TELEGRAM_URL) },
+                        )
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(1.dp).background(c.divider))
+                        CommunityRow(
+                            title = "Discord server",
+                            subtitle = "Chat, help and ideas",
+                            badgeColor = discordColor,
+                            pillText = "Join",
+                            icon = { DiscordMark(17.dp, discordColor, c.card) },
+                            onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DISCORD_URL) },
+                        )
                     }
                 }
-                WebLink(wide)
+
+                // Support the project: responsive side-by-side (stacks on narrow widths)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Support the project")
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val stacked = maxWidth < 400.dp
+                        if (stacked) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                DonateCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    title = "Donate (India)",
+                                    caption = "UPI and cards",
+                                    tint = heartColor,
+                                    icon = { Icon(Icons.FavoriteFilled, size = 16.dp, tint = heartColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_URL) },
+                                )
+                                DonateCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    title = "Buy Me a Coffee",
+                                    caption = "International",
+                                    tint = coffeeColor,
+                                    icon = { CoffeeMark(17.dp, coffeeColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_INTL_URL) },
+                                )
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                DonateCard(
+                                    modifier = Modifier.weight(1f),
+                                    title = "Donate (India)",
+                                    caption = "UPI and cards",
+                                    tint = heartColor,
+                                    icon = { Icon(Icons.FavoriteFilled, size = 16.dp, tint = heartColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_URL) },
+                                )
+                                DonateCard(
+                                    modifier = Modifier.weight(1f),
+                                    title = "Buy Me a Coffee",
+                                    caption = "International",
+                                    tint = coffeeColor,
+                                    icon = { CoffeeMark(17.dp, coffeeColor) },
+                                    onClick = { DesktopPlatform.openExternalBrowser(AppInfo.DONATE_INTL_URL) },
+                                )
+                            }
+                        }
+                    }
+                }
+                WebLink()
             }
             if (scroll.canScrollForward || scroll.canScrollBackward) FluentScrollbar(scroll)
         }
     }
 
     @Composable
-    private fun BrandHeader(compact: Boolean, close: () -> Unit) {
-        val c = Fluent.colors
-        val shape = RoundedCornerShape(FluentShapes.card)
-        val label = Tr.t("Close")
-        Box(Modifier.fillMaxWidth().clip(shape).hairBorder(c.stroke, shape)) {
-            BrandWaves(Modifier.matchParentSize())
-            Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp)
-                    .padding(vertical = if (compact) 10.dp else 18.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                brandLogo?.let { Image(it, null, Modifier.size(48.dp).clip(CircleShape)) }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FText(AppInfo.productName, Modifier.weight(1f, fill = false), style = Fluent.type.subtitle)
-                        Badge("v${AppInfo.version}")
-                    }
-                    FText("Free, open-source, and ad-free.", color = c.text.copy(alpha = 0.80f))
-                }
-                IconButton(
-                    Icons.Close, close,
-                    Modifier.background(if (c.dark) Color(0x55202B4D) else Color(0x66FFFFFF), CircleShape)
-                        .semantics { contentDescription = label },
-                    tooltip = label, tint = c.text,
-                )
-            }
-        }
-    }
-
-    /** The header is drawn locally, with the quieter side behind the text in either direction. */
-    @Composable
-    private fun BrandWaves(modifier: Modifier) {
-        val dark = Fluent.colors.dark
-        val sky = remember(dark) {
-            Brush.horizontalGradient(
-                if (dark) listOf(Color(0xFF19263C), Color(0xFF223765), Color(0xFF3D4387))
-                else listOf(Color(0xFFEDF6FF), Color(0xFFDDEAFF), Color(0xFFCFD1FF)),
-            )
-        }
-        Canvas(modifier) {
-            scale(if (layoutDirection == LayoutDirection.Rtl) -1f else 1f, 1f) {
-                drawRect(sky)
-                val w = size.width
-                val h = size.height
-                fun wave(top: Float, bend: Float, end: Float, tint: Color) {
-                    val path = Path().apply {
-                        moveTo(w * 0.44f, h)
-                        cubicTo(w * 0.71f, h * top, w * 0.78f, h * bend, w, h * end)
-                        lineTo(w, h)
-                        close()
-                    }
-                    drawPath(path, tint.copy(alpha = if (dark) 0.32f else 0.18f))
-                }
-                wave(1.3f, 0.02f, 0.22f, Color(0xFF9790FF))
-                wave(1.22f, 0.24f, 0.75f, Color(0xFF638BFF))
-                wave(0.90f, 1.22f, 0.38f, Color(0xFF58D9FF))
-            }
-        }
+    private fun SectionLabel(text: String) {
+        FText(
+            text = text,
+            style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold),
+            color = Fluent.colors.textSecondary,
+            maxLines = 1,
+        )
     }
 
     @Composable
-    private fun WebLink(wide: Boolean) {
+    private fun WebLink() {
         val c = Fluent.colors
         val source = rememberInteraction()
         val hovered by source.collectIsHoveredAsState()
-        val color = if (hovered) c.accentText else secondaryText()
+        val color = if (hovered) c.accentText else c.textSecondary
         val shape = RoundedCornerShape(FluentShapes.control)
         Tooltip(
             "Your CloudStream extensions in the browser: browse and search every extension at once, and play right in the page. It runs through the CS3D engine on your computer.",
@@ -240,53 +267,20 @@ object SupportPrompt {
             ) {
                 Icon(Icons.Globe, size = 16.dp, tint = color)
                 FText("CS3D Web (experimental)", Modifier.weight(1f), color = color)
-                if (wide) FText(AppInfo.WEB_APP_URL.removePrefix("https://"), style = Fluent.type.caption, color = color)
                 Icon(Icons.OpenInNewWindow, size = 13.dp, tint = color)
             }
         }
     }
 
     @Composable
-    private fun Community(modifier: Modifier) {
-        val c = Fluent.colors
-        LinkGroup("Community & updates", modifier) {
-            LinkRow("Telegram channel", "@" + AppInfo.TELEGRAM_URL.substringAfterLast('/'), AppInfo.TELEGRAM_URL,
-                if (c.dark) Color(0xFF4EC4FF) else Color(0xFF087CB7)) { TelegramMark(22.dp, it) }
-            LinkRow("Discord server", "Chat, help and ideas", AppInfo.DISCORD_URL,
-                if (c.dark) Color(0xFF9DA3FF) else Color(0xFF525CE2)) { DiscordMark(21.dp, it, c.card) }
-        }
-    }
-
-    @Composable
-    private fun Support(modifier: Modifier) {
-        val dark = Fluent.colors.dark
-        LinkGroup("Support the project", modifier) {
-            LinkRow("Donate (India)", "UPI and cards", AppInfo.DONATE_URL,
-                if (dark) Color(0xFFFF808D) else Color(0xFFCD3049)) { Icon(Icons.FavoriteFilled, size = 17.dp, tint = it) }
-            LinkRow("Buy Me a Coffee", "International", AppInfo.DONATE_INTL_URL,
-                if (dark) Color(0xFFFFC46A) else Color(0xFFA96200)) { CoffeeMark(21.dp, it) }
-        }
-    }
-
-    @Composable
-    private fun secondaryText(): Color = Fluent.colors.run {
-        if (dark) textSecondary else text.copy(alpha = 0.72f)
-    }
-
-    @Composable
-    private fun LinkGroup(title: String, modifier: Modifier, content: @Composable () -> Unit) {
-        val c = Fluent.colors
-        val shape = RoundedCornerShape(FluentShapes.card)
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            FText(title, style = Fluent.type.bodyStrong)
-            Column(Modifier.fillMaxWidth().clip(shape).background(c.card).hairBorder(c.stroke, shape)) {
-                content()
-            }
-        }
-    }
-
-    @Composable
-    private fun LinkRow(title: String, caption: String, url: String, tint: Color, icon: @Composable (Color) -> Unit) {
+    private fun CommunityRow(
+        title: String,
+        subtitle: String,
+        badgeColor: Color,
+        pillText: String,
+        icon: @Composable () -> Unit,
+        onClick: () -> Unit,
+    ) {
         val c = Fluent.colors
         val source = rememberInteraction()
         val hovered by source.collectIsHoveredAsState()
@@ -295,20 +289,72 @@ object SupportPrompt {
             FluentMotion.tweenStd(FluentMotion.FAST),
         )
         Row(
-            Modifier.fillMaxWidth().background(fill).pointerHoverIcon(PointerIcon.Hand)
-                .fluentClickable(source) { DesktopPlatform.openExternalBrowser(url) }
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp),
+            Modifier
+                .fillMaxWidth()
+                .background(fill)
+                .pointerHoverIcon(PointerIcon.Hand)
+                .fluentClickable(source, onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
-                Modifier.size(36.dp).clip(CircleShape).background(tint.copy(alpha = if (c.dark) 0.15f else 0.11f)),
+                Modifier.size(36.dp).clip(CircleShape).background(badgeColor.copy(alpha = if (c.dark) 0.18f else 0.12f)),
                 contentAlignment = Alignment.Center,
-            ) { icon(tint) }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                FText(title, style = Fluent.type.bodyStrong)
-                FText(caption, style = Fluent.type.caption, color = secondaryText())
+            ) { icon() }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                FText(title, style = Fluent.type.bodyStrong, maxLines = 1)
+                FText(subtitle, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
             }
-            Icon(Icons.OpenInNewWindow, size = 14.dp, tint = if (hovered) c.accentText else c.textSecondary)
+            Row(
+                Modifier
+                    .clip(FluentShapes.pill)
+                    .background(if (hovered) c.controlHover else c.control)
+                    .padding(horizontal = 11.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FText(pillText, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), maxLines = 1)
+                Icon(Icons.ChevronRightSmall, size = 10.dp, tint = c.textSecondary)
+            }
+        }
+    }
+
+    @Composable
+    private fun DonateCard(
+        modifier: Modifier,
+        title: String,
+        caption: String,
+        tint: Color,
+        icon: @Composable () -> Unit,
+        onClick: () -> Unit,
+    ) {
+        val c = Fluent.colors
+        val source = rememberInteraction()
+        val hovered by source.collectIsHoveredAsState()
+        val shape = RoundedCornerShape(FluentShapes.card)
+        val fill by animateColorAsState(if (hovered) c.cardHover else c.card, FluentMotion.tweenStd(FluentMotion.FAST))
+        val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(FluentMotion.FAST))
+        Row(
+            modifier
+                .clip(shape)
+                .background(fill)
+                .hairBorder(edge, shape)
+                .pointerHoverIcon(PointerIcon.Hand)
+                .fluentClickable(source, onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                Modifier.size(34.dp).clip(CircleShape).background(tint.copy(alpha = if (c.dark) 0.18f else 0.12f)),
+                contentAlignment = Alignment.Center,
+            ) { icon() }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                FText(title, style = Fluent.type.bodyStrong, maxLines = 1)
+                FText(caption, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
+            }
+            Icon(Icons.OpenInNewWindow, size = 12.dp, tint = c.textTertiary)
         }
     }
 

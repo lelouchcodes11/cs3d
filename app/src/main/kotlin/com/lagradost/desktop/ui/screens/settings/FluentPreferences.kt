@@ -113,12 +113,12 @@ fun SettingsCard(
         // the icon sits in a small tinted square in the colour of its page, like the page's entry in the list: the phone-style (Material) vectors
         // of the engine's rows and the Windows glyphs of the others then read as one set
         val hasBadge = icon != null || glyph != null
-        if (hasBadge && LocalRowIcons.current) IconBadge(36.dp) { tint ->
+        if (hasBadge && !LocalQuickSettings.current) IconBadge(36.dp) { tint ->
             val color = if (enabled) tint else c.textDisabled
             if (icon != null) Image(icon, null, Modifier.size(18.dp), colorFilter = ColorFilter.tint(color))
             else if (glyph != null) Icon(glyph, size = 17.dp, tint = color)
         }
-        else if (!hasBadge && LocalRowIcons.current && LocalReserveIcon.current) Box(Modifier.size(36.dp))
+        else if (!hasBadge && !LocalQuickSettings.current && LocalReserveIcon.current) Box(Modifier.size(36.dp))
         // the control beside the text while the text keeps a readable width, under it (at the right) when not: in a half-screen window a 230 dp
         // drop-down left the description a column of one or two words per line ("Follow / Windows, or / always use / light or dark / surfaces")
         BesideOrUnder(Modifier.weight(1f), text = {
@@ -359,8 +359,8 @@ private val prefScope = kotlinx.coroutines.MainScope()
 /** The colour of the Settings page being drawn (its rows' icon squares take it); unspecified = neutral */
 internal val LocalSettingsTint = androidx.compose.runtime.compositionLocalOf { Color.Unspecified }
 
-/** False where a list of rows borrowed from several pages is shown (the quick settings): their icons would not line up with the rows that have none */
-internal val LocalRowIcons = androidx.compose.runtime.compositionLocalOf { true }
+/** Overview rows omit mismatched icons and share one shortcut to Performance settings. */
+internal val LocalQuickSettings = androidx.compose.runtime.compositionLocalOf { false }
 
 /** True in a group where some rows have an icon: the others keep its place free, so the text of all of them lines up */
 internal val LocalReserveIcon = androidx.compose.runtime.compositionLocalOf { false }

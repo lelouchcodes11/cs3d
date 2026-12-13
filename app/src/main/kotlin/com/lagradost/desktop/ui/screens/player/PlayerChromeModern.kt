@@ -11,7 +11,6 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -161,7 +160,7 @@ internal fun ModernChrome(
     episodesOpen: Boolean = false,
     loading: Boolean = false,
 ) {
-    val revealState = animateFloatAsState(if (visible) 1f else 0f, glide(if (visible) 380 else 420))
+    val revealState = animateFloatAsState(if (visible) 1f else 0f, glide(if (visible) 240 else 280))
     // hidden controls are not there at all: a click on an invisible button must not do anything
     val shown by remember { derivedStateOf { revealState.value > 0.02f } }
     if (!shown) return
@@ -173,7 +172,7 @@ internal fun ModernChrome(
         // ---- top: back and what plays
         Box(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
-                .graphicsLayer { val r = revealState.value; alpha = r; translationY = -(1f - r) * 16.dp.toPx() }
+                .graphicsLayer { val r = revealState.value; alpha = r; translationY = -(1f - r) * 10.dp.toPx() }
                 .background(TopChromeScrim)
                 .padding(start = 28.dp, end = 28.dp + com.lagradost.desktop.ui.shell.captionInset, top = 16.dp, bottom = 40.dp),
         ) {
@@ -214,7 +213,7 @@ internal fun ModernChrome(
         // ---- bottom: the seek bar and the row of buttons (not while the loading screen is up: there is nothing to control yet)
         if (!loading) Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .graphicsLayer { val r = revealState.value; alpha = r; translationY = (1f - r) * 20.dp.toPx() }
+                .graphicsLayer { val r = revealState.value; alpha = r; translationY = (1f - r) * 12.dp.toPx() }
                 .background(BottomChromeScrim)
                 .padding(start = 28.dp, end = 28.dp, top = 84.dp, bottom = 12.dp)
                 .onGloballyPositioned { onBottom(it.boundsInRoot()) },
@@ -621,8 +620,8 @@ internal fun ModernSeekBar(
     val animateInteraction = motion() != Motion.Off && !isMinimized()
     val targetTrackH = if (active) 7.dp else 4.dp
     val targetKnob = if (active) 1f else 0f
-    val trackHState = if (animateInteraction) animateDpAsState(targetTrackH, glide(220)) else androidx.compose.runtime.rememberUpdatedState(targetTrackH)
-    val knobState = if (animateInteraction) animateFloatAsState(targetKnob, spring(0.55f, 520f)) else androidx.compose.runtime.rememberUpdatedState(targetKnob)
+    val trackHState = if (animateInteraction) animateDpAsState(targetTrackH, glide(160)) else androidx.compose.runtime.rememberUpdatedState(targetTrackH)
+    val knobState = if (animateInteraction) animateFloatAsState(targetKnob, glide(160)) else androidx.compose.runtime.rememberUpdatedState(targetKnob)
     val accent = c.accent
 
     Box(

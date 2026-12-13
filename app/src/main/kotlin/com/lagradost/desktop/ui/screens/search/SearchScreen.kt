@@ -77,6 +77,7 @@ import com.lagradost.desktop.ui.fluent.CheckBox
 import com.lagradost.desktop.ui.fluent.Chip
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.FluentMotion
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.IconButton
@@ -269,7 +270,7 @@ fun SearchScreen(route: Route.Search) {
                         val appear = remember { androidx.compose.animation.core.Animatable(if (fresh) 0f else 1f) }
                         LaunchedEffect(Unit) {
                             seen += name
-                            if (fresh) appear.animateTo(1f, androidx.compose.animation.core.tween(260))
+                            if (fresh) appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
                         }
                         Column(Modifier.padding(bottom = 30.dp).graphicsLayer { alpha = appear.value }) {
                             val isStremio = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(name) is com.lagradost.desktop.stremio.StremioApi
@@ -361,7 +362,7 @@ private fun ResultsHeader(
         // a slot of fixed height, so nothing below moves when the search ends
         Box(Modifier.fillMaxWidth().height(3.dp)) {
             if (loading) {
-                val shown by androidx.compose.animation.core.animateFloatAsState(if (total > 0) (searched.toFloat() / total).coerceIn(0.04f, 1f) else 0.04f, androidx.compose.animation.core.tween(300))
+                val shown by androidx.compose.animation.core.animateFloatAsState(if (total > 0) (searched.toFloat() / total).coerceIn(0.04f, 1f) else 0.04f, FluentMotion.tweenStd(FluentMotion.BASE))
                 ProgressBar(shown, Modifier.fillMaxWidth())
             }
         }
@@ -818,7 +819,7 @@ private fun SmallResults(
                 val appear = remember { androidx.compose.animation.core.Animatable(if (fresh) 0f else 1f) }
                 LaunchedEffect(Unit) {
                     seen += name
-                    if (fresh) appear.animateTo(1f, androidx.compose.animation.core.tween(260))
+                    if (fresh) appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
                 }
                 val n = list.list.size
                 Column(Modifier.width(cardWidth * n + 14.dp * (n - 1)).graphicsLayer { alpha = appear.value }) {

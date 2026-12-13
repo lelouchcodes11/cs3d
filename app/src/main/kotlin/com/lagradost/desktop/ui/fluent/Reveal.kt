@@ -36,7 +36,7 @@ private val SKIP_WHILE_SCROLLING = System.getProperty("cloudstream.revealscroll"
  * once. Off with Settings > Look > Animations: Off.
  */
 @Composable
-fun Modifier.reveal(key: Any, delayMs: Int = 0, rise: Dp = 14.dp): Modifier {
+fun Modifier.reveal(key: Any, delayMs: Int = 0, rise: Dp = 10.dp): Modifier {
     if (Appearance.motion == Motion.Off) return this
     // a card or a row that comes into view while the page is being scrolled is shown at once: its fade is a render target per card (measured: a shelf
     // of 12 cards cost 300 ms of graphics work in its first draw with the fade and 25 ms without), and nobody waits for what they are scrolling to
@@ -44,12 +44,13 @@ fun Modifier.reveal(key: Any, delayMs: Int = 0, rise: Dp = 14.dp): Modifier {
     if (!first) return this
     val progress = remember(key) { Animatable(0f) }
     LaunchedEffect(key) {
-        // a cascade longer than a blink is slower than the content it shows: rows follow one another over 120 ms at most
-        delay(delayMs.coerceAtMost(120).toLong()); progress.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE + 60))
+        // Scale the stagger with the same motion preference as the fade.
+        delay(FluentMotion.ms(delayMs.coerceIn(0, 80)).toLong())
+        progress.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
     }
     return this.graphicsLayer {
         alpha = progress.value
-        translationY = (1f - progress.value) * rise.coerceAtMost(14.dp).toPx()
+        translationY = (1f - progress.value) * rise.coerceAtMost(10.dp).toPx()
         compositingStrategy = CompositingStrategy.ModulateAlpha
     }
 }

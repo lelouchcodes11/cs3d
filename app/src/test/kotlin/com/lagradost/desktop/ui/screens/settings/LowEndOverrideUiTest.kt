@@ -236,37 +236,40 @@ class LowEndOverrideUiTest {
                                 "Hide spoilers in episode lists", "Autoplay next episode", "Smooth motion"),
                             quick.map { it.title },
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            quick.forEach { it.content() }
-                        }
+                        QuickSettingsRows(quick)
                     }
                 }
             }
 
             compose.waitForIdle()
             compose.onNodeWithText("Reduced (Low-end PC)").assertIsDisplayed()
-            compose.onNodeWithText("Low-end PC mode is active: animations are reduced even while Full is selected.").assertIsDisplayed()
+            compose.onNodeWithText("Low-end PC mode is active: animations are reduced even while Full is selected").assertIsDisplayed()
             compose.onAllNodesWithText("Off (Low-end PC)").assertCountEquals(2)
-            compose.onNodeWithText("Low-end PC mode is active: zoom on hover is paused while this preference stays saved.").assertIsDisplayed()
-            compose.onNodeWithText("Low-end PC mode is active: smooth motion is paused while this preference stays saved.").assertIsDisplayed()
-            compose.onAllNodesWithText("Open Performance settings").assertCountEquals(3)
+            compose.onNodeWithText("Low-end PC mode is active: zoom on hover is paused while this preference stays saved").assertIsDisplayed()
+            compose.onNodeWithText("Low-end PC mode is active: smooth motion is paused while this preference stays saved").assertIsDisplayed()
+            compose.onAllNodesWithText("Open Performance settings").assertCountEquals(1)
 
             System.getenv("CS3D_CAPTURE_DIR")?.let { dir ->
                 captureScene("$dir/low_end_quick_settings.png", 960, 820) {
                     FluentTheme {
                         Box(Modifier.fillMaxWidth().background(Fluent.colors.bg).padding(24.dp)) {
                             val quick = quickItems()
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                quick.forEach { it.content() }
-                            }
+                            QuickSettingsRows(quick)
                         }
                     }
                 }
             }
 
-            compose.onAllNodesWithText("Open Performance settings")[2].performClick()
+            compose.onNodeWithText("Open Performance settings").performClick()
             compose.waitForIdle()
             assertEquals("general", SettingsNav.page)
+
+            compose.runOnIdle {
+                Appearance.motionChoice = Motion.Reduced
+                Appearance.hoverZoom = false
+                Appearance.smoothMotion = false
+            }
+            compose.onNodeWithText("Open Performance settings").assertDoesNotExist()
         } finally {
             Appearance.performance = prevPerf
             Appearance.motionChoice = prevMotion

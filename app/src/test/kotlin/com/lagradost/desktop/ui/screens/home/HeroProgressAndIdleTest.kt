@@ -4,17 +4,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.width
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.desktop.DesktopLifecycle
 import com.lagradost.desktop.ui.fluent.Appearance
+import com.lagradost.desktop.ui.fluent.FeaturedStrip
 import com.lagradost.desktop.ui.fluent.FluentTheme
 import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.fluent.Skin
@@ -69,6 +78,34 @@ class HeroProgressAndIdleTest {
                 api.newMovieLoadResponse("Second Hero Title", "https://example.invalid/2", TvType.Movie, "video-2"),
             )
         }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun hoveringPreviewKeepsTargetsStillAndClickingExpandsIt() {
+        val current = mutableIntStateOf(0)
+        compose.setContent {
+            FluentTheme {
+                FeaturedStrip(
+                    count = 3, selected = current.intValue, progress = { 0f },
+                    image = { null to null }, onSelect = { current.intValue = it }, label = { "Title $it" },
+                )
+            }
+        }
+        val first = compose.onNodeWithContentDescription("Title 0")
+        val next = compose.onNodeWithContentDescription("Title 1")
+        val last = compose.onNodeWithContentDescription("Title 2")
+        first.assertIsSelected()
+        val before = next.getUnclippedBoundsInRoot()
+        val neighbor = last.getUnclippedBoundsInRoot()
+        next.performMouseInput { enter(center) }
+        compose.waitForIdle()
+        assertEquals(before, next.getUnclippedBoundsInRoot())
+        assertEquals(neighbor, last.getUnclippedBoundsInRoot())
+        next.performClick()
+        compose.waitForIdle()
+        next.assertIsSelected()
+        assertTrue(next.getUnclippedBoundsInRoot().width > before.width)
     }
 
     @Test

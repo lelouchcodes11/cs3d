@@ -186,11 +186,11 @@ fun PosterCard(
     val hovered by source.collectIsHoveredWhenStillAsState()
     val zoomOn = Appearance.hoverZoomOn
     val pressed by source.collectIsPressedAsState()
-    // the card rises on a spring when the pointer comes (a little overshoot) and gives way under a press
-    val liftSpec = FluentMotion.springSoft<Float>()
-    val liftState = animateFloatAsState(if (pressed) 0.975f else if (hovered && zoomOn) 1.05f else 1f, liftSpec, label = "lift")
+    // Keep the lift inside the shelf gap and settle without bouncing.
+    val liftSpec = FluentMotion.tweenStd<Float>(FluentMotion.BASE)
+    val liftState = animateFloatAsState(if (pressed) 0.985f else if (hovered && zoomOn) 1.035f else 1f, liftSpec, label = "lift")
     // the info that comes up on the card (title, play / add / more, score, year): a tween, so it never overshoots
-    val infoState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(200), label = "cardInfo")
+    val infoState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
     val showInfo by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { infoState.value > 0.01f } }
     val shape = RoundedCornerShape(FluentShapes.card)
     val hasLightShadow = !c.dark && !Appearance.light
@@ -231,7 +231,7 @@ fun PosterCard(
                         scaleY = s
                         val i = infoState.value
                         if (i > 0.05f) {
-                            shadowElevation = (16f * i).dp.toPx()
+                            shadowElevation = (12f * i).dp.toPx()
                             this.shape = shape
                             clip = false
                             ambientShadowColor = Color.Black

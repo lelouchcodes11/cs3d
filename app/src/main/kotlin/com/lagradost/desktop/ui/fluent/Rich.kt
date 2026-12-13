@@ -48,6 +48,11 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.semantics.Role
@@ -208,8 +213,7 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
         if (!placed || Appearance.motion == Motion.Off) {
             glideX.snapTo(t.first); glideW.snapTo(t.second); placed = true
         } else {
-            // a spring with a little overshoot: the pill leans into the new tab (the same feel as the line under the tabs of a title page)
-            val spec = androidx.compose.animation.core.spring<Float>(dampingRatio = 0.78f, stiffness = 420f)
+            val spec = FluentMotion.tweenStd<Float>(FluentMotion.BASE)
             kotlinx.coroutines.coroutineScope {
                 launch { glideX.animateTo(t.first, spec) }
                 launch { glideW.animateTo(t.second, spec) }
@@ -314,12 +318,12 @@ fun RankedPoster(rank: Int, width: Dp, content: @Composable () -> Unit) {
 }
 
 /**
- * A row of small cards that pick the hero item. The shown one is wide (a spring opens it, the others close), carries the title and a thin line that
- * fills while it is on screen; the rest are narrow slices of their artwork that open a little when the pointer is over them.
+ * The active slide expands to show its title and progress. Hover brightens a preview
+ * without moving any of the other click targets under the pointer.
  */
 @Composable
 fun FeaturedStrip(count: Int, selected: Int, progress: () -> Float, image: (Int) -> Pair<String?, Map<String, String>?>, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, label: (Int) -> String = { "" }, maxWidth: Dp = Dp.Infinity) {
-    val spec = FluentMotion.springSoft<Dp>()
+    val spec = FluentMotion.tweenStd<Dp>(220)
     // the shape of each picture, once it has loaded (kept for the run: going back to Home does not make the slices jump)
     val ratios = remember { mutableStateMapOf<String, Float>() }
     val gap = 8.dp
@@ -334,12 +338,23 @@ fun FeaturedStrip(count: Int, selected: Int, progress: () -> Float, image: (Int)
             val source = rememberInteraction()
             val hovered by source.collectIsHoveredAsState()
             val closed = base(i) * squeeze
-            val width by animateDpAsState(if (on) 168.dp else if (hovered) closed + 12.dp else closed, spec, label = "stripW")
-            val dim by animateFloatAsState(if (on) 0f else if (hovered) 0.2f else 0.45f, FluentMotion.tweenIn(220), label = "stripDim")
+            val width = animateDpAsState(if (on) 168.dp else closed, spec, label = "stripW")
+            val dim by animateFloatAsState(if (on) 0f else if (hovered) 0.2f else 0.45f, FluentMotion.tweenIn(140), label = "stripDim")
             val shape = RoundedCornerShape(14.dp)
             val (url, headers) = image(i)
+            val title = label(i)
             Box(
-                Modifier.size(width, 64.dp)
+                Modifier.height(64.dp)
+                    // Read the animated width in layout so a slide change doesn't recompose every image each frame.
+                    .layout { measurable, constraints ->
+                        val px = constraints.constrainWidth(width.value.roundToPx())
+                        val child = measurable.measure(constraints.copy(minWidth = px, maxWidth = px))
+                        layout(px, child.height) { child.place(0, 0) }
+                    }
+                    .semantics {
+                        if (title.isNotBlank()) contentDescription = title
+                        this.selected = on
+                    }
                     .clip(shape).background(Color(0xFF15161A))
                     .hairBorder(if (on) Color(0x80FFFFFF) else Color(0x24FFFFFF), shape)
                     .fluentClickable(source, true, shape, Role.Button) { onSelect(i) },
@@ -348,7 +363,7 @@ fun FeaturedStrip(count: Int, selected: Int, progress: () -> Float, image: (Int)
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = dim }.background(Color.Black))
                 if (on) {
                     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xCC000000))))
-                    label(i).takeIf { it.isNotBlank() }?.let { name ->
+                    title.takeIf { it.isNotBlank() }?.let { name ->
                         FText(name, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), color = Color.White, maxLines = 1, modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, end = 12.dp, bottom = 15.dp))
                     }
                     // the line floats inside the slice: on the bottom row it ran into the 1 px edge and its ends into the rounded corners

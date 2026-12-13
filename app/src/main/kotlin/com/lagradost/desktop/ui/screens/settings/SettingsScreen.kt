@@ -327,7 +327,7 @@ private fun OverviewPage() {
     UpdateNotice()
     if (quick.isNotEmpty()) {
         FText("Quick settings", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
-        androidx.compose.runtime.CompositionLocalProvider(LocalRowIcons provides false) { RowCard(quick) }
+        QuickSettingsRows(quick)
         Box(Modifier.height(28.dp))
     }
     for (section in Section.entries) {
@@ -368,6 +368,21 @@ private fun CategoryTile(title: String, about: String, glyph: String, tint: Colo
             FText(about, Modifier.padding(bottom = 8.dp), style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
         }
         Icon(Icons.ChevronRightSmall, size = 12.dp, tint = if (hovered) c.text else c.textSecondary)
+    }
+}
+
+@Composable
+internal fun QuickSettingsRows(items: List<SettingItem>) {
+    val policy = com.lagradost.desktop.ui.fluent.LowEndOverridePolicy.current()
+    Column {
+        androidx.compose.runtime.CompositionLocalProvider(LocalQuickSettings provides true) { RowCard(items) }
+        if (policy.animationsOverridden || policy.hoverZoomOverridden || policy.smoothMotionOverridden) {
+            Button(
+                "Open Performance settings", { SettingsNav.page = "general" },
+                modifier = Modifier.align(Alignment.End).padding(top = 4.dp),
+                kind = com.lagradost.desktop.ui.fluent.ButtonKind.Subtle, height = 30.dp,
+            )
+        }
     }
 }
 

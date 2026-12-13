@@ -111,13 +111,14 @@ private fun GroupBuilder.lowEndCard(
 ) {
     items += SettingItem(title, title, about, keywords) {
         val overridden = isOverridden()
+        val quick = LocalQuickSettings.current
         SettingsCard(
             title = title,
-            subtitle = about,
+            subtitle = if (quick && overridden) noteText else about,
             titleBadge = if (overridden) {
                 { CautionBadge(badgeText) }
             } else null,
-            below = if (overridden) {
+            below = if (overridden && !quick) {
                 { LowEndOverrideBelow(noteText) }
             } else null,
             trailing = control,
