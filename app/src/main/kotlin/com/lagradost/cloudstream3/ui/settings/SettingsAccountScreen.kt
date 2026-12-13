@@ -3,7 +3,8 @@ package com.lagradost.cloudstream3.ui.settings
 import android.content.Context
 import androidx.activity.compose.LocalActivity
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -40,6 +41,9 @@ import com.lagradost.cloudstream4.rememberAppSettings
 import com.mihon.presentation.settings.Preference
 import com.mihon.presentation.settings.SearchableSettings
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 object SettingsAccountScreen : SearchableSettings, BiometricAuthenticator.BiometricCallback {
     val syncApis = persistentListOf(
@@ -79,18 +83,26 @@ object SettingsAccountScreen : SearchableSettings, BiometricAuthenticator.Biomet
     @Composable
     override fun getTitleRes(): String = stringResource(R.string.category_account)
 
+    internal suspend fun resolveHasDeviceSecurity(
+        context: Context,
+        checker: (Context) -> Boolean = ::deviceHasPasswordPinLock,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Boolean = withContext(dispatcher) {
+        try {
+            checker(context)
+        } catch (_: Throwable) {
+            // e.g preview
+            false
+        }
+    }
+
     @Composable
     override fun getPreferences(): List<Preference> {
         val settings = rememberAppSettings()
         val activity = LocalActivity.current
         val context = LocalContext.current
-        val hasSecurity = remember(context) {
-            try {
-                deviceHasPasswordPinLock(context)
-            } catch (_ : Throwable) {
-                // e.g preview
-                false
-            }
+        val hasSecurity by produceState(initialValue = false, key1 = context) {
+            value = resolveHasDeviceSecurity(context)
         }
 
         // read here so that the rows say who is signed in (and redraw after a sign-in or a log out)

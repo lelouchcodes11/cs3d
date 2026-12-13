@@ -69,7 +69,25 @@ object Warmups {
         context.getKey<T>(key)
     }
 
+    private fun warmResources() {
+        // the XML files of the app's strings (a page's first string waited for them)
+        timed("resources") { DesktopBootstrap.resourceIndex().warm(AndroidRuntime.context.resources.configuration) }
+    }
+
+    private fun warmSavedData() {
+        timed("saved data") {
+            val account = DataStoreHelper.currentAccount
+            runCatching { DataStoreHelper.searchPreferenceTags }
+            runCatching { warmRecord<DownloadObjects.ResumeWatching>(account, RESULT_RESUME_WATCHING) }
+            runCatching { warmRecord<DataStoreHelper.BookmarkedData>(account, RESULT_WATCH_STATE_DATA) }
+            runCatching { warmRecord<DataStoreHelper.SubscribedData>(account, RESULT_SUBSCRIBED_STATE_DATA) }
+            runCatching { warmRecord<DataStoreHelper.FavoritesData>(account, RESULT_FAVORITES_STATE_DATA) }
+            runCatching { DataStoreHelper.getCurrentAccount() }
+        }
+    }
+
     private fun work() {
+        val policy = com.lagradost.desktop.platform.StartupPolicy.current()
         // the bundled Chromium of older versions left about 560 MB in the data folder (its files and its profile); with WebView2 they are unused
         if (com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) ioSafe {
             delay(20_000)
@@ -82,29 +100,31 @@ object Warmups {
             }
         }
         // the GPU player's video window class gets its black background before the first video (else that opens with a white flash)
-        if (DesktopPlatform.isWindows) ioSafe {
+        if (policy.warmNativeVideo) ioSafe {
             delay(2_500)
             com.lagradost.desktop.ui.screens.player.NativeVideo.warmUp()
         }
         // the subtitle fonts (copied out and their family names read from the files): the first video did this on the UI thread, ~30 % of its stall
-        timed("subtitle fonts") { com.lagradost.desktop.player.SubtitleStyler.prepareFonts() }
+        if (policy.prepareSubtitleFonts) {
+            timed("subtitle fonts") { com.lagradost.desktop.player.SubtitleStyler.prepareFonts() }
+        }
         // the configured upscaler's GLSL shaders (unpacked to disk ahead of the first video)
-        timed("upscaling shaders") {
-            val mode = com.lagradost.desktop.ui.fluent.Appearance.upscaler
-            if (mode != com.lagradost.desktop.ui.fluent.Upscaler.Off) {
-                com.lagradost.desktop.player.Upscaling.shaders(mode)
+        if (policy.warmUpscalingShaders) {
+            timed("upscaling shaders") {
+                com.lagradost.desktop.player.Upscaling.shaders(policy.effectiveUpscaler)
             }
         }
-        // the XML files of the app's strings (a page's first string waited for them)
-        timed("resources") { DesktopBootstrap.resourceIndex().warm(AndroidRuntime.context.resources.configuration) }
-        timed("saved data") {
-            val account = DataStoreHelper.currentAccount
-            runCatching { DataStoreHelper.searchPreferenceTags }
-            runCatching { warmRecord<DownloadObjects.ResumeWatching>(account, RESULT_RESUME_WATCHING) }
-            runCatching { warmRecord<DataStoreHelper.BookmarkedData>(account, RESULT_WATCH_STATE_DATA) }
-            runCatching { warmRecord<DataStoreHelper.SubscribedData>(account, RESULT_SUBSCRIBED_STATE_DATA) }
-            runCatching { warmRecord<DataStoreHelper.FavoritesData>(account, RESULT_FAVORITES_STATE_DATA) }
-            runCatching { DataStoreHelper.getCurrentAccount() }
+        if (policy.deferResourceAndDataStoreWarmup) {
+            ioSafe {
+                com.lagradost.desktop.ui.Startup.awaitRevealed()
+                delay(policy.deferredWarmupDelayMs)
+                warmResources()
+                delay(1_500)
+                warmSavedData()
+            }
+        } else {
+            warmResources()
+            warmSavedData()
         }
         // extension files that the list of installed extensions lost (see PluginManager.adoptDownloadedPlugins) come back a little after the start
         ioSafe {
@@ -116,7 +136,8 @@ object Warmups {
         if (com.lagradost.desktop.platform.MultiInstance.number == 1) {
             ioSafe {
                 com.lagradost.desktop.ui.Startup.awaitRevealed()
-                runCatching { com.lagradost.desktop.notify.UpdateNotices.start() }
+                val aniListDelay = if (policy.deferAniListRefresh) policy.deferredAniListRefreshDelayMs else 0L
+                runCatching { com.lagradost.desktop.notify.UpdateNotices.start(aniListDelayMs = aniListDelay) }
             }
         }
     }

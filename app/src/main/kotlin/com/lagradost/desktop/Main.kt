@@ -88,12 +88,15 @@ fun main(args: Array<String>) {
     // HTTP/2 is negotiated) once. Otherwise every connection of the app stayed on HTTP/1.1 (also the DoH lookups: "Incorrect protocol: http/1.1")
     DesktopBootstrap.prepareWindowProviders()
     com.lagradost.desktop.platform.AppIcon.setAppId()
+    DesktopBootstrap.preloadResourceIndexAsync()
     com.lagradost.desktop.platform.AppIcon.prepareAsync()
     // the engine's start (UI thread) would otherwise initialise this one after the other: the JSON mappers
-    Thread({
+    com.lagradost.desktop.platform.StartupScheduler.submit(
+        com.lagradost.desktop.platform.StartupTaskExecutor.Priority.NON_CRITICAL,
+        "main-api-warmup",
+    ) {
         runCatching { Class.forName("com.lagradost.cloudstream3.MainAPIKt") }
-    }, "warm-up").apply { isDaemon = true }.start()
-    DesktopBootstrap.preloadResourceIndexAsync()
+    }
 
     // "Reset app" (Settings > Updates & backup): the reset the last run asked for happens before a setting, the log or an extension is opened
     if (com.lagradost.desktop.platform.MultiInstance.number == 1) com.lagradost.desktop.platform.ResetApp.applyPending()
@@ -134,12 +137,14 @@ fun main(args: Array<String>) {
             if (System.currentTimeMillis() - startedAt < 60_000) java.io.File(filesDir, "last_error").writeText(crashReport)
         }
     }
-    com.lagradost.desktop.platform.HangWatchdog.start()
     // what the app logs is also kept in logs/app.log (the last two runs' worth, 3 MB each at most)
     runCatching { com.lagradost.desktop.runtime.LogBuffer.startFile(java.io.File(if (AndroidRuntime.isInitialized) AndroidRuntime.dataDir else (System.getProperty("cloudstream.data")?.let { java.io.File(it) } ?: AndroidRuntime.defaultDataDir()), "logs"), if (com.lagradost.desktop.platform.MultiInstance.number > 1) "app-${com.lagradost.desktop.platform.MultiInstance.number}.log" else "app.log") }
     // the text stack (native Skia, the font manager and a first shaped paragraph) loads here, next to the engine start-up on the UI thread,
     // and not in front of the first frame
-    Thread({
+    com.lagradost.desktop.platform.StartupScheduler.submit(
+        com.lagradost.desktop.platform.StartupTaskExecutor.Priority.CRITICAL_LEAF,
+        "ui-warmup",
+    ) {
         runCatching {
             org.jetbrains.skia.impl.Library.staticLoad()
             val fonts = org.jetbrains.skia.FontMgr.default
@@ -151,7 +156,7 @@ fun main(args: Array<String>) {
             builder.build().layout(300f)
         }
         runCatching { com.lagradost.desktop.ui.fluent.FluentFonts.warmup() }
-    }, "ui-warmup").apply { isDaemon = true }.start()
+    }
     // set to the user's choice (or the safe fall back) once the preferences exist, below; this is the default
     val renderApiOnCommandLine = System.getProperty("skiko.renderApi") != null
     System.setProperty("skiko.renderApi", System.getProperty("skiko.renderApi") ?: "DIRECT3D")
@@ -192,7 +197,10 @@ fun main(args: Array<String>) {
     System.getProperty("cloudstream.devport")?.toIntOrNull()?.let { DevServer.start(it) }
 
     // Register URL protocol associations (WP11) off the pre-window critical path
-    Thread({ WindowsProtocols.registerCurrentExecutable() }, "windows-protocols").apply { isDaemon = true }.start()
+    com.lagradost.desktop.platform.StartupScheduler.submit(
+        com.lagradost.desktop.platform.StartupTaskExecutor.Priority.NON_CRITICAL,
+        "windows-protocols",
+    ) { WindowsProtocols.registerCurrentExecutable() }
 
     // Initialize desktop tray notifications (WP10.1)
     // (the first window owns the tray icon and the new-episode checks)
@@ -249,6 +257,9 @@ fun main(args: Array<String>) {
         // A deep link on the command line is handled on the EDT like an intent
         args.firstOrNull(isLink)?.let { NativeLinks.open(it) }
     }
+
+    // Start the EDT hang watchdog after the EDT barrier so pre-window startup is not polled.
+    com.lagradost.desktop.platform.HangWatchdog.start()
 
     application(exitProcessOnExit = false) {
         // An exception in the UI (e.g. an extension view) is logged, the window keeps running.

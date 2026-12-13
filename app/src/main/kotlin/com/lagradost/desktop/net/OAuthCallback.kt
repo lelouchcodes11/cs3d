@@ -10,6 +10,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Where the browser comes back to after "Authorise" on AniList / MyAnimeList / Simkl: a page of the app itself on
@@ -30,10 +33,62 @@ object OAuthCallback {
 
     private val secureRandom = SecureRandom()
     @Volatile internal var clock: () -> Long = System::currentTimeMillis
+    @Volatile internal var windowMs: Long = WINDOW_MS
+    @Volatile internal var postConsumeShutdownDelayMs: Long = 2_000L
     @Volatile private var servers: List<HttpServer> = emptyList()
     @Volatile private var armedUntil = 0L
     @Volatile private var activeNonce: String? = null
     @Volatile private var onLink: ((String) -> Unit)? = null
+    private var generation = 0L
+    private var expiryTask: ScheduledFuture<*>? = null
+    private var shutdownTask: ScheduledFuture<*>? = null
+
+    private val lifecycleScheduler: ScheduledExecutorService by lazy {
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "oauth-callback-lifecycle").apply { isDaemon = true }
+        }
+    }
+
+    internal fun isListening(): Boolean = servers.isNotEmpty()
+
+    private fun cancelLifecycleTasksLocked() {
+        expiryTask?.cancel(false)
+        expiryTask = null
+        shutdownTask?.cancel(false)
+        shutdownTask = null
+    }
+
+    private fun scheduleIdleShutdown(expectedGeneration: Long, delayMs: Long) {
+        synchronized(this) {
+            if (expectedGeneration != generation) return
+            shutdownTask?.cancel(false)
+            val safeDelay = delayMs.coerceAtLeast(0L)
+            shutdownTask = lifecycleScheduler.schedule({
+                stopIfIdle(expectedGeneration)
+            }, safeDelay, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Synchronized
+    private fun stopIfIdle(expectedGeneration: Long) {
+        if (expectedGeneration != generation) return
+        if (isArmedLocked()) return
+        stop()
+    }
+
+    /** Stops the loopback HTTP servers and releases their sockets. */
+    @Synchronized
+    fun stop() {
+        cancelLifecycleTasksLocked()
+        val running = servers
+        servers = emptyList()
+        for (server in running) {
+            runCatching { server.stop(0) }
+        }
+        if (running.isNotEmpty()) {
+            Log.i(TAG, "stopped loopback listener on localhost:$PORT")
+        }
+    }
 
     private val executor by lazy {
         com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
@@ -46,6 +101,8 @@ object OAuthCallback {
     /** Starts the loopback HTTP server if not already running */
     @Synchronized
     fun start(): Boolean {
+        generation++
+        cancelLifecycleTasksLocked()
         if (servers.isNotEmpty()) return true
         val started = ArrayList<HttpServer>()
         for (host in listOf("127.0.0.1", "::1")) {
@@ -71,15 +128,42 @@ object OAuthCallback {
      */
     @Synchronized
     fun arm(handler: (String) -> Unit): Boolean {
-        onLink = handler
-        armedUntil = clock() + WINDOW_MS
-        activeNonce = null
         start()
-        return servers.isNotEmpty()
+        if (servers.isEmpty()) return false
+        val currentGen = ++generation
+        cancelLifecycleTasksLocked()
+        onLink = handler
+        val activeWindowMs = windowMs.coerceAtLeast(1L)
+        armedUntil = clock() + activeWindowMs
+        activeNonce = null
+        expiryTask = lifecycleScheduler.schedule({
+            onWindowExpired(currentGen)
+        }, activeWindowMs, TimeUnit.MILLISECONDS)
+        return true
+    }
+
+    @Synchronized
+    private fun onWindowExpired(expectedGeneration: Long) {
+        if (expectedGeneration != generation) return
+        if (!isArmedLocked()) {
+            stop()
+            return
+        }
+        val remaining = armedUntil - clock()
+        if (remaining <= 0L) {
+            disarm()
+            stop()
+        } else {
+            expiryTask = lifecycleScheduler.schedule({
+                onWindowExpired(expectedGeneration)
+            }, remaining, TimeUnit.MILLISECONDS)
+        }
     }
 
     @Synchronized
     internal fun disarm() {
+        generation++
+        cancelLifecycleTasksLocked()
         armedUntil = 0L
         activeNonce = null
         onLink = null
@@ -133,7 +217,7 @@ object OAuthCallback {
     private sealed class ConsumeResult {
         data object NotArmed : ConsumeResult()
         data object InvalidNonce : ConsumeResult()
-        class Authorized(val handler: (String) -> Unit) : ConsumeResult()
+        class Authorized(val handler: (String) -> Unit, val generation: Long) : ConsumeResult()
     }
 
     @Synchronized
@@ -149,10 +233,11 @@ object OAuthCallback {
             return ConsumeResult.InvalidNonce
         }
         val handler = onLink
+        val currentGen = generation
         armedUntil = 0L
         activeNonce = null
         onLink = null
-        return if (handler != null) ConsumeResult.Authorized(handler) else ConsumeResult.NotArmed
+        return if (handler != null) ConsumeResult.Authorized(handler, currentGen) else ConsumeResult.NotArmed
     }
 
     private fun handle(ex: HttpExchange) {
@@ -170,11 +255,12 @@ object OAuthCallback {
             if (id !in knownServices && !id.matches(Regex("[a-z]{3,20}"))) return reply(ex, 400, "text/plain", "bad service")
 
             val providedNonce = ex.requestHeaders.getFirst(NONCE_HEADER)?.trim()
-            val handler = when (val result = consumeArmedHandler(providedNonce)) {
+            val authorized = when (val result = consumeArmedHandler(providedNonce)) {
                 ConsumeResult.NotArmed -> return reply(ex, 409, "text/plain", "no sign-in is waiting")
                 ConsumeResult.InvalidNonce -> return reply(ex, 403, "text/plain", "invalid nonce")
-                is ConsumeResult.Authorized -> result.handler
+                is ConsumeResult.Authorized -> result
             }
+            val handler = authorized.handler
 
             // the shape of the redirect url handled by handleAppIntentUrl:
             // keeps the loopback http address intact so token exchange redirect_uri matches
@@ -187,7 +273,9 @@ object OAuthCallback {
                 else -> "http://localhost:$PORT/$id$cleanSearch"
             }
             EventQueue.invokeLater { handler.invoke(link) }
-            return reply(ex, 200, "text/plain", "ok")
+            reply(ex, 200, "text/plain", "ok")
+            scheduleIdleShutdown(authorized.generation, postConsumeShutdownDelayMs)
+            return
         }
         if (ex.requestMethod == "GET" && (path in knownServices || path.matches(Regex("[a-z]{3,20}")))) {
             val nonce = issueNonceIfArmed()

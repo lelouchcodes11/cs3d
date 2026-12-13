@@ -82,7 +82,10 @@ object DesktopBootstrap {
     // Loading and verifying the provider JAR can take a second. Only the desktop
     // launch overlaps it with window setup. Headless and worker callers stay synchronous.
     private val providerReady by lazy {
-        java.util.concurrent.CompletableFuture.runAsync { installBouncyCastle() }
+        com.lagradost.desktop.platform.StartupScheduler.submitFuture(
+            com.lagradost.desktop.platform.StartupTaskExecutor.Priority.CRITICAL_LEAF,
+            "bouncycastle-provider",
+        ) { installBouncyCastle() }
     }
 
     internal fun prepareWindowProviders() {
@@ -126,13 +129,16 @@ object DesktopBootstrap {
         return synchronized(resourceIndexLock) {
             resourceIndexFuture ?: java.util.concurrent.CompletableFuture<IndexedResourceTable>().also { future ->
                 resourceIndexFuture = future
-                Thread({
+                com.lagradost.desktop.platform.StartupScheduler.submit(
+                    com.lagradost.desktop.platform.StartupTaskExecutor.Priority.CRITICAL_LEAF,
+                    "resource-index",
+                ) {
                     try {
                         future.complete(IndexedResourceTable(DesktopBootstrap::class.java.classLoader))
                     } catch (t: Throwable) {
                         future.completeExceptionally(t)
                     }
-                }, "resource-index").apply { isDaemon = true }.start()
+                }
             }
         }
     }
@@ -147,6 +153,19 @@ object DesktopBootstrap {
     fun launch(link: String? = null) = ActivityStack.start(launcherIntent(link))
 
     private val appInitialised = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    @Volatile
+    internal var windowsHelloWarmupRunnerForTest: (() -> Unit)? = null
+
+    internal fun maybeWarmWindowsHello(
+        context: android.content.Context,
+        policy: com.lagradost.desktop.platform.StartupPolicy = com.lagradost.desktop.platform.StartupPolicy.forEarlyStartup(context),
+    ): Boolean {
+        if (!policy.warmWindowsHelloOnStartup) return false
+        val runner = windowsHelloWarmupRunnerForTest ?: { runCatching { com.lagradost.desktop.WindowsHello.isAvailable() } }
+        ioSafe { runner() }
+        return true
+    }
 
     /** Initialise the runtime and the application object (no activity yet) */
     fun initApplication(dataDir: File? = null) = initApplication(dataDir, windowLaunch = false)
@@ -167,16 +186,13 @@ object DesktopBootstrap {
         TrustStore.installAsync(AndroidRuntime.dataDir)
         // Chromium (WebView) is needed by few extensions and its start takes the UI thread for about two seconds (it pumps its message loop there),
         // so it starts when an extension first asks for it (JcefRuntime.await), not in the background of every session.
-        ioSafe {
-            kotlinx.coroutines.delay(5_000)
-            // the answer needs a PowerShell run (0.5 to 3 s): asked first by the Accounts settings page on the UI thread, it froze the window
-            runCatching { com.lagradost.desktop.WindowsHello.isAvailable() }
-        }
         if (!windowLaunch) installBouncyCastle()
         preloadResourceIndexAsync()
         ContextImpl.appResourceTable = com.lagradost.desktop.runtime.res.LazyResourceTable { resourceIndex() }
         AndroidRuntime.startApplication(CloudStreamApp())
         com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
+        // Windows Hello availability requires a PowerShell run on Windows: warm it in the background only when app lock is enabled.
+        maybeWarmWindowsHello(AndroidRuntime.context)
         // work the window's thread would otherwise do the first time a page needs it, and Chromium when the last run needed it
         Warmups.start()
     }
@@ -272,9 +288,10 @@ object DesktopBootstrap {
         val act = attachEngineActivity()
         com.lagradost.desktop.platform.StartupProfile.mark("startEngineAsync: activity attached")
         if (engineStarted.compareAndSet(false, true)) {
-            Thread({ runCatching { finishEngineStartup(act) } }, "desktop-engine-start")
-                .apply { isDaemon = true }
-                .start()
+            com.lagradost.desktop.platform.StartupScheduler.submit(
+                com.lagradost.desktop.platform.StartupTaskExecutor.Priority.CRITICAL_ENGINE,
+                "desktop-engine-start",
+            ) { runCatching { finishEngineStartup(act) } }
         }
         return act
     }
@@ -491,10 +508,8 @@ object DesktopBootstrap {
         act.loadCache()
         act.updateHasTrailers()
 
-        // Desktop: deep links from the command line are passed to handleAppIntentUrl by main()
-        // Start OAuth loopback callback listener for AniList / MyAnimeList / Simkl browser logins
-        // (neither the sign-in page's address nor the cast device search is for the extension sandbox process: it has no window and no home network)
-        if (System.getProperty("cloudstream.worker") == null) ioSafe { com.lagradost.desktop.net.OAuthCallback.start() }
+        // Desktop: deep links from the command line are passed to handleAppIntentUrl by main().
+        // OAuthCallback loopback HTTP servers start lazily on demand in OAuthCallback.arm() when sign-in begins.
 
         com.lagradost.desktop.platform.StartupProfile.mark("onCreate: before fcast")
         // desktop: no search for FCast receivers. Nothing in the app reads the devices it finds, and it kept a multicast DNS search going on every

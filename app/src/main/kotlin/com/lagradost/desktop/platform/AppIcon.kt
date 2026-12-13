@@ -29,11 +29,11 @@ object AppIcon {
      */
     fun prepareAsync() {
         if (!started.compareAndSet(false, true)) return
-        Thread({
+        StartupScheduler.submit(StartupTaskExecutor.Priority.NON_CRITICAL, "app-icon") {
             val bytes = runCatching { readIconBytes() }.getOrNull()
             logo.complete(bytes?.let { runCatching { decodeBitmap(it) }.getOrNull() })
             icons.complete(bytes?.let { runCatching { buildFromBytes(it) }.getOrNull() })
-        }, "app-icon").apply { isDaemon = true }.start()
+        }
     }
 
     /** Splash, caption and navigation share a single decoded bitmap. */

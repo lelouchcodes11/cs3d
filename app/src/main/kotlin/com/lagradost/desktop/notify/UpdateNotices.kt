@@ -97,11 +97,12 @@ object UpdateNotices {
         Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "notices-flush"))
     }
 
-    fun start() {
+    fun start(aniListDelayMs: Long = 0L) {
         if (!started.compareAndSet(false, true)) return
         scope.launch {
             load()
             items.filter { !it.read }.takeIf { it.isNotEmpty() }?.let { kotlinx.coroutines.withContext(Dispatchers.Main) { popup = it } }
+            if (aniListDelayMs > 0L) delay(aniListDelayMs)
             runCatching { AniListProgress.refresh() }
             delay(FIRST_CHECK_MS)
             while (true) {
