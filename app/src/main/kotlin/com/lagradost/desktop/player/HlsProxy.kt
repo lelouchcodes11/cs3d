@@ -333,7 +333,7 @@ object HlsProxy {
         }
     }
 
-    private class Fetched(val status: Int, val body: ByteArray, val final: Boolean)
+    internal class Fetched(val status: Int, val body: ByteArray, val final: Boolean)
     private class CacheEntry(val result: java.util.concurrent.CompletableFuture<Fetched>, val at: Long) {
         /** The player has asked for it already: a playlist that can still change (live) is fetched again next time */
         @Volatile
@@ -854,13 +854,30 @@ object HlsProxy {
         queueCapacity = 256,
     )
 
+    private val hedgePool = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+        maxThreads = 16,
+        name = "HlsProxy-hedge",
+        queueCapacity = 256,
+    )
+
+    internal fun sidePoolActiveCount(): Int = sidePool.activeCount
+
+    /** How long [rewrite] waits for subtitle rendition probes before cancelling unfinished probes */
+    internal var subtitleProbeTimeoutMs = 6_000L
+
     /**
      * The single file of a subtitle playlist that lists exactly one (`#EXTINF:99999` over the whole film), or null. ffmpeg's HLS reader
      * never delivered the cues of such a playlist (CNCVerse's Netflix / Prime Video / Hotstar); as a plain subtitle file it works.
      */
-    private fun singleSubtitleFile(url: String, headers: Map<String, String>, id: String): String? = runCatching {
+    private fun singleSubtitleFile(
+        url: String,
+        headers: Map<String, String>,
+        id: String,
+        onCall: ((okhttp3.Call) -> Unit)? = null,
+    ): String? = runCatching {
+        if (Thread.currentThread().isInterrupted) return null
         if (!isAllowedUrl(url)) return null
-        val (code, bytes, finalUrl) = getFull(url, headers, interceptorsById[id], id)
+        val (code, bytes, finalUrl) = getFull(url, headers, interceptorsById[id], id, onCall = onCall)
         if (code !in 200..299) return null
         val text = String(bytes, Charsets.UTF_8)
         if (!text.contains("#EXT-X-ENDLIST")) return null
@@ -1243,7 +1260,7 @@ object HlsProxy {
      * read timeout ("SocketTimeoutException: timeout", an HTTP/2 stream) while the others came in 15-900 ms from the same server: 14 s of nothing, twice.
      */
     private fun getHedged(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor?, id: String): Triple<Int, ByteArray, String> {
-        val first = java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id) }, sidePool)
+        val first = java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id) }, hedgePool)
         try {
             return first.get(hedgeAfterMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (_: java.util.concurrent.TimeoutException) {
@@ -1251,7 +1268,16 @@ object HlsProxy {
             throw e.cause ?: e
         }
         Log.i(TAG, "playlist slow (${hedgeAfterMs} ms): asking again on a new connection: ${url.take(100)}")
-        val second = java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id, fresh = true) }, sidePool)
+        val second = try {
+            java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id, fresh = true) }, hedgePool)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            Log.w(TAG, "hedge pool saturated, continuing to wait on first playlist request: ${url.take(100)}")
+            try {
+                return first.get(60, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (e: java.util.concurrent.ExecutionException) {
+                throw e.cause ?: e
+            }
+        }
         val winner = java.util.concurrent.CompletableFuture<Triple<Int, ByteArray, String>>()
         val ended = java.util.concurrent.atomic.AtomicInteger(0)
         for (f in listOf(first, second)) f.whenComplete { r, t ->
@@ -1266,12 +1292,20 @@ object HlsProxy {
         }
     }
 
-    private fun getFull(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor? = null, id: String? = null, fresh: Boolean = false): Triple<Int, ByteArray, String> {
+    private fun getFull(
+        url: String,
+        headers: Map<String, String>,
+        interceptor: okhttp3.Interceptor? = null,
+        id: String? = null,
+        fresh: Boolean = false,
+        onCall: ((okhttp3.Call) -> Unit)? = null,
+    ): Triple<Int, ByteArray, String> {
         requireAllowedUrl(url)
         val base = if (fresh) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
         val clientBuilder = base.newBuilder().callTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }
         val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
         val call = client.newCall(requestFor(url, headers, id))
+        onCall?.invoke(call)
         if (id != null) {
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
         }
@@ -1296,7 +1330,7 @@ object HlsProxy {
     )
 
     /** [runner]: where the fetch runs; [pool] unless the caller is itself one of its threads and waits for the result (see the master probe in [rewrite]) */
-    private fun fetch(url: String, id: String, headers: Map<String, String>, forPlayer: Boolean, runner: java.util.concurrent.Executor = pool): java.util.concurrent.CompletableFuture<Fetched> {
+    internal fun fetch(url: String, id: String, headers: Map<String, String>, forPlayer: Boolean, runner: java.util.concurrent.Executor = pool): java.util.concurrent.CompletableFuture<Fetched> {
         if (cache.size > 300) cache.clear()
         val key = "$id|$url"
         val now = System.currentTimeMillis()
@@ -1316,34 +1350,39 @@ object HlsProxy {
         val future = java.util.concurrent.CompletableFuture<Fetched>()
         val entry = CacheEntry(future, now).also { it.consumed = forPlayer }
         cache[key] = entry
-        runner.execute {
-            try {
-                val (code, bytes, finalUrl) = getHedged(url, headers, interceptorsById[id], id)
-                if (code !in 200..299) {
-                    upstreamStatusById[id] = code
-                    Log.w(TAG, "playlist $code: ${url.take(120)}")
-                    future.complete(Fetched(code, ByteArray(0), false))
-                    cache.remove(key, entry)
-                } else {
-                    upstreamStatusById.remove(id)
-                    requireAllowedUrl(finalUrl)
-                    val text = String(bytes, Charsets.UTF_8)
-                    if (finalUrl.substringBefore('?') != url.substringBefore('?')) Log.i(TAG, "playlist redirected: segments come from ${finalUrl.substringBefore('?').take(100)}")
-                    val isLive = text.contains("#EXTINF") && !text.contains("#EXT-X-ENDLIST")
-                    // what the player is given may start behind the live edge (see [wrap]); everything known about the window is taken from the whole playlist
-                    val served = if (isLive) startBehindCut(id, url, text) else text
-                    val body = rewrite(served, finalUrl, id, headers).toByteArray(Charsets.UTF_8)
-                    if (isLive) {
-                        liveIds.add(id)
-                        liveWindows[id] = extInf.findAll(text).sumOf { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
-                        track(id, url, text)
+        try {
+            runner.execute {
+                try {
+                    val (code, bytes, finalUrl) = getHedged(url, headers, interceptorsById[id], id)
+                    if (code !in 200..299) {
+                        upstreamStatusById[id] = code
+                        Log.w(TAG, "playlist $code: ${url.take(120)}")
+                        cache.remove(key, entry)
+                        future.complete(Fetched(code, ByteArray(0), false))
+                    } else {
+                        upstreamStatusById.remove(id)
+                        requireAllowedUrl(finalUrl)
+                        val text = String(bytes, Charsets.UTF_8)
+                        if (finalUrl.substringBefore('?') != url.substringBefore('?')) Log.i(TAG, "playlist redirected: segments come from ${finalUrl.substringBefore('?').take(100)}")
+                        val isLive = text.contains("#EXTINF") && !text.contains("#EXT-X-ENDLIST")
+                        // what the player is given may start behind the live edge (see [wrap]); everything known about the window is taken from the whole playlist
+                        val served = if (isLive) startBehindCut(id, url, text) else text
+                        val body = rewrite(served, finalUrl, id, headers).toByteArray(Charsets.UTF_8)
+                        if (isLive) {
+                            liveIds.add(id)
+                            liveWindows[id] = extInf.findAll(text).sumOf { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
+                            track(id, url, text)
+                        }
+                        future.complete(Fetched(200, body, text.contains("#EXT-X-ENDLIST")))
                     }
-                    future.complete(Fetched(200, body, text.contains("#EXT-X-ENDLIST")))
+                } catch (t: Throwable) {
+                    cache.remove(key, entry)
+                    future.completeExceptionally(t)
                 }
-            } catch (t: Throwable) {
-                future.completeExceptionally(t)
-                cache.remove(key, entry)
             }
+        } catch (t: Throwable) {
+            cache.remove(key, entry)
+            future.completeExceptionally(t)
         }
         return future
     }
@@ -1448,15 +1487,51 @@ object HlsProxy {
                 .mapNotNull { line ->
                     attr(line, "URI")?.let { uri ->
                         val resolved = checkedAddress(uri)
-                        line to java.util.concurrent.CompletableFuture.supplyAsync({ singleSubtitleFile(resolved, headers, id) }, sidePool)
+                        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val activeCall = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+                        val future = try {
+                            sidePool.submit(java.util.concurrent.Callable {
+                                if (cancelled.get()) return@Callable null
+                                singleSubtitleFile(resolved, headers, id) { call ->
+                                    activeCall.set(call)
+                                    if (cancelled.get()) call.cancel()
+                                }
+                            })
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            Log.w(TAG, "side pool saturated, skipping subtitle probe: ${resolved.take(100)}")
+                            return@let null
+                        }
+                        Triple(line, future, Runnable {
+                            cancelled.set(true)
+                            activeCall.get()?.cancel()
+                            future.cancel(true)
+                        })
                     }
                 }
-            val deadline = System.currentTimeMillis() + 6_000
-            for ((line, check) in checks) {
-                val file = runCatching { check.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
-                // the language as a plain code (Prime Video writes "en-us.[CC]"): the automatic choice compares codes
-                val language = attr(line, "LANGUAGE")?.let { Regex("""^[A-Za-z]{2,3}""").find(it.trim())?.value?.lowercase() }
-                wholeFile[line] = StreamSubtitle(file, attr(line, "NAME") ?: attr(line, "LANGUAGE") ?: "Subtitles", language)
+            val deadline = System.currentTimeMillis() + subtitleProbeTimeoutMs
+            try {
+                for ((line, check, cancel) in checks) {
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining <= 0L && !check.isDone) {
+                        cancel.run()
+                        continue
+                    }
+                    val file = try {
+                        check.get(remaining.coerceAtLeast(1L), java.util.concurrent.TimeUnit.MILLISECONDS)
+                    } catch (_: java.util.concurrent.TimeoutException) {
+                        cancel.run()
+                        null
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    // the language as a plain code (Prime Video writes "en-us.[CC]"): the automatic choice compares codes
+                    val language = attr(line, "LANGUAGE")?.let { Regex("""^[A-Za-z]{2,3}""").find(it.trim())?.value?.lowercase() }
+                    wholeFile[line] = StreamSubtitle(file, attr(line, "NAME") ?: attr(line, "LANGUAGE") ?: "Subtitles", language)
+                }
+            } finally {
+                for ((_, check, cancel) in checks) {
+                    if (!check.isDone) cancel.run()
+                }
             }
             if (wholeFile.isNotEmpty()) {
                 streamSubtitlesById[id] = wholeFile.values.toList()
