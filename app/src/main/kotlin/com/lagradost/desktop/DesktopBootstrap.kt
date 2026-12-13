@@ -231,12 +231,19 @@ object DesktopBootstrap {
         }
     }
 
+    /** Whether startup should eagerly prewarm the AppContainer worker (skipped in low-end mode so worker boot is lazy). */
+    internal fun shouldPrewarmWorker(
+        isolationEnabled: Boolean = com.lagradost.desktop.isolate.Isolation.enabledSetting(),
+        hasOnlinePlugins: Boolean = PluginManager.getPluginsOnline().isNotEmpty(),
+        budget: com.lagradost.desktop.isolate.WorkerResourceBudget = com.lagradost.desktop.isolate.WorkerResourceBudget.atStart(),
+    ): Boolean = isolationEnabled && hasOnlinePlugins && budget.allowPrewarm
+
     private fun finishEngineStartup(act: MainActivity) {
         try {
             // Overlap provider catalog cache and AppContainer worker launch with BouncyCastle/OkHttp startup
             if (!PluginManager.isSafeMode()) {
                 com.lagradost.desktop.net.PluginLoadState.initCacheAsync()
-                if (com.lagradost.desktop.isolate.Isolation.enabledSetting() && PluginManager.getPluginsOnline().isNotEmpty()) {
+                if (shouldPrewarmWorker()) {
                     com.lagradost.desktop.isolate.IsolatedHost.prewarmAsync()
                 }
             }
@@ -406,7 +413,7 @@ object DesktopBootstrap {
         // desktop: prewarm provider catalog cache and AppContainer worker in parallel with theme/locale/addon setup
         if (!worker && loadPlugins && !PluginManager.isSafeMode()) {
             com.lagradost.desktop.net.PluginLoadState.initCacheAsync()
-            if (com.lagradost.desktop.isolate.Isolation.enabledSetting() && PluginManager.getPluginsOnline().isNotEmpty()) {
+            if (shouldPrewarmWorker()) {
                 com.lagradost.desktop.isolate.IsolatedHost.prewarmAsync()
             }
         }

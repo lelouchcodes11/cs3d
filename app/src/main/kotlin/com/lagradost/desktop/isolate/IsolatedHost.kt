@@ -27,7 +27,7 @@ import java.io.File
 object IsolatedHost {
     private const val TAG = "IsolatedHost"
     internal const val CONTAINER = "CloudStream.Extensions"
-    private const val MEMORY_LIMIT = 1_536L * 1024 * 1024
+    private const val MEMORY_LIMIT = WorkerResourceBudget.NORMAL_JOB_MEMORY_LIMIT_BYTES
 
     /** What an extension in the sandbox is made of: where its file is, and what the repository calls it */
     class Spec(val path: String, val internalName: String, val url: String?, val version: Int = -1)
@@ -188,18 +188,41 @@ object IsolatedHost {
 
     // ---- idle eviction & active-work tracking --------------------------------------------------------------------------------------------------
 
-    internal const val DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000L
-    internal const val DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS = 60_000L
+    internal const val DEFAULT_IDLE_TIMEOUT_MS = WorkerResourceBudget.NORMAL_IDLE_TIMEOUT_MS
+    internal const val DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS = WorkerResourceBudget.NORMAL_PLAYBACK_IDLE_TIMEOUT_MS
     internal const val DEFAULT_IDLE_CHECK_INTERVAL_MS = 15_000L
 
+    @Volatile internal var budgetProvider: () -> WorkerResourceBudget = { WorkerResourceBudget.current() }
+
+    internal fun currentBudget(): WorkerResourceBudget = budgetProvider()
+
+    internal fun configuredIdleTimeoutMs(budget: WorkerResourceBudget = currentBudget()): Long =
+        System.getProperty("cloudstream.worker.idleMs")?.toLongOrNull() ?: budget.idleTimeoutMs
+
+    internal fun configuredPlaybackIdleTimeoutMs(budget: WorkerResourceBudget = currentBudget()): Long =
+        System.getProperty("cloudstream.worker.playbackIdleMs")?.toLongOrNull() ?: budget.playbackIdleTimeoutMs
+
     @Volatile internal var idleTimeoutMs: Long =
-        System.getProperty("cloudstream.worker.idleMs")?.toLongOrNull() ?: DEFAULT_IDLE_TIMEOUT_MS
+        configuredIdleTimeoutMs(WorkerResourceBudget.atStart())
 
     @Volatile internal var playbackIdleTimeoutMs: Long =
-        System.getProperty("cloudstream.worker.playbackIdleMs")?.toLongOrNull() ?: DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS
+        configuredPlaybackIdleTimeoutMs(WorkerResourceBudget.atStart())
 
     @Volatile internal var idleCheckIntervalMs: Long =
         System.getProperty("cloudstream.worker.idleCheckMs")?.toLongOrNull() ?: DEFAULT_IDLE_CHECK_INTERVAL_MS
+
+    internal fun applyResourceBudget(budget: WorkerResourceBudget = currentBudget()) {
+        idleTimeoutMs = configuredIdleTimeoutMs(budget)
+        playbackIdleTimeoutMs = configuredPlaybackIdleTimeoutMs(budget)
+        if (ready != null || peer != null) {
+            startIdleMonitor()
+        }
+    }
+
+    /** Updates active idle eviction timers immediately when Settings > Performance mode changes. */
+    fun onPerformanceModeChanged(lowEnd: Boolean = com.lagradost.desktop.ui.fluent.Appearance.light) {
+        applyResourceBudget(WorkerResourceBudget.forMode(lowEnd))
+    }
 
     @Volatile internal var clock: () -> Long = System::currentTimeMillis
 
@@ -219,6 +242,8 @@ object IsolatedHost {
     @Volatile internal var isDirectPlaybackActive: () -> Boolean = defaultDirectPlaybackActive
 
     @Volatile internal var isInterceptedPlaybackActive: () -> Boolean = defaultInterceptedPlaybackActive
+
+    internal fun isAnyPlaybackActive(): Boolean = isDirectPlaybackActive() || isInterceptedPlaybackActive()
 
     /** Optional test hook to supply a worker [RpcPeer] without launching a Windows AppContainer process. */
     @Volatile internal var startWorkerOverride: (suspend () -> RpcPeer)? = null
@@ -344,6 +369,7 @@ object IsolatedHost {
         idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS
         playbackIdleTimeoutMs = DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS
         idleCheckIntervalMs = DEFAULT_IDLE_CHECK_INTERVAL_MS
+        budgetProvider = { WorkerResourceBudget.current() }
         clock = System::currentTimeMillis
         isDirectPlaybackActive = defaultDirectPlaybackActive
         isInterceptedPlaybackActive = defaultInterceptedPlaybackActive
@@ -359,6 +385,7 @@ object IsolatedHost {
     /** Starts the sandbox process in the background ahead of the first extension load so worker boot overlaps with engine setup. */
     fun prewarmAsync() {
         if (!AppContainerLauncher.available) return
+        if (!currentBudget().allowPrewarm) return
         if (ready?.takeIf { isWorkerAlive(it) } != null) return
         startScope.launch { runCatching { ensureRunning() } }
     }
@@ -408,7 +435,7 @@ object IsolatedHost {
         // after a restart the extensions that were in it are loaded again (bounded concurrency instead of strictly sequential IPC)
         val specs = synchronized(loaded) { loaded.values.toList() }
         if (specs.isNotEmpty()) {
-            val reloadLimit = Semaphore(6)
+            val reloadLimit = Semaphore(currentBudget().maxReloadConcurrency)
             kotlinx.coroutines.coroutineScope {
                 for (spec in specs) {
                     launch {
@@ -490,6 +517,49 @@ object IsolatedHost {
         return rpc
     }
 
+    internal fun buildWorkerJvmOptions(
+        dataDir: File,
+        tmpDir: File,
+        nativeDir: File,
+        javaHome: File,
+        classpath: List<String>,
+        budget: WorkerResourceBudget = currentBudget(),
+        workerDebug: Boolean = System.getProperty("cloudstream.workerdebug") != null,
+        workerProbe: Boolean = System.getProperty("cloudstream.workerprobe") != null,
+        extraJvmArgs: String? = System.getProperty("cloudstream.workerjvm"),
+    ): List<String> = buildList {
+        // give memory back after a busy spell, as the app does: with the defaults (70 % free allowed) the heap kept what a search across all
+        // extensions had grown it to (298 MB held for 128 MB used). Owner's extensions, 4 searches, idle: 484/462 -> 433/425 MB in memory
+        addAll(budget.jvmMemoryFlags())
+        add("--enable-native-access=ALL-UNNAMED")
+        add("--add-opens=java.base/java.lang=ALL-UNNAMED")
+        add("-Djava.awt.headless=true")
+        add("-Dfile.encoding=UTF-8")
+        add("-Dcloudstream.worker=true")
+        add("-XX:ErrorFile=" + File(tmpDir, "hs_err_%p.log").absolutePath)
+        add("-XX:-CreateCoredumpOnCrash")
+        add("-Dcloudstream.data=" + dataDir.absolutePath)
+        add("-Djava.io.tmpdir=" + tmpDir.absolutePath)
+        add("-Djna.tmpdir=" + tmpDir.absolutePath)
+        add("-Duser.home=" + dataDir.absolutePath)
+        add("-Djna.boot.library.path=" + nativeDir.absolutePath)
+        add("-Djna.nounpack=true")
+        add("-Dskiko.library.path=" + nativeDir.absolutePath)
+        add("-Djava.library.path=" + listOf(nativeDir, File(javaHome, "bin")).joinToString(File.pathSeparator) { it.absolutePath })
+        if (workerDebug) {
+            add("-Djna.debug_load=true")
+            add("-Djna.debug_load.jna=true")
+        }
+        if (workerProbe) {
+            add("-Dcloudstream.workerprobe=1")
+        }
+        // tests: more options for the sandbox's Java (-Dcloudstream.workerjvm=-XX:A,-XX:B), after the ones above so they win
+        extraJvmArgs?.split(',')?.filter { it.isNotBlank() }?.forEach { add(it) }
+        add("-cp")
+        add(classpath.joinToString(File.pathSeparator))
+        add("com.lagradost.desktop.isolate.ExtensionWorker")
+    }
+
     /** Starts the sandbox process with its files under [root] and connects to it (also used by the tests, which have no app around them) */
     internal fun launch(root: File, policies: Boolean = true): Pair<AppContainerLauncher.Isolated, RpcPeer> {
         check(AppContainerLauncher.available) { "no AppContainer here" }
@@ -527,31 +597,19 @@ object IsolatedHost {
         stageNativeFiles(nativeDir = nativeDir, skikoDir = skikoDir)
         grantOnce(nativeDir, false)
 
+        val budget = currentBudget()
         val argFile = File(workerRoot, "worker.args")
         // the program's options with [d] as its data folder and [t] as its temporary one (the start-up archive is made with the same ones, see WorkerCds)
-        fun options(d: File, t: File): List<String> = listOf(
-            "-Xms64m", "-Xmx768m", "-XX:MaxMetaspaceSize=384m", "-Xss2m", "-XX:+UseSerialGC",
-            // give memory back after a busy spell, as the app does: with the defaults (70 % free allowed) the heap kept what a search across all
-            // extensions had grown it to (298 MB held for 128 MB used). Owner's extensions, 4 searches, idle: 484/462 -> 433/425 MB in memory
-            "-XX:MaxHeapFreeRatio=30", "-XX:MinHeapFreeRatio=10",
-            "--enable-native-access=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
-            "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8", "-Dcloudstream.worker=true",
-            "-XX:ErrorFile=" + File(t, "hs_err_%p.log").absolutePath, "-XX:-CreateCoredumpOnCrash",
-            "-Dcloudstream.data=" + d.absolutePath,
-            "-Djava.io.tmpdir=" + t.absolutePath, "-Djna.tmpdir=" + t.absolutePath,
-            "-Duser.home=" + d.absolutePath,
-            "-Djna.boot.library.path=" + nativeDir.absolutePath, "-Djna.nounpack=true",
-            "-Dskiko.library.path=" + nativeDir.absolutePath,
-            "-Djava.library.path=" + listOf(nativeDir, File(javaHome, "bin")).joinToString(File.pathSeparator) { it.absolutePath },
-            *(if (System.getProperty("cloudstream.workerdebug") != null) arrayOf("-Djna.debug_load=true", "-Djna.debug_load.jna=true") else emptyArray()),
-            *(if (System.getProperty("cloudstream.workerprobe") != null) arrayOf("-Dcloudstream.workerprobe=1") else emptyArray()),
-            // tests: more options for the sandbox's Java (-Dcloudstream.workerjvm=-XX:A,-XX:B), after the ones above so they win
-            *(System.getProperty("cloudstream.workerjvm")?.split(',')?.filter { it.isNotBlank() }?.toTypedArray() ?: emptyArray()),
-            "-cp", classpath.joinToString(File.pathSeparator),
-            "com.lagradost.desktop.isolate.ExtensionWorker",
+        fun options(d: File, t: File): List<String> = buildWorkerJvmOptions(
+            dataDir = d,
+            tmpDir = t,
+            nativeDir = nativeDir,
+            javaHome = javaHome,
+            classpath = classpath,
+            budget = budget,
         )
-        // the start-up archive, when the app has made one for this version: read only for the sandbox (it lies outside the sandbox's own folder)
-        val cds = WorkerCds.archive(workerRoot, javaHome, classpath)?.takeIf { grantOnce(it.parentFile, false) }
+        // the start-up archive, when the app has made one for this version and profile: read only for the sandbox (it lies outside the sandbox's own folder)
+        val cds = WorkerCds.archive(workerRoot, javaHome, classpath, budget.profileKey)?.takeIf { grantOnce(it.parentFile, false) }
         val cdsOptions = if (cds != null) listOf("-XX:SharedArchiveFile=" + cds.absolutePath, "-Xshare:auto") else emptyList()
         // an argument file: one quoted option per line, a backslash written twice; the JVM's own messages go to standard error (standard output is the channel to the app)
         fun q(s: String) = "\"" + s.replace("\\", "\\\\") + "\""
@@ -564,9 +622,22 @@ object IsolatedHost {
         val env = linkedMapOf("SystemRoot" to systemRoot, "windir" to systemRoot, "TEMP" to tmp.absolutePath, "TMP" to tmp.absolutePath, "PATH" to "$systemRoot\\system32",
             // Windows does not start an AppContainer program without this variable
             "LOCALAPPDATA" to data.absolutePath)
-        if (cds == null) WorkerCds.trainLater(workerRoot, javaHome, javaExe, classpath, env, ::options)
-        else Log.i(TAG, "the sandbox starts with its start-up archive (${cds.name})")
-        val child = AppContainerLauncher.launch(container, "\"${javaExe.absolutePath}\" @\"${argFile.absolutePath}\"", data, env, MEMORY_LIMIT, policies)
+        if (cds == null && budget.allowCdsTraining && !isAnyPlaybackActive()) {
+            WorkerCds.trainLater(
+                root = workerRoot,
+                javaHome = javaHome,
+                javaExe = javaExe,
+                classpath = classpath,
+                env = env,
+                args = ::options,
+                budget = budget,
+                isPlaybackActive = ::isAnyPlaybackActive,
+                currentBudget = ::currentBudget,
+            )
+        } else if (cds != null) {
+            Log.i(TAG, "the sandbox starts with its start-up archive (${cds.name})")
+        }
+        val child = AppContainerLauncher.launch(container, "\"${javaExe.absolutePath}\" @\"${argFile.absolutePath}\"", data, env, budget.jobMemoryLimitBytes, policies)
         outputReader = Thread({
             runCatching {
                 child.stderr.bufferedReader().forEachLine {

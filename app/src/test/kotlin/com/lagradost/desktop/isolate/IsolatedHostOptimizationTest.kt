@@ -3,8 +3,12 @@ package com.lagradost.desktop.isolate
 import android.webkit.WebView
 import com.lagradost.cloudstream3.mapper
 import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.platform.PerformanceMode
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.ContextImpl
+import com.lagradost.desktop.ui.fluent.Appearance
+import com.lagradost.desktop.ui.screens.settings.setPerformanceMode
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -24,9 +28,11 @@ import kotlin.test.assertTrue
 
 class IsolatedHostOptimizationTest {
     private lateinit var tempDir: File
+    private lateinit var previousPerformance: PerformanceMode
 
     @BeforeTest
     fun setUp() {
+        previousPerformance = Appearance.performance
         val freshDir = if (AndroidRuntime.isInitialized) null else File.createTempFile("isohost-opt", "").also {
             it.delete()
             it.mkdirs()
@@ -45,6 +51,7 @@ class IsolatedHostOptimizationTest {
     @AfterTest
     fun tearDown() {
         RemoteBrowserHost.closeFor(null)
+        Appearance.performance = previousPerformance
         IsolatedHost.resetIdleStateForTest()
         if (::tempDir.isInitialized) tempDir.deleteRecursively()
     }
@@ -343,6 +350,177 @@ class IsolatedHostOptimizationTest {
             assertEquals(2, starts.get(), "worker must be restarted transparently")
             assertEquals(2, reloadedPaths.count { it == spec.path }, "loaded spec must be reloaded after eviction")
             assertNotNull(IsolatedHost.rpcOrNull(), "restarted worker peer must be active")
+        } finally {
+            workerPeers.forEach { runCatching { it.close("test done") } }
+        }
+    }
+
+    @Test
+    fun resourceBudgetSelectsLowEndVsNormalFromAppearanceLightAndBuildsExpectedFlagsAndLimits() {
+        Appearance.performance = PerformanceMode.Light
+        assertTrue(Appearance.light)
+        val lowEndBudget = IsolatedHost.currentBudget()
+        assertEquals(WorkerResourceBudget.lowEnd, lowEndBudget)
+        assertEquals(768L * 1024 * 1024, lowEndBudget.jobMemoryLimitBytes)
+        assertEquals(60_000L, lowEndBudget.idleTimeoutMs)
+        assertEquals(15_000L, lowEndBudget.playbackIdleTimeoutMs)
+        assertEquals(2, lowEndBudget.maxReloadConcurrency)
+        assertFalse(lowEndBudget.allowPrewarm)
+        assertFalse(lowEndBudget.allowCdsTraining)
+
+        Appearance.performance = PerformanceMode.Full
+        assertFalse(Appearance.light)
+        val normalBudget = IsolatedHost.currentBudget()
+        assertEquals(WorkerResourceBudget.PROFILE_NORMAL, normalBudget.profileKey)
+        assertEquals(1_536L * 1024 * 1024, normalBudget.jobMemoryLimitBytes)
+        assertEquals(300_000L, normalBudget.idleTimeoutMs)
+        assertEquals(60_000L, normalBudget.playbackIdleTimeoutMs)
+        assertEquals(Runtime.getRuntime().availableProcessors().coerceIn(2, 6), normalBudget.maxReloadConcurrency)
+        assertTrue(normalBudget.allowPrewarm)
+        assertTrue(normalBudget.allowCdsTraining)
+
+        // Core-count scaling bounds for normal profile
+        assertEquals(2, WorkerResourceBudget.normal(availableProcessors = 1).maxReloadConcurrency)
+        assertEquals(2, WorkerResourceBudget.normal(availableProcessors = 2).maxReloadConcurrency)
+        assertEquals(4, WorkerResourceBudget.normal(availableProcessors = 4).maxReloadConcurrency)
+        assertEquals(6, WorkerResourceBudget.normal(availableProcessors = 6).maxReloadConcurrency)
+        assertEquals(6, WorkerResourceBudget.normal(availableProcessors = 16).maxReloadConcurrency)
+
+        val dataDir = File(tempDir, "worker")
+        val tmpDir = File(dataDir, "tmp")
+        val nativeDir = File(tempDir, "native")
+        val javaHome = File(tempDir, "jre")
+        val classpath = listOf(File(tempDir, "app.jar").absolutePath)
+
+        val lowEndOpts = IsolatedHost.buildWorkerJvmOptions(
+            dataDir = dataDir,
+            tmpDir = tmpDir,
+            nativeDir = nativeDir,
+            javaHome = javaHome,
+            classpath = classpath,
+            budget = lowEndBudget,
+            extraJvmArgs = "-Xmx512m,-XX:+PrintFlagsFinal",
+        )
+        assertTrue(lowEndOpts.containsAll(listOf("-Xms16m", "-Xmx384m", "-XX:MaxMetaspaceSize=192m", "-Xss1m", "-XX:+UseSerialGC", "-XX:MaxHeapFreeRatio=20", "-XX:MinHeapFreeRatio=5")))
+        // -Dcloudstream.workerjvm overrides must appear AFTER profile flags so they win
+        assertTrue(lowEndOpts.indexOf("-Xmx512m") > lowEndOpts.indexOf("-Xmx384m"), "workerjvm override must follow profile flags")
+        assertTrue(lowEndOpts.indexOf("-XX:+PrintFlagsFinal") < lowEndOpts.indexOf("-cp"), "workerjvm override must precede -cp")
+
+        val normalOpts = IsolatedHost.buildWorkerJvmOptions(
+            dataDir = dataDir,
+            tmpDir = tmpDir,
+            nativeDir = nativeDir,
+            javaHome = javaHome,
+            classpath = classpath,
+            budget = normalBudget,
+            extraJvmArgs = null,
+        )
+        assertTrue(normalOpts.containsAll(listOf("-Xms64m", "-Xmx768m", "-XX:MaxMetaspaceSize=384m", "-Xss2m", "-XX:+UseSerialGC", "-XX:MaxHeapFreeRatio=30", "-XX:MinHeapFreeRatio=10")))
+    }
+
+    @Test
+    fun runtimePerformanceModeTransitionsUpdateIdleTimeoutsImmediatelyAndRespectPropertyOverrides() {
+        val prevIdle = System.getProperty("cloudstream.worker.idleMs")
+        val prevPlayback = System.getProperty("cloudstream.worker.playbackIdleMs")
+        try {
+            System.clearProperty("cloudstream.worker.idleMs")
+            System.clearProperty("cloudstream.worker.playbackIdleMs")
+
+            setPerformanceMode(PerformanceMode.Full)
+            IsolatedHost.onPerformanceModeChanged(Appearance.light)
+            assertEquals(300_000L, IsolatedHost.idleTimeoutMs)
+            assertEquals(60_000L, IsolatedHost.playbackIdleTimeoutMs)
+
+            // Transition Full -> Light updates idle timeouts immediately
+            setPerformanceMode(PerformanceMode.Light)
+            assertEquals(60_000L, IsolatedHost.idleTimeoutMs)
+            assertEquals(15_000L, IsolatedHost.playbackIdleTimeoutMs)
+
+            val playing = AtomicBoolean(false)
+            IsolatedHost.isDirectPlaybackActive = { playing.get() }
+            IsolatedHost.isInterceptedPlaybackActive = { false }
+            assertEquals(60_000L, IsolatedHost.effectiveIdleTimeoutMs())
+            playing.set(true)
+            assertEquals(15_000L, IsolatedHost.effectiveIdleTimeoutMs())
+
+            // Transition Light -> Smooth restores normal idle timeouts immediately
+            setPerformanceMode(PerformanceMode.Smooth)
+            assertEquals(300_000L, IsolatedHost.idleTimeoutMs)
+            assertEquals(60_000L, IsolatedHost.playbackIdleTimeoutMs)
+            assertEquals(60_000L, IsolatedHost.effectiveIdleTimeoutMs())
+
+            // System property overrides take precedence over low-end budget defaults
+            System.setProperty("cloudstream.worker.idleMs", "42000")
+            System.setProperty("cloudstream.worker.playbackIdleMs", "7000")
+            setPerformanceMode(PerformanceMode.Light)
+            assertEquals(42_000L, IsolatedHost.idleTimeoutMs)
+            assertEquals(7_000L, IsolatedHost.playbackIdleTimeoutMs)
+        } finally {
+            if (prevIdle != null) System.setProperty("cloudstream.worker.idleMs", prevIdle) else System.clearProperty("cloudstream.worker.idleMs")
+            if (prevPlayback != null) System.setProperty("cloudstream.worker.playbackIdleMs", prevPlayback) else System.clearProperty("cloudstream.worker.playbackIdleMs")
+        }
+    }
+
+    @Test
+    fun lowEndReloadConcurrencyCapsConcurrentLoadPluginCallsToTwo(): Unit = runBlocking {
+        val now = AtomicLong(1_000_000L)
+        val inFlightReloads = AtomicInteger(0)
+        val peakReloadConcurrency = AtomicInteger(0)
+        val workerPeers = CopyOnWriteArrayList<RpcPeer>()
+        val isReloadPhase = AtomicBoolean(false)
+
+        IsolatedHost.clock = { now.get() }
+        IsolatedHost.idleCheckIntervalMs = 0L
+        IsolatedHost.budgetProvider = { WorkerResourceBudget.lowEnd }
+        IsolatedHost.applyResourceBudget(WorkerResourceBudget.lowEnd)
+
+        IsolatedHost.startWorkerOverride = {
+            val (hostPeer, workerPeer) = createPipePair { req ->
+                when (req.op) {
+                    "loadPlugin" -> {
+                        if (isReloadPhase.get()) {
+                            val current = inFlightReloads.incrementAndGet()
+                            peakReloadConcurrency.updateAndGet { max -> if (current > max) current else max }
+                            delay(60L)
+                            inFlightReloads.decrementAndGet()
+                        }
+                        mapper.createObjectNode()
+                            .put("loaded", true)
+                            .put("hasSettings", false)
+                            .also { n ->
+                                n.set<com.fasterxml.jackson.databind.JsonNode>("providers", mapper.createArrayNode())
+                                n.set<com.fasterxml.jackson.databind.JsonNode>("extractors", mapper.createArrayNode())
+                            }
+                    }
+                    "search" -> mapper.createObjectNode()
+                        .put("hasNext", false)
+                        .also { n -> n.set<com.fasterxml.jackson.databind.JsonNode>("items", mapper.createArrayNode()) }
+                    else -> null
+                }
+            }
+            workerPeers += workerPeer
+            hostPeer
+        }
+
+        try {
+            // Register 6 plugins in the worker
+            val specs = (1..6).map { i ->
+                IsolatedHost.Spec("/tmp/test-reload-$i.cs3", "TestReload$i", "https://example.invalid/$i.cs3")
+            }
+            for (spec in specs) {
+                IsolatedHost.loadPlugin(spec)
+            }
+
+            // Evict worker after 61s (> 60s low-end browsing idle TTL)
+            now.addAndGet(61_000L)
+            assertTrue(IsolatedHost.maybeEvictIdle(), "low-end browsing idle timeout (60s) must evict idle worker")
+
+            // Trigger restart & reload of all 6 plugins under low-end concurrency cap (max 2)
+            isReloadPhase.set(true)
+            val triggerSpec = IsolatedHost.Spec("/tmp/test-reload-7.cs3", "TestReload7", "https://example.invalid/7.cs3")
+            IsolatedHost.loadPlugin(triggerSpec)
+
+            assertTrue(peakReloadConcurrency.get() in 1..2, "low-end reload concurrency must be capped at 2, got ${peakReloadConcurrency.get()}")
         } finally {
             workerPeers.forEach { runCatching { it.close("test done") } }
         }
