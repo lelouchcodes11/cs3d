@@ -424,4 +424,159 @@ class HlsSegmentStreamTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun concurrentMasterProbesDoNotDeadlockSidePool() {
+        val concurrentMasters = 10
+        val inFlightVariants = java.util.concurrent.CountDownLatch(8)
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            createContext("/") { ex ->
+                val path = ex.requestURI.path
+                val body = if (path.startsWith("/master-")) {
+                    val idx = path.removePrefix("/master-").removeSuffix(".m3u8")
+                    (
+                        "#EXTM3U\n" +
+                            "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow-$idx.m3u8\n" +
+                            "#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\nhigh-$idx.m3u8\n"
+                        ).toByteArray()
+                } else {
+                    inFlightVariants.countDown()
+                    inFlightVariants.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg-0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                }
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            start()
+        }
+        val callers = java.util.concurrent.Executors.newFixedThreadPool(concurrentMasters)
+        HlsProxy.cancelAll()
+        try {
+            val started = System.currentTimeMillis()
+            val futures = (0 until concurrentMasters).map { i ->
+                callers.submit(
+                    java.util.concurrent.Callable {
+                        val wrapped = HlsProxy.wrap("http://127.0.0.1:${server.address.port}/master-$i.m3u8", emptyMap())
+                        val text = URI(wrapped).toURL().readText()
+                        wrapped to text
+                    },
+                )
+            }
+            val results = futures.map { it.get(15, java.util.concurrent.TimeUnit.SECONDS) }
+            val elapsedMs = System.currentTimeMillis() - started
+            assertTrue(inFlightVariants.count == 0L, "all 8 sidePool variant probes must reach upstream concurrently without deadlocking")
+            assertTrue(elapsedMs < 4_000, "concurrent master probes took ${elapsedMs} ms (expected no 4s deadlock)")
+            for ((wrapped, text) in results) {
+                assertTrue(text.startsWith("#EXTM3U"), text)
+                assertEquals(1, text.lineSequence().count { it.startsWith("#EXT-X-STREAM-INF") }, "master should be trimmed to 1 variant:\n$text")
+                assertTrue(HlsProxy.liveVariant(wrapped) != null, "trimmed variant index should be recorded")
+            }
+        } finally {
+            callers.shutdownNow()
+            HlsProxy.cancelAll()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun timedOutSubtitleProbesAreCancelledAndFreeSidePool() {
+        val hangLatch = java.util.concurrent.CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 16).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            createContext("/master.m3u8") { ex ->
+                val text = buildString {
+                    append("#EXTM3U\n")
+                    append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Fast\",LANGUAGE=\"en\",URI=\"sub-fast.m3u8\"\n")
+                    for (i in 1..5) {
+                        append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Slow$i\",LANGUAGE=\"fr\",URI=\"sub-slow-$i.m3u8\"\n")
+                    }
+                    append("#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,SUBTITLES=\"subs\"\nv.m3u8\n")
+                }.toByteArray()
+                ex.sendResponseHeaders(200, text.size.toLong())
+                ex.responseBody.use { it.write(text) }
+            }
+            createContext("/sub-fast.m3u8") { ex ->
+                val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nfull.vtt\n#EXT-X-ENDLIST\n".toByteArray()
+                ex.sendResponseHeaders(200, text.size.toLong())
+                ex.responseBody.use { it.write(text) }
+            }
+            createContext("/") { ex ->
+                val path = ex.requestURI.path
+                if (path.startsWith("/sub-slow-")) {
+                    hangLatch.await(15, java.util.concurrent.TimeUnit.SECONDS)
+                    ex.close()
+                } else {
+                    val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg-0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                    ex.sendResponseHeaders(200, text.size.toLong())
+                    ex.responseBody.use { it.write(text) }
+                }
+            }
+            start()
+        }
+        val prevTimeout = HlsProxy.subtitleProbeTimeoutMs
+        HlsProxy.cancelAll()
+        HlsProxy.subtitleProbeTimeoutMs = 400L
+        try {
+            val started = System.currentTimeMillis()
+            val wrapped = HlsProxy.wrap("http://127.0.0.1:${server.address.port}/master.m3u8", emptyMap())
+            val text = URI(wrapped).toURL().readText()
+            val elapsedMs = System.currentTimeMillis() - started
+            assertTrue(text.startsWith("#EXTM3U"), text)
+            assertTrue(elapsedMs < 3_000, "master rewrite waited ${elapsedMs} ms past subtitle probe deadline")
+            val extracted = HlsProxy.streamSubtitles(wrapped)
+            assertEquals(1, extracted.size, "fast single-file subtitle should still be extracted")
+            assertTrue(extracted[0].url.endsWith("/full.vtt"), extracted[0].url)
+            assertEquals(5, text.lineSequence().count { it.contains("TYPE=SUBTITLES") }, "timed-out subtitles should remain in master")
+
+            // Timed-out OkHttp calls must be cancelled so sidePool workers exit promptly (well before the 15s server hang)
+            val waitUntil = System.currentTimeMillis() + 2_000
+            while (HlsProxy.sidePoolActiveCount() > 0 && System.currentTimeMillis() < waitUntil) {
+                Thread.sleep(50)
+            }
+            assertEquals(0, HlsProxy.sidePoolActiveCount(), "sidePool workers should be released after subtitle probe timeout")
+        } finally {
+            hangLatch.countDown()
+            HlsProxy.subtitleProbeTimeoutMs = prevTimeout
+            HlsProxy.cancelAll()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun fetchRecoversCacheAfterRejectedExecutionException() {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            createContext("/recover.m3u8") { ex ->
+                val text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg-0.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                ex.sendResponseHeaders(200, text.size.toLong())
+                ex.responseBody.use { it.write(text) }
+            }
+            start()
+        }
+        HlsProxy.cancelAll()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/recover.m3u8"
+            val id = "test-reject-recovery"
+            val rejectingExecutor = java.util.concurrent.Executor {
+                throw java.util.concurrent.RejectedExecutionException("pool saturated")
+            }
+            // Must return a failed future rather than throwing synchronously or leaving an incomplete future in cache
+            val rejected = HlsProxy.fetch(url, id, emptyMap(), forPlayer = true, runner = rejectingExecutor)
+            assertTrue(rejected.isCompletedExceptionally, "rejected fetch must complete exceptionally")
+            val failure = runCatching { rejected.get(1, java.util.concurrent.TimeUnit.SECONDS) }.exceptionOrNull()
+            assertTrue(
+                failure is java.util.concurrent.ExecutionException && failure.cause is java.util.concurrent.RejectedExecutionException,
+                "expected ExecutionException(RejectedExecutionException), got $failure",
+            )
+
+            // Retry with a healthy executor must not reuse the failed/orphaned cache entry
+            val recovered = HlsProxy.fetch(url, id, emptyMap(), forPlayer = true).get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(200, recovered.status)
+            assertTrue(String(recovered.body, Charsets.UTF_8).startsWith("#EXTM3U"))
+        } finally {
+            HlsProxy.cancelAll()
+            server.stop(0)
+        }
+    }
 }
