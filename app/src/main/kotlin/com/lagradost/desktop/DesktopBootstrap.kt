@@ -58,7 +58,6 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.ContextImpl
 import com.lagradost.desktop.runtime.res.IndexedResourceTable
-import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
 import java.security.Security
 
@@ -73,26 +72,34 @@ object DesktopBootstrap {
         }
     }
 
-    private fun installBouncyCastle() {
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
+    private val cryptoProviderLock = Any()
+
+    /**
+     * Registers the BouncyCastle JCE provider (`"BC"`) once on demand for in-process `.cs3` extensions.
+     * Thread-safe and idempotent; avoids loading and verifying `bcprov-jdk18on` during host cold startup
+     * when extensions run inside [com.lagradost.desktop.isolate.ExtensionWorker].
+     */
+    fun ensurePluginCryptoProvider() {
+        if (Security.getProvider("BC") != null) return
+        synchronized(cryptoProviderLock) {
+            BouncyCastleRegistrar.install()
         }
     }
 
-    // Loading and verifying the provider JAR can take a second. Only the desktop
-    // launch overlaps it with window setup. Headless and worker callers stay synchronous.
+    // Loading and verifying the provider JAR can take ~500 ms. Only ExtensionWorker overlaps it
+    // asynchronously with worker startup; host processes register lazily via ensurePluginCryptoProvider().
     private val providerReady by lazy {
-        java.util.concurrent.CompletableFuture.runAsync { installBouncyCastle() }
+        java.util.concurrent.CompletableFuture.runAsync { ensurePluginCryptoProvider() }
     }
 
     internal fun prepareWindowProviders() {
         installConscrypt()
-        providerReady
     }
 
     /** Ensures the background BouncyCastle provider installation has completed before crypto/plugin code runs. */
     internal fun awaitCryptoProvider() {
         providerReady.join()
+        ensurePluginCryptoProvider()
     }
 
     private const val TAG = "DesktopBootstrap"
@@ -149,11 +156,7 @@ object DesktopBootstrap {
     private val appInitialised = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** Initialise the runtime and the application object (no activity yet) */
-    fun initApplication(dataDir: File? = null) = initApplication(dataDir, windowLaunch = false)
-
-    internal fun initWindowApplication() = initApplication(null, windowLaunch = true)
-
-    private fun initApplication(dataDir: File?, windowLaunch: Boolean) {
+    fun initApplication(dataDir: File? = null) {
         if (!appInitialised.compareAndSet(false, true)) return
         installConscrypt() // before OkHttp is first used, see main()
         if (dataDir != null) AndroidRuntime.init(dataDir) else AndroidRuntime.init()
@@ -172,7 +175,6 @@ object DesktopBootstrap {
             // the answer needs a PowerShell run (0.5 to 3 s): asked first by the Accounts settings page on the UI thread, it froze the window
             runCatching { com.lagradost.desktop.WindowsHello.isAvailable() }
         }
-        if (!windowLaunch) installBouncyCastle()
         preloadResourceIndexAsync()
         ContextImpl.appResourceTable = com.lagradost.desktop.runtime.res.LazyResourceTable { resourceIndex() }
         AndroidRuntime.startApplication(CloudStreamApp())
@@ -180,6 +182,8 @@ object DesktopBootstrap {
         // work the window's thread would otherwise do the first time a page needs it, and Chromium when the last run needed it
         Warmups.start()
     }
+
+    internal fun initWindowApplication() = initApplication(null)
 
     /** Whether headless bootstrap should start JCEF eagerly (off by default; `-Dcloudstream.jcefearly=true` opts in, matching [Warmups.start]). */
     internal fun shouldStartJcefEarly(
@@ -197,9 +201,7 @@ object DesktopBootstrap {
         // -Dcloudstream.jcefearly=true opts into background startup (matching Warmups.start).
         if (shouldStartJcefEarly()) com.lagradost.desktop.runtime.web.JcefRuntime.startAsync()
 
-        // Android ships a Bouncy Castle based "BC" provider (e.g. AES/CBC/PKCS7Padding)
-        installBouncyCastle()
-
+        // BouncyCastle ("BC") is registered lazily via ensurePluginCryptoProvider() when an in-process plugin loads.
         ContextImpl.appResourceTable = resourceIndex()
         val application = CloudStreamApp()
         AndroidRuntime.startApplication(application)
@@ -233,15 +235,13 @@ object DesktopBootstrap {
 
     private fun finishEngineStartup(act: MainActivity) {
         try {
-            // Overlap provider catalog cache and AppContainer worker launch with BouncyCastle/OkHttp startup
+            // Overlap provider catalog cache and AppContainer worker launch with OkHttp startup
             if (!PluginManager.isSafeMode()) {
                 com.lagradost.desktop.net.PluginLoadState.initCacheAsync()
                 if (com.lagradost.desktop.isolate.Isolation.enabledSetting() && PluginManager.getPluginsOnline().isNotEmpty()) {
                     com.lagradost.desktop.isolate.IsolatedHost.prewarmAsync()
                 }
             }
-            // No client or extension can start through this engine without the provider.
-            providerReady.join()
             onCreate(act, loadPlugins = true, activityLifecycle = false)
             // fragments of the engine activity (extension settings dialogs) run although the activity never started
             act.startFragmentHost()
@@ -597,6 +597,18 @@ object DesktopBootstrap {
                 setNegativeButton("Ok") { _, _ -> }
             }
             builder.show().setDefaultFocus()
+        }
+    }
+}
+
+/**
+ * Isolated holder for [org.bouncycastle.jce.provider.BouncyCastleProvider] so verifying [DesktopBootstrap]
+ * does not load `BouncyCastleProvider` or trigger `bcprov-jdk18on` JAR signature verification on host startup.
+ */
+private object BouncyCastleRegistrar {
+    fun install() {
+        if (Security.getProvider("BC") == null) {
+            Security.addProvider(org.bouncycastle.jce.provider.BouncyCastleProvider())
         }
     }
 }
