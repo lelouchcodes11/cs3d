@@ -37,8 +37,12 @@ class PlaybackGovernor(
         @Volatile
         private var stepped = 0
 
-        /** The step reached in this run of the app; a new video starts there (never below 1 on a PC with the light look: no frame blending, frames may be dropped) */
-        val level: Int get() = maxOf(stepped, if (com.lagradost.desktop.ui.fluent.Appearance.light) 1 else 0)
+        /** The step reached in this run of the app; a new video starts there (never below 1 on a PC with the light look or restricted graphics: no frame blending, frames may be dropped) */
+        val level: Int get() = maxOf(
+            stepped,
+            com.lagradost.desktop.platform.Graphics.policy.minGovernorLevel,
+            if (com.lagradost.desktop.ui.fluent.Appearance.light) 1 else 0,
+        )
 
         /** True when low-end mode or a runtime governor step-down signals background workers to defer/pause */
         val isOverloaded: Boolean get() = level > 0

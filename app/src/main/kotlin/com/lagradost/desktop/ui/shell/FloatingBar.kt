@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.shell
 
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.animation.AnimatedVisibility
@@ -189,10 +190,13 @@ internal fun NavCapsule(
         // a maximized window has no title bar of its own: the top band answers Windows as a caption (drag, double click) unless a control says otherwise
         modifier
             .noWindowDrag("capsule")
-            .let {
-                if (Appearance.light) it
-                else it.shadow(if (light) 14.dp else 24.dp, shape, clip = false, ambientColor = if (light) Color(0x40000000) else Color.Black, spotColor = if (light) Color(0x40000000) else Color.Black)
-            }
+            .fluentShadow(
+                if (light) 14.dp else 24.dp,
+                shape,
+                clip = false,
+                ambientColor = if (light) Color(0x40000000) else Color.Black,
+                spotColor = if (light) Color(0x40000000) else Color.Black,
+            )
             .clip(shape)
             .background(if (isClassic) Color(0xD90B0B10) else c.flyout.copy(alpha = if (light) 0.94f else if (Appearance.glass) 0.88f else 0.98f), shape)
             .hairBorder(if (isClassic) Color(0x2BFFFFFF) else if (light) c.stroke else c.strokeStrong.copy(alpha = 0.55f), shape)

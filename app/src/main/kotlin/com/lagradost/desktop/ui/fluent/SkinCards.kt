@@ -103,6 +103,7 @@ fun SkinPosterCard(
                 .zIndex(if (hovered) 2f else 0f)
                 .fluentClickable(source, true, shape, Role.Button, onClick),
         ) {
+            val shadowsAllowed = fluentShadowsAllowed()
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -112,7 +113,7 @@ fun SkinPosterCard(
                         scaleX = s
                         scaleY = s
                         val i = infoState.value
-                        if (i > 0.05f) {
+                        if (shadowsAllowed && i > 0.05f) {
                             shadowElevation = (14f * i).dp.toPx()
                             this.shape = shape
                             clip = false

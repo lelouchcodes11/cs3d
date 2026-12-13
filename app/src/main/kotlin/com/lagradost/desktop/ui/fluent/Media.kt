@@ -212,7 +212,8 @@ fun PosterCard(
     val infoState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
     val showInfo by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { infoState.value > 0.01f } }
     val shape = RoundedCornerShape(FluentShapes.card)
-    val hasLightShadow = !c.dark && !Appearance.light
+    val shadowsAllowed = fluentShadowsAllowed()
+    val hasLightShadow = !c.dark && shadowsAllowed
     // a flat hairline gives the poster an edge on the black page (brighter under the pointer)
     val edge = Color.White.copy(alpha = if (hovered) 0.28f else 0.1f)
     // the list a title is on is read only while the pointer is on it (a database read per card otherwise)
@@ -249,7 +250,9 @@ fun PosterCard(
                         scaleX = s
                         scaleY = s
                         val i = infoState.value
-                        if (i > 0.05f) {
+                        if (!shadowsAllowed) {
+                            shadowElevation = 0f
+                        } else if (i > 0.05f) {
                             shadowElevation = (12f * i).dp.toPx()
                             this.shape = shape
                             clip = false

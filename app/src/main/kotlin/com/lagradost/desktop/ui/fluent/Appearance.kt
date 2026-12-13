@@ -316,6 +316,9 @@ data class LowEndOverridePolicy(
     val composeAheadOverridden: Boolean,
     val effectiveUpscaler: Upscaler = Upscaler.Off,
     val upscalerOverridden: Boolean = false,
+    val forcedBySafeGraphics: Boolean = false,
+    val shadowsDisabled: Boolean = lowEndActive,
+    val offscreenCompositingDisabled: Boolean = lowEndActive,
 ) {
     val anyOverridden: Boolean
         get() = animationsOverridden || hoverZoomOverridden || smoothMotionOverridden || seekPreviewsOverridden || composeAheadOverridden || upscalerOverridden
@@ -329,44 +332,59 @@ data class LowEndOverridePolicy(
             seekPreviews: Boolean,
             composeAheadDisabledByProperty: Boolean = false,
             upscaler: Upscaler = Upscaler.Off,
+            forcedBySafeGraphics: Boolean = false,
+            shadowsAllowed: Boolean = !forcedBySafeGraphics,
+            offscreenCompositingAllowed: Boolean = !forcedBySafeGraphics,
         ): LowEndOverridePolicy {
-            val animationsOverridden = lowEndActive && motionChoice == Motion.Full
+            val effectiveLowEnd = lowEndActive || forcedBySafeGraphics
+            val animationsOverridden = effectiveLowEnd && motionChoice == Motion.Full
             val effectiveMotion = if (animationsOverridden) Motion.Reduced else motionChoice
-            val hoverZoomOverridden = lowEndActive && hoverZoom
-            val smoothMotionOverridden = lowEndActive && smoothMotion
-            val seekPreviewsOverridden = lowEndActive && seekPreviews
-            val composeAheadEnabled = !composeAheadDisabledByProperty && !lowEndActive
-            val composeAheadOverridden = !composeAheadDisabledByProperty && lowEndActive
-            val effectiveUpscaler = upscaler.effectiveForLowEnd(lowEndActive)
+            val hoverZoomOverridden = effectiveLowEnd && hoverZoom
+            val smoothMotionOverridden = effectiveLowEnd && smoothMotion
+            val seekPreviewsOverridden = effectiveLowEnd && seekPreviews
+            val composeAheadEnabled = !composeAheadDisabledByProperty && !effectiveLowEnd
+            val composeAheadOverridden = !composeAheadDisabledByProperty && effectiveLowEnd
+            val effectiveUpscaler = upscaler.effectiveForLowEnd(effectiveLowEnd)
             val upscalerOverridden = effectiveUpscaler != upscaler
+            val shadowsDisabled = effectiveLowEnd || !shadowsAllowed
+            val offscreenCompositingDisabled = effectiveLowEnd || !offscreenCompositingAllowed
             return LowEndOverridePolicy(
-                lowEndActive = lowEndActive,
+                lowEndActive = effectiveLowEnd,
                 effectiveMotion = effectiveMotion,
                 animationsOverridden = animationsOverridden,
-                effectiveHoverZoom = hoverZoom && !lowEndActive,
+                effectiveHoverZoom = hoverZoom && !effectiveLowEnd,
                 hoverZoomOverridden = hoverZoomOverridden,
-                effectiveSmoothMotion = smoothMotion && !lowEndActive,
+                effectiveSmoothMotion = smoothMotion && !effectiveLowEnd,
                 smoothMotionOverridden = smoothMotionOverridden,
-                effectiveSeekPreviews = seekPreviews && !lowEndActive,
+                effectiveSeekPreviews = seekPreviews && !effectiveLowEnd,
                 seekPreviewsOverridden = seekPreviewsOverridden,
                 composeAheadEnabled = composeAheadEnabled,
                 composeAheadOverridden = composeAheadOverridden,
                 effectiveUpscaler = effectiveUpscaler,
                 upscalerOverridden = upscalerOverridden,
+                forcedBySafeGraphics = forcedBySafeGraphics,
+                shadowsDisabled = shadowsDisabled,
+                offscreenCompositingDisabled = offscreenCompositingDisabled,
             )
         }
 
         fun current(
             composeAheadDisabledByProperty: Boolean = System.getProperty("cloudstream.composeahead") == "false",
-        ): LowEndOverridePolicy = evaluate(
-            lowEndActive = Appearance.light,
-            motionChoice = Appearance.motionChoice,
-            hoverZoom = Appearance.hoverZoom,
-            smoothMotion = Appearance.smoothMotion,
-            seekPreviews = Appearance.seekPreviews,
-            composeAheadDisabledByProperty = composeAheadDisabledByProperty,
-            upscaler = Appearance.upscaler,
-        )
+        ): LowEndOverridePolicy {
+            val gfxPolicy = com.lagradost.desktop.platform.Graphics.policy
+            return evaluate(
+                lowEndActive = Appearance.light,
+                motionChoice = Appearance.motionChoice,
+                hoverZoom = Appearance.hoverZoom,
+                smoothMotion = Appearance.smoothMotion,
+                seekPreviews = Appearance.seekPreviews,
+                composeAheadDisabledByProperty = composeAheadDisabledByProperty,
+                upscaler = Appearance.upscaler,
+                forcedBySafeGraphics = gfxPolicy.forceLightUi,
+                shadowsAllowed = gfxPolicy.shadowsAllowed,
+                offscreenCompositingAllowed = gfxPolicy.offscreenCompositingAllowed,
+            )
+        }
     }
 }
 
@@ -396,7 +414,7 @@ object Appearance {
     var performance by mutableStateOf(PerformanceMode.Auto)
 
     /** The light look is in force: shorter animations, no hover zoom or moving profile pictures, no seek preview, no frame blending in the video, smaller caches */
-    val light: Boolean get() = com.lagradost.desktop.platform.LowEnd.active(performance)
+    val light: Boolean get() = com.lagradost.desktop.platform.Graphics.policy.forceLightUi || com.lagradost.desktop.platform.LowEnd.active(performance)
     val hoverZoomOn: Boolean get() = hoverZoom && !light
 
     /** High performance: more memory and processor for the smoothest window (see platform/HighPerformance) */
@@ -544,7 +562,8 @@ object Appearance {
     private inline fun <reified E : Enum<E>> enumOf(name: String?, default: E): E = enumValues<E>().firstOrNull { it.name == name } ?: default
 
     /** Whether the light look applies, read straight from the preferences: the start-up sizes the caches with it before [load] has run */
-    fun lightFromPrefs(): Boolean = runCatching { com.lagradost.desktop.platform.LowEnd.active(enumOf(prefs().getString(PREFIX + "performance", null), PerformanceMode.Auto)) }.getOrDefault(false)
+    fun lightFromPrefs(): Boolean = com.lagradost.desktop.platform.Graphics.policy.forceLightUi ||
+        runCatching { com.lagradost.desktop.platform.LowEnd.active(enumOf(prefs().getString(PREFIX + "performance", null), PerformanceMode.Auto)) }.getOrDefault(false)
 
     /** Whether High performance is chosen, read straight from the preferences (the start-up sizes the caches with it before [load] has run) */
     fun highPerformanceFromPrefs(): Boolean = runCatching { enumOf(prefs().getString(PREFIX + "performance", null), PerformanceMode.Auto) == PerformanceMode.Smooth }.getOrDefault(false)

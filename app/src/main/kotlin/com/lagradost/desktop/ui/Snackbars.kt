@@ -91,7 +91,7 @@ private fun SnackbarContent(bar: Snackbar) {
     Surface(
         color = background,
         shape = RoundedCornerShape(4.dp),
-        shadowElevation = 6.dp,
+        shadowElevation = if (com.lagradost.desktop.ui.fluent.fluentShadowsAllowed()) 6.dp else 0.dp,
         modifier = Modifier.widthIn(min = 288.dp, max = 640.dp).padding(horizontal = 8.dp),
     ) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {

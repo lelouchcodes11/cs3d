@@ -795,7 +795,7 @@ private fun DialogLayerEntry(
 }
 
 @Composable
-private fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight: Dp, interactive: Boolean = true) {
+internal fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight: Dp, interactive: Boolean = true) {
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.overlay)
     val dismiss = { Overlays.dismiss(d) }
@@ -816,7 +816,7 @@ private fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight:
         Modifier
             .padding(24.dp)
             .width(width)
-            .shadow(48.dp, shape, clip = false)
+            .fluentShadow(48.dp, shape, clip = false)
             .background(c.flyout, shape)
             .hairBorder(if (c.dark) Color(0x66757575) else Color(0x33000000), shape)
             .clip(shape),

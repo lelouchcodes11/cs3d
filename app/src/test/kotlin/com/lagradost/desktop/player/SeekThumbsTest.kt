@@ -189,4 +189,60 @@ class SeekThumbsTest {
             "Overloaded governor must pause active SeekThumbs",
         )
     }
+
+    @Test
+    fun seekThumbsStartIsBlockedWheneverGraphicsPolicyIsRestricted() {
+        val prevApi = com.lagradost.desktop.platform.Graphics.api
+        val prevFellBack = com.lagradost.desktop.platform.Graphics.fellBack
+        val prevNote = com.lagradost.desktop.platform.Graphics.note
+        try {
+            // Explicit graphicsRestricted = true blocks even if seekPreviewsOn=true and lowEndActive=false
+            assertTrue(
+                !com.lagradost.desktop.ui.screens.player.PlayerSession.shouldAllowSeekThumbsStart(
+                    seekPreviewsOn = true,
+                    lowEndActive = false,
+                    governorLevel = 0,
+                    released = false,
+                    graphicsRestricted = true,
+                ),
+                "Restricted graphics must block SeekThumbs start",
+            )
+
+            // Default argument reads Graphics.policy.restricted
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+            assertTrue(
+                !com.lagradost.desktop.ui.screens.player.PlayerSession.shouldAllowSeekThumbsStart(
+                    seekPreviewsOn = true,
+                    lowEndActive = false,
+                    governorLevel = 0,
+                    released = false,
+                ),
+                "Software renderer must block SeekThumbs start via Graphics.policy.restricted",
+            )
+
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("OPENGL", didFallBack = true)
+            assertTrue(
+                !com.lagradost.desktop.ui.screens.player.PlayerSession.shouldAllowSeekThumbsStart(
+                    seekPreviewsOn = true,
+                    lowEndActive = false,
+                    governorLevel = 0,
+                    released = false,
+                ),
+                "Automatic Direct3D fallback must block SeekThumbs start via Graphics.policy.restricted",
+            )
+
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
+            assertTrue(
+                com.lagradost.desktop.ui.screens.player.PlayerSession.shouldAllowSeekThumbsStart(
+                    seekPreviewsOn = true,
+                    lowEndActive = false,
+                    governorLevel = 0,
+                    released = false,
+                ),
+                "Normal Direct3D must allow SeekThumbs start when other gates pass",
+            )
+        } finally {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
 }

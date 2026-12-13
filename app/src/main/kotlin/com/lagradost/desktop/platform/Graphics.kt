@@ -50,11 +50,12 @@ object LowEnd {
     fun describe(): String = "This PC: %.1f GB memory, %d processor threads.".format(measured.memoryGb, measured.cores)
 
     /** The light look is in effect (read by the animations and the video path through Appearance.light) */
-    fun active(mode: PerformanceMode): Boolean = when (mode) {
-        PerformanceMode.Auto -> detected
-        PerformanceMode.Light -> true
-        PerformanceMode.Full, PerformanceMode.Smooth -> false
-    }
+    fun active(mode: PerformanceMode, forceLightUi: Boolean = Graphics.policy.forceLightUi): Boolean =
+        forceLightUi || when (mode) {
+            PerformanceMode.Auto -> detected
+            PerformanceMode.Light -> true
+            PerformanceMode.Full, PerformanceMode.Smooth -> false
+        }
 }
 
 /**
@@ -96,10 +97,15 @@ object Graphics {
         JcefRuntime.gpuAllowedProvider = { gpuVideoAllowed && !safeGraphicsRequested }
     }
 
-    /** Runtime playback capability gates derived from the active window renderer and fallback state */
+    /** Runtime graphics and playback capability gates derived from the active window renderer and fallback state */
     data class CapabilityPolicy(
         val gpuVideoAllowed: Boolean,
         val hwdecAllowed: Boolean,
+        val softwareRenderer: Boolean = false,
+        val forceLightUi: Boolean = !gpuVideoAllowed || !hwdecAllowed,
+        val minGovernorLevel: Int = if (!gpuVideoAllowed || !hwdecAllowed) 1 else 0,
+        val shadowsAllowed: Boolean = gpuVideoAllowed && hwdecAllowed,
+        val offscreenCompositingAllowed: Boolean = gpuVideoAllowed && hwdecAllowed,
         val reason: String? = null,
     ) {
         val restricted: Boolean get() = !gpuVideoAllowed || !hwdecAllowed
@@ -120,16 +126,31 @@ object Graphics {
         isSoftwareRenderApi(renderApi) -> CapabilityPolicy(
             gpuVideoAllowed = false,
             hwdecAllowed = false,
+            softwareRenderer = true,
+            forceLightUi = true,
+            minGovernorLevel = 1,
+            shadowsAllowed = false,
+            offscreenCompositingAllowed = false,
             reason = if (didFallBack) "automatic fallback to software renderer" else "safe graphics / software renderer",
         )
         didFallBack -> CapabilityPolicy(
             gpuVideoAllowed = false,
             hwdecAllowed = false,
+            softwareRenderer = false,
+            forceLightUi = true,
+            minGovernorLevel = 1,
+            shadowsAllowed = false,
+            offscreenCompositingAllowed = false,
             reason = "automatic fallback from Direct3D",
         )
         else -> CapabilityPolicy(
             gpuVideoAllowed = true,
             hwdecAllowed = true,
+            softwareRenderer = false,
+            forceLightUi = false,
+            minGovernorLevel = 0,
+            shadowsAllowed = true,
+            offscreenCompositingAllowed = true,
         )
     }
 

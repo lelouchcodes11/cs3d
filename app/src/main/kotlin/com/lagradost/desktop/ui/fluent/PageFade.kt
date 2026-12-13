@@ -22,8 +22,10 @@ internal fun resolvePageFadeSpec(
     wallpaper: String = Appearance.wallpaper,
     navPosition: NavPosition = Appearance.navPosition,
     hasSkin: Boolean = Skins.spec != null,
+    lightMode: Boolean = Appearance.light,
+    offscreenAllowed: Boolean = com.lagradost.desktop.platform.Graphics.policy.offscreenCompositingAllowed,
 ): PageFadeSpec {
-    val useSolidOverlay = backdrop != Backdrop.Ambient && wallpaper.isBlank()
+    val useSolidOverlay = lightMode || !offscreenAllowed || (backdrop != Backdrop.Ambient && wallpaper.isBlank())
     val edge = hasSkin || navPosition == NavPosition.Floating || navPosition == NavPosition.Dock
     val surfaceColor = if (edge) colors.bg else colors.layer
     return PageFadeSpec(useSolidOverlay = useSolidOverlay, surfaceColor = surfaceColor)

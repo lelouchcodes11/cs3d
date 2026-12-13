@@ -583,4 +583,44 @@ class PlaybackGovernorTest {
             Appearance.upscaler = prevUpscaler
         }
     }
+
+    @Test
+    fun safeGraphicsAndFallbackEnforceMinimumGovernorLevel1AndDisableSmoothMotion() = runBlocking {
+        val prevApi = com.lagradost.desktop.platform.Graphics.api
+        val prevFellBack = com.lagradost.desktop.platform.Graphics.fellBack
+        val prevNote = com.lagradost.desktop.platform.Graphics.note
+        try {
+            Appearance.performance = PerformanceMode.Full
+            PlaybackGovernor.force(0)
+
+            for ((api, fellBack) in listOf("SOFTWARE_FAST" to false, "OPENGL" to true)) {
+                com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(api, didFallBack = fellBack)
+                assertTrue(PlaybackGovernor.level >= 1, "Expected PlaybackGovernor.level >= 1 for $api (fellBack=$fellBack)")
+                assertTrue(PlaybackGovernor.isOverloaded)
+
+                val surface = createSurface()
+                val player = FakeMpvPlayer()
+                MpvPlayer.active = player
+                val governor = PlaybackGovernor(
+                    surface = surface,
+                    isPlaying = { true },
+                    onStep = {},
+                    onStillSlow = {},
+                    mainDispatcher = Dispatchers.Unconfined,
+                    ioDispatcher = Dispatchers.Unconfined,
+                )
+
+                governor.check()
+                assertFalse(surface.smoothAllowed, "Safe graphics must disable surface.smoothAllowed")
+                assertEquals(listOf("framedrop" to "decoder+vo"), player.setCalls, "Safe graphics must apply framedrop=decoder+vo")
+            }
+
+            // Recovering to normal Direct3D returns floor to 0
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
+            PlaybackGovernor.force(0)
+            assertEquals(0, PlaybackGovernor.level)
+        } finally {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
 }
