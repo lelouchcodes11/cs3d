@@ -203,9 +203,22 @@ object IsolatedHost {
 
     @Volatile internal var clock: () -> Long = System::currentTimeMillis
 
-    @Volatile internal var isDirectPlaybackActive: () -> Boolean = {
-        runCatching { com.lagradost.desktop.player.MpvPlayer.active?.getIsPlaying() == true }.getOrDefault(false)
+    private val defaultDirectPlaybackActive: () -> Boolean = {
+        runCatching {
+            val p = com.lagradost.desktop.player.MpvPlayer.active
+            p?.getIsPlaying() == true && !p.hasActiveRemoteInterceptor()
+        }.getOrDefault(false)
     }
+
+    private val defaultInterceptedPlaybackActive: () -> Boolean = {
+        runCatching {
+            com.lagradost.desktop.player.MpvPlayer.active?.hasActiveRemoteInterceptor() == true
+        }.getOrDefault(false)
+    }
+
+    @Volatile internal var isDirectPlaybackActive: () -> Boolean = defaultDirectPlaybackActive
+
+    @Volatile internal var isInterceptedPlaybackActive: () -> Boolean = defaultInterceptedPlaybackActive
 
     /** Optional test hook to supply a worker [RpcPeer] without launching a Windows AppContainer process. */
     @Volatile internal var startWorkerOverride: (suspend () -> RpcPeer)? = null
@@ -257,6 +270,7 @@ object IsolatedHost {
         if (inFlightRpcs.get() > 0) return false
         if (activePrepares.get() > 0) return false
         if (activeInterceptorStreams.isNotEmpty()) return false
+        if (isInterceptedPlaybackActive()) return false
         if (activeVerifiers.isNotEmpty()) return false
         if (activeWebviews.isNotEmpty()) return false
         if (synchronized(loading) { loading.isNotEmpty() }) return false
@@ -266,7 +280,7 @@ object IsolatedHost {
     }
 
     internal fun effectiveIdleTimeoutMs(): Long =
-        if (isDirectPlaybackActive()) playbackIdleTimeoutMs else idleTimeoutMs
+        if (!isInterceptedPlaybackActive() && isDirectPlaybackActive()) playbackIdleTimeoutMs else idleTimeoutMs
 
     /**
      * Stops the worker when it has been idle longer than [effectiveIdleTimeoutMs] with zero active RPCs,
@@ -331,9 +345,8 @@ object IsolatedHost {
         playbackIdleTimeoutMs = DEFAULT_PLAYBACK_IDLE_TIMEOUT_MS
         idleCheckIntervalMs = DEFAULT_IDLE_CHECK_INTERVAL_MS
         clock = System::currentTimeMillis
-        isDirectPlaybackActive = {
-            runCatching { com.lagradost.desktop.player.MpvPlayer.active?.getIsPlaying() == true }.getOrDefault(false)
-        }
+        isDirectPlaybackActive = defaultDirectPlaybackActive
+        isInterceptedPlaybackActive = defaultInterceptedPlaybackActive
         startWorkerOverride = null
         touchActivity()
     }

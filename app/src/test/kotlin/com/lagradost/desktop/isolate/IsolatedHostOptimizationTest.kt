@@ -211,6 +211,7 @@ class IsolatedHostOptimizationTest {
     fun idleEvictionRespectsAllActiveGatesUsesShorterPlaybackTimeoutAndRecoversTransparently(): Unit = runBlocking {
         val now = AtomicLong(1_000_000L)
         val playing = AtomicBoolean(false)
+        val interceptedPlayback = AtomicBoolean(false)
         val starts = AtomicInteger(0)
         val reloadedPaths = CopyOnWriteArrayList<String>()
         val workerPeers = CopyOnWriteArrayList<RpcPeer>()
@@ -219,7 +220,8 @@ class IsolatedHostOptimizationTest {
         IsolatedHost.idleTimeoutMs = 300_000L
         IsolatedHost.playbackIdleTimeoutMs = 60_000L
         IsolatedHost.idleCheckIntervalMs = 0L // drive maybeEvictIdle() deterministically
-        IsolatedHost.isDirectPlaybackActive = { playing.get() }
+        IsolatedHost.isDirectPlaybackActive = { playing.get() && !interceptedPlayback.get() }
+        IsolatedHost.isInterceptedPlaybackActive = { interceptedPlayback.get() }
 
         IsolatedHost.startWorkerOverride = {
             starts.incrementAndGet()
@@ -302,13 +304,36 @@ class IsolatedHostOptimizationTest {
             assertFalse(IsolatedHost.maybeEvictIdle())
             RemoteBrowserHost.closeFor(spec.path)
 
-            // Reset clock after closing gates (closing touches activity)
+            // Active RemoteInterceptor playback session must block eviction past both 65s and 400s even when
+            // activeInterceptorStreams is empty (buffered playback or paused playback between HTTP requests).
+            interceptedPlayback.set(true)
+            playing.set(true)
+            now.addAndGet(65_000L)
+            assertEquals(300_000L, IsolatedHost.effectiveIdleTimeoutMs(), "intercepted playback must not select shorter direct-playback timeout")
+            assertFalse(IsolatedHost.isIdleEligible(), "active RemoteInterceptor playback session must block eviction at 65s")
+            assertFalse(IsolatedHost.maybeEvictIdle(), "should not evict at 65s during buffered intercepted playback")
+
+            now.addAndGet(400_000L)
+            assertFalse(IsolatedHost.isIdleEligible(), "active RemoteInterceptor playback session must block eviction past 400s")
+            assertFalse(IsolatedHost.maybeEvictIdle(), "should not evict past 400s during active intercepted playback")
+
+            // Paused intercepted playback must also keep the worker alive.
+            playing.set(false)
+            assertFalse(IsolatedHost.isIdleEligible(), "paused RemoteInterceptor playback session must block eviction")
+            assertFalse(IsolatedHost.maybeEvictIdle(), "should not evict when intercepted playback is paused")
+
+            // Ending intercepted playback touches activity and restores normal idle/direct-playback eviction.
+            interceptedPlayback.set(false)
+            IsolatedHost.touchActivity()
+            assertTrue(IsolatedHost.isIdleEligible(), "worker must become idle-eligible once intercepted playback ends")
+
             // During direct playback, 65s (> 60s playback timeout, < 300s general timeout) must evict
             playing.set(false)
             now.addAndGet(65_000L)
             assertFalse(IsolatedHost.maybeEvictIdle(), "should not evict before 300s when not playing")
 
             playing.set(true)
+            assertEquals(60_000L, IsolatedHost.effectiveIdleTimeoutMs(), "direct playback must select shorter playback timeout")
             assertTrue(IsolatedHost.maybeEvictIdle(), "should evict after 65s during direct playback")
             assertEquals(null, IsolatedHost.rpcOrNull(), "evicted worker peer must be cleared")
 
