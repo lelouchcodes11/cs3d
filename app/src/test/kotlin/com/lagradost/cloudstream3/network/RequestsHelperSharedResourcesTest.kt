@@ -86,6 +86,8 @@ class RequestsHelperSharedResourcesTest {
         assertSame(secureClient.cache, insecureClient.cache, "app and insecureApp must share the same Cache")
         assertSame(secureClient.connectionPool, insecureClient.connectionPool, "app and insecureApp must share the same ConnectionPool")
         assertSame(secureClient.dispatcher, insecureClient.dispatcher, "app and insecureApp must share the same Dispatcher")
+        assertEquals(128, secureClient.dispatcher.maxRequests, "shared Dispatcher should allow higher concurrent requests")
+        assertEquals(16, secureClient.dispatcher.maxRequestsPerHost, "shared Dispatcher should avoid 5-per-host serialization")
 
         // SSL settings must remain strictly separate so ignoreSSL=true never leaks into app
         assertNotSame(secureClient.hostnameVerifier, insecureClient.hostnameVerifier, "hostnameVerifier must stay separate")

@@ -529,8 +529,8 @@ object Tmdb {
             val n = o.optInt("episode_number", -1).takeIf { it > 0 } ?: continue
             out[n] = TmdbEpisode(
                 n, o.optString("name").takeIf { it.isNotBlank() }, o.optString("overview").takeIf { it.isNotBlank() },
-                // the largest still size (TMDB stills come as w92, w185, w300 and original): the cards are ~250 dp wide, 375 px at 150 %
-                poster(o.optString("still_path"), "original"),
+                // desktop: w500 (~30 KB vs 300 KB–3 MB for original) is sharp for 250 dp cards up to 150% DPI, and ImageUpgrade scales up to w780 on higher DPI
+                poster(o.optString("still_path"), "w500"),
                 o.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 }, o.optInt("runtime").takeIf { it > 0 },
             )
         }

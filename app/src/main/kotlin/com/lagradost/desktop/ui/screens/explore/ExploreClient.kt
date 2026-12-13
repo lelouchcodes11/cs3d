@@ -7,12 +7,20 @@ import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbCard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 enum class ExploreKind(val label: String) { Movies("Movies"), Series("TV series"), Anime("Anime") }
@@ -216,66 +224,163 @@ object ExploreClient {
         )
     }
 
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<List<TmdbCard>>>()
+
+    /** Stale-while-revalidate disk cache for AniList and Cinemeta Explore lists so cold starts show shelves immediately. */
+    internal object Disk {
+        private const val FRESH_MS = 12L * 3_600_000L
+        private const val GIVE_UP_MS = 14L * 24 * 3_600_000L
+        @Volatile internal var dirOverride: File? = null
+        private var writes = 0
+
+        private fun dir(): File = dirOverride ?: File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache/explore")
+
+        private fun file(key: String): File {
+            val hash = java.security.MessageDigest.getInstance("SHA-1").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
+            return File(dir(), "$hash.json")
+        }
+
+        fun read(key: String): Pair<String, Long>? = runCatching {
+            val f = file(key)
+            if (!f.isFile) return null
+            val age = System.currentTimeMillis() - f.lastModified()
+            if (age > GIVE_UP_MS) null else f.readText() to age
+        }.getOrNull()
+
+        fun isFresh(age: Long): Boolean = age < FRESH_MS
+
+        fun write(key: String, text: String) {
+            runCatching {
+                val f = file(key)
+                f.parentFile?.mkdirs()
+                val tmp = File(f.parentFile, f.name + ".tmp")
+                tmp.writeText(text)
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                if (++writes % 30 == 0) {
+                    val all = f.parentFile?.listFiles { x -> x.name.endsWith(".json") }.orEmpty()
+                    if (all.size > 120) all.sortedBy { it.lastModified() }.take(all.size - 100).forEach { it.delete() }
+                }
+            }
+        }
+    }
+
+    internal fun clearCacheForTest() {
+        synchronized(cache) { cache.clear() }
+        inFlight.clear()
+    }
+
     private fun peekCache(key: String): List<TmdbCard>? =
         synchronized(cache) { cache[key] }?.takeIf { (at, _) -> System.currentTimeMillis() - at < TTL_MS }?.second
 
-    private suspend fun cached(key: String, load: suspend () -> List<TmdbCard>): List<TmdbCard> {
+    internal suspend fun cached(key: String, load: suspend () -> List<TmdbCard>): List<TmdbCard> {
         synchronized(cache) { cache[key] }?.let { (at, list) -> if (System.currentTimeMillis() - at < TTL_MS) return list }
-        val list = load()
-        if (list.isNotEmpty()) synchronized(cache) { cache[key] = System.currentTimeMillis() to list }
-        return list
+        val deferred = inFlight.computeIfAbsent(key) {
+            background.async(start = CoroutineStart.LAZY) {
+                val list = load()
+                ensureActive()
+                if (list.isNotEmpty()) synchronized(cache) { cache[key] = System.currentTimeMillis() to list }
+                list
+            }.also { d ->
+                d.invokeOnCompletion { inFlight.remove(key, d) }
+            }
+        }
+        deferred.start()
+        return deferred.await()
+    }
+
+    internal suspend fun cachedJsonList(
+        key: String,
+        parse: (String) -> List<TmdbCard>,
+        fetch: suspend () -> String,
+    ): List<TmdbCard> = cached(key) {
+        val fromDisk = withContext(Dispatchers.IO) {
+            Disk.read(key)?.let { (text, age) ->
+                runCatching { parse(text) }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { it to age }
+            }
+        }
+        if (fromDisk != null) {
+            val (cards, age) = fromDisk
+            if (!Disk.isFresh(age)) {
+                background.launch {
+                    val freshText = runCatching { withContext(Dispatchers.IO) { fetch() } }.getOrNull() ?: return@launch
+                    ensureActive()
+                    val freshCards = runCatching { parse(freshText) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return@launch
+                    Disk.write(key, freshText)
+                    synchronized(cache) { cache[key] = System.currentTimeMillis() to freshCards }
+                }
+            }
+            return@cached cards
+        }
+        withContext(Dispatchers.IO) {
+            val text = fetch()
+            ensureActive()
+            val cards = parse(text)
+            if (cards.isNotEmpty()) Disk.write(key, text)
+            cards
+        }
     }
 
     private suspend fun tmdb(key: String, movie: Boolean, load: suspend () -> List<TmdbCard>): List<TmdbCard> = cached("tmdb/${if (movie) "m" else "t"}/$key", load)
 
-    private suspend fun cinemeta(type: String, sort: String): List<TmdbCard> = cached("cm/$type/$sort") {
-        withContext(Dispatchers.IO) {
-            val json = JSONObject(app.get("https://cinemeta-catalogs.strem.io/$sort/catalog/$type/$sort.json", timeout = 20).text)
-            val metas = json.optJSONArray("metas") ?: return@withContext emptyList()
-            buildList {
-                for (i in 0 until metas.length()) {
-                    val m = metas.getJSONObject(i)
-                    val name = m.optString("name").takeIf { it.isNotBlank() } ?: continue
-                    val poster = m.optString("poster").takeIf { it.isNotBlank() } ?: continue
-                    val genres = m.optJSONArray("genre")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
-                    add(
-                        TmdbCard(
-                            name = name, url = "cinemeta:" + m.optString("imdb_id", name), type = if (type == "movie") TvType.Movie else TvType.TvSeries,
-                            posterUrl = poster, year = m.optString("year").take(4).toIntOrNull(), genres = genres,
-                            score = Score.from10(m.optString("imdbRating").toDoubleOrNull()), isMovie = type == "movie",
-                        ),
-                    )
-                }
+    private fun parseCinemeta(type: String, body: String): List<TmdbCard> {
+        val json = JSONObject(body)
+        val metas = json.optJSONArray("metas") ?: return emptyList()
+        return buildList {
+            for (i in 0 until metas.length()) {
+                val m = metas.getJSONObject(i)
+                val name = m.optString("name").takeIf { it.isNotBlank() } ?: continue
+                val poster = m.optString("poster").takeIf { it.isNotBlank() } ?: continue
+                val genres = m.optJSONArray("genre")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
+                add(
+                    TmdbCard(
+                        name = name, url = "cinemeta:" + m.optString("imdb_id", name), type = if (type == "movie") TvType.Movie else TvType.TvSeries,
+                        posterUrl = poster, year = m.optString("year").take(4).toIntOrNull(), genres = genres,
+                        score = Score.from10(m.optString("imdbRating").toDoubleOrNull()), isMovie = type == "movie",
+                    ),
+                )
             }
         }
     }
 
-    private suspend fun anilist(sort: String, status: String?, genre: String?, page: Int = 1): List<TmdbCard> = cached("al/$sort/$status/$genre/$page") {
-        withContext(Dispatchers.IO) {
-            val filters = buildString {
-                append("type: ANIME, isAdult: false, sort: [$sort]")
-                if (status != null) append(", status: $status")
-                if (genre != null) append(", genre: \"${genre.replace("\"", "")}\"")
-            }
-            val query = "{ Page(page: $page, perPage: 30) { media($filters) { id title { romaji english } coverImage { extraLarge } averageScore seasonYear genres format } } }"
-            val json = JSONObject(app.post("https://graphql.anilist.co", json = mapOf("query" to query), timeout = 20).text)
-            val media = json.optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media") ?: return@withContext emptyList()
-            buildList {
-                for (i in 0 until media.length()) {
-                    val m = media.getJSONObject(i)
-                    val t = m.optJSONObject("title")
-                    val name = (t?.optString("english")?.takeIf { it.isNotBlank() && it != "null" } ?: t?.optString("romaji"))?.takeIf { it.isNotBlank() } ?: continue
-                    val cover = m.optJSONObject("coverImage")?.optString("extraLarge")?.takeIf { it.isNotBlank() } ?: continue
-                    val genres = m.optJSONArray("genres")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
-                    add(
-                        TmdbCard(
-                            name = name, url = "anilist:" + m.optInt("id"), type = if (m.optString("format") == "MOVIE") TvType.AnimeMovie else TvType.Anime,
-                            posterUrl = cover, year = m.optInt("seasonYear").takeIf { it > 0 }, genres = genres,
-                            score = Score.from100(m.optInt("averageScore").takeIf { it > 0 }), isMovie = false,
-                        ),
-                    )
-                }
+    private suspend fun cinemeta(type: String, sort: String): List<TmdbCard> = cachedJsonList(
+        key = "cm/$type/$sort",
+        parse = { parseCinemeta(type, it) },
+        fetch = { app.get("https://cinemeta-catalogs.strem.io/$sort/catalog/$type/$sort.json", timeout = 20).text },
+    )
+
+    private fun parseAnilist(body: String): List<TmdbCard> {
+        val json = JSONObject(body)
+        val media = json.optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media") ?: return emptyList()
+        return buildList {
+            for (i in 0 until media.length()) {
+                val m = media.getJSONObject(i)
+                val t = m.optJSONObject("title")
+                val name = (t?.optString("english")?.takeIf { it.isNotBlank() && it != "null" } ?: t?.optString("romaji"))?.takeIf { it.isNotBlank() } ?: continue
+                val cover = m.optJSONObject("coverImage")?.optString("extraLarge")?.takeIf { it.isNotBlank() } ?: continue
+                val genres = m.optJSONArray("genres")?.let { g -> (0 until g.length()).map { g.getString(it) } }.orEmpty()
+                add(
+                    TmdbCard(
+                        name = name, url = "anilist:" + m.optInt("id"), type = if (m.optString("format") == "MOVIE") TvType.AnimeMovie else TvType.Anime,
+                        posterUrl = cover, year = m.optInt("seasonYear").takeIf { it > 0 }, genres = genres,
+                        score = Score.from100(m.optInt("averageScore").takeIf { it > 0 }), isMovie = false,
+                    ),
+                )
             }
         }
+    }
+
+    private suspend fun anilist(sort: String, status: String?, genre: String?, page: Int = 1): List<TmdbCard> {
+        val filters = buildString {
+            append("type: ANIME, isAdult: false, sort: [$sort]")
+            if (status != null) append(", status: $status")
+            if (genre != null) append(", genre: \"${genre.replace("\"", "")}\"")
+        }
+        val query = "{ Page(page: $page, perPage: 30) { media($filters) { id title { romaji english } coverImage { extraLarge } averageScore seasonYear genres format } } }"
+        return cachedJsonList(
+            key = "al/$sort/$status/$genre/$page",
+            parse = ::parseAnilist,
+            fetch = { app.post("https://graphql.anilist.co", json = mapOf("query" to query), timeout = 20).text },
+        )
     }
 }

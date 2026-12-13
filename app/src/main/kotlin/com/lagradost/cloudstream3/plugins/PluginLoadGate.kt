@@ -9,8 +9,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * started all at once (16+ threads) it took the CPU from the UI thread while the window was still being built.
  */
 object PluginLoadGate {
-    /** Plugins that are loaded (or converted) at the same time */
-    val limit = Semaphore(3)
+    /**
+     * Plugins that are loaded at the same time. CPU-heavy DEX conversion is capped separately in [com.lagradost.desktop.dex.DexCache],
+     * so cached or network-bound plugin loads do not stall behind 3 slow extensions.
+     */
+    val limit = Semaphore(Runtime.getRuntime().availableProcessors().coerceIn(4, 8))
 
     /** Completed once the first frame is on screen */
     val firstFrame = CompletableDeferred<Unit>()

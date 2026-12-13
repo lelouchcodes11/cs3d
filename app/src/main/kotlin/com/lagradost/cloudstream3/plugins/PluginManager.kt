@@ -162,13 +162,18 @@ object PluginManager {
      * Store data about the plugin for fetching later
      * */
     private suspend fun setPluginData(data: PluginData) {
+        // desktop: the sandbox worker receives PLUGINS_KEY from the host; writing it back per plugin wakes preference listeners needlessly
+        if (System.getProperty("cloudstream.worker") != null) return
         lock.withLock {
             if (data.isOnline) {
                 val plugins = getPluginsOnline()
+                // desktop: skip redundant JSON rewrite + WAL append when the stored entry already matches
+                if (plugins.any { it == data }) return
                 val newPlugins = plugins.filter { it.filePath != data.filePath } + data
                 setKey(PLUGINS_KEY, newPlugins)
             } else {
                 val plugins = getPluginsLocal()
+                if (plugins.any { it == data }) return
                 setKey(PLUGINS_KEY_LOCAL, plugins.filter { it.filePath != data.filePath } + data)
             }
         }

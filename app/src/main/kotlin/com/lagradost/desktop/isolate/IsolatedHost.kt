@@ -30,7 +30,7 @@ object IsolatedHost {
     private const val MEMORY_LIMIT = 1_536L * 1024 * 1024
 
     /** What an extension in the sandbox is made of: where its file is, and what the repository calls it */
-    class Spec(val path: String, val internalName: String, val url: String?)
+    class Spec(val path: String, val internalName: String, val url: String?, val version: Int = -1)
 
     private val startLock = Mutex()
     private val loaded = LinkedHashMap<String, Spec>()
@@ -405,15 +405,24 @@ object IsolatedHost {
         }
         failedStarts = 0
         lastError = null
-        // after a restart the extensions that were in it are loaded again
+        // after a restart the extensions that were in it are loaded again (bounded concurrency instead of strictly sequential IPC)
         val specs = synchronized(loaded) { loaded.values.toList() }
-        for (spec in specs) {
-            try {
-                started.call("loadPlugin", loadBody(spec), 120_000)
-            } catch (c: kotlinx.coroutines.CancellationException) {
-                throw c
-            } catch (t: Throwable) {
-                Log.w(TAG, "${spec.internalName} did not load again: $t")
+        if (specs.isNotEmpty()) {
+            val reloadLimit = Semaphore(6)
+            kotlinx.coroutines.coroutineScope {
+                for (spec in specs) {
+                    launch {
+                        reloadLimit.withPermit {
+                            try {
+                                started.call("loadPlugin", loadBody(spec), 120_000)
+                            } catch (c: kotlinx.coroutines.CancellationException) {
+                                throw c
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "${spec.internalName} did not load again: $t")
+                            }
+                        }
+                    }
+                }
             }
         }
         // it died while the extensions were loaded again (one of them takes it down): a failed start, so the pause applies; before, every request
@@ -974,7 +983,7 @@ object IsolatedHost {
 
     // ---- extensions --------------------------------------------------------------------------------------------------------------------------------
 
-    private fun loadBody(spec: Spec) = mapper.createObjectNode().put("path", spec.path).put("internalName", spec.internalName).put("url", spec.url)
+    private fun loadBody(spec: Spec) = mapper.createObjectNode().put("path", spec.path).put("internalName", spec.internalName).put("url", spec.url).put("version", spec.version)
 
     /** The result of loading an extension into the sandbox */
     sealed class Loaded {

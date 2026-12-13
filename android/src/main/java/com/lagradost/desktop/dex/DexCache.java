@@ -20,6 +20,9 @@ import java.util.zip.ZipFile;
 public final class DexCache {
     private static final String TAG = "DexCache";
     private static final ConcurrentHashMap<String, Object> LOCKS = new ConcurrentHashMap<>();
+    private static final java.util.regex.Pattern DEX_ENTRY = java.util.regex.Pattern.compile("classes\\d*\\.dex");
+    /** Cap simultaneous CPU-heavy dex2jar conversions so cold runs never starve the UI thread. */
+    private static final java.util.concurrent.Semaphore CONVERT_LIMIT = new java.util.concurrent.Semaphore(3);
 
     private DexCache() {
     }
@@ -36,7 +39,7 @@ public final class DexCache {
             boolean hasClass = false;
             for (java.util.Enumeration<? extends ZipEntry> e = zip.entries(); e.hasMoreElements(); ) {
                 String name = e.nextElement().getName();
-                if (name.matches("classes\\d*\\.dex")) return false;
+                if (DEX_ENTRY.matcher(name).matches()) return false;
                 if (name.endsWith(".class")) hasClass = true;
             }
             return hasClass;
@@ -49,7 +52,7 @@ public final class DexCache {
         if (file.getName().endsWith(".dex")) return true;
         try (ZipFile zip = new ZipFile(file)) {
             for (java.util.Enumeration<? extends ZipEntry> e = zip.entries(); e.hasMoreElements(); ) {
-                if (e.nextElement().getName().matches("classes\\d*\\.dex")) return true;
+                if (DEX_ENTRY.matcher(e.nextElement().getName()).matches()) return true;
             }
         } catch (IOException ignored) {
         }
@@ -101,8 +104,16 @@ public final class DexCache {
         Object lock = LOCKS.computeIfAbsent(hash, k -> new Object());
         synchronized (lock) {
             if (out.isFile() && out.length() > 0) return out;
-            long start = System.currentTimeMillis();
-            DexConverter.Result result = DexConverter.convert(data, out, resourceEntries(data));
+            CONVERT_LIMIT.acquireUninterruptibly();
+            DexConverter.Result result;
+            long start;
+            try {
+                if (out.isFile() && out.length() > 0) return out;
+                start = System.currentTimeMillis();
+                result = DexConverter.convert(data, out, resourceEntries(data));
+            } finally {
+                CONVERT_LIMIT.release();
+            }
             Log.i(TAG, "Converted " + displayName + ": " + result.classCount + " classes in "
                     + (System.currentTimeMillis() - start) + " ms");
             for (String compacted : result.compactedMethods) {

@@ -251,7 +251,7 @@ object Isolation {
         if (!AppContainerLauncher.available) return cannotSandbox(path, data.internalName, "Windows cannot start it on this PC")
         // found earlier to need the app's own browser: in the app only when the user allows extensions there; else the sandbox is tried again
         if (data.internalName.lowercase() in moved() && fallbackAllowed()) { inApp[path] = "its browser page could not be made"; return false }
-        return when (val result = IsolatedHost.loadPlugin(IsolatedHost.Spec(path, data.internalName, data.url))) {
+        return when (val result = IsolatedHost.loadPlugin(IsolatedHost.Spec(path, data.internalName, data.url, data.version))) {
             is IsolatedHost.Loaded.Providers -> {
                 val apis = result.providers.map { RemoteMainAPI(it) }
                 for (api in apis) {

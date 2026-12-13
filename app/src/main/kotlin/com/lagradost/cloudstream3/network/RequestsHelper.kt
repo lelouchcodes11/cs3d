@@ -62,8 +62,12 @@ private fun getOrCreateSharedResources(
             okio.Path.Companion.run { canonicalDir.toOkioPath() },
             50L * 1024L * 1024L // 50 MiB
         )
-        val connectionPool = ConnectionPool()
-        val dispatcher = Dispatcher()
+        // desktop: keep warm TLS/HTTP2 connections across TMDB, AniList, and multiple extensions, and avoid 5-per-host queuing on parallel fetches
+        val connectionPool = ConnectionPool(24, 5, java.util.concurrent.TimeUnit.MINUTES)
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 16
+        }
         val baseTemplate = OkHttpClient.Builder()
             .cache(cache)
             .connectionPool(connectionPool)

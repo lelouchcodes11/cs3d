@@ -90,6 +90,11 @@ object DesktopBootstrap {
         providerReady
     }
 
+    /** Ensures the background BouncyCastle provider installation has completed before crypto/plugin code runs. */
+    internal fun awaitCryptoProvider() {
+        providerReady.join()
+    }
+
     private const val TAG = "DesktopBootstrap"
 
     @Volatile
@@ -228,6 +233,13 @@ object DesktopBootstrap {
 
     private fun finishEngineStartup(act: MainActivity) {
         try {
+            // Overlap provider catalog cache and AppContainer worker launch with BouncyCastle/OkHttp startup
+            if (!PluginManager.isSafeMode()) {
+                com.lagradost.desktop.net.PluginLoadState.initCacheAsync()
+                if (com.lagradost.desktop.isolate.Isolation.enabledSetting() && PluginManager.getPluginsOnline().isNotEmpty()) {
+                    com.lagradost.desktop.isolate.IsolatedHost.prewarmAsync()
+                }
+            }
             // No client or extension can start through this engine without the provider.
             providerReady.join()
             onCreate(act, loadPlugins = true, activityLifecycle = false)
@@ -275,7 +287,8 @@ object DesktopBootstrap {
         installConscrypt()
         AndroidRuntime.init(dataDir)
         TrustStore.installAsync(AndroidRuntime.dataDir)
-        installBouncyCastle()
+        // Overlap BouncyCastle JAR verification with runtime/RPC bootstrap; joined before HTTP/plugin load.
+        providerReady
 
         ContextImpl.appResourceTable = com.lagradost.desktop.runtime.res.LazyResourceTable { resourceIndex() }
         ContextImpl.invalidateResources()

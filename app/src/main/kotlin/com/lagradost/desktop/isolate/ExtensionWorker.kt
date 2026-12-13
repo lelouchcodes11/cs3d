@@ -59,6 +59,7 @@ object ExtensionWorker {
     private val clientInitLock = Any()
 
     internal fun ensureHttpClientsInitialized(ctx: android.content.Context = pluginContext ?: AndroidRuntime.context) {
+        DesktopBootstrap.awaitCryptoProvider()
         if (appliedDns != -1) return
         synchronized(clientInitLock) {
             if (appliedDns != -1) return
@@ -299,6 +300,7 @@ object ExtensionWorker {
         // so HTTP clients are initialized once on initial sync, and rebuilt only when DNS changes at runtime)
         runCatching {
             val dns = defaultPrefs.getInt(ctx.getString(R.string.dns_key), 0)
+            DesktopBootstrap.awaitCryptoProvider()
             synchronized(clientInitLock) {
                 if (dns != appliedDns) {
                     app.initClient(ctx, ignoreSSL = false)
@@ -353,7 +355,8 @@ object ExtensionWorker {
     private suspend fun loadPlugin(b: JsonNode): JsonNode {
         ensureHttpClientsInitialized()
         val path = b.get("path").asText()
-        val data = PluginData(b.get("internalName").asText(), b.get("url")?.asText(), true, path, -1)
+        val version = b.get("version")?.asInt(-1) ?: -1
+        val data = PluginData(b.get("internalName").asText(), b.get("url")?.asText(), true, path, version)
         val loaded = PluginManager.loadPluginFile(pluginContext ?: AndroidRuntime.context, File(path), data)
         val result = mapper.createObjectNode().put("loaded", loaded)
         if (!loaded) return result
