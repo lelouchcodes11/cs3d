@@ -170,11 +170,17 @@ object Tmdb {
         // page is ~100 KB) and writing it to the disk cache showed up in the UI thread's profile at start-up too. All of it runs on the IO pool.
         val deferred = inFlight.computeIfAbsent(url) {
             background.async(start = CoroutineStart.LAZY) {
-                val text = runCatching { app.get(url, timeout = 20).text }.getOrNull() ?: return@async null
-                val j = runCatching { JSONObject(text) }.getOrNull() ?: return@async null
+                val host = "api.themoviedb.org"
+                var text = runCatching { app.get(url, timeout = 4).text }.getOrNull()
+                if (text == null && com.lagradost.desktop.net.PublicDns.enabled && com.lagradost.desktop.net.Quarantine.hasRecentConnectFailure(host)) {
+                    // First attempt hit an ISP DNS sinkhole and quarantined it; retry once with a fresh Call on PublicDns.
+                    text = runCatching { app.get(url, timeout = 10).text }.getOrNull()
+                }
+                val body = text ?: return@async null
+                val j = runCatching { JSONObject(body) }.getOrNull() ?: return@async null
                 if (!valid(j)) return@async null
                 synchronized(cache) { cache[url] = System.currentTimeMillis() to j }
-                Disk.write(url, text)
+                Disk.write(url, body)
                 j
             }.also { d ->
                 d.invokeOnCompletion { inFlight.remove(url, d) }
@@ -200,11 +206,9 @@ object Tmdb {
         if (parsed != null) {
             val (j, age) = parsed
             synchronized(cache) { cache[url] = (System.currentTimeMillis() - age).coerceAtLeast(0L) to j }
-            // one older than the in-memory time to live: fetched again behind the scenes, for the next time
-            if (age >= TTL_MS) background.launch { fetch(url) }
-            if (Disk.fresh(url, age)) return j
-            // older than that: asked first, the old answer when TMDB does not answer
-            return fetch(url) ?: j
+            // Stale-while-revalidate: serve cached Explore/metadata immediately so Search never stalls on skeletons, refreshing in background.
+            if (age >= TTL_MS || !Disk.fresh(url, age)) background.launch { fetch(url) }
+            return j
         }
         return fetch(url)
     }

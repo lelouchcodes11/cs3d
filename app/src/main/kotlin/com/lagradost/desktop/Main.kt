@@ -245,6 +245,7 @@ fun main(args: Array<String>) {
         com.lagradost.desktop.ui.Toasts.current
         com.lagradost.desktop.notify.UpdateNotices.unread
         com.lagradost.desktop.ui.screens.home.HomeLayout.mixed()
+        com.lagradost.desktop.tmdb.Tmdb.matchVersion
         // A deep link on the command line is handled on the EDT like an intent
         args.firstOrNull(isLink)?.let { NativeLinks.open(it) }
     }

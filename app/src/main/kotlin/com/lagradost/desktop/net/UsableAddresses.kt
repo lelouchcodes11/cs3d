@@ -57,21 +57,43 @@ object UsableAddresses {
     }
 
     /**
-     * [resolve], and when the resolvers say nothing useful (no such host, or the "unspecified" address 0.0.0.0 / `::` that filtering DNS services give for
-     * a host they block) a second opinion from public resolvers, see [PublicDns]. A name that nobody knows still fails with the first error.
+     * [resolve], and when the resolvers say nothing useful (no such host, the "unspecified" address 0.0.0.0 / `::`, or every
+     * returned address is quarantined / a detected ISP DNS sinkhole) asks public resolvers for a second opinion, see [PublicDns].
+     * A name that nobody knows still fails with the first error.
      */
+    internal var publicLookup: (String) -> List<InetAddress> = { PublicDns.lookup(it) }
+    internal var publicDnsEnabled: () -> Boolean = { PublicDns.enabled }
+
     private fun resolveOrAskPublic(delegate: Dns, hostname: String): List<InetAddress> {
         val plainName = hostname != "localhost" && ':' !in hostname && !IPV4_LITERAL.matches(hostname) && '.' in hostname
         val found = try {
             resolve(delegate, hostname)
         } catch (e: java.net.UnknownHostException) {
-            if (!plainName || !PublicDns.enabled) throw e
-            return PublicDns.lookup(hostname).ifEmpty { throw e }
+            if (!plainName || !publicDnsEnabled()) throw e
+            return publicLookup(hostname).ifEmpty { throw e }
         }
-        if (plainName && found.isNotEmpty() && found.all { it.isAnyLocalAddress } && PublicDns.enabled) {
-            PublicDns.lookup(hostname).let { if (it.isNotEmpty()) return it }
+        val effective = if (found.any { it is Inet6Address } && found.any { it is Inet4Address } && !ipv6Usable()) {
+            found.filter { it is Inet4Address }
+        } else {
+            found
         }
-        return found
+        val poisonedOrBlocked = effective.all { it.isAnyLocalAddress } ||
+            Quarantine.allBad(hostname, effective) ||
+            effective.any { Quarantine.isSinkhole(it) } ||
+            (Quarantine.hasRecentConnectFailure(hostname) && effective.any { Quarantine.isBad(hostname, it) })
+        if (plainName && effective.isNotEmpty() && publicDnsEnabled() && poisonedOrBlocked) {
+            val alt = publicLookup(hostname)
+            val cleanAlt = alt.filterNot { Quarantine.isBadOrSinkhole(hostname, it) }
+            if (cleanAlt.isNotEmpty()) {
+                val foundIps = effective.mapTo(HashSet()) { it.hostAddress }
+                val freshAlt = cleanAlt.filterNot { it.hostAddress in foundIps }
+                if (freshAlt.isNotEmpty()) {
+                    android.util.Log.i("UsableAddresses", "$hostname: system DNS returned unreachable/sinkholed ${effective.joinToString { it.hostAddress ?: "?" }}, using public DNS ${freshAlt.joinToString { it.hostAddress ?: "?" }}")
+                    return freshAlt + effective.filterNot { Quarantine.isBadOrSinkhole(hostname, it) }
+                }
+            }
+        }
+        return effective
     }
 
     fun wrap(delegate: Dns): Dns = object : Dns {
@@ -81,7 +103,7 @@ object UsableAddresses {
             var all = try { resolveOrAskPublic(delegate, hostname) } catch (e: IllegalArgumentException) { throw java.net.UnknownHostException("$hostname is not a host name") }
             if (all.any { it is Inet6Address } && all.any { it is Inet4Address } && !ipv6Usable()) all = all.filter { it is Inet4Address }
             // addresses that just failed (see Quarantine) are tried last
-            return if (all.size > 1) all.sortedBy { if (Quarantine.isBad(hostname, it)) 1 else 0 } else all
+            return if (all.size > 1) all.sortedBy { if (Quarantine.isBadOrSinkhole(hostname, it)) 1 else 0 } else all
         }
     }
 

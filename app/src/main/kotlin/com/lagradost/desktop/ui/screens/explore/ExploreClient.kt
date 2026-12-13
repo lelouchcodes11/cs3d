@@ -24,7 +24,16 @@ enum class ExploreScope { Global, Local }
  * [ranked]: the list is an order (a top 10), so its posters get big numbers. [loadPage] gives page 1, 2, 3 ... of the list (an empty page: the end),
  * so "See all" can go on past the first 20 titles of the shelf.
  */
-class ExploreRow(val title: String, val subtitle: String?, val ranked: Boolean = false, val loadPage: suspend (Int) -> List<TmdbCard>) {
+class ExploreRow(
+    val title: String,
+    val subtitle: String?,
+    val ranked: Boolean = false,
+    private val peek: () -> List<TmdbCard>? = { null },
+    val loadPage: suspend (Int) -> List<TmdbCard>,
+) {
+    /** Non-blocking in-memory cache peek for instant rendering on tab switches without skeleton flashes. */
+    fun peekCached(): List<TmdbCard>? = peek()?.takeIf { it.isNotEmpty() }
+
     // Hero and shelf mount together. Share their in-flight page without extending
     // the catalog cache lifetime or tying a scrolled-away hero to the shelf.
     private val firstPage = AtomicReference<CompletableDeferred<List<TmdbCard>>?>()
@@ -105,8 +114,8 @@ object ExploreClient {
         val dateGte = if (movie) "primary_release_date.gte" else "first_air_date.gte"
         val dateLte = if (movie) "primary_release_date.lte" else "first_air_date.lte"
         val dateSort = if (movie) "primary_release_date.desc" else "first_air_date.desc"
-        fun local(sort: String, vararg extra: Pair<String, String>): suspend (Int) -> List<TmdbCard> = { page ->
-            val params = buildList {
+        fun local(sort: String, vararg extra: Pair<String, String>): Pair<() -> List<TmdbCard>?, suspend (Int) -> List<TmdbCard>> {
+            fun paramsFor(page: Int) = buildList {
                 add("sort_by" to sort)
                 if (lang != null && lang != "en") add("with_original_language" to lang)
                 else { add("with_origin_country" to region); if (lang != null) add("with_original_language" to lang) }
@@ -115,29 +124,42 @@ object ExploreClient {
                 addAll(extra)
                 add("page" to page.toString())
             }
-            tmdb("local/$path/" + params.joinToString("&") { it.first + "=" + it.second }, movie) { Tmdb.list("/discover/$path", movie, *params.toTypedArray()) }
+            fun keyFor(page: Int) = "tmdb/${if (movie) "m" else "t"}/local/$path/" + paramsFor(page).joinToString("&") { it.first + "=" + it.second }
+            val peek: () -> List<TmdbCard>? = { peekCache(keyFor(1)) }
+            val loader: suspend (Int) -> List<TmdbCard> = { page ->
+                val params = paramsFor(page)
+                cached(keyFor(page)) { Tmdb.list("/discover/$path", movie, *params.toTypedArray()) }
+            }
+            return peek to loader
         }
         val rows = ArrayList<ExploreRow>()
-        rows += ExploreRow(
-            "Trending ${label}in $country", "New and popular right now", ranked = genreId == null && serviceId == null,
-            loadPage = local("popularity.desc", dateGte to today.minusMonths(if (movie) 6L else 12L).toString(), dateLte to today.toString(), "vote_count.gte" to "3"),
-        )
+        local("popularity.desc", dateGte to today.minusMonths(if (movie) 6L else 12L).toString(), dateLte to today.toString(), "vote_count.gte" to "3").let { (peek, loader) ->
+            rows += ExploreRow("Trending ${label}in $country", "New and popular right now", ranked = genreId == null && serviceId == null, peek = peek, loadPage = loader)
+        }
         // in the cinemas of the country (TMDB answers for the region itself); it has no language filter, so it is left out when one is chosen
         if (movie && genreId == null && serviceId == null && lang == null) {
-            rows += ExploreRow("In cinemas in $country", "Playing now") { p -> tmdb("local/$region/nowplaying/$p", true) { Tmdb.list("/movie/now_playing", true, "region" to region, "page" to "$p") } }
+            rows += ExploreRow("In cinemas in $country", "Playing now", peek = { peekCache("tmdb/m/local/$region/nowplaying/1") }) { p ->
+                tmdb("local/$region/nowplaying/$p", true) { Tmdb.list("/movie/now_playing", true, "region" to region, "page" to "$p") }
+            }
         }
-        rows += ExploreRow("Most watched ${label}in $country", "All time, by number of votes", loadPage = local("vote_count.desc"))
-        rows += ExploreRow("Top rated ${label}in $country", "Best scores, with enough votes", loadPage = local("vote_average.desc", "vote_count.gte" to (if (lang != null) "150" else "300")))
-        rows += ExploreRow("New ${label}in $country", null, loadPage = local(dateSort, dateLte to today.toString(), "vote_count.gte" to "2"))
+        local("vote_count.desc").let { (peek, loader) ->
+            rows += ExploreRow("Most watched ${label}in $country", "All time, by number of votes", peek = peek, loadPage = loader)
+        }
+        local("vote_average.desc", "vote_count.gte" to (if (lang != null) "150" else "300")).let { (peek, loader) ->
+            rows += ExploreRow("Top rated ${label}in $country", "Best scores, with enough votes", peek = peek, loadPage = loader)
+        }
+        local(dateSort, dateLte to today.toString(), "vote_count.gte" to "2").let { (peek, loader) ->
+            rows += ExploreRow("New ${label}in $country", null, peek = peek, loadPage = loader)
+        }
         return rows
     }
 
     fun rows(kind: ExploreKind, genre: String?, service: String?, local: Boolean = false, language: String? = null): List<ExploreRow> {
         if (kind == ExploreKind.Anime) return listOf(
-            ExploreRow("Trending", "Rising this week", ranked = genre == null) { anilist("TRENDING_DESC", null, genre, it) },
-            ExploreRow("Airing now", "Episodes coming out") { anilist("POPULARITY_DESC", "RELEASING", genre, it) },
-            ExploreRow("Top rated", "Highest scores on AniList") { anilist("SCORE_DESC", null, genre, it) },
-            ExploreRow("Upcoming", "Not out yet") { anilist("POPULARITY_DESC", "NOT_YET_RELEASED", genre, it) },
+            ExploreRow("Trending", "Rising this week", ranked = genre == null, peek = { peekCache("al/TRENDING_DESC/null/$genre/1") }) { anilist("TRENDING_DESC", null, genre, it) },
+            ExploreRow("Airing now", "Episodes coming out", peek = { peekCache("al/POPULARITY_DESC/RELEASING/$genre/1") }) { anilist("POPULARITY_DESC", "RELEASING", genre, it) },
+            ExploreRow("Top rated", "Highest scores on AniList", peek = { peekCache("al/SCORE_DESC/null/$genre/1") }) { anilist("SCORE_DESC", null, genre, it) },
+            ExploreRow("Upcoming", "Not out yet", peek = { peekCache("al/POPULARITY_DESC/NOT_YET_RELEASED/$genre/1") }) { anilist("POPULARITY_DESC", "NOT_YET_RELEASED", genre, it) },
         )
         val movie = kind == ExploreKind.Movies
         if (local) return localRows(movie, genre, service, language)
@@ -147,40 +169,55 @@ object ExploreClient {
         val where = listOfNotNull(genre, service?.let { "on $it" }).joinToString(" ")
         if (genreId == null && serviceId == null) {
             val fallback = if (movie) "movie" else "series"
+            val kindTag = if (movie) "m" else "t"
+            fun peekList(key: String, backup: String?): () -> List<TmdbCard>? = {
+                peekCache("tmdb/$kindTag/$key/1") ?: backup?.let { peekCache("cm/$fallback/$it") }
+            }
             // page [p] of a TMDB list; Cinemeta stands in for page 1 only when TMDB cannot answer (it has no pages)
             suspend fun list(key: String, path: String, p: Int, backup: String?, vararg params: Pair<String, String>): List<TmdbCard> =
                 tmdb("$key/$p", movie) { Tmdb.list(path, movie, *params, "page" to "$p") }.ifEmpty { if (backup != null && p == 1) cinemeta(fallback, backup) else emptyList() }
             return if (movie) listOf(
-                ExploreRow("Trending today", "The most watched films right now", ranked = true) { list("trending", "/trending/movie/day", it, "top") },
-                ExploreRow("Popular", "What people are watching") { list("popular", "/movie/popular", it, "top", "region" to Tmdb.region) },
-                ExploreRow("In cinemas", "Playing now") { list("nowplaying", "/movie/now_playing", it, null, "region" to Tmdb.region) },
-                ExploreRow("Coming soon", "Releasing in the next weeks") { list("upcoming", "/movie/upcoming", it, null, "region" to Tmdb.region) },
-                ExploreRow("Top rated", "Best of all time") { list("toprated", "/movie/top_rated", it, "imdbRating") },
+                ExploreRow("Trending today", "The most watched films right now", ranked = true, peek = peekList("trending", "top")) { list("trending", "/trending/movie/day", it, "top") },
+                ExploreRow("Popular", "What people are watching", peek = peekList("popular", "top")) { list("popular", "/movie/popular", it, "top", "region" to Tmdb.region) },
+                ExploreRow("In cinemas", "Playing now", peek = peekList("nowplaying", null)) { list("nowplaying", "/movie/now_playing", it, null, "region" to Tmdb.region) },
+                ExploreRow("Coming soon", "Releasing in the next weeks", peek = peekList("upcoming", null)) { list("upcoming", "/movie/upcoming", it, null, "region" to Tmdb.region) },
+                ExploreRow("Top rated", "Best of all time", peek = peekList("toprated", "imdbRating")) { list("toprated", "/movie/top_rated", it, "imdbRating") },
             ) else listOf(
-                ExploreRow("Trending today", "The most watched series right now", ranked = true) { list("trending", "/trending/tv/day", it, "top") },
-                ExploreRow("Popular", "What people are watching") { list("popular", "/tv/popular", it, "top") },
-                ExploreRow("Airing today", "New episodes today") { list("airing", "/tv/airing_today", it, null) },
-                ExploreRow("On the air", "Running this week") { list("ontheair", "/tv/on_the_air", it, null) },
-                ExploreRow("Top rated", "Best of all time") { list("toprated", "/tv/top_rated", it, "imdbRating") },
+                ExploreRow("Trending today", "The most watched series right now", ranked = true, peek = peekList("trending", "top")) { list("trending", "/trending/tv/day", it, "top") },
+                ExploreRow("Popular", "What people are watching", peek = peekList("popular", "top")) { list("popular", "/tv/popular", it, "top") },
+                ExploreRow("Airing today", "New episodes today", peek = peekList("airing", null)) { list("airing", "/tv/airing_today", it, null) },
+                ExploreRow("On the air", "Running this week", peek = peekList("ontheair", null)) { list("ontheair", "/tv/on_the_air", it, null) },
+                ExploreRow("Top rated", "Best of all time", peek = peekList("toprated", "imdbRating")) { list("toprated", "/tv/top_rated", it, "imdbRating") },
             )
         }
         val today = LocalDate.now().toString()
-        fun discover(sort: String, vararg extra: Pair<String, String>): suspend (Int) -> List<TmdbCard> = { page ->
-            val params = buildList {
-                add("sort_by" to sort)
-                if (genreId != null) add("with_genres" to genreId.toString())
-                if (serviceId != null) { add("with_watch_providers" to serviceId.toString()); add("watch_region" to Tmdb.region); add("with_watch_monetization_types" to "flatrate|free|ads") }
-                addAll(extra)
-                add("page" to page.toString())
+        val kindTag = if (movie) "m" else "t"
+        fun discover(sort: String, vararg extra: Pair<String, String>): Pair<() -> List<TmdbCard>?, suspend (Int) -> List<TmdbCard>> {
+            val peek: () -> List<TmdbCard>? = { peekCache("tmdb/$kindTag/discover/$path/$genre/$service/$sort/1") }
+            val loader: suspend (Int) -> List<TmdbCard> = { page ->
+                val params = buildList {
+                    add("sort_by" to sort)
+                    if (genreId != null) add("with_genres" to genreId.toString())
+                    if (serviceId != null) { add("with_watch_providers" to serviceId.toString()); add("watch_region" to Tmdb.region); add("with_watch_monetization_types" to "flatrate|free|ads") }
+                    addAll(extra)
+                    add("page" to page.toString())
+                }
+                tmdb("discover/$path/$genre/$service/$sort/$page", movie) { Tmdb.list("/discover/$path", movie, *params.toTypedArray()) }
             }
-            tmdb("discover/$path/$genre/$service/$sort/$page", movie) { Tmdb.list("/discover/$path", movie, *params.toTypedArray()) }
+            return peek to loader
         }
+        val (pPop, lPop) = discover("popularity.desc")
+        val (pTop, lTop) = discover("vote_average.desc", "vote_count.gte" to "300")
+        val (pNew, lNew) = discover(if (movie) "primary_release_date.desc" else "first_air_date.desc", (if (movie) "primary_release_date.lte" else "first_air_date.lte") to today, "vote_count.gte" to "20")
         return listOf(
-            ExploreRow("Popular $where".trim(), null, loadPage = discover("popularity.desc")),
-            ExploreRow("Top rated $where".trim(), null, loadPage = discover("vote_average.desc", "vote_count.gte" to "300")),
-            ExploreRow("New $where".trim(), null, loadPage = discover(if (movie) "primary_release_date.desc" else "first_air_date.desc", (if (movie) "primary_release_date.lte" else "first_air_date.lte") to today, "vote_count.gte" to "20")),
+            ExploreRow("Popular $where".trim(), null, peek = pPop, loadPage = lPop),
+            ExploreRow("Top rated $where".trim(), null, peek = pTop, loadPage = lTop),
+            ExploreRow("New $where".trim(), null, peek = pNew, loadPage = lNew),
         )
     }
+
+    private fun peekCache(key: String): List<TmdbCard>? =
+        synchronized(cache) { cache[key] }?.takeIf { (at, _) -> System.currentTimeMillis() - at < TTL_MS }?.second
 
     private suspend fun cached(key: String, load: suspend () -> List<TmdbCard>): List<TmdbCard> {
         synchronized(cache) { cache[key] }?.let { (at, list) -> if (System.currentTimeMillis() - at < TTL_MS) return list }

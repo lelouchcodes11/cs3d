@@ -170,7 +170,9 @@ internal var exploreHeroShownSince = System.currentTimeMillis()
 /** The first five of the first list, large, rotating: backdrop, title, score and a button to look for it */
 @Composable
 internal fun ExploreHero(first: ExploreRow) {
-    val items by produceState<List<TmdbCard>>(emptyList(), first) {
+    val initial = remember(first) { first.peekCached()?.filter { it.backdrop != null }?.take(5).orEmpty() }
+    val items by produceState<List<TmdbCard>>(initial, first) {
+        if (value.isNotEmpty()) return@produceState
         value = runCatching { withContext(Dispatchers.IO) { first.load() } }.getOrDefault(emptyList()).filter { it.backdrop != null }.take(5)
     }
     if (items.isEmpty()) return
@@ -241,8 +243,10 @@ private fun FilterBox(title: String, all: String, items: List<String>, selected:
 @Composable
 internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
     var attempt by remember { mutableStateOf(0) }
+    val initial = remember(row, attempt) { if (attempt == 0) row.peekCached() else null }
     // null while loading, an empty list when it failed
-    val cards by produceState<List<TmdbCard>?>(null, row, attempt) {
+    val cards by produceState<List<TmdbCard>?>(initial, row, attempt) {
+        if (attempt == 0 && value != null) return@produceState
         value = null
         value = runCatching { withContext(Dispatchers.IO) { row.load() } }.getOrDefault(emptyList())
     }

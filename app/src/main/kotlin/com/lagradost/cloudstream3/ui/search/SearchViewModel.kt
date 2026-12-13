@@ -274,10 +274,17 @@ class SearchViewModel : ViewModel() {
             }
 
             refreshRepos()
+            val homeApi = com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage
             val chosen = repos.filter { a ->
                 (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch) &&
                     com.lagradost.desktop.core.Kids.allows(a.api)
-            }
+            }.sortedWith(
+                // desktop: launch pinned extensions and the current Home source first so top results arrive fastest
+                compareBy(
+                    { com.lagradost.desktop.net.ExtensionPriority.rank(it.name) },
+                    { if (it.name == homeApi) 0 else 1 },
+                )
+            )
             // desktop: every extension that answers is published at once, the ones still searching stay listed as pending
             val pending = LinkedHashSet(chosen.map { it.name })
             synchronized(expandableSearches) {
@@ -291,16 +298,15 @@ class SearchViewModel : ViewModel() {
 
             withContext(Dispatchers.IO) { // This interrupts UI otherwise
                 chosen.amap { a -> // Parallel
+                    val firstStartNs = System.nanoTime()
                     var search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
-                    // desktop: a provider that failed (timeout, dropped connection, busy host) is asked again, up to twice;
-                    // flaky hosts usually answer the second time, otherwise the user sees results from "some sources only"
-                    // A host name that does not exist (a dead IPTV playlist, a site that moved) is not flaky: asked again it fails the same way and the
-                    // source stayed "still searching" ~3 s longer on every search. The error text is a message and stack lines: only its first line is logged.
+                    // desktop: retry once on fast transient failures (< 5 s); do not spend 30+ s retrying slow/dead hosts twice
+                    val maxRetries = if (System.nanoTime() - firstStartNs >= 5_000_000_000L) 0 else 1
                     var attempt = 0
-                    while (search is Resource.Failure && attempt < 2 && currentSearchIndex == currentIndex && !noSuchHost(search.errorString)) {
+                    while (search is Resource.Failure && attempt < maxRetries && currentSearchIndex == currentIndex && !noSuchHost(search.errorString)) {
                         android.util.Log.w("SearchVM", "${a.name}: ${search.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(160)}, retrying")
                         attempt++
-                        kotlinx.coroutines.delay(700L * attempt)
+                        kotlinx.coroutines.delay(600L)
                         search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
                     }
                     if (search is Resource.Failure) android.util.Log.w("SearchVM", "${a.name} failed: ${search.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(200)}")
