@@ -32,7 +32,8 @@ private fun imageHeadersFor(headers: Map<String, String>?): NetworkHeaders {
 @Composable
 fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: Boolean = false): ImageRequest? {
     val context = coil3.compose.LocalPlatformContext.current
-    val crossfadeMs = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.imageCrossfadeMs
+    val crossfadeMs = com.lagradost.desktop.ui.fluent.LocalImageRenderPolicy.current?.imageCrossfadeMs
+        ?: com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.imageCrossfadeMs
     return remember(url, headers, inexact, crossfadeMs) {
         if (url.isNullOrBlank()) return@remember null
         ImageRequest.Builder(context)
@@ -115,8 +116,12 @@ internal fun buildSoftImageRequest(
 @Composable
 fun SoftImage(url: String?, headers: Map<String, String>? = null, modifier: Modifier = Modifier, alpha: Float = 1f, tiny: Boolean = false) {
     val context = coil3.compose.LocalPlatformContext.current
-    val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
-    val crossfadeMs = policy.imageCrossfadeMs
+    val renderPolicy = com.lagradost.desktop.ui.fluent.LocalImageRenderPolicy.current
+    val crossfadeMs = renderPolicy?.imageCrossfadeMs ?: com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.imageCrossfadeMs
+    // Tiny 10x14 ambient washes stretched full-screen look identically soft with bilinear (Low) at a fraction of the fragment cost.
+    val filterQuality = if (tiny) androidx.compose.ui.graphics.FilterQuality.Low else {
+        renderPolicy?.softImageFilterQuality ?: com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.softImageFilterQuality
+    }
     val request = remember(url, headers, tiny, crossfadeMs) {
         buildSoftImageRequest(context, url, headers, tiny, crossfadeMs)
     } ?: return
@@ -126,7 +131,7 @@ fun SoftImage(url: String?, headers: Map<String, String>? = null, modifier: Modi
         modifier = modifier,
         contentScale = ContentScale.Crop,
         alpha = alpha,
-        filterQuality = policy.softImageFilterQuality,
+        filterQuality = filterQuality,
     )
 }
 

@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -76,12 +77,15 @@ internal fun SkinTopBar(spec: SkinSpec) {
         Modifier
             .fillMaxWidth()
             .height(TopBarHeight)
-            .drawBehind {
-                // see-through over the artwork: a dark fade from the top, as the picture needs for the white text; solid once the page has scrolled
-                val fade = fadeState.value
+            .drawWithCache {
                 val reach = size.height + 40.dp.toPx()
-                if (fade < 0.99f) drawRect(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f * (1f - fade)), Color.Transparent), endY = reach), size = Size(size.width, reach))
-                if (fade > 0.01f) drawRect(c.bg.copy(alpha = fade))
+                val scrimBrush = Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent), endY = reach)
+                onDrawBehind {
+                    // see-through over the artwork: a dark fade from the top, as the picture needs for the white text; solid once the page has scrolled
+                    val fade = fadeState.value
+                    if (fade < 0.99f) drawRect(scrimBrush, size = Size(size.width, reach), alpha = 1f - fade)
+                    if (fade > 0.01f) drawRect(c.bg.copy(alpha = fade))
+                }
             },
     ) {
         // a narrow window (half a screen, a snapped one): the mark instead of the name, then icons instead of the links

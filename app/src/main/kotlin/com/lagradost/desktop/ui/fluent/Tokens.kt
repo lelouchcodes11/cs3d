@@ -309,17 +309,24 @@ object FluentSettings {
 
 @Composable
 fun FluentTheme(content: @Composable () -> Unit) {
-    // follow Windows while the app runs (skipped on Linux/macOS to avoid unnecessary polling and JNA calls)
+    val windowActive = DesktopLifecycle.windowActive
+    val mode = FluentSettings.themeMode
+    val accentOverrideSetting = FluentSettings.accentOverride
+    // Follow Windows theme/accent: WinChrome hooks WM_SETTINGCHANGE / WM_DWMCOLORIZATIONCOLORCHANGED
+    // for event-driven updates. Only refresh on focus regain (and 30 s fallback if WinChrome isn't hooked)
+    // when the app actually follows Windows theme or accent.
+    val needsSystemTheme = mode == ThemeMode.System || accentOverrideSetting == null
     if (DesktopPlatform.isWindows) {
-        LaunchedEffect(Unit) {
-            while (true) {
+        LaunchedEffect(windowActive, needsSystemTheme) {
+            if (!windowActive || !needsSystemTheme) return@LaunchedEffect
+            withContext(Dispatchers.IO) { WinTheme.refreshIfChanged() }
+            while (!com.lagradost.desktop.platform.WinChrome.enabled) {
+                delay(30_000)
                 withContext(Dispatchers.IO) { WinTheme.refreshIfChanged() }
-                delay(3000)
             }
         }
     }
     val revision = WinTheme.systemRevision
-    val mode = FluentSettings.themeMode
     // the interface of a special theme (Netflix, Prime Video, ...) is a dark one whatever the app mode is: its bars and banners are made for a dark page
     val systemDark = remember(revision) { WinTheme.cachedSystemIsDark }
     val dark = if (Skins.spec != null) true else when (mode) {
@@ -347,10 +354,16 @@ fun FluentTheme(content: @Composable () -> Unit) {
     val darkColors = remember(dark, colors, accent, black, preset, btnOverride, tintStrength) { if (dark) colors else fluentColors(true, accent, btnOverride).themed(preset, tintStrength) }
     val type = remember { fluentType(FluentFonts.text) }
     val transition = rememberInfiniteTransition(label = "GlobalSharedTransition")
-    val windowActive = DesktopLifecycle.windowActive
     val motion = Appearance.motion
     val light = Appearance.light
     val softwareRenderer = Graphics.isSoftwareRenderer
+    val imageRenderPolicy = remember(motion, light, softwareRenderer) {
+        ImageRenderPolicy(
+            motion = motion,
+            light = light,
+            softwareRenderer = softwareRenderer,
+        )
+    }
     val motionPolicy = remember(windowActive, motion, light, softwareRenderer) {
         UiMotionPolicy(
             windowActive = windowActive,
@@ -365,10 +378,35 @@ fun FluentTheme(content: @Composable () -> Unit) {
         LocalFluentType provides type,
         LocalSharedInfiniteTransition provides transition,
         LocalHasSharedInfiniteTransition provides true,
+        LocalImageRenderPolicy provides imageRenderPolicy,
         LocalUiMotionPolicy provides motionPolicy,
         content = content,
     )
 }
+
+/**
+ * Window-focus-independent image/backdrop rendering policy so Alt-Tab focus changes do not
+ * invalidate and recompose every mounted [com.lagradost.desktop.ui.components.RemoteImage] and
+ * [com.lagradost.desktop.ui.components.SoftImage].
+ */
+@Immutable
+data class ImageRenderPolicy(
+    val motion: Motion,
+    val light: Boolean,
+    val softwareRenderer: Boolean = false,
+) {
+    val imageCrossfadeMs: Int
+        get() = if (motion == Motion.Off || light || softwareRenderer) 0 else UiMotionPolicy.DEFAULT_IMAGE_CROSSFADE_MS
+
+    val softImageFilterQuality: FilterQuality
+        get() = if (light || softwareRenderer) FilterQuality.Low else FilterQuality.High
+
+    companion object {
+        val Default = ImageRenderPolicy(motion = Motion.Full, light = false, softwareRenderer = false)
+    }
+}
+
+val LocalImageRenderPolicy = compositionLocalOf<ImageRenderPolicy?> { null }
 
 /**
  * Centralized desktop motion, rendering, and window-lifecycle policy derived from [DesktopLifecycle],

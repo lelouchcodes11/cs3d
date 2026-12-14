@@ -33,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -273,9 +274,11 @@ fun SkinShelfArrow(glyph: String, modifier: Modifier = Modifier, onClick: () -> 
     val stripState = animateFloatAsState(if (hovered) 0.85f else 0.55f, FluentMotion.tweenIn(160), label = "shelfArrow")
     Box(
         modifier.fillMaxHeight().width(46.dp)
-            .drawBehind {
-                val strip = stripState.value
-                drawRect(Brush.horizontalGradient(if (start) listOf(c.bg.copy(alpha = strip), Color.Transparent) else listOf(Color.Transparent, c.bg.copy(alpha = strip))))
+            .drawWithCache {
+                val brush = Brush.horizontalGradient(if (start) listOf(c.bg, Color.Transparent) else listOf(Color.Transparent, c.bg))
+                onDrawBehind {
+                    drawRect(brush, alpha = stripState.value)
+                }
             }
             .fluentClickable(source, true, RoundedCornerShape(0.dp), Role.Button, onClick),
         contentAlignment = if (start) Alignment.CenterStart else Alignment.CenterEnd,

@@ -24,6 +24,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.layout.boundsInWindow
@@ -62,6 +63,7 @@ import com.lagradost.desktop.ui.shell.ShellState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.awt.Dimension
 
@@ -163,20 +165,19 @@ fun ApplicationScope.NativeWindow() {
                     delay(25)
                 }
             }
-            // Compose can recreate its canvas. Refresh both hooks together, without waiting for the
-            // touch worker on the UI thread or enumerating hidden windows every two seconds.
-            LaunchedEffect(window) {
-                if (!DesktopPlatform.isWindows) return@LaunchedEffect
-                var first = true
+            // Compose can recreate its canvas. Refresh both hooks when active/restored instead of
+            // enumerating child HWNDs every 2 seconds while idle, unfocused, or minimized.
+            val windowActiveForHooks = com.lagradost.desktop.DesktopLifecycle.windowActive
+            LaunchedEffect(window, windowActiveForHooks) {
+                if (!DesktopPlatform.isWindows || !windowActiveForHooks) return@LaunchedEffect
                 while (true) {
                     if (window.isShowing && !state.isMinimized) {
-                        if (!first && com.lagradost.desktop.platform.WinChrome.enabled) {
+                        if (com.lagradost.desktop.platform.WinChrome.enabled) {
                             com.lagradost.desktop.platform.WinChrome.refreshChildren(window)
                         }
                         com.lagradost.desktop.platform.WindowsTouch.installAsync(window)
-                        first = false
                     }
-                    delay(2000)
+                    delay(10_000)
                 }
             }
             // tracker changes that could not be sent last time (service down, offline) are tried again, a minute after the start
@@ -290,14 +291,7 @@ fun ApplicationScope.NativeWindow() {
                             // a profile with a PIN that nobody unlocked yet: its pages stay hidden (under the PIN pad and the profile picker)
                             com.lagradost.desktop.ui.shell.LockCover()
                             // the page dims for a moment before a video page takes its place (see Navigator.go)
-                            run {
-                                val entering = com.lagradost.desktop.core.Navigator.enteringPlayer
-                                val dim by androidx.compose.animation.core.animateFloatAsState(
-                                    if (entering) 1f else 0f,
-                                    if (entering) androidx.compose.animation.core.tween(com.lagradost.desktop.ui.fluent.FluentMotion.ms(com.lagradost.desktop.core.Navigator.ENTER_PLAYER_MS).coerceAtLeast(1), easing = androidx.compose.animation.core.LinearOutSlowInEasing) else androidx.compose.animation.core.snap(),
-                                )
-                                if (dim > 0f) Box(Modifier.fillMaxSize().background((if (com.lagradost.desktop.ui.fluent.Fluent.colors.dark) com.lagradost.desktop.ui.fluent.Fluent.colors.bg else androidx.compose.ui.graphics.Color(0xFF0E0F13)).copy(alpha = dim)))
-                            }
+                            PlayerEntryDimOverlay()
                             // the native video player draws these in its controls window (this layer is behind the video then)
                             if (!com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive) {
                                 com.lagradost.desktop.ui.FluentRequestDialogs()
@@ -319,6 +313,32 @@ fun ApplicationScope.NativeWindow() {
             }
         }
     }
+}
+
+/** Isolated overlay so animating [Navigator.enteringPlayer] never recomposes root [AppShell]. */
+@Composable
+private fun PlayerEntryDimOverlay() {
+    val entering = com.lagradost.desktop.core.Navigator.enteringPlayer
+    val dimState = androidx.compose.animation.core.animateFloatAsState(
+        if (entering) 1f else 0f,
+        if (entering) androidx.compose.animation.core.tween(
+            com.lagradost.desktop.ui.fluent.FluentMotion.ms(com.lagradost.desktop.core.Navigator.ENTER_PLAYER_MS).coerceAtLeast(1),
+            easing = androidx.compose.animation.core.LinearOutSlowInEasing,
+        ) else androidx.compose.animation.core.snap(),
+        label = "enterPlayerDim",
+    )
+    if (!entering && dimState.value <= 0f) return
+    val dimColor = if (com.lagradost.desktop.ui.fluent.Fluent.colors.dark) {
+        com.lagradost.desktop.ui.fluent.Fluent.colors.bg
+    } else {
+        androidx.compose.ui.graphics.Color(0xFF0E0F13)
+    }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = dimState.value }
+            .background(dimColor),
+    )
 }
 
 /** Window wide shortcuts of the native UI */
@@ -546,7 +566,15 @@ private suspend fun watchSceneSize(
     var heals = 0
     while (true) {
         val elapsed = System.currentTimeMillis() - opened
-        delay(sceneSizePollDelayMs(elapsed))
+        // After startup completes, suspend completely while minimized (0 wakeups) and back off when unfocused.
+        if (elapsed >= 20_000L && com.lagradost.desktop.DesktopLifecycle.windowMinimized) {
+            badPolls = 0; heals = 0
+            snapshotFlow { !com.lagradost.desktop.DesktopLifecycle.windowMinimized }.first { it }
+            continue
+        }
+        val baseDelay = sceneSizePollDelayMs(elapsed)
+        val pollDelay = if (elapsed >= 20_000L && !com.lagradost.desktop.DesktopLifecycle.windowActive) 2_000L else baseDelay
+        delay(pollDelay)
         val native = chrome.clientSize()
         val size = scene()
         val off = native != null && !chrome.fullscreen && !chrome.pip &&

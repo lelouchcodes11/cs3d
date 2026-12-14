@@ -55,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -885,15 +886,17 @@ internal fun PauseInfo(s: PlayerSession, show: Boolean) {
         Box(
             Modifier.fillMaxSize()
                 .graphicsLayer { alpha = (p.value * 1.6f).coerceIn(0f, 1f) }
-                .drawBehind {
-                    drawRect(Color(0x52000000))
-                    drawRect(
-                        Brush.radialGradient(
-                            0.55f to Color.Transparent, 1f to Color(0xB3000000),
-                            center = Offset(size.width / 2f, size.height / 2f), radius = maxOf(size.width, size.height) * 0.75f,
-                        ),
+                .drawWithCache {
+                    val vignette = Brush.radialGradient(
+                        0.55f to Color.Transparent, 1f to Color(0xB3000000),
+                        center = Offset(size.width / 2f, size.height / 2f), radius = maxOf(size.width, size.height) * 0.75f,
                     )
-                    drawRect(Brush.horizontalGradient(0f to Color(0xCC000000), 0.55f to Color(0x66000000), 0.9f to Color.Transparent))
+                    val sideShade = Brush.horizontalGradient(0f to Color(0xCC000000), 0.55f to Color(0x66000000), 0.9f to Color.Transparent)
+                    onDrawBehind {
+                        drawRect(Color(0x52000000))
+                        drawRect(vignette)
+                        drawRect(sideShade)
+                    }
                 },
         )
         Column(

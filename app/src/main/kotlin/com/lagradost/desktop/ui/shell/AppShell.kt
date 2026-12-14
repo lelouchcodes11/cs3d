@@ -314,11 +314,14 @@ fun AppShell() {
 internal fun AmbientBackdrop() {
     val c = Fluent.colors
     if (Appearance.backdrop != Backdrop.Ambient) return
-    val policy = LocalUiMotionPolicy.current
-    if (!policy.light && !policy.softwareRenderer) {
+    val renderPolicy = com.lagradost.desktop.ui.fluent.LocalImageRenderPolicy.current
+    val light = renderPolicy?.light ?: LocalUiMotionPolicy.current.light
+    val softwareRenderer = renderPolicy?.softwareRenderer ?: LocalUiMotionPolicy.current.softwareRenderer
+    val crossfadeMs = renderPolicy?.imageCrossfadeMs ?: LocalUiMotionPolicy.current.imageCrossfadeMs
+    if (!light && !softwareRenderer) {
         Crossfade(
             ShellState.ambientUrl,
-            animationSpec = if (policy.imageCrossfadeMs == 0) snap() else FluentMotion.tweenStd(700),
+            animationSpec = if (crossfadeMs == 0) snap() else FluentMotion.tweenStd(700),
             label = "ambient",
         ) { url ->
             if (url != null) SoftImage(

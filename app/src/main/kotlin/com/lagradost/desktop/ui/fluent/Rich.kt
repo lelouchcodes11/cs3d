@@ -363,7 +363,7 @@ fun FeaturedStrip(count: Int, selected: Int, progress: () -> Float, image: (Int)
             val hovered by source.collectIsHoveredAsState()
             val closed = base(i) * squeeze
             val width = animateDpAsState(if (on) 168.dp else closed, spec, label = "stripW")
-            val dim by animateFloatAsState(if (on) 0f else if (hovered) 0.2f else 0.45f, FluentMotion.tweenIn(140), label = "stripDim")
+            val dimState = animateFloatAsState(if (on) 0f else if (hovered) 0.2f else 0.45f, FluentMotion.tweenIn(140), label = "stripDim")
             val shape = RoundedCornerShape(14.dp)
             val (url, headers) = image(i)
             val title = label(i)
@@ -384,7 +384,7 @@ fun FeaturedStrip(count: Int, selected: Int, progress: () -> Float, image: (Int)
                     .fluentClickable(source, true, shape, Role.Button) { onSelect(i) },
             ) {
                 RemoteImage(url, headers, null, Modifier.fillMaxSize(), ContentScale.Crop, onSize = { w, h -> if (url != null && h > 0) ratios[url] = w.toFloat() / h })
-                Box(Modifier.fillMaxSize().graphicsLayer { alpha = dim }.background(Color.Black))
+                Box(Modifier.fillMaxSize().graphicsLayer { alpha = dimState.value }.background(Color.Black))
                 if (on) {
                     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xCC000000))))
                     title.takeIf { it.isNotBlank() }?.let { name ->

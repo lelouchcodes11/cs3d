@@ -71,7 +71,6 @@ fun Modifier.shimmer(): Modifier {
     val phaseState = shimmerPhase()
     return this.drawBehind {
         val phase = phaseState.value
-        val x = (phase * 2f - 0.5f) * size.width
         // Light mode: a grey block with a white glint (a white card on the pale page left the skeleton of a loading banner invisible)
         // dark: a lit block you can see on the black page (the card tint, 4 % white, was close to invisible on it)
         // a flat block that breathes (no band of light sweeping over it)
