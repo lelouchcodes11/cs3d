@@ -70,8 +70,10 @@ object Warmups {
     }
 
     private fun warmResources() {
-        // the XML files of the app's strings (a page's first string waited for them)
-        timed("resources") { DesktopBootstrap.resourceIndex().warm(AndroidRuntime.context.resources.configuration) }
+        // the compiled non-style value chunks of the app's strings (skipped in low-end PC mode; styles load lazily on demand)
+        if (!com.lagradost.desktop.ui.fluent.Appearance.light) {
+            timed("resources") { DesktopBootstrap.resourceIndex().warm(AndroidRuntime.context.resources.configuration) }
+        }
     }
 
     private fun warmSavedData() {

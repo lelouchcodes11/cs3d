@@ -419,17 +419,38 @@ public class Resources {
     public final class Theme {
         final Resources mResources;
         final java.util.Map<Integer, TypedValue> mAttrs = new java.util.HashMap<>();
+        private java.util.List<Integer> mPendingStyleIds;
+        private java.util.List<Boolean> mPendingStyleForces;
 
         Theme(Resources res) {
             mResources = res;
             ResourceSupport.applyDefaultTheme(this);
         }
 
+        private void flushPendingStyles() {
+            if (mPendingStyleIds == null || mPendingStyleIds.isEmpty()) return;
+            java.util.List<Integer> ids = mPendingStyleIds;
+            java.util.List<Boolean> forces = mPendingStyleForces;
+            mPendingStyleIds = null;
+            mPendingStyleForces = null;
+            for (int i = 0; i < ids.size(); i++) {
+                ResourceSupport.applyStyle(this, ids.get(i), forces.get(i));
+            }
+        }
+
         public void applyStyle(int resId, boolean force) {
-            ResourceSupport.applyStyle(this, resId, force);
+            if (mPendingStyleIds == null) {
+                mPendingStyleIds = new java.util.ArrayList<>(4);
+                mPendingStyleForces = new java.util.ArrayList<>(4);
+            }
+            mPendingStyleIds.add(resId);
+            mPendingStyleForces.add(force);
         }
 
         public void setTo(Theme other) {
+            other.flushPendingStyles();
+            mPendingStyleIds = null;
+            mPendingStyleForces = null;
             mAttrs.clear();
             mAttrs.putAll(other.mAttrs);
         }
@@ -444,6 +465,7 @@ public class Resources {
         }
 
         public boolean resolveAttribute(int resid, TypedValue outValue, boolean resolveRefs) {
+            flushPendingStyles();
             TypedValue v = mAttrs.get(resid);
             if (v == null) return false;
             outValue.type = v.type;
@@ -456,14 +478,17 @@ public class Resources {
         }
 
         public TypedArray obtainStyledAttributes(int[] attrs) {
+            flushPendingStyles();
             return TypedArray.fromTheme(mResources, this, null, attrs);
         }
 
         public TypedArray obtainStyledAttributes(int resId, int[] attrs) throws NotFoundException {
+            flushPendingStyles();
             return TypedArray.fromTheme(mResources, this, null, attrs);
         }
 
         public TypedArray obtainStyledAttributes(android.util.AttributeSet set, int[] attrs, int defStyleAttr, int defStyleRes) {
+            flushPendingStyles();
             return TypedArray.fromTheme(mResources, this, set, attrs);
         }
 

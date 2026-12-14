@@ -16,6 +16,9 @@ kotlin {
             "-Xno-call-assertions",
             "-Xno-param-assertions",
             "-Xno-receiver-assertions",
+            "-Xlambdas=class",
+            "-Xsam-conversions=class",
+            "-Xstring-concat=inline",
         )
     }
 }

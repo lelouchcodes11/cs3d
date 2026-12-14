@@ -1,6 +1,10 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.w3c.dom.Element
+import org.w3c.dom.Node
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
@@ -84,6 +88,223 @@ abstract class GenerateAndroidR : DefaultTask() {
     /** One res/ tree: entries relative to res/ ("drawable-v21/x.xml") with their bytes */
     private class Source(val tag: String, val entries: List<Pair<String, () -> ByteArray>>)
 
+    private sealed class RawValueEntry {
+        class Str(val text: String) : RawValueEntry()
+        class Plurals(val items: List<Pair<String, String>>) : RawValueEntry()
+        class Arr(val isInt: Boolean, val items: List<String>) : RawValueEntry()
+        class Typed(val raw: String) : RawValueEntry()
+        class BoolVal(val raw: String) : RawValueEntry()
+    }
+
+    private class RawStyleEntry(
+        val parentName: String?,
+        val items: List<Pair<String, String>>,
+    )
+
+    private class ParsedQualifiers(
+        val language: String?, val region: String?, val night: Boolean?, val version: Int,
+        val orientation: Int, val sw: Int, val w: Int, val h: Int,
+    )
+
+    private fun parseQualifiers(folder: String): ParsedQualifiers? {
+        var language: String? = null
+        var region: String? = null
+        var night: Boolean? = null
+        var version = 0
+        var orientation = 0
+        var sw = 0
+        var w = 0
+        var h = 0
+        val parts = folder.split('-').drop(1)
+        var i = 0
+        while (i < parts.size) {
+            val q = parts[i]
+            when {
+                q.startsWith("b+") -> {
+                    val sub = q.removePrefix("b+").split('+')
+                    language = sub[0]
+                    region = sub.getOrNull(1)
+                }
+                q.matches(Regex("[a-z]{2,3}")) && language == null && q !in setOf("land", "port", "night", "notnight", "ldltr", "ldrtl", "car", "desk", "watch", "television", "appliance", "vrheadset") -> {
+                    language = q
+                    if (i + 1 < parts.size && parts[i + 1].matches(Regex("r[A-Z]{2}"))) {
+                        region = parts[i + 1].drop(1)
+                        i++
+                    }
+                }
+                q == "night" -> night = true
+                q == "notnight" -> night = false
+                q == "land" -> orientation = 2 // Configuration.ORIENTATION_LANDSCAPE
+                q == "port" -> orientation = 1 // Configuration.ORIENTATION_PORTRAIT
+                q == "ldltr" -> {}
+                q.matches(Regex("v\\d+")) -> version = q.drop(1).toInt()
+                q.matches(Regex("sw\\d+dp")) -> sw = q.drop(2).dropLast(2).toInt()
+                q.matches(Regex("w\\d+dp")) -> w = q.drop(1).dropLast(2).toInt()
+                q.matches(Regex("h\\d+dp")) -> h = q.drop(1).dropLast(2).toInt()
+                q in setOf("normal", "long", "notlong", "notround", "nokeys", "finger", "keyshidden") -> {}
+                else -> return null
+            }
+            i++
+        }
+        return ParsedQualifiers(language, region, night, version, orientation, sw, w, h)
+    }
+
+    private fun textOf(e: Element): String {
+        val raw = StringBuilder()
+        fun collect(n: Node) {
+            when (n.nodeType) {
+                Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> raw.append(n.nodeValue)
+                Node.ELEMENT_NODE -> {
+                    val children = n.childNodes
+                    for (i in 0 until children.length) collect(children.item(i))
+                }
+            }
+        }
+        val children = e.childNodes
+        for (i in 0 until children.length) collect(children.item(i))
+        return aapt(raw.toString())
+    }
+
+    private fun aapt(s: String): String {
+        val out = StringBuilder(s.length)
+        var inQuotes = false
+        var lastWasSpace = false
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            when {
+                c == '\\' && i + 1 < s.length -> {
+                    val n = s[i + 1]
+                    i++
+                    when (n) {
+                        'n' -> out.append('\n')
+                        't' -> out.append('\t')
+                        'u' -> if (i + 4 < s.length) {
+                            out.append(s.substring(i + 1, i + 5).toInt(16).toChar())
+                            i += 4
+                        }
+                        else -> out.append(n)
+                    }
+                    lastWasSpace = false
+                }
+                c == '"' -> inQuotes = !inQuotes
+                !inQuotes && c.isWhitespace() -> {
+                    if (!lastWasSpace) out.append(' ')
+                    lastWasSpace = true
+                }
+                else -> {
+                    out.append(c)
+                    lastWasSpace = false
+                }
+            }
+            i++
+        }
+        return out.toString().trim()
+    }
+
+    private fun writeBinString(out: DataOutputStream, s: String) {
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        out.writeInt(bytes.size)
+        out.write(bytes)
+    }
+
+    private fun parseColorOrNull(s: String): Int? {
+        val hex = s.removePrefix("#")
+        fun hexDigit(c: Char): Int = Character.digit(c, 16)
+        return when (hex.length) {
+            3 -> {
+                val r = hexDigit(hex[0]); val g = hexDigit(hex[1]); val b = hexDigit(hex[2])
+                if (r < 0 || g < 0 || b < 0) null
+                else (0xff shl 24) or (r * 17 shl 16) or (g * 17 shl 8) or (b * 17)
+            }
+            4 -> {
+                val a = hexDigit(hex[0]); val r = hexDigit(hex[1]); val g = hexDigit(hex[2]); val b = hexDigit(hex[3])
+                if (a < 0 || r < 0 || g < 0 || b < 0) null
+                else (a * 17 shl 24) or (r * 17 shl 16) or (g * 17 shl 8) or (b * 17)
+            }
+            6 -> hex.toIntOrNull(16)?.let { (0xff shl 24) or it }
+            8 -> hex.toLongOrNull(16)?.toInt()
+            else -> null
+        }
+    }
+
+    private val dimenRegex = Regex("^(-?[0-9]*\\.?[0-9]+)\\s*(dp|dip|sp|px|pt|in|mm)$")
+
+    private fun parseDimensionOrNull(s: String): Pair<Float, Int>? {
+        val m = dimenRegex.find(s) ?: return null
+        val unit = when (m.groupValues[2]) {
+            "dp", "dip" -> 1 // TypedValue.COMPLEX_UNIT_DIP
+            "sp" -> 2        // TypedValue.COMPLEX_UNIT_SP
+            "pt" -> 3        // TypedValue.COMPLEX_UNIT_PT
+            "in" -> 4        // TypedValue.COMPLEX_UNIT_IN
+            "mm" -> 5        // TypedValue.COMPLEX_UNIT_MM
+            else -> 0        // TypedValue.COMPLEX_UNIT_PX
+        }
+        return m.groupValues[1].toFloat() to unit
+    }
+
+    private fun writeEncodedValue(out: DataOutputStream, raw: String, allIds: Map<String, Int>) {
+        // Tag constants must match IndexedResourceTable
+        val tagColor = 6
+        val tagDimen = 7
+        val tagInteger = 8
+        val tagBool = 9
+        val tagRef = 10
+        val tagFwRef = 11
+        val tagAttr = 12
+        val tagFwAttr = 13
+        val tagRawString = 14
+
+        if (raw.startsWith("@")) {
+            if (raw == "@null" || raw == "@empty") {
+                out.writeByte(tagRef); out.writeInt(0); return
+            }
+            val body = raw.removePrefix("@").removePrefix("+").removePrefix("*")
+            if (body.startsWith("android:")) {
+                val ref = body.removePrefix("android:")
+                out.writeByte(tagFwRef)
+                writeBinString(out, ref.substringBefore('/'))
+                writeBinString(out, ref.substringAfter('/'))
+                writeBinString(out, raw)
+                return
+            }
+            val ref = body.substringAfter(':')
+            val id = allIds[ref.substringBefore('/') + "/" + ref.substringAfter('/').replace('.', '_')] ?: 0
+            if (id != 0) {
+                out.writeByte(tagRef); out.writeInt(id)
+            } else {
+                out.writeByte(tagRawString); writeBinString(out, raw)
+            }
+            return
+        }
+        if (raw.startsWith("?")) {
+            val body = raw.removePrefix("?")
+            val name = body.substringAfterLast('/').substringAfterLast(':')
+            if (body.startsWith("android:")) {
+                out.writeByte(tagFwAttr); writeBinString(out, name)
+            } else {
+                out.writeByte(tagAttr); out.writeInt(allIds["attr/$name"] ?: 0)
+            }
+            return
+        }
+        if (raw.startsWith("#")) {
+            val argb = parseColorOrNull(raw)
+            if (argb != null) {
+                out.writeByte(tagColor); out.writeInt(argb); return
+            }
+        }
+        parseDimensionOrNull(raw)?.let { (v, unit) ->
+            out.writeByte(tagDimen); out.writeFloat(v); out.writeByte(unit); return
+        }
+        raw.toIntOrNull()?.let {
+            out.writeByte(tagInteger); out.writeInt(it); return
+        }
+        if (raw == "true" || raw == "false") {
+            out.writeByte(tagBool); out.writeByte(if (raw == "true") 1 else 0); return
+        }
+        out.writeByte(tagRawString); writeBinString(out, raw)
+    }
+
     @TaskAction
     fun generate() {
         val sources = ArrayList<Source>()
@@ -97,6 +318,7 @@ abstract class GenerateAndroidR : DefaultTask() {
         }
         val res = resDir.get().asFile
         sources.add(Source("app", res.walkTopDown().filter { it.isFile && !it.name.startsWith(".") && it.parentFile.parentFile == res }
+            .sortedBy { "${it.parentFile.name}/${it.name}" }
             .map { f -> "${f.parentFile.name}/${f.name}" to { f.readBytes() } }.toList()))
 
         val out = File(resourceOut.get().asFile, "android-res")
@@ -105,10 +327,50 @@ abstract class GenerateAndroidR : DefaultTask() {
         val names = typeIds.keys.associateWith { sortedSetOf<String>() }.toMutableMap()
         val styleables = LinkedHashMap<String, MutableList<String>>() // name -> attr refs ("android:x" or "x")
         val files = HashMap<String, MutableList<String>>() // "type/name" -> packaged paths
-        val valueFiles = sortedMapOf<String, MutableList<String>>() // values dir -> files
+        val folderValues = sortedMapOf<String, LinkedHashMap<String, RawValueEntry>>() // dir -> ("type/name" -> value)
+        val folderStyles = sortedMapOf<String, LinkedHashMap<String, RawStyleEntry>>() // dir -> (name -> style)
+        val attrFormats = LinkedHashMap<String, LinkedHashMap<String, Int>>() // default values/ attr enum/flag maps
         val dbf = javax.xml.parsers.DocumentBuilderFactory.newInstance()
         dbf.isNamespaceAware = true
+        val builder = dbf.newDocumentBuilder()
         val idRef = Regex("@\\+id/([A-Za-z0-9_.]+)")
+
+        fun extractPlurals(el: Element): RawValueEntry.Plurals {
+            val items = el.getElementsByTagName("item")
+            val list = ArrayList<Pair<String, String>>(items.length)
+            for (k in 0 until items.length) {
+                val item = items.item(k) as Element
+                list.add(item.getAttribute("quantity") to textOf(item))
+            }
+            return RawValueEntry.Plurals(list)
+        }
+
+        fun extractArray(el: Element, isInt: Boolean): RawValueEntry.Arr {
+            val items = el.getElementsByTagName("item")
+            val list = ArrayList<String>(items.length)
+            for (k in 0 until items.length) {
+                list.add(textOf(items.item(k) as Element))
+            }
+            return RawValueEntry.Arr(isInt, list)
+        }
+
+        fun extractStyle(el: Element): RawStyleEntry {
+            val rawParent = if (el.hasAttribute("parent")) el.getAttribute("parent") else null
+            val parentName = when {
+                rawParent != null -> rawParent.takeIf { s -> s.isNotEmpty() }
+                    ?.removePrefix("@style/")?.removePrefix("@android:style/")?.removePrefix("android:")
+                    ?.takeIf { !rawParent.contains("android:") }
+                el.getAttribute("name").contains('.') -> el.getAttribute("name").substringBeforeLast('.')
+                else -> null
+            }
+            val items = el.getElementsByTagName("item")
+            val pairs = ArrayList<Pair<String, String>>(items.length)
+            for (k in 0 until items.length) {
+                val item = items.item(k) as Element
+                pairs.add(item.getAttribute("name") to item.textContent.trim())
+            }
+            return RawStyleEntry(parentName, pairs)
+        }
 
         for (src in sources) {
             for ((rel, bytes) in src.entries) {
@@ -116,35 +378,76 @@ abstract class GenerateAndroidR : DefaultTask() {
                 val file = rel.substringAfter('/')
                 val type = dir.substringBefore('-')
                 if (type == "values") {
-                    val target = if (src.tag == "app") file else "${src.tag}.xml"
                     val data = bytes()
-                    File(out, "$dir/$target").apply { parentFile.mkdirs() }.writeBytes(data)
-                    valueFiles.getOrPut(dir) { ArrayList() }.let { if (target !in it) it.add(target) }
                     val doc = try {
-                        dbf.newDocumentBuilder().parse(ByteArrayInputStream(data))
+                        builder.parse(ByteArrayInputStream(data))
                     } catch (e: Exception) {
                         continue
                     }
+                    if (dir == "values") {
+                        val attrs = doc.getElementsByTagName("attr")
+                        for (i in 0 until attrs.length) {
+                            val a = attrs.item(i) as Element
+                            val values = LinkedHashMap<String, Int>()
+                            val kids = a.childNodes
+                            for (j in 0 until kids.length) {
+                                val k = kids.item(j) as? Element ?: continue
+                                if (k.tagName != "enum" && k.tagName != "flag") continue
+                                val v = k.getAttribute("value").trim()
+                                values[k.getAttribute("name")] = (if (v.startsWith("0x") || v.startsWith("0X")) v.substring(2).toLong(16) else v.toLong()).toInt()
+                            }
+                            if (values.isNotEmpty()) attrFormats[a.getAttribute("name").substringAfter(':')] = values
+                        }
+                    }
+                    val dirVals = folderValues.getOrPut(dir) { LinkedHashMap() }
+                    val dirStyles = folderStyles.getOrPut(dir) { LinkedHashMap() }
                     val nodes = doc.documentElement.childNodes
                     for (i in 0 until nodes.length) {
-                        val e = nodes.item(i) as? org.w3c.dom.Element ?: continue
+                        val e = nodes.item(i) as? Element ?: continue
                         val n = e.getAttribute("name").replace('.', '_')
                         if (n.isEmpty()) continue
                         when (e.tagName) {
-                            "string" -> names["string"]!!.add(n)
-                            "plurals" -> names["plurals"]!!.add(n)
-                            "string-array", "integer-array", "array" -> names["array"]!!.add(n)
-                            "color" -> names["color"]!!.add(n)
-                            "dimen" -> names["dimen"]!!.add(n)
-                            "integer" -> names["integer"]!!.add(n)
-                            "bool" -> names["bool"]!!.add(n)
-                            "fraction" -> names["fraction"]!!.add(n)
-                            "style" -> names["style"]!!.add(n)
+                            "string" -> {
+                                names["string"]!!.add(n)
+                                dirVals["string/$n"] = RawValueEntry.Str(textOf(e))
+                            }
+                            "plurals" -> {
+                                names["plurals"]!!.add(n)
+                                dirVals["plurals/$n"] = extractPlurals(e)
+                            }
+                            "string-array", "integer-array", "array" -> {
+                                names["array"]!!.add(n)
+                                dirVals["array/$n"] = extractArray(e, e.tagName == "integer-array")
+                            }
+                            "color" -> {
+                                names["color"]!!.add(n)
+                                dirVals["color/$n"] = RawValueEntry.Typed(e.textContent.trim())
+                            }
+                            "dimen" -> {
+                                names["dimen"]!!.add(n)
+                                dirVals["dimen/$n"] = RawValueEntry.Typed(e.textContent.trim())
+                            }
+                            "integer" -> {
+                                names["integer"]!!.add(n)
+                                dirVals["integer/$n"] = RawValueEntry.Typed(e.textContent.trim())
+                            }
+                            "bool" -> {
+                                names["bool"]!!.add(n)
+                                dirVals["bool/$n"] = RawValueEntry.BoolVal(e.textContent.trim())
+                            }
+                            "fraction" -> {
+                                names["fraction"]!!.add(n)
+                                dirVals["fraction/$n"] = RawValueEntry.Typed(e.textContent.trim())
+                            }
+                            "style" -> {
+                                names["style"]!!.add(n)
+                                dirStyles[n] = extractStyle(e)
+                            }
                             "attr" -> {
                                 if (!e.getAttribute("name").contains(':')) names["attr"]!!.add(n)
                                 val children = e.childNodes
                                 for (j in 0 until children.length) {
-                                    val c = children.item(j) as? org.w3c.dom.Element ?: continue
+                                    val c = children.item(j) as? Element ?: continue
                                     if (c.tagName == "enum" || c.tagName == "flag") {
                                         val cn = c.getAttribute("name").replace('.', '_')
                                         if (cn.isNotEmpty()) names["id"]!!.add(cn)
@@ -155,13 +458,13 @@ abstract class GenerateAndroidR : DefaultTask() {
                                 val list = styleables.getOrPut(n) { ArrayList() }
                                 val attrs = e.getElementsByTagName("attr")
                                 for (j in 0 until attrs.length) {
-                                    val ae = attrs.item(j) as org.w3c.dom.Element
+                                    val ae = attrs.item(j) as Element
                                     val an = ae.getAttribute("name")
                                     if (!an.contains(':')) names["attr"]!!.add(an)
                                     if (an !in list) list.add(an)
                                     val children = ae.childNodes
                                     for (k in 0 until children.length) {
-                                        val c = children.item(k) as? org.w3c.dom.Element ?: continue
+                                        val c = children.item(k) as? Element ?: continue
                                         if (c.tagName == "enum" || c.tagName == "flag") {
                                             val cn = c.getAttribute("name").replace('.', '_')
                                             if (cn.isNotEmpty()) names["id"]!!.add(cn)
@@ -172,8 +475,20 @@ abstract class GenerateAndroidR : DefaultTask() {
                             "item" -> {
                                 val t = e.getAttribute("type")
                                 if (t in typeIds) names[t]!!.add(n)
+                                when (t) {
+                                    "string" -> dirVals["string/$n"] = RawValueEntry.Str(textOf(e))
+                                    "plurals" -> dirVals["plurals/$n"] = extractPlurals(e)
+                                    "array" -> dirVals["array/$n"] = extractArray(e, false)
+                                    "color", "dimen", "integer", "fraction", "drawable" ->
+                                        dirVals["$t/$n"] = RawValueEntry.Typed(e.textContent.trim())
+                                    "bool" -> dirVals["bool/$n"] = RawValueEntry.BoolVal(e.textContent.trim())
+                                    "style" -> dirStyles[n] = extractStyle(e)
+                                }
                             }
-                            "drawable" -> names["drawable"]!!.add(n)
+                            "drawable" -> {
+                                names["drawable"]!!.add(n)
+                                dirVals["drawable/$n"] = RawValueEntry.Typed(e.textContent.trim())
+                            }
                         }
                     }
                 } else if (typeIds.containsKey(type)) {
@@ -238,24 +553,23 @@ abstract class GenerateAndroidR : DefaultTask() {
         src.append("@file:Suppress(\"ClassName\", \"unused\", \"ObjectPropertyName\")\n\n")
         src.append("package com.lagradost.cloudstream3\n\n")
         src.append("object R {\n")
-        val index = StringBuilder()
         val attrIds = HashMap<String, Int>()
+        val allIds = HashMap<String, Int>()
+        val bestPaths = HashMap<String, String>()
         for ((type, typeId) in typeIds) {
             val entries = names[type]!!
             if (entries.isEmpty()) continue
             src.append("    object $type {\n")
             entries.forEachIndexed { i, n ->
                 val id = (0x7f shl 24) or (typeId shl 16) or i
+                allIds["$type/$n"] = id
                 if (type == "attr") attrIds[n] = id
                 val kn = if (n in keywords) "`$n`" else n
                 src.append("        const val $kn: Int = 0x${Integer.toHexString(id)}\n")
-                index.append(Integer.toHexString(id)).append(' ').append(type).append(' ').append(n)
-                files["$type/$n"]?.maxByOrNull { score(it) }?.let { index.append(' ').append(it) }
-                index.append('\n')
+                files["$type/$n"]?.maxByOrNull { score(it) }?.let { bestPaths["$type/$n"] = it }
             }
             src.append("    }\n")
         }
-        frameworkAttrs.forEachIndexed { i, n -> index.append("#fwattr ").append(n).append('\n') }
         src.append("    object styleable {\n")
         for ((name, attrs) in styleables) {
             val ids = attrs.map { a ->
@@ -267,16 +581,227 @@ abstract class GenerateAndroidR : DefaultTask() {
         }
         src.append("    }\n")
         src.append("}\n")
-        for ((dir, list) in valueFiles) index.append("#values ").append(dir).append(' ').append(list.joinToString(" ")).append('\n')
 
         val outDir = File(sourceOut.get().asFile, "com/lagradost/cloudstream3")
         outDir.mkdirs()
         File(outDir, "R.kt").writeText(src.toString())
-        File(out, "index.txt").writeText(index.toString())
+
+        // Write per-folder binary chunks (values.bin and styles.bin) and collect matchable folder metadata
+        val magicIndex = 0x43535249 // "CSRI"
+        val magicValues = 0x43535256 // "CSRV"
+        val magicStyles = 0x43535253 // "CSRS"
+        val magicAttrs = 0x43535241 // "CSRA"
+        val formatVersion = 2
+
+        val allDirs = (folderValues.keys + folderStyles.keys).toSortedSet()
+        class FolderMeta(val dir: String, val flags: Int, val valueTypeMask: Int, val q: ParsedQualifiers)
+        val folderMeta = ArrayList<FolderMeta>()
+
+        for (dir in allDirs) {
+            val q = parseQualifiers(dir) ?: continue
+            val rawVals = folderValues[dir].orEmpty()
+            val resolvedVals = ArrayList<Pair<Int, RawValueEntry>>(rawVals.size)
+            var valueTypeMask = 0
+            for ((key, v) in rawVals) {
+                val id = allIds[key] ?: continue
+                resolvedVals.add(id to v)
+                valueTypeMask = valueTypeMask or (1 shl ((id ushr 16) and 0xff))
+            }
+            resolvedVals.sortBy { it.first }
+
+            val rawSts = folderStyles[dir].orEmpty()
+            val resolvedSts = ArrayList<Pair<Int, RawStyleEntry>>(rawSts.size)
+            for ((sName, s) in rawSts) {
+                val id = allIds["style/$sName"] ?: continue
+                resolvedSts.add(id to s)
+            }
+            resolvedSts.sortBy { it.first }
+
+            var flags = 0
+            if (resolvedVals.isNotEmpty()) {
+                flags = flags or 0x01
+                val vf = File(out, "$dir/values.bin").apply { parentFile.mkdirs() }
+                val payloadStart = 4 + 2 + 4 + resolvedVals.size * 8
+                val offsets = IntArray(resolvedVals.size)
+                val payloadBuf = ByteArrayOutputStream(resolvedVals.size * 32)
+                DataOutputStream(payloadBuf).use { pdos ->
+                    for (idx in resolvedVals.indices) {
+                        offsets[idx] = payloadStart + payloadBuf.size()
+                        val entry = resolvedVals[idx].second
+                        when (entry) {
+                            is RawValueEntry.Str -> {
+                                pdos.writeByte(1) // TAG_STRING
+                                writeBinString(pdos, entry.text)
+                            }
+                            is RawValueEntry.Plurals -> {
+                                pdos.writeByte(2) // TAG_PLURALS
+                                pdos.writeShort(entry.items.size)
+                                for ((qty, txt) in entry.items) {
+                                    writeBinString(pdos, qty)
+                                    writeBinString(pdos, txt)
+                                }
+                            }
+                            is RawValueEntry.Arr -> {
+                                if (!entry.isInt) {
+                                    pdos.writeByte(3) // TAG_STRING_ARRAY
+                                    pdos.writeShort(entry.items.size)
+                                    for (txt in entry.items) writeBinString(pdos, txt)
+                                } else if (entry.items.any { it.startsWith("@string/") }) {
+                                    pdos.writeByte(4) // TAG_INT_ARRAY_REFS
+                                    pdos.writeShort(entry.items.size)
+                                    for (txt in entry.items) writeBinString(pdos, txt)
+                                } else {
+                                    pdos.writeByte(5) // TAG_INT_ARRAY
+                                    pdos.writeShort(entry.items.size)
+                                    for (txt in entry.items) pdos.writeInt(txt.trim().toIntOrNull() ?: 0)
+                                }
+                            }
+                            is RawValueEntry.Typed -> writeEncodedValue(pdos, entry.raw, allIds)
+                            is RawValueEntry.BoolVal -> {
+                                val raw = entry.raw
+                                if (raw.startsWith("@")) {
+                                    if (raw == "@null" || raw == "@empty") {
+                                        pdos.writeByte(10); pdos.writeInt(0) // TAG_REF
+                                    } else {
+                                        val body = raw.removePrefix("@").removePrefix("+").removePrefix("*")
+                                        if (body.startsWith("android:")) {
+                                            val ref = body.removePrefix("android:")
+                                            pdos.writeByte(11) // TAG_FW_REF
+                                            writeBinString(pdos, ref.substringBefore('/'))
+                                            writeBinString(pdos, ref.substringAfter('/'))
+                                            writeBinString(pdos, raw)
+                                        } else {
+                                            val ref = body.substringAfter(':')
+                                            val refId = allIds[ref.substringBefore('/') + "/" + ref.substringAfter('/').replace('.', '_')] ?: 0
+                                            if (refId != 0) {
+                                                pdos.writeByte(10); pdos.writeInt(refId) // TAG_REF
+                                            } else {
+                                                pdos.writeByte(9); pdos.writeByte(0) // TAG_BOOL(false)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    pdos.writeByte(9); pdos.writeByte(if (raw == "true") 1 else 0) // TAG_BOOL
+                                }
+                            }
+                        }
+                    }
+                }
+                DataOutputStream(BufferedOutputStream(vf.outputStream(), 16384)).use { dos ->
+                    dos.writeInt(magicValues)
+                    dos.writeShort(formatVersion)
+                    dos.writeInt(resolvedVals.size)
+                    for ((id, _) in resolvedVals) dos.writeInt(id)
+                    for (off in offsets) dos.writeInt(off)
+                    dos.write(payloadBuf.toByteArray())
+                }
+            }
+            if (resolvedSts.isNotEmpty()) {
+                flags = flags or 0x02
+                val sf = File(out, "$dir/styles.bin").apply { parentFile.mkdirs() }
+                DataOutputStream(BufferedOutputStream(sf.outputStream(), 16384)).use { dos ->
+                    dos.writeInt(magicStyles)
+                    dos.writeShort(formatVersion)
+                    dos.writeInt(resolvedSts.size)
+                    for ((styleId, style) in resolvedSts) {
+                        dos.writeInt(styleId)
+                        val parentId = style.parentName?.let { allIds["style/${it.replace('.', '_')}"] } ?: 0
+                        dos.writeInt(parentId)
+                        val validItems = ArrayList<Triple<Boolean, Any, String>>(style.items.size)
+                        for ((itemName, itemText) in style.items) {
+                            if (itemName.startsWith("android:")) {
+                                validItems.add(Triple(true, itemName.removePrefix("android:"), itemText))
+                            } else {
+                                val attrId = allIds["attr/" + itemName.substringAfter(':')] ?: 0
+                                if (attrId != 0) validItems.add(Triple(false, attrId, itemText))
+                            }
+                        }
+                        dos.writeShort(validItems.size)
+                        for ((isFw, attrKey, itemText) in validItems) {
+                            if (isFw) {
+                                dos.writeByte(1) // ATTR_KIND_FW
+                                writeBinString(dos, attrKey as String)
+                            } else {
+                                dos.writeByte(0) // ATTR_KIND_APP
+                                dos.writeInt(attrKey as Int)
+                            }
+                            writeEncodedValue(dos, itemText, allIds)
+                        }
+                    }
+                }
+            }
+            if (flags != 0) {
+                folderMeta.add(FolderMeta(dir, flags, valueTypeMask, q))
+            }
+        }
+
+        // Write android-res/index.bin
+        DataOutputStream(BufferedOutputStream(File(out, "index.bin").outputStream(), 16384)).use { dos ->
+            dos.writeInt(magicIndex)
+            dos.writeShort(formatVersion)
+            dos.writeInt(frameworkAttrs.size)
+            for (fw in frameworkAttrs) writeBinString(dos, fw)
+
+            val nonEmptyTypes = typeIds.entries.filter { names[it.key]!!.isNotEmpty() }
+            dos.writeShort(nonEmptyTypes.size)
+            for ((type, typeId) in nonEmptyTypes) {
+                val entries = names[type]!!
+                val hasPaths = entries.any { bestPaths.containsKey("$type/$it") }
+                dos.writeByte(typeId)
+                writeBinString(dos, type)
+                dos.writeInt(entries.size)
+                dos.writeByte(if (hasPaths) 1 else 0)
+                val namesBuf = ByteArrayOutputStream(entries.size * 24)
+                DataOutputStream(namesBuf).use { ndos ->
+                    for (n in entries) writeBinString(ndos, n)
+                }
+                val namesBytes = namesBuf.toByteArray()
+                dos.writeInt(namesBytes.size)
+                dos.write(namesBytes)
+                if (hasPaths) {
+                    val pathsBuf = ByteArrayOutputStream(entries.size * 24)
+                    DataOutputStream(pathsBuf).use { pdos ->
+                        for (n in entries) writeBinString(pdos, bestPaths["$type/$n"].orEmpty())
+                    }
+                    val pathsBytes = pathsBuf.toByteArray()
+                    dos.writeInt(pathsBytes.size)
+                    dos.write(pathsBytes)
+                }
+            }
+
+            dos.writeInt(folderMeta.size)
+            for (fm in folderMeta) {
+                val q = fm.q
+                writeBinString(dos, fm.dir)
+                dos.writeByte(fm.flags)
+                dos.writeInt(fm.valueTypeMask)
+                writeBinString(dos, q.language.orEmpty())
+                writeBinString(dos, q.region.orEmpty())
+                dos.writeByte(when (q.night) { true -> 1; false -> 0; null -> -1 })
+                dos.writeShort(q.version)
+                dos.writeByte(q.orientation)
+                dos.writeShort(q.sw)
+                dos.writeShort(q.w)
+                dos.writeShort(q.h)
+            }
+        }
+
+        // Write android-res/attr-formats.bin
+        DataOutputStream(BufferedOutputStream(File(out, "attr-formats.bin").outputStream(), 16384)).use { dos ->
+            dos.writeInt(magicAttrs)
+            dos.writeShort(formatVersion)
+            dos.writeInt(attrFormats.size)
+            for ((attrName, map) in attrFormats) {
+                writeBinString(dos, attrName)
+                dos.writeShort(map.size)
+                for ((k, v) in map) {
+                    writeBinString(dos, k)
+                    dos.writeInt(v)
+                }
+            }
+        }
 
         // R classes of code libraries, with the ids of the merged resources (fields are read at runtime)
-        val allIds = HashMap<String, Int>()
-        for ((type, typeId) in typeIds) names[type]!!.forEachIndexed { i, n -> allIds["$type/$n"] = (0x7f shl 24) or (typeId shl 16) or i }
         fun libraryR(aar: File, zip: ZipFile) {
             run {
                 val manifest = zip.getEntry("AndroidManifest.xml")?.let { e -> String(zip.getInputStream(e).readBytes()) } ?: return
@@ -945,8 +1470,11 @@ tasks.withType<Test>().configureEach {
     dependsOn(buildOfflineCs3Fixtures)
     jvmArgs("-Djava.security.manager=allow")
     systemProperty("cloudstream.offline.fixtures.dir", offlineFixturesDir.get().asFile.absolutePath)
-    if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
-        doFirst {
+    systemProperty("cloudstream.android.res.dir", layout.projectDirectory.dir("src/main/android-res").asFile.absolutePath)
+    systemProperty("cloudstream.android.generated.res.dir", layout.buildDirectory.dir("generated/androidR/resources/android-res").get().asFile.absolutePath)
+    doFirst {
+        systemProperty("cloudstream.android.library.aars", androidLibraryRes.files.joinToString(File.pathSeparator) { it.absolutePath })
+        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
             val workerClasspath = temporaryDir.resolve("appcontainer-classpath.txt")
             workerClasspath.writeText(classpath.asPath)
             systemProperty("cloudstream.worker.classpathFile", workerClasspath.absolutePath)

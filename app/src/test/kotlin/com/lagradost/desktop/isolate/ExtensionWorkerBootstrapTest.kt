@@ -187,6 +187,15 @@ class ExtensionWorkerBootstrapTest {
             // Repeating the same settings RPC must not rebuild HTTP clients again
             hostPeer.call("settings", settingsPayload, 10_000)
             assertSame(clientAfterInitialSettings, app.baseClient, "identical settings RPC must not re-initialize HTTP client")
+
+            // Tiered binary resource loading: applySettings must not load any style chunks
+            val indexed = ContextImpl.appResourceTable?.unwrap() as? com.lagradost.desktop.runtime.res.IndexedResourceTable
+            assertNotNull(indexed, "Expected IndexedResourceTable behind LazyResourceTable")
+            assertTrue(indexed.isBinaryMode, "Worker must use compiled binary resource table")
+            assertTrue(
+                indexed.styleChunkLoadCounts().isEmpty(),
+                "ExtensionWorker ping + applySettings must not load any style chunks, loaded: ${indexed.styleChunkLoadCounts().keys}",
+            )
         } finally {
             hostPeer.close("test done")
             workerPeer.close("test done")
@@ -214,6 +223,10 @@ class ExtensionWorkerBootstrapTest {
             warmupThread.join(15_000)
             assertFalse(warmupThread.isAlive, "warmWorkerAsync should finish within timeout")
 
+            assertTrue(
+                ContextImpl.appResourceTable is com.lagradost.desktop.runtime.res.LazyResourceTable,
+                "warmWorkerAsync must leave LazyResourceTable in place instead of eagerly forcing resourceIndex()",
+            )
             assertTrue(
                 APIHolder.apis.contains(pluginProvider),
                 "warmWorkerAsync must not overwrite APIHolder.apis and drop providers registered via addPluginMapping",

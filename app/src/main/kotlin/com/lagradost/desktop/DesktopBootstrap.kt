@@ -342,13 +342,9 @@ object DesktopBootstrap {
     /**
      * Background warmup executed after `RpcPeer.start()` in [com.lagradost.desktop.isolate.ExtensionWorker]
      * so `ping` is answered immediately without blocking on [IndexedResourceTable] or cache warmup.
+     * Leaves [com.lagradost.desktop.runtime.res.LazyResourceTable] in place so resources load only on demand.
      */
     fun warmWorkerAsync(act: MainActivity): Thread = Thread({
-        runCatching {
-            val table = resourceIndex()
-            ContextImpl.appResourceTable = table
-            ContextImpl.invalidateResources()
-        }
         runCatching { act.loadCache() }
     }, "worker-warmup").apply { isDaemon = true; start() }
 

@@ -2,6 +2,8 @@ package com.lagradost.desktop.runtime.res
 
 import android.content.res.Configuration
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.Callable
@@ -11,6 +13,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -189,6 +192,168 @@ class IndexedResourceTableConcurrencyTest {
             for (u in unwrapped) {
                 assertSame(first, u)
             }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun binaryTableLoadsValueAndStyleChunksIndependentlyAndOnceUnderConcurrency() {
+        fun writeStr(dos: DataOutputStream, s: String) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            dos.writeInt(b.size)
+            dos.write(b)
+        }
+
+        val typeString = 0x11
+        val typeAttr = 0x03
+        val typeStyle = 0x12
+        val idGreeting = (0x7f shl 24) or (typeString shl 16) or 0
+        val idAttrPad = (0x7f shl 24) or (typeAttr shl 16) or 0
+        val idStyleBase = (0x7f shl 24) or (typeStyle shl 16) or 0
+        val idStyleChild = (0x7f shl 24) or (typeStyle shl 16) or 1
+
+        fun writeNamesBlock(dos: DataOutputStream, vararg items: String) {
+            val buf = ByteArrayOutputStream()
+            DataOutputStream(buf).use { for (s in items) writeStr(it, s) }
+            val b = buf.toByteArray()
+            dos.writeInt(b.size)
+            dos.write(b)
+        }
+
+        val indexBytes = ByteArrayOutputStream().also { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.writeInt(IndexedResourceTable.MAGIC_INDEX)
+                dos.writeShort(IndexedResourceTable.FORMAT_VERSION)
+                dos.writeInt(0) // fwAttrs
+                dos.writeShort(3) // types
+                // attr
+                dos.writeByte(typeAttr); writeStr(dos, "attr"); dos.writeInt(1); dos.writeByte(0); writeNamesBlock(dos, "padding")
+                // string
+                dos.writeByte(typeString); writeStr(dos, "string"); dos.writeInt(1); dos.writeByte(0); writeNamesBlock(dos, "greeting")
+                // style (sorted)
+                dos.writeByte(typeStyle); writeStr(dos, "style"); dos.writeInt(2); dos.writeByte(0); writeNamesBlock(dos, "Base", "Child")
+                // folders: values (values + styles), values-fr (values only)
+                val strMask = 1 shl typeString
+                dos.writeInt(2)
+                writeStr(dos, "values"); dos.writeByte(IndexedResourceTable.FOLDER_HAS_VALUES or IndexedResourceTable.FOLDER_HAS_STYLES); dos.writeInt(strMask)
+                writeStr(dos, ""); writeStr(dos, ""); dos.writeByte(-1); dos.writeShort(0); dos.writeByte(0); dos.writeShort(0); dos.writeShort(0); dos.writeShort(0)
+                writeStr(dos, "values-fr"); dos.writeByte(IndexedResourceTable.FOLDER_HAS_VALUES); dos.writeInt(strMask)
+                writeStr(dos, "fr"); writeStr(dos, ""); dos.writeByte(-1); dos.writeShort(0); dos.writeByte(0); dos.writeShort(0); dos.writeShort(0); dos.writeShort(0)
+            }
+        }.toByteArray()
+
+        val valuesDefaultBytes = ByteArrayOutputStream().also { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.writeInt(IndexedResourceTable.MAGIC_VALUES)
+                dos.writeShort(IndexedResourceTable.FORMAT_VERSION)
+                dos.writeInt(1)
+                dos.writeInt(idGreeting)
+                dos.writeInt(4 + 2 + 4 + 8) // offset of first entry payload
+                dos.writeByte(IndexedResourceTable.TAG_STRING); writeStr(dos, "Hello")
+            }
+        }.toByteArray()
+
+        val valuesFrBytes = ByteArrayOutputStream().also { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.writeInt(IndexedResourceTable.MAGIC_VALUES)
+                dos.writeShort(IndexedResourceTable.FORMAT_VERSION)
+                dos.writeInt(1)
+                dos.writeInt(idGreeting)
+                dos.writeInt(4 + 2 + 4 + 8) // offset of first entry payload
+                dos.writeByte(IndexedResourceTable.TAG_STRING); writeStr(dos, "Bonjour")
+            }
+        }.toByteArray()
+
+        val stylesDefaultBytes = ByteArrayOutputStream().also { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.writeInt(IndexedResourceTable.MAGIC_STYLES)
+                dos.writeShort(IndexedResourceTable.FORMAT_VERSION)
+                dos.writeInt(2)
+                // Base: padding = 8
+                dos.writeInt(idStyleBase); dos.writeInt(0); dos.writeShort(1)
+                dos.writeByte(IndexedResourceTable.ATTR_KIND_APP); dos.writeInt(idAttrPad)
+                dos.writeByte(IndexedResourceTable.TAG_INTEGER); dos.writeInt(8)
+                // Child(parent=Base): padding = 16
+                dos.writeInt(idStyleChild); dos.writeInt(idStyleBase); dos.writeShort(1)
+                dos.writeByte(IndexedResourceTable.ATTR_KIND_APP); dos.writeInt(idAttrPad)
+                dos.writeByte(IndexedResourceTable.TAG_INTEGER); dos.writeInt(16)
+            }
+        }.toByteArray()
+
+        val attrFormatsBytes = ByteArrayOutputStream().also { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.writeInt(IndexedResourceTable.MAGIC_ATTRS)
+                dos.writeShort(IndexedResourceTable.FORMAT_VERSION)
+                dos.writeInt(1)
+                writeStr(dos, "mode"); dos.writeShort(2)
+                writeStr(dos, "compact"); dos.writeInt(1)
+                writeStr(dos, "full"); dos.writeInt(2)
+            }
+        }.toByteArray()
+
+        val binFiles = mapOf(
+            "android-res/index.bin" to indexBytes,
+            "android-res/values/values.bin" to valuesDefaultBytes,
+            "android-res/values-fr/values.bin" to valuesFrBytes,
+            "android-res/values/styles.bin" to stylesDefaultBytes,
+            "android-res/attr-formats.bin" to attrFormatsBytes,
+        )
+        val loader = object : ClassLoader(null) {
+            override fun getResourceAsStream(name: String): InputStream? {
+                val bytes = binFiles[name] ?: return null
+                if (name.endsWith("values.bin") || name.endsWith("styles.bin")) Thread.sleep(20L)
+                return ByteArrayInputStream(bytes)
+            }
+        }
+
+        val table = IndexedResourceTable(loader)
+        assertTrue(table.isBinaryMode)
+        assertEquals(mapOf("compact" to 1, "full" to 2), table.attrValues("mode"))
+
+        val frConfig = Configuration().apply { locale = Locale.FRENCH }
+        val enConfig = Configuration().apply { locale = Locale.ENGLISH }
+
+        val threadCount = 16
+        val pool = Executors.newFixedThreadPool(threadCount)
+        try {
+            // Phase 1: concurrent warm + get must load value chunks once and ZERO style chunks
+            val gate1 = CountDownLatch(1)
+            val valueFutures = (0 until threadCount).map { idx ->
+                pool.submit(Callable {
+                    gate1.await(5, TimeUnit.SECONDS)
+                    if (idx % 2 == 0) {
+                        table.warm(frConfig)
+                        assertEquals("Bonjour", table.get(idGreeting, frConfig)?.value)
+                    } else {
+                        table.warm(enConfig)
+                        assertEquals("Hello", table.get(idGreeting, enConfig)?.value)
+                    }
+                    true
+                })
+            }
+            gate1.countDown()
+            for (f in valueFutures) assertTrue(f.get(15, TimeUnit.SECONDS))
+
+            assertEquals(1, table.valueChunkLoadCounts()["values"])
+            assertEquals(1, table.valueChunkLoadCounts()["values-fr"])
+            assertTrue(table.styleChunkLoadCounts().isEmpty(), "Value lookups and warm() must never load style chunks")
+
+            // Phase 2: concurrent getStyle loads styles.bin exactly once
+            val gate2 = CountDownLatch(1)
+            val styleFutures = (0 until threadCount).map {
+                pool.submit(Callable {
+                    gate2.await(5, TimeUnit.SECONDS)
+                    assertEquals(8, table.getStyle(idStyleBase, enConfig)[idAttrPad]?.value)
+                    assertEquals(16, table.getStyle(idStyleChild, frConfig)[idAttrPad]?.value)
+                    true
+                })
+            }
+            gate2.countDown()
+            for (f in styleFutures) assertTrue(f.get(15, TimeUnit.SECONDS))
+
+            assertEquals(1, table.styleChunkLoadCounts()["values"])
+            assertFalse(table.styleChunkLoadCounts().containsKey("values-fr"))
         } finally {
             pool.shutdownNow()
         }
