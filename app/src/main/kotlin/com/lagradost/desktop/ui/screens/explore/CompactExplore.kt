@@ -111,22 +111,23 @@ private fun CompactTitle(card: TmdbCard, rank: Int?, modifier: Modifier) {
         .fluentClickable(source, shape = shape) { Navigator.search(card.name) }
         .padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.size(54.dp, 80.dp).clip(FluentShapes.smallShape).background(c.control), contentAlignment = Alignment.Center) {
-            Icon(Icons.Video, size = 18.dp, tint = c.textDisabled)
-            RemoteImage(card.posterUrl, card.posterHeaders, modifier = Modifier.fillMaxSize())
+            var failed by remember(card.posterUrl, card.posterHeaders) { mutableStateOf(false) }
+            if (card.posterUrl.isNullOrBlank() || failed) Icon(Icons.Video, size = 18.dp, tint = c.textDisabled)
+            else RemoteImage(card.posterUrl, card.posterHeaders, modifier = Modifier.fillMaxSize(), onError = { failed = true })
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             FText(card.name, style = Fluent.type.bodyStrong, maxLines = 2, translate = false)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                card.score.shown()?.let {
-                    FText("★ " + it.toString(10, 1, removeTrailingZeros = false), style = Fluent.type.caption, color = c.textSecondary, translate = false)
-                }
-                card.year?.let { FText(it.toString(), style = Fluent.type.caption, color = c.textSecondary, translate = false) }
-                card.genres.firstOrNull()?.let { FText(it, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1) }
+            // One text layout per metadata line, including on a resize or a hover.
+            val genre = card.genres.firstOrNull()?.let { com.lagradost.desktop.i18n.Tr.t(it) }
+            val metadata = remember(card, genre) {
+                val rating = card.score.shown()?.let { "★ " + it.toString(10, 1, removeTrailingZeros = false) }
+                listOfNotNull(rating, card.year?.toString(), genre).joinToString("   ·   ")
             }
+            if (metadata.isNotEmpty()) FText(metadata, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, translate = false)
         }
         Box(Modifier.width(30.dp), contentAlignment = Alignment.Center) {
             if (hovered) Icon(Icons.Search, size = 16.dp)
-            else if (rank != null) FText(rank.toString(), style = Fluent.type.subtitle, color = c.textTertiary, translate = false)
+            else if (rank != null) FText(rank.toString().padStart(2, '0'), style = Fluent.type.bodyStrong, color = c.textTertiary, translate = false)
         }
     }
 }

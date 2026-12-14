@@ -162,15 +162,14 @@ fun FText(
         shown,
         modifier,
         style = resolvedStyle,
-        onTextLayout = if (TextAudit.on) TextAudit.watcher(shown, maxLines)!! else NoTextLayout,
+        // A non-null callback forces the annotated layout path even for a plain label.
+        onTextLayout = TextAudit.watcher(shown, maxLines),
         maxLines = maxLines,
         minLines = minLines,
         overflow = overflow,
         softWrap = softWrap,
     )
 }
-
-private val NoTextLayout: (androidx.compose.ui.text.TextLayoutResult) -> Unit = {}
 
 /** Draw-phase animated text color variant: avoids recomposition on every frame of hover/selection color fades. */
 @Composable
@@ -199,7 +198,7 @@ fun FText(
         modifier,
         style = resolvedStyle,
         color = colorProvider,
-        onTextLayout = if (TextAudit.on) TextAudit.watcher(shown, maxLines)!! else NoTextLayout,
+        onTextLayout = TextAudit.watcher(shown, maxLines),
         maxLines = maxLines,
         minLines = minLines,
         overflow = overflow,
@@ -394,13 +393,14 @@ fun ButtonBase(
             else -> Color.Transparent
         }
     }
-    val flatNowState = animateColorAsState(flat ?: Color.Transparent, FluentMotion.tweenStd(110), label = "buttonFill")
+    val animate = !Appearance.light && Appearance.motion != Motion.Off
+    val flatNowState = if (animate && flat != null) animateColorAsState(flat, FluentMotion.tweenStd(110), label = "buttonFill") else null
     // the main action is the same flat white pill as Play and Watch now everywhere (primaryFill follows the Settings > Look > Play button choice)
     val accentFill: Brush? = if (flat != null) null else if (!enabled) SolidColor(c.controlDisabled) else c.primaryFill(hovered, pressed)
-    val giveState = androidx.compose.animation.core.animateFloatAsState(
+    val giveState = if (animate) androidx.compose.animation.core.animateFloatAsState(
         if (pressed && enabled) 0.965f else 1f,
         FluentMotion.springPress(), label = "buttonGive",
-    )
+    ) else null
     val content0 = when {
         !enabled -> c.textDisabled
         kind == ButtonKind.Accent -> c.primaryContent()
@@ -414,12 +414,17 @@ fun ButtonBase(
     }
     Row(
         modifier
-            .graphicsLayer { val s = giveState.value; scaleX = s; scaleY = s }
+            .then(if (giveState == null) Modifier else Modifier.graphicsLayer { val s = giveState.value; scaleX = s; scaleY = s })
             .heightIn(min = height)
             .height(height)
             .clip(shape)
-            .let { m -> if (accentFill != null) m.background(accentFill, shape) else m.drawBehind { drawRect(flatNowState.value) } }
-            .hairBorder(stroke, shape)
+            .let { m -> when {
+                accentFill != null -> m.background(accentFill)
+                flatNowState != null -> m.drawBehind { drawRect(flatNowState.value) }
+                flat != null && flat.alpha > 0f -> m.background(flat)
+                else -> m
+            } }
+            .then(if (stroke.alpha > 0f) Modifier.hairBorder(stroke, shape) else Modifier)
             .fluentClickable(source, enabled, shape, Role.Button, onClick)
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,

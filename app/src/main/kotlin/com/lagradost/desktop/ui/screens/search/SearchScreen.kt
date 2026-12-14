@@ -504,11 +504,10 @@ private fun chooseTypes(validTypes: List<TvType>, current: List<TvType>, onTypes
 @Composable
 private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, validTypes: List<TvType>, types: List<TvType>, cardWidth: androidx.compose.ui.unit.Dp, width: androidx.compose.ui.unit.Dp, onTypes: (List<TvType>) -> Unit) {
     val c = Fluent.colors
-    var text by com.lagradost.desktop.core.rememberEntryState("search:draft") { mutableStateOf("") }
     // Ctrl+K reaches this box too: the one in the top bar is not shown on this page
-    val focus = ShellState.searchFocus
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
     val pageActive = com.lagradost.desktop.ui.shell.LocalPageActive.current
+    val focus = if (pageActive && !warming) ShellState.searchFocus else remember { androidx.compose.ui.focus.FocusRequester() }
     if (!warming && pageActive) {
         androidx.compose.runtime.DisposableEffect(Unit) {
             val unregister = ShellState.registerSearchFocusTarget()
@@ -521,54 +520,62 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
     // the wheel glides here as on every other page (it jumped a step per notch on this one)
     val pageState = rememberLazyListState()
     val compactPage = if (filters.compact) com.lagradost.desktop.ui.screens.explore.rememberCompactPage(filters, rows, width) else null
-    LazyColumn(
-        Modifier.fillMaxSize().smoothWheel(pageState),
-        state = pageState,
-        contentPadding = PaddingValues(top = TopBarHeight + 16.dp, bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
-    ) {
-        item(key = "field") {
-            Box(Modifier.fillMaxWidth().padding(horizontal = gutter), contentAlignment = Alignment.TopCenter) {
-                Column(Modifier.widthIn(max = landingWidth).fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(Modifier.weight(1f)) {
-                            SearchField(text, { text = it }, focus) { q ->
-                                val query = q.trim()
-                                if (query.isNotEmpty()) { ShellState.searchText = query; Navigator.search(query) }
-                            }
-                        }
-                        // the kinds of title are not shown here: this button opens them when they are wanted
-                        if (validTypes.isNotEmpty()) Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
-                            IconButton(Icons.Filter, { chooseTypes(validTypes, types, onTypes) }, size = 44.dp, iconSize = 18.dp, tooltip = "Filter by kind of title", kind = if (types.count { it in validTypes }.let { it == 0 || it == validTypes.size }) ButtonKind.Standard else ButtonKind.Accent)
-                        }
+    // Keep the field mounted for Ctrl+K, including when the collection is scrolled far down.
+    Column(Modifier.fillMaxSize().padding(top = TopBarHeight + 12.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (width >= 680.dp) {
+                FText("Explore", Modifier.weight(1f), style = Fluent.type.title, maxLines = 1)
+            }
+            Box(if (width >= 680.dp) Modifier.width((width * 0.56f).coerceAtMost(landingWidth)) else Modifier.weight(1f)) {
+                SearchDraft(focus)
+            }
+            if (validTypes.isNotEmpty()) {
+                IconButton(Icons.Filter, { chooseTypes(validTypes, types, onTypes) }, size = 40.dp, iconSize = 18.dp,
+                    tooltip = "Filter by kind of title",
+                    kind = if (types.count { it in validTypes }.let { it == 0 || it == validTypes.size }) ButtonKind.Standard else ButtonKind.Accent)
+            }
+        }
+        LazyColumn(
+            Modifier.fillMaxWidth().weight(1f).smoothWheel(pageState),
+            state = pageState,
+            contentPadding = PaddingValues(bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
+        ) {
+            if (history.isNotEmpty()) item(key = "recent") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FText("Recent searches", Modifier.weight(1f), style = Fluent.type.bodyStrong, color = c.textSecondary)
+                        Button("Clear", {
+                            Overlays.message("Clear search history?", "All recent searches will be removed.", primary = "Clear", onPrimary = {
+                                removeKeys("$currentAccount/$SEARCH_HISTORY_KEY")
+                                vm.updateHistory()
+                            })
+                        }, kind = ButtonKind.Subtle, height = 28.dp)
+                    }
+                    Box(Modifier.height(8.dp))
+                    Shelf(history.take(24), 160.dp, gutter = 0.dp, spacing = 8.dp, key = { it.key }) { item ->
+                        HistoryChip(item, onOpen = { ShellState.searchText = item.searchText; Navigator.search(item.searchText) }, onRemove = {
+                            removeKey("$currentAccount/$SEARCH_HISTORY_KEY", item.key)
+                            vm.updateHistory()
+                        })
                     }
                 }
             }
+            exploreSections(filters, rows, cardWidth, compactPage)
         }
-        // the earlier searches: one row that scrolls sideways
-        item(key = "recent") {
-            // nothing to say until there is something to show: an empty box only pushed Explore down
-            if (history.isEmpty()) Box(Modifier.height(10.dp)) else Column(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 18.dp, bottom = 10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    FText("Recent searches", Modifier.weight(1f), style = Fluent.type.bodyStrong, color = c.textSecondary)
-                    if (history.isNotEmpty()) Button("Clear", {
-                        Overlays.message("Clear search history?", "All recent searches will be removed.", primary = "Clear", onPrimary = {
-                            removeKeys("$currentAccount/$SEARCH_HISTORY_KEY")
-                            vm.updateHistory()
-                        })
-                    }, kind = ButtonKind.Subtle, height = 28.dp)
-                }
-                Box(Modifier.height(8.dp))
-                if (history.isEmpty()) FText("Your searches show up here.", color = c.textTertiary, modifier = Modifier.padding(vertical = 6.dp))
-                // the arrows appear only while the pointer is over the row and there is more to scroll to; the wheel and Shift + wheel scroll it too
-                else Shelf(history.take(24), 160.dp, gutter = 0.dp, spacing = 8.dp, key = { it.key }) { item ->
-                    HistoryChip(item, onOpen = { ShellState.searchText = item.searchText; Navigator.search(item.searchText) }, onRemove = {
-                        removeKey("$currentAccount/$SEARCH_HISTORY_KEY", item.key)
-                        vm.updateHistory()
-                    })
-                }
-            }
-        }
-        exploreSections(filters, rows, cardWidth, compactPage)
+    }
+}
+
+/** Typing should only invalidate the field, never the catalog below it. */
+@Composable
+private fun SearchDraft(focus: androidx.compose.ui.focus.FocusRequester) {
+    var text by com.lagradost.desktop.core.rememberEntryState("search:draft") { mutableStateOf("") }
+    SearchField(text, { text = it }, focus) { q ->
+        val query = q.trim()
+        if (query.isNotEmpty()) { ShellState.searchText = query; Navigator.search(query) }
     }
 }
 
@@ -580,7 +587,7 @@ internal fun SearchField(text: String, onText: (String) -> Unit, focus: androidx
     val shape = com.lagradost.desktop.ui.fluent.FluentShapes.pill
     val borderState = androidx.compose.animation.animateColorAsState(if (focused) c.text.copy(alpha = 0.72f) else c.stroke, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(com.lagradost.desktop.ui.fluent.FluentMotion.FAST))
     Row(
-        Modifier.fillMaxWidth().height(52.dp)
+        Modifier.fillMaxWidth().height(44.dp)
             .clip(shape).background(c.card, shape)
             .hairBorder(shape) { borderState.value }
             .padding(start = 20.dp, end = 6.dp),
@@ -613,7 +620,7 @@ internal fun SearchField(text: String, onText: (String) -> Unit, focus: androidx
         }
         if (text.isNotBlank()) {
             Box(Modifier.width(6.dp))
-            com.lagradost.desktop.ui.fluent.PillButton("Search", null, primary = true, onClick = { onSubmit(text) }, height = 40.dp)
+            com.lagradost.desktop.ui.fluent.PillButton("Search", null, primary = true, onClick = { onSubmit(text) }, height = 34.dp)
         }
     }
 }

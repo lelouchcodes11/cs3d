@@ -179,6 +179,7 @@ val LocalDockStart = androidx.compose.runtime.staticCompositionLocalOf { 0.dp }
 /** Pages with a full-bleed header call this: the top bar becomes solid once [scrolled] */
 @Composable
 fun TopBarOverlay(scrolled: Boolean) {
+    if (!LocalPageActive.current) return
     // two pages are composed while one replaces the other: the one that goes must not hand the bar back to "solid" after the new one made it see-through
     val token = remember { Any() }
     LaunchedEffect(scrolled) { overlayOwner = token; ShellState.topBarSolid = scrolled }
@@ -190,6 +191,7 @@ private var overlayOwner: Any? = null
 /** A page names the artwork it shows; the ambient backdrop takes its colours */
 @Composable
 fun AmbientArtwork(url: String?, headers: Map<String, String>? = null) {
+    if (!LocalPageActive.current) return
     LaunchedEffect(url) {
         if (url.isNullOrBlank()) return@LaunchedEffect
         ShellState.ambientUrl = url
@@ -461,7 +463,8 @@ internal fun SideRail(modifier: Modifier, end: Boolean) {
 private val LocalPageStates = androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.runtime.saveable.SaveableStateHolder?> { null }
 
 /** True only for the currently visible page; false for top-level tabs kept warm offstage. */
-val LocalPageActive = androidx.compose.runtime.staticCompositionLocalOf { true }
+// Tab activation changes frequently. Only observers of visibility should recompose.
+val LocalPageActive = androidx.compose.runtime.compositionLocalOf { true }
 
 private val InactiveTabMotionPolicy = com.lagradost.desktop.ui.fluent.UiMotionPolicy(
     windowActive = false,

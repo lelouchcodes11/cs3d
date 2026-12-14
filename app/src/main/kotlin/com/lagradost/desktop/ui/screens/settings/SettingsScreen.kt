@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -119,7 +122,9 @@ object SettingsNav {
      * What each Settings page of the history shows (page, search, scroll), kept in Entry UI state: a change that rebuilds the page host
      * (the navigation position, a theme) must not send the user back to General.
      */
-    class View(var page: String, var query: String = "", var scroll: Int = 0)
+    class View(var page: String, var query: String = "", var scroll: Int = 0) {
+        val overview by lazy { LazyListState() }
+    }
 }
 
 internal const val SETTINGS_SEARCH_DEBOUNCE_MS = 150L
@@ -157,6 +162,7 @@ fun SettingsScreen(route: Route.Settings) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     fun show(p: Page, q: String = "") {
         page = p; query = q; searchQuery = q; view.page = p.id; view.query = q
+        if (p == Page.Overview) view.overview.requestScrollToItem(0)
         scope.launch { scroll.scrollTo(0) }
     }
     androidx.compose.runtime.LaunchedEffect(query) {
@@ -198,7 +204,8 @@ fun SettingsScreen(route: Route.Settings) {
         }
     }
     androidx.compose.runtime.LaunchedEffect(scroll) { androidx.compose.runtime.snapshotFlow { scroll.value }.collect { view.scroll = it } }
-    androidx.compose.runtime.LaunchedEffect(SettingsNav.page) {
+    androidx.compose.runtime.LaunchedEffect(SettingsNav.page, pageActive) {
+        if (!pageActive || warming) return@LaunchedEffect
         val id = SettingsNav.page ?: return@LaunchedEffect
         Page.entries.firstOrNull { it.id == id }?.let { show(it) }
         SettingsNav.page = null
@@ -233,7 +240,12 @@ fun SettingsScreen(route: Route.Settings) {
                     }
                 }
             }
-            Box(Modifier.weight(1f).fillMaxHeight()) {
+            if (page == Page.Overview && searchQuery.isBlank()) {
+                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+                    com.lagradost.desktop.ui.LegacyContextLocals { OverviewPage(overviewColumns, view.overview) }
+                    FluentScrollbar(view.overview)
+                }
+            } else Box(Modifier.weight(1f).fillMaxHeight()) {
             FluentScrollbar(scroll)
             Column(Modifier.fillMaxSize().smoothWheel(scroll).verticalScroll(scroll).padding(bottom = com.lagradost.desktop.ui.shell.LocalDockInset.current), horizontalAlignment = Alignment.CenterHorizontally) {
                 Column(Modifier.widthIn(max = 940.dp).fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
@@ -241,7 +253,11 @@ fun SettingsScreen(route: Route.Settings) {
                         // a page comes in with a short fade (the old one goes at once: composing two settings pages at the same time would be a stall of its own);
                         // typing in the search keeps the same "search" target, so the results do not fade on every key
                         val shown: Any = if (searchQuery.isNotBlank()) "search" else page
-                        androidx.compose.animation.AnimatedContent(
+                        if (com.lagradost.desktop.ui.fluent.Appearance.light || com.lagradost.desktop.ui.fluent.Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Off) {
+                            androidx.compose.runtime.key(shown) {
+                                if (shown == "search") SearchResults(searchQuery) else PageContent(page)
+                            }
+                        } else androidx.compose.animation.AnimatedContent(
                             shown,
                             transitionSpec = {
                                 androidx.compose.animation.fadeIn(com.lagradost.desktop.ui.fluent.FluentMotion.tweenInAfter(180, 40)) togetherWith androidx.compose.animation.ExitTransition.None using androidx.compose.animation.SizeTransform(clip = false) { _, _ -> androidx.compose.animation.core.snap() }
@@ -249,7 +265,7 @@ fun SettingsScreen(route: Route.Settings) {
                             label = "settings page",
                         ) { target ->
                             Column(Modifier.fillMaxWidth()) {
-                                if (target == "search") SearchResults(searchQuery) else PageContent(target as Page, overviewColumns)
+                                if (target == "search") SearchResults(searchQuery) else PageContent(target as Page)
                             }
                         }
                     }
@@ -262,16 +278,15 @@ fun SettingsScreen(route: Route.Settings) {
 }
 
 @Composable
-private fun PageContent(page: Page, overviewColumns: Int = 2) {
+private fun PageContent(page: Page) {
     // a page reached from another one: the way back to it over the title
     page.home().takeIf { it != page }?.let { home ->
         Button(home.title, { SettingsNav.page = home.id }, kind = com.lagradost.desktop.ui.fluent.ButtonKind.Subtle, icon = Icons.ChevronLeft, modifier = Modifier.padding(bottom = 4.dp))
     }
     // a large title and its line, like every page (the coloured square stays where the page is listed, and in front of its rows)
-    Box(Modifier.padding(bottom = 22.dp, top = 4.dp)) { com.lagradost.desktop.ui.fluent.PageHeader(if (page == Page.Overview) "Settings" else page.title) }
-    androidx.compose.runtime.CompositionLocalProvider(LocalSettingsTint provides if (page == Page.Overview) Color.Unspecified else Color(page.tint)) {
+    Box(Modifier.padding(bottom = 22.dp, top = 4.dp)) { com.lagradost.desktop.ui.fluent.PageHeader(page.title) }
+    androidx.compose.runtime.CompositionLocalProvider(LocalSettingsTint provides Color(page.tint)) {
         when (page) {
-            Page.Overview -> OverviewPage(overviewColumns)
             // a service that says it is down (or no longer accepts the sign-in) is said at the top of the page where it is signed in
             Page.Accounts -> { OutageNotices(); GroupList(groupsOf(page)) }
             Page.Stremio -> StremioPage()
@@ -328,28 +343,37 @@ internal fun quickItems(): List<SettingItem> {
 }
 
 @Composable
-private fun OverviewPage(columns: Int) {
-    val c = Fluent.colors
-    val quick = quickItems()
-    UpdateNotice()
-    if (quick.isNotEmpty()) {
-        FText("Quick settings", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
-        QuickSettingsRows(quick)
-        Box(Modifier.height(28.dp))
-    }
-    for (section in Section.entries) {
-        FText(section.title, style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
-        val tiles = PAGES_BY_SECTION[section].orEmpty()
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            val rows = remember(tiles, columns) { tiles.chunked(columns) }
-            rows.forEach { rowTiles ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    rowTiles.forEach { t -> CategoryTile(t.title, t.about, t.glyph, Color(t.tint), Modifier.weight(1f)) { SettingsNav.page = t.id } }
-                    repeat(columns - rowTiles.size) { Box(Modifier.weight(1f)) }
+private fun OverviewPage(columns: Int, state: LazyListState) {
+    val sections = remember(columns) { PAGES_BY_SECTION.mapValues { it.value.chunked(columns) } }
+    LazyColumn(
+        modifier = Modifier.widthIn(max = 940.dp).fillMaxSize().smoothWheel(state),
+        state = state,
+        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 16.dp,
+            bottom = 44.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
+    ) {
+        item(key = "quick") {
+            Column(Modifier.fillMaxWidth()) {
+                com.lagradost.desktop.ui.fluent.PageHeader("Settings", Modifier.padding(bottom = 22.dp))
+                UpdateNotice()
+                val quick = quickItems()
+                if (quick.isNotEmpty()) {
+                    FText("Quick settings", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
+                    QuickSettingsRows(quick)
                 }
             }
         }
-        Box(Modifier.height(24.dp))
+        for ((section, rows) in sections) {
+            item(key = section.name, contentType = "heading") {
+                FText(section.title, style = Fluent.type.bodyStrong, modifier = Modifier.padding(top = 22.dp, bottom = 8.dp, start = 2.dp))
+            }
+            items(rows.size, key = { rows[it].first().id }, contentType = { "tiles" }) { index ->
+                val tiles = rows[index]
+                Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    tiles.forEach { t -> CategoryTile(t.title, t.about, t.glyph, Color(t.tint), Modifier.weight(1f)) { SettingsNav.page = t.id } }
+                    repeat(columns - tiles.size) { Box(Modifier.weight(1f)) }
+                }
+            }
+        }
     }
 }
 

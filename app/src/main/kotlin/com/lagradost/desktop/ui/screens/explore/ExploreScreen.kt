@@ -85,6 +85,7 @@ class ExploreFilters {
     val compact: Boolean get() = compactChoice ?: Appearance.light
     internal var collection by mutableStateOf<String?>(null)
     internal var sort by mutableStateOf(ExploreSort.Default)
+    internal var filtersOpen by mutableStateOf(false)
 
     fun toggleCompact() {
         compactChoice = !compact
@@ -123,31 +124,41 @@ class ExploreFilters {
  */
 internal fun LazyListScope.exploreSections(f: ExploreFilters, rows: List<ExploreRow>, cardWidth: Dp, compactPage: CompactPage?) {
     item(key = "explore-title", contentType = "explore-title") {
-        Column(Modifier.padding(horizontal = gutter).padding(top = 6.dp, bottom = 18.dp)) {
-            RichSectionHeader("Explore", subtitle = if (Tmdb.enabled) null else "TMDB is switched off (Settings > Appearance > Title information): most film and series lists are empty") {
-                Button(if (f.compact) "Gallery" else "Compact", f::toggleCompact, kind = ButtonKind.Subtle,
-                    icon = if (f.compact) Icons.Grid else Icons.List)
+        Column(Modifier.padding(horizontal = gutter).padding(bottom = 16.dp)) {
+            if (!Tmdb.enabled) {
+                FText("TMDB is switched off (Settings > Appearance > Title information): most film and series lists are empty",
+                    Modifier.padding(bottom = 8.dp), style = Fluent.type.caption, color = Fluent.colors.textSecondary)
             }
-            Box(Modifier.height(10.dp))
-            // Wrap whole controls so narrow windows and translated labels keep all filters reachable.
             val kindLabels = remember { ExploreKind.entries.map { it.label } }
-            val scopeLabels = remember(Tmdb.region) { listOf("Global", "Local · " + ExploreClient.countryName(Tmdb.region)) }
-            val serviceKeys = remember { Tmdb.services.keys.toList() }
+            val filtered = f.local || f.genre != null || f.service != null
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 PillTabs(kindLabels, f.kind.ordinal, { f.kind = ExploreKind.entries[it]; f.genre = null; f.service = null })
+                Button("Filter", { f.filtersOpen = !f.filtersOpen }, icon = if (f.filtersOpen) Icons.ChevronUp else Icons.Filter,
+                    kind = if (f.filtersOpen || filtered) ButtonKind.Standard else ButtonKind.Subtle, height = 36.dp)
+                Button(if (f.compact) "Gallery" else "Compact", f::toggleCompact, kind = ButtonKind.Subtle,
+                    icon = if (f.compact) Icons.Grid else Icons.List, height = 36.dp)
+            }
+            if (f.filtersOpen) FlowRow(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 if (f.kind != ExploreKind.Anime) {
+                    val scopeLabels = remember(Tmdb.region) { listOf("Global", "Local · " + ExploreClient.countryName(Tmdb.region)) }
                     PillTabs(scopeLabels, f.scope.ordinal, { f.chooseScope(ExploreScope.entries[it]) })
                 }
                 val genres = remember(f.kind) { ExploreClient.genres(f.kind) }
                 FilterBox("Genre", "All genres", genres, f.genre, { f.genre = it }, Icons.Filter)
-                if (ExploreClient.hasServices(f.kind)) FilterBox("Streaming on", "Any service", serviceKeys, f.service, { f.service = it }, Icons.Tv)
+                if (ExploreClient.hasServices(f.kind)) FilterBox("Streaming on", "Any service", remember { Tmdb.services.keys.toList() }, f.service, { f.service = it }, Icons.Tv)
                 val languages = remember(f.local, Tmdb.region) { if (f.local) ExploreClient.languages(Tmdb.region) else emptyMap() }
                 val languageLabels = remember(languages) { languages.values.toList() }
                 if (languages.isNotEmpty()) FilterBox("Language", "Any language", languageLabels, f.activeLanguage?.let { languages[it] }, { name -> f.chooseLanguage(languages.entries.firstOrNull { it.value == name }?.key) }, Icons.Language)
                 if (f.genre != null || f.service != null) {
                     Button("Clear filters", { f.genre = null; f.service = null }, kind = ButtonKind.Subtle, icon = Icons.Close, height = 32.dp)
                 }
+            } else if (filtered) {
+                val region = if (f.local) ExploreClient.countryName(Tmdb.region) else null
+                val language = f.activeLanguage?.let { ExploreClient.languages(Tmdb.region)[it] }
+                val summary = listOfNotNull(region, language, f.genre, f.service).joinToString("  ·  ") { com.lagradost.desktop.i18n.Tr.t(it) }
+                FText(summary, Modifier.padding(start = 4.dp, top = 8.dp), color = Fluent.colors.textSecondary, maxLines = 2, translate = false)
             }
         }
     }

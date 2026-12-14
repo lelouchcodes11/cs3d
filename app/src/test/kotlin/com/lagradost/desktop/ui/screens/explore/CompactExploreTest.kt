@@ -1,12 +1,16 @@
 package com.lagradost.desktop.ui.screens.explore
 
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.desktop.tmdb.TmdbCard
+import com.lagradost.desktop.ui.fluent.FluentTheme
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
@@ -19,6 +23,28 @@ class CompactExploreTest {
 
     private fun card(name: String, year: Int?, score: Int?) =
         TmdbCard(name, name, TvType.Movie, null, year, emptyList(), Score.from(score, 100))
+
+    @Test
+    fun collapsedFiltersKeepTheActiveSelectionVisibleAndCanBeReopened() {
+        val filters = ExploreFilters()
+        val row = ExploreRow("First", null) { emptyList() }
+        val page = CompactPage(row, null, 1) {}
+        compose.setContent {
+            FluentTheme {
+                LazyColumn { exploreSections(filters, listOf(row), 160.dp, page) }
+            }
+        }
+        compose.onNodeWithText("Global").assertDoesNotExist()
+        compose.onNodeWithText("Filter").performClick()
+        compose.onNodeWithText("Global").assertExists()
+        compose.runOnIdle { filters.genre = "Action" }
+        compose.onNodeWithText("Filter").performClick()
+        compose.onNodeWithText("Global").assertDoesNotExist()
+        compose.onNodeWithText("Action").assertExists()
+        compose.onNodeWithText("Filter").performClick()
+        compose.onNodeWithText("Clear filters").performClick()
+        compose.runOnIdle { assertEquals(null, filters.genre) }
+    }
 
     @Test
     fun sortIsStableWithUnknownValuesLastAndLeavesTheCachedListAlone() {

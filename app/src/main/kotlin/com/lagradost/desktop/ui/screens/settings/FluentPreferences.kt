@@ -134,7 +134,11 @@ fun SettingsCard(
                 }
                 // a description is never cut
                 // one sentence has no full stop (half the rows had one, half not): the same rule for all of them, after the translation (the table is keyed by the English text)
-                if (!subtitle.isNullOrBlank()) FText(com.lagradost.desktop.i18n.Tr.t(subtitle).let { s -> if (s.endsWith(".") && s.count { it == '.' } == 1) s.dropLast(1) else s }, style = Fluent.type.caption, color = if (enabled) c.textSecondary else c.textDisabled, maxLines = 8)
+                if (!subtitle.isNullOrBlank()) {
+                    val translated = com.lagradost.desktop.i18n.Tr.t(subtitle)
+                    val caption = if (translated.endsWith(".") && translated.count { it == '.' } == 1) translated.dropLast(1) else translated
+                    FText(caption, style = Fluent.type.caption, color = if (enabled) c.textSecondary else c.textDisabled, maxLines = 8, translate = false)
+                }
                 if (below != null) { Box(Modifier.height(8.dp)); below() }
             }
         }, control = trailing)

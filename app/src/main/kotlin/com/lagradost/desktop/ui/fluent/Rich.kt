@@ -226,15 +226,16 @@ private fun Modifier.onPlacedAt(onPlace: (Float, Float) -> Unit): Modifier =
 fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, counts: List<Int?>? = null) {
     val c = Fluent.colors
     val shape = FluentShapes.pill
+    val glide = !Appearance.light && Appearance.motion != Motion.Off
     // where each tab sits (px, inside the row), so the filled pill can glide from one tab to the next instead of jumping
     val spots = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateMapOf<Int, Pair<Float, Float>>() }
-    val target = spots[selected]
+    val target = if (glide) spots[selected] else null
     val glideX = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
     val glideW = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
     var placed by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
-    androidx.compose.runtime.LaunchedEffect(target) {
-        val t = target ?: return@LaunchedEffect
-        if (!placed || Appearance.motion == Motion.Off) {
+    if (target != null) androidx.compose.runtime.LaunchedEffect(target) {
+        val t = target
+        if (!placed) {
             glideX.snapTo(t.first); glideW.snapTo(t.second); placed = true
         } else {
             val spec = FluentMotion.tweenStd<Float>(FluentMotion.BASE)
@@ -248,7 +249,7 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
     val pillBorder = c.primaryBorder(false)
     LeftToRight { rtl ->
     Box(modifier.cardSurface(shape).padding(4.dp)) {
-        if (placed) {
+        if (glide && placed) {
             // Read animated X/W in drawBehind so pill glide frames never recompose PillTabs.
             Box(
                 Modifier
@@ -285,7 +286,7 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
                 val on = i == selected
                 val everActiveState = remember { androidx.compose.runtime.mutableStateOf(on) }
                 if ((hovered || on) && !everActiveState.value) everActiveState.value = true
-                val everActive = everActiveState.value
+                val everActive = glide && everActiveState.value
                 val bgTarget = if (hovered && !on) c.subtleHover else Color.Transparent
                 val fgTarget = if (on) c.primaryContent() else if (hovered) c.text else c.textSecondary
                 val bgState = if (everActive) animateColorAsState(bgTarget, FluentMotion.tweenStd(180), label = "pillBg") else null
@@ -293,11 +294,12 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
                 val fgProvider = remember(fgState, fgTarget) { { fgState?.value ?: fgTarget } }
                 Row(
                     Modifier.height(34.dp)
-                        .onPlacedAt { x, w ->
+                        .then(if (!glide) Modifier else Modifier.onPlacedAt { x, w ->
                             val next = x to w
                             if (spots[i] != next) spots[i] = next
-                        }
+                        })
                         .clip(shape)
+                        .then(if (!glide && on) Modifier.background(pillFill).hairBorder(pillBorder, shape) else Modifier)
                         .drawBehind {
                             val col = bgState?.value ?: bgTarget
                             if (col.alpha > 0f) drawRect(col)
