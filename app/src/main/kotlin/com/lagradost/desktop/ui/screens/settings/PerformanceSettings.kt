@@ -65,6 +65,7 @@ internal fun setPerformanceMode(mode: PerformanceMode) {
         com.lagradost.cloudstream3.utils.ImageLoader.applyPerformanceMode(Appearance.light, Appearance.highPerformance)
     }
     if (wasLight != Appearance.light) {
+        com.lagradost.desktop.isolate.IsolatedHost.onPerformanceModeChanged(Appearance.light)
         com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
     }
 }

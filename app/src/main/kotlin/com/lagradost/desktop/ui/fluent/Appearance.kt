@@ -634,6 +634,7 @@ object Appearance {
             autoSkipDelay5s = p.getBoolean(PREFIX + "auto_skip_delay_5s", false)
             showRemainingTime = p.getBoolean(PREFIX + "show_remaining_time", false)
             if (!cinema) save()
+            com.lagradost.desktop.isolate.IsolatedHost.onPerformanceModeChanged(light)
         }
     }
 
@@ -714,6 +715,9 @@ object Appearance {
         if (wasLight != light || wasHigh != highPerformance) {
             com.lagradost.desktop.platform.HighPerformance.applyMode(light, highPerformance)
             com.lagradost.cloudstream3.utils.ImageLoader.applyPerformanceMode(light, highPerformance)
+        }
+        if (wasLight != light) {
+            com.lagradost.desktop.isolate.IsolatedHost.onPerformanceModeChanged(light)
         }
     }
 
