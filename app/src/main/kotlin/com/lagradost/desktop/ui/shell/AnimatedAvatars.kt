@@ -3,6 +3,7 @@ package com.lagradost.desktop.ui.shell
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -34,6 +35,8 @@ import org.jetbrains.skia.Data
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.skottie.Animation
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /** The flat background colors behind a character */
@@ -142,14 +145,29 @@ fun defaultAnimatedAvatar(keyIndex: Int): AnimatedAvatar {
 /** One loaded animation clip */
 internal sealed interface Clip {
     val seconds: Float
+    val estimatedBytes: Long
+    val firstFrameOnly: Boolean
+    val isClosed: Boolean
     fun draw(canvas: org.jetbrains.skia.Canvas, size: Float, at: Float, zoom: Float)
+    fun close()
 }
 
-private class CodecClip(
+internal class CodecClip(
     val frames: List<Image>,
     val durationsMs: List<Int>,
     override val seconds: Float,
+    override val firstFrameOnly: Boolean = false,
 ) : Clip {
+    override val estimatedBytes: Long = frames.sumOf { it.width.toLong() * it.height.toLong() * 4L }
+
+    private val closeLock = Any()
+
+    @Volatile
+    private var closed: Boolean = false
+
+    override val isClosed: Boolean
+        get() = closed
+
     private fun frameAt(at: Float): Image? {
         if (frames.isEmpty()) return null
         if (frames.size == 1) return frames[0]
@@ -164,31 +182,82 @@ private class CodecClip(
     }
 
     override fun draw(canvas: org.jetbrains.skia.Canvas, size: Float, at: Float, zoom: Float) {
-        val frame = frameAt(at) ?: return
-        val inset = size * (1f - zoom) / 2f
-        val w = frame.width.toFloat()
-        val h = frame.height.toFloat()
-        canvas.drawImageRect(
-            frame,
-            Rect.makeWH(w, h),
-            Rect.makeXYWH(inset, inset, size * zoom, size * zoom),
-        )
+        synchronized(closeLock) {
+            if (closed) return
+            val frame = frameAt(at) ?: return
+            if (frame.isClosed) return
+            val inset = size * (1f - zoom) / 2f
+            val w = frame.width.toFloat()
+            val h = frame.height.toFloat()
+            canvas.drawImageRect(
+                frame,
+                Rect.makeWH(w, h),
+                Rect.makeXYWH(inset, inset, size * zoom, size * zoom),
+            )
+        }
+    }
+
+    override fun close() {
+        synchronized(closeLock) {
+            if (closed) return
+            closed = true
+            for (frame in frames) {
+                runCatching { frame.close() }
+            }
+        }
     }
 }
 
-private class SkottieClip(val animation: Animation) : Clip {
+private class SkottieClip(
+    val animation: Animation,
+    override val estimatedBytes: Long = DEFAULT_SKOTTIE_ESTIMATED_BYTES,
+    override val firstFrameOnly: Boolean = false,
+) : Clip {
     override val seconds: Float = animation.duration.coerceAtLeast(0.5f)
+
+    private val closeLock = Any()
+
+    @Volatile
+    private var closed: Boolean = false
+
+    override val isClosed: Boolean
+        get() = closed
+
     override fun draw(canvas: org.jetbrains.skia.Canvas, size: Float, at: Float, zoom: Float) {
-        val inset = size * (1f - zoom) / 2f
-        animation.seekFrameTime(at.coerceIn(0f, seconds))
-        animation.render(canvas, Rect.makeXYWH(inset, inset, size * zoom, size * zoom))
+        synchronized(closeLock) {
+            if (closed || animation.isClosed) return
+            val inset = size * (1f - zoom) / 2f
+            animation.seekFrameTime(at.coerceIn(0f, seconds))
+            animation.render(canvas, Rect.makeXYWH(inset, inset, size * zoom, size * zoom))
+        }
+    }
+
+    override fun close() {
+        synchronized(closeLock) {
+            if (closed) return
+            closed = true
+            runCatching { animation.close() }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_SKOTTIE_ESTIMATED_BYTES = 16L * 1024L
     }
 }
 
 internal object Clips {
-    private val loaded = ConcurrentHashMap<String, Any>()
-    private val inFlight = ConcurrentHashMap<String, Deferred<Clip?>>()
-    private const val NONE = "none"
+    private const val LOW_END_CACHE_MAX_BYTES = 4L * 1024L * 1024L
+    private const val DEFAULT_CACHE_MAX_BYTES = 16L * 1024L * 1024L
+
+    private data class DecodeKey(val id: String, val firstFrameOnly: Boolean)
+
+    private val cacheLock = Any()
+    private val cache = LinkedHashMap<String, Clip>(32, 0.75f, true)
+    private val missing = HashSet<String>()
+    private var cachedBytes: Long = 0L
+    private val pinCounts = IdentityHashMap<Clip, Int>()
+    private val pendingClose = Collections.newSetFromMap(IdentityHashMap<Clip, Boolean>())
+    private val inFlight = ConcurrentHashMap<DecodeKey, Deferred<Clip?>>()
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val decodeDispatcher = Dispatchers.Default.limitedParallelism(2)
@@ -197,33 +266,108 @@ internal object Clips {
     @Volatile
     internal var onDecodeForTest: ((String) -> Unit)? = null
 
-    fun cached(id: String): Clip? = loaded[id] as? Clip
+    @Volatile
+    internal var maxCacheBytesForTest: Long? = null
 
-    internal fun isLoaded(id: String): Boolean = loaded.containsKey(id)
+    internal fun maxCacheBytes(): Long =
+        maxCacheBytesForTest ?: if (Appearance.light) LOW_END_CACHE_MAX_BYTES else DEFAULT_CACHE_MAX_BYTES
 
-    /** The clip with this id, loaded the first time it is asked for */
-    fun get(id: String): Clip? {
-        loaded[id]?.let { return it as? Clip }
-        return decodeAndCache(id)
+    internal fun cachedBytesForTest(): Long = synchronized(cacheLock) { cachedBytes }
+
+    internal fun cachedCountForTest(): Int = synchronized(cacheLock) { cache.size }
+
+    private fun Clip.satisfies(firstFrameOnly: Boolean): Boolean =
+        firstFrameOnly || !this.firstFrameOnly
+
+    fun cached(id: String, firstFrameOnly: Boolean = false): Clip? = synchronized(cacheLock) {
+        val clip = cache[id] ?: return null
+        if (!clip.satisfies(firstFrameOnly)) return null
+        clip
     }
 
-    suspend fun loadAsync(id: String): Clip? {
-        loaded[id]?.let { return it as? Clip }
-        val deferred = inFlight.computeIfAbsent(id) {
+    internal fun isLoaded(id: String, firstFrameOnly: Boolean = false): Boolean = synchronized(cacheLock) {
+        if (missing.contains(id)) return true
+        val clip = cache[id] ?: return false
+        clip.satisfies(firstFrameOnly)
+    }
+
+    /** The clip with this id, loaded the first time it is asked for */
+    fun get(id: String, firstFrameOnly: Boolean = false): Clip? {
+        synchronized(cacheLock) {
+            if (missing.contains(id)) return null
+            val existing = cache[id]
+            if (existing != null && existing.satisfies(firstFrameOnly)) return existing
+        }
+        return decodeAndCache(id, firstFrameOnly)
+    }
+
+    suspend fun loadAsync(id: String, firstFrameOnly: Boolean = false): Clip? {
+        synchronized(cacheLock) {
+            if (missing.contains(id)) return null
+            val existing = cache[id]
+            if (existing != null && existing.satisfies(firstFrameOnly)) return existing
+        }
+        val key = DecodeKey(id, firstFrameOnly)
+        val deferred = inFlight.computeIfAbsent(key) {
             loadScope.async(start = CoroutineStart.LAZY) {
-                decodeAndCache(id)
+                decodeAndCache(id, firstFrameOnly)
             }.also { d ->
-                d.invokeOnCompletion { inFlight.remove(id, d) }
+                d.invokeOnCompletion { inFlight.remove(key, d) }
             }
         }
         deferred.start()
         return deferred.await()
     }
 
-    private fun decodeAndCache(id: String): Clip? {
-        loaded[id]?.let { return it as? Clip }
+    internal fun pin(clip: Clip): Boolean = synchronized(cacheLock) {
+        if (clip.isClosed) return false
+        pinCounts[clip] = (pinCounts[clip] ?: 0) + 1
+        true
+    }
+
+    internal fun unpin(clip: Clip) {
+        val toClose = ArrayList<Clip>()
+        synchronized(cacheLock) {
+            val count = pinCounts[clip] ?: return
+            if (count > 1) {
+                pinCounts[clip] = count - 1
+                return
+            }
+            pinCounts.remove(clip)
+            if (pendingClose.remove(clip)) {
+                toClose.add(clip)
+            }
+            evictIfNeededLocked(toClose, protectedClip = null)
+        }
+        for (c in toClose) {
+            c.close()
+        }
+    }
+
+    private fun evictIfNeededLocked(toClose: MutableList<Clip>, protectedClip: Clip?) {
+        val limit = maxCacheBytes()
+        if (cachedBytes <= limit) return
+        val it = cache.entries.iterator()
+        while (cachedBytes > limit && it.hasNext()) {
+            val entry = it.next()
+            val clip = entry.value
+            if (clip === protectedClip) continue
+            if ((pinCounts[clip] ?: 0) > 0) continue
+            it.remove()
+            cachedBytes = (cachedBytes - clip.estimatedBytes).coerceAtLeast(0L)
+            pendingClose.remove(clip)
+            toClose.add(clip)
+        }
+    }
+
+    private fun decodeAndCache(id: String, firstFrameOnly: Boolean = false): Clip? {
+        synchronized(cacheLock) {
+            if (missing.contains(id)) return null
+            val existing = cache[id]
+            if (existing != null && existing.satisfies(firstFrameOnly)) return existing
+        }
         onDecodeForTest?.invoke(id)
-        val result: Any = runCatching {
+        val decoded: Clip? = runCatching {
             val cl = Clips::class.java.classLoader
             val webpStream = cl.getResourceAsStream("avatars/$id.webp")
                 ?: cl.getResourceAsStream("avatars/$id.gif")
@@ -231,45 +375,109 @@ internal object Clips {
                 val bytes = webpStream.use { it.readBytes() }
                 Data.makeFromBytes(bytes).use { data ->
                     Codec.makeFromData(data).use { codec ->
-                        val count = codec.frameCount.coerceAtLeast(1)
+                        val totalFrames = codec.frameCount.coerceAtLeast(1)
+                        val count = if (firstFrameOnly) 1 else totalFrames
                         val frames = ArrayList<Image>(count)
                         val durations = ArrayList<Int>(count)
                         var totalMs = 0
-                        for (i in 0 until count) {
-                            val bmp = Bitmap()
-                            try {
-                                bmp.allocPixels(codec.imageInfo)
-                                codec.readPixels(bmp, i)
-                                bmp.setImmutable()
-                                val img = Image.makeFromBitmap(bmp)
-                                frames.add(img)
-                            } finally {
-                                bmp.close()
+                        try {
+                            for (i in 0 until count) {
+                                val bmp = Bitmap()
+                                try {
+                                    bmp.allocPixels(codec.imageInfo)
+                                    codec.readPixels(bmp, i)
+                                    bmp.setImmutable()
+                                    val img = Image.makeFromBitmap(bmp)
+                                    frames.add(img)
+                                } finally {
+                                    bmp.close()
+                                }
+                                val dur = if (count > 1) codec.getFrameInfo(i).duration.coerceAtLeast(30) else 1000
+                                durations.add(dur)
+                                totalMs += dur
                             }
-                            val dur = if (count > 1) codec.getFrameInfo(i).duration.coerceAtLeast(30) else 1000
-                            durations.add(dur)
-                            totalMs += dur
+                        } catch (t: Throwable) {
+                            for (frame in frames) {
+                                runCatching { frame.close() }
+                            }
+                            throw t
                         }
-                        CodecClip(frames, durations, (totalMs / 1000f).coerceAtLeast(0.5f))
+                        CodecClip(
+                            frames = frames,
+                            durationsMs = durations,
+                            seconds = (totalMs / 1000f).coerceAtLeast(0.5f),
+                            firstFrameOnly = firstFrameOnly && totalFrames > 1,
+                        )
                     }
                 }
             } else {
                 val jsonStream = cl.getResourceAsStream("avatars/$id.json")
                 if (jsonStream != null) {
-                    val text = jsonStream.use { String(it.readBytes(), Charsets.UTF_8) }
-                    SkottieClip(Animation.makeFromString(text))
+                    val raw = jsonStream.use { it.readBytes() }
+                    val text = String(raw, Charsets.UTF_8)
+                    val estimated = raw.size.toLong().coerceAtLeast(SkottieClip.DEFAULT_SKOTTIE_ESTIMATED_BYTES)
+                    SkottieClip(Animation.makeFromString(text), estimatedBytes = estimated)
                 } else {
-                    NONE
+                    null
                 }
             }
-        }.getOrDefault(NONE)
-        val existing = loaded.putIfAbsent(id, result)
-        return (existing ?: result) as? Clip
+        }.getOrNull()
+
+        val toClose = ArrayList<Clip>()
+        val result: Clip? = synchronized(cacheLock) {
+            if (decoded == null) {
+                if (!cache.containsKey(id)) {
+                    missing.add(id)
+                }
+                cache[id]?.takeIf { it.satisfies(firstFrameOnly) }
+            } else {
+                val existing = cache[id]
+                if (existing != null && existing.satisfies(firstFrameOnly)) {
+                    toClose.add(decoded)
+                    existing
+                } else {
+                    if (existing != null) {
+                        cachedBytes = (cachedBytes - existing.estimatedBytes).coerceAtLeast(0L)
+                        if ((pinCounts[existing] ?: 0) == 0) {
+                            pendingClose.remove(existing)
+                            toClose.add(existing)
+                        } else {
+                            pendingClose.add(existing)
+                        }
+                    }
+                    missing.remove(id)
+                    cache[id] = decoded
+                    cachedBytes += decoded.estimatedBytes
+                    evictIfNeededLocked(toClose, protectedClip = decoded)
+                    decoded
+                }
+            }
+        }
+        for (c in toClose) {
+            c.close()
+        }
+        return result
     }
 
     internal fun clearCacheForTest() {
-        loaded.clear()
+        val toClose = ArrayList<Clip>()
+        synchronized(cacheLock) {
+            for (clip in cache.values) {
+                if ((pinCounts[clip] ?: 0) == 0) {
+                    pendingClose.remove(clip)
+                    toClose.add(clip)
+                } else {
+                    pendingClose.add(clip)
+                }
+            }
+            cache.clear()
+            missing.clear()
+            cachedBytes = 0L
+        }
         inFlight.clear()
+        for (c in toClose) {
+            c.close()
+        }
     }
 }
 
@@ -318,10 +526,29 @@ private fun rememberClipTime(seconds: Float?, animated: Boolean, playing: Boolea
 @Composable
 fun AnimatedAvatarView(id: String, size: Dp, background: Color, modifier: Modifier = Modifier, animated: Boolean = true, playing: Boolean = false, seed: Int = id.hashCode()) {
     val art = remember(id) { avatarArt[id] }
-    var clip by remember(id, art) { mutableStateOf(if (art != null) null else Clips.cached(id)) }
-    LaunchedEffect(id, art) {
-        if (art == null && clip == null && !Clips.isLoaded(id)) {
-            clip = Clips.loadAsync(id)
+    val firstFrameOnly = !(Appearance.profilesMove && Appearance.motion != Motion.Off && (animated || playing))
+    var clip by remember(id, art) { mutableStateOf(if (art != null) null else Clips.cached(id, firstFrameOnly)) }
+    LaunchedEffect(id, art, firstFrameOnly) {
+        if (art != null) {
+            clip = null
+            return@LaunchedEffect
+        }
+        val current = clip
+        val needsLoad = current == null || current.isClosed || (!firstFrameOnly && current.firstFrameOnly)
+        if (needsLoad) {
+            val cached = Clips.cached(id, firstFrameOnly)
+            clip = cached ?: if (!Clips.isLoaded(id, firstFrameOnly)) Clips.loadAsync(id, firstFrameOnly) else null
+        }
+    }
+    DisposableEffect(clip) {
+        val pinned = clip
+        if (pinned != null) {
+            Clips.pin(pinned)
+        }
+        onDispose {
+            if (pinned != null) {
+                Clips.unpin(pinned)
+            }
         }
     }
     val time = rememberClipTime(if (art != null) ART_LOOP else clip?.seconds, animated, playing, seed)
