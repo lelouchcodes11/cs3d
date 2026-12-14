@@ -142,6 +142,10 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         @JvmField
         val globalMutationEpoch = AtomicLong(0L)
 
+        /** Monotonic counter incremented when another process modifies a preference file on disk. */
+        @JvmField
+        val externalMutationEpoch = AtomicLong(0L)
+
         init {
             Runtime.getRuntime().addShutdownHook(Thread { flushAll() })
             scheduleNextPoll(1500L)
@@ -171,9 +175,22 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         @JvmStatic
         var onCommitted: ((store: String, putKeys: Set<String>, removedKeys: Set<String>, cleared: Boolean) -> Unit)? = null
 
-        private fun stampOf(f: File): FileStamp = if (f.isFile) FileStamp(f.lastModified(), f.length()) else NO_FILE
+        private fun stampOf(f: File): FileStamp {
+            return try {
+                val attrs = java.nio.file.Files.readAttributes(
+                    f.toPath(),
+                    java.nio.file.attribute.BasicFileAttributes::class.java,
+                )
+                if (attrs.isRegularFile) FileStamp(attrs.lastModifiedTime().toMillis(), attrs.size()) else NO_FILE
+            } catch (_: Exception) {
+                NO_FILE
+            }
+        }
 
-        private fun walLengthOf(f: File): Long = if (f.isFile) f.length() else 0L
+        private fun walLengthOf(f: File): Long {
+            val stamp = stampOf(f)
+            return if (stamp == NO_FILE) 0L else stamp.length
+        }
 
         private fun fileLockFor(key: String): ReentrantLock = fileLocks.computeIfAbsent(key) { ReentrantLock() }
 
@@ -205,6 +222,31 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
 
         @JvmStatic
         fun lockFileFor(file: File): File = File(sidecarDirFor(file), "${file.nameWithoutExtension}.lock")
+
+        /** Single-pass startup migration covering both legacy sidecars and legacy host preference XML files. */
+        @JvmStatic
+        fun migrateLegacyLayout(sharedPrefsDir: File, hostPrefsDir: File) {
+            if (!sharedPrefsDir.isDirectory) return
+            com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+                val entries = sharedPrefsDir.listFiles() ?: return@Supplier
+                var hasSidecars = false
+                var hasHostLegacy = false
+                for (entry in entries) {
+                    val name = entry.name
+                    if (name.endsWith(".xml.wal", ignoreCase = true) || name.endsWith(".lock", ignoreCase = true)) {
+                        hasSidecars = true
+                    } else if (
+                        (name.endsWith(".xml", ignoreCase = true) && isHostPreferenceName(name)) ||
+                        (name.endsWith(".xml.bak", ignoreCase = true) && isHostPreferenceName(name.dropLast(".bak".length))) ||
+                        (name.endsWith(".xml.tmp", ignoreCase = true) && isHostPreferenceName(name.dropLast(".tmp".length)))
+                    ) {
+                        hasHostLegacy = true
+                    }
+                }
+                if (hasSidecars) migrateLegacySidecars(sharedPrefsDir)
+                if (hasHostLegacy) migrateLegacyHostPrefs(sharedPrefsDir, hostPrefsDir)
+            })
+        }
 
         /**
          * Migrates or cleans up any legacy `.xml.wal` and `.lock` sidecars left inside [sharedPrefsDir] by older versions.
@@ -964,6 +1006,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                 for (k in delta.del) if (!pendingPut.containsKey(k)) pendingDel.add(k)
             }
         }
+        if (changedByOthers.isNotEmpty()) externalMutationEpoch.incrementAndGet()
         notifyListeners(changedByOthers)
     }
 
@@ -1005,6 +1048,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                 for (k in delta.del) if (!pendingPut.containsKey(k)) pendingDel.add(k)
             }
         }
+        if (changedByOthers.isNotEmpty()) externalMutationEpoch.incrementAndGet()
         notifyListeners(changedByOthers)
     }
 
@@ -1023,6 +1067,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             android.util.Log.w("SharedPreferences", "Failed to refresh ${file.name}: ${e.message}")
             return
         }
+        if (changed.isNotEmpty()) externalMutationEpoch.incrementAndGet()
         notifyListeners(changed)
     }
 
@@ -1043,6 +1088,18 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     fun firstKeyStartingWith(prefix: String): String? {
         ensureLoaded()
         return lock.read { map.keys.firstOrNull { it.startsWith(prefix) } }
+    }
+
+    /** Return all non-null String values whose keys start with [prefix] in a single read-lock pass. */
+    fun stringValuesStartingWith(prefix: String): List<String> {
+        ensureLoaded()
+        return lock.read {
+            val out = ArrayList<String>()
+            for ((k, v) in map) {
+                if (k.startsWith(prefix) && v is String) out.add(v)
+            }
+            out
+        }
     }
 
     override fun getAll(): Map<String, *> {
@@ -1207,8 +1264,8 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                                 pendingPut.remove(k)
                             }
                         } else {
-                            putKeys?.add(k)
                             if (map[k] != v || !map.containsKey(k)) {
+                                putKeys?.add(k)
                                 map[k] = v
                                 changed.add(k)
                                 pendingPut[k] = v

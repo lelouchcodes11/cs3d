@@ -230,6 +230,8 @@ object CommonActivity {
             .getOrElse { Locale.forLanguageTag(languageTag) }
         val resources: Resources = context.resources
         val config = resources.configuration
+        // desktop: skip redundant locale reconfiguration when already active
+        if (Locale.getDefault() == locale && config.locale == locale) return
         Locale.setDefault(locale)
         // desktop: the screens that are written in English (Tr) change language with it
         com.lagradost.desktop.i18n.Tr.localeChanged()

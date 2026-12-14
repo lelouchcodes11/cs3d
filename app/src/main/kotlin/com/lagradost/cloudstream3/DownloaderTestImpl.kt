@@ -61,8 +61,9 @@ class DownloaderTestImpl private constructor(builder: OkHttpClient.Builder) : Do
          * @return a new instance of [DownloaderTestImpl]
          */
         fun init(builder: OkHttpClient.Builder?): DownloaderTestImpl? {
+            // desktop: share app's OkHttp connection pool & dispatcher instead of spawning an extra pool
             instance = DownloaderTestImpl(
-                builder ?: OkHttpClient.Builder()
+                builder ?: app.baseClient.newBuilder()
             )
             return instance
         }

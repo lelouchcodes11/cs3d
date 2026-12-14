@@ -86,7 +86,7 @@ class RpcPeer(
     }
 
     /** Only split messages need storage beyond the pipe's read buffer. Parsing consumes the bytes synchronously. */
-    private class PartialLine : ByteArrayOutputStream() {
+    private class PartialLine(initialSize: Int = 8192) : ByteArrayOutputStream(initialSize) {
         val bytes: ByteArray get() = buf
     }
 
@@ -108,8 +108,8 @@ class RpcPeer(
                     } else {
                         partial.write(chunk, from, length)
                         handleLine(partial.bytes, 0, partial.size())
-                        // Do not retain a multi-megabyte browser response for the lifetime of the worker.
-                        if (partial.bytes.size > 256 * 1024) partial = PartialLine() else partial.reset()
+                        // Keep buffer up to 2 MB so 1 MB video chunks reuse it without 16x reallocation; shrink larger browser payloads.
+                        if (partial.bytes.size > 2 * 1024 * 1024) partial = PartialLine() else partial.reset()
                     }
                     from = i + 1
                 }
@@ -179,18 +179,22 @@ class RpcPeer(
      * What the app needs to treat a failure of an extension in the sandbox as it treats one in the app (the error of a search page: "This operation is not implemented",
      * "Error loading, try again later", the line of the extension that failed): the kind of failure and the lines of its stack that name a file, not the pipe's own frames
      */
-    private fun describe(t: Throwable, node: ObjectNode) {
+    private fun describe(t: Throwable, generator: com.fasterxml.jackson.core.JsonGenerator) {
         val kind = when (t) {
             is NotImplementedError -> "nie"
             is com.lagradost.cloudstream3.ErrorLoadingException -> "ele"
             is NullPointerException -> "npe"
             else -> null
         }
-        if (kind != null) node.put("c", kind)
+        if (kind != null) generator.writeStringField("c", kind)
         val frames = t.stackTrace.asSequence()
             .filter { it.fileName != null && it.lineNumber > 0 && !it.className.startsWith("java.") && !it.className.startsWith("jdk.") && !it.className.startsWith("kotlin") }
             .take(12).map { it.fileName + ":" + it.lineNumber }.toList()
-        if (frames.isNotEmpty()) node.set<JsonNode>("s", mapper.createArrayNode().also { a -> frames.forEach { a.add(it) } })
+        if (frames.isNotEmpty()) {
+            generator.writeArrayFieldStart("s")
+            for (frame in frames) generator.writeString(frame)
+            generator.writeEndArray()
+        }
     }
 
     private fun remoteFailure(node: JsonNode): Throwable {
@@ -214,16 +218,24 @@ class RpcPeer(
 
     private fun send(kind: String, id: Long, op: String?, ok: Boolean? = null, error: String? = null, body: Any? = null, failure: Throwable? = null) {
         if (closed.get()) return
-        val node = mapper.createObjectNode().put("k", kind).put("i", id)
-        if (op != null) node.put("o", op)
-        if (ok != null) node.put("ok", ok)
-        if (error != null) node.put("m", error)
-        if (failure != null) describe(failure, node)
-        if (body != null) node.set<JsonNode>("b", if (body is JsonNode) body else mapper.valueToTree(body))
-        // Encode UTF-8 directly and keep each complete frame in a single pipe write.
-        val line = ByteArrayOutputStream(256)
+        // Stream envelope directly via JsonGenerator (avoids per-message ObjectNode + valueToTree copies)
+        // and size the buffer upfront when carrying binary video chunks so it does not resize 13x.
+        val binaryLen = (body as? ObjectNode)?.get("data")?.takeIf { it.isBinary }?.binaryValue()?.size ?: 0
+        val initialCap = if (binaryLen > 0) ((binaryLen * 4) / 3) + 128 else if (body != null) 1024 else 128
+        val line = ByteArrayOutputStream(initialCap)
         mapper.factory.createGenerator(line).use { generator ->
-            mapper.writeValue(generator, node)
+            generator.writeStartObject()
+            generator.writeStringField("k", kind)
+            generator.writeNumberField("i", id)
+            if (op != null) generator.writeStringField("o", op)
+            if (ok != null) generator.writeBooleanField("ok", ok)
+            if (error != null) generator.writeStringField("m", error)
+            if (failure != null) describe(failure, generator)
+            if (body != null) {
+                generator.writeFieldName("b")
+                mapper.writeValue(generator, body)
+            }
+            generator.writeEndObject()
             generator.writeRaw('\n')
         }
         try {

@@ -11,9 +11,9 @@ import java.net.InetAddress
 
 // desktop: share one dedicated DoH dispatcher across all clients (app, insecureApp, Coil) so we keep DoH
 // isolated from the main client's 64-call dispatcher without spawning 3-5 redundant DoH thread pools.
-private val sharedDohDispatcher: okhttp3.Dispatcher by lazy { okhttp3.Dispatcher() }
+internal val sharedDohDispatcher: okhttp3.Dispatcher by lazy { okhttp3.Dispatcher() }
 
-fun OkHttpClient.Builder.addGenericDns(url: String, ips: List<String>) = dns(
+internal fun createGenericDns(client: OkHttpClient, url: String, ips: List<String>): DnsOverHttps =
     DnsOverHttps
         .Builder()
         // desktop: the lookups get a dispatcher of their own. They are asynchronous calls that the resolver waits for without a
@@ -21,12 +21,15 @@ fun OkHttpClient.Builder.addGenericDns(url: String, ips: List<String>) = dns(
         // of sites together) filled every slot with calls waiting for a lookup that could not start: all hung for ever.
         // A DNS answer that takes longer than a few seconds is not coming (a network that blocks the service: curl timed out against 1.1.1.1 after 8 s): the
         // default 10 s per address of the service (4 addresses) kept every first request to a host waiting for up to 40 s.
-        .client(build().newBuilder().dispatcher(sharedDohDispatcher).connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS).callTimeout(4, java.util.concurrent.TimeUnit.SECONDS).build())
+        .client(client.newBuilder().dispatcher(sharedDohDispatcher).connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS).callTimeout(4, java.util.concurrent.TimeUnit.SECONDS).build())
         .url(url.toHttpUrl())
         .bootstrapDnsHosts(
             ips.map { InetAddress.getByName(it) }
         )
         .build()
+
+fun OkHttpClient.Builder.addGenericDns(url: String, ips: List<String>) = dns(
+    createGenericDns(build(), url, ips)
 )
 
 fun OkHttpClient.Builder.addGoogleDns() = (

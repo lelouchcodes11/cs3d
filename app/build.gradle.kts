@@ -1372,6 +1372,7 @@ compose.desktop {
             // 18 over 5 ms, longest 15-21 ms; Shenandoah 36 stops, longest 0.3 ms, about the same CPU, 100-150 MB less memory (private 681-698 MB
             // against 826-841 after a minute idle). It returns unused heap to Windows by itself (after 5 idle minutes).
             "-XX:+UseShenandoahGC",
+            "-XX:+UseStringDeduplication",
             // Cap host max heap and metaspace so Shenandoah's 5% evac reserve stays bounded (<=153 MB) on 16-64 GB PCs
             // while still leaving room for High Performance mode's 2 GB soft target.
             "-Xmx3g",
@@ -1544,7 +1545,13 @@ fun trainStartupArchive(root: File) {
         val borrowed = File(runtimeBin, "java.exe")
         File(System.getProperty("java.home"), "bin/java.exe").copyTo(borrowed, overwrite = true)
         try {
-            ProcessBuilder(borrowed.absolutePath, "-Xshare:dump").redirectErrorStream(true).start().also { it.inputStream.readBytes() }.waitFor()
+            ProcessBuilder(
+                borrowed.absolutePath,
+                "-XX:+UseShenandoahGC",
+                "-Xmx3g",
+                "-XX:MaxMetaspaceSize=384m",
+                "-Xshare:dump",
+            ).redirectErrorStream(true).start().also { it.inputStream.readBytes() }.waitFor()
         } finally {
             borrowed.delete()
         }

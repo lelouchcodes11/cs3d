@@ -971,16 +971,21 @@ object IsolatedHost {
         val node = mapper.createObjectNode()
         for ((key, value) in values) {
             if (!keep(key)) continue
-            val (type, v) = when (value) {
-                is String -> "s" to TextNode(value)
-                is Int -> "i" to mapper.valueToTree<JsonNode>(value)
-                is Long -> "l" to mapper.valueToTree<JsonNode>(value)
-                is Float -> "f" to mapper.valueToTree<JsonNode>(value)
-                is Boolean -> "b" to mapper.valueToTree<JsonNode>(value)
-                is Set<*> -> "set" to mapper.valueToTree<JsonNode>(value.map { it.toString() })
+            val entry = mapper.createObjectNode()
+            when (value) {
+                is String -> entry.put("t", "s").put("v", value)
+                is Int -> entry.put("t", "i").put("v", value)
+                is Long -> entry.put("t", "l").put("v", value)
+                is Float -> entry.put("t", "f").put("v", value)
+                is Boolean -> entry.put("t", "b").put("v", value)
+                is Set<*> -> {
+                    entry.put("t", "set")
+                    val arr = entry.putArray("v")
+                    for (item in value) arr.add(item.toString())
+                }
                 else -> continue
             }
-            node.set<JsonNode>(key, mapper.createObjectNode().put("t", type).also { it.set<JsonNode>("v", v) })
+            node.set<JsonNode>(key, entry)
         }
         return node
     }
@@ -1037,9 +1042,10 @@ object IsolatedHost {
         return out
     }
 
-    /** Fast O(1) epoch combining SharedPreferences mutations and browser User-Agent changes so steady-state RPCs skip snapshotting all prefs every 1.5s. */
+    /** Fast O(1) epoch combining sync-relevant SharedPreferences mutations, external disk refreshes, and browser User-Agent changes so watch-position/UI writes don't trigger full pref snapshots. */
     private fun settingsMutationEpoch(): Long {
-        val prefEpoch = com.lagradost.desktop.runtime.SharedPreferencesImpl.globalMutationEpoch.get()
+        val prefEpoch = ExtensionKeyRegistry.syncRelevantEpoch.get() +
+            com.lagradost.desktop.runtime.SharedPreferencesImpl.externalMutationEpoch.get()
         val uaHash = runCatching {
             (WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent)?.hashCode() ?: 0
         }.getOrDefault(0)

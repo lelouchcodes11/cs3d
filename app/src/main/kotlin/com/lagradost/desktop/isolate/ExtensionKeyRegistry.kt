@@ -57,6 +57,10 @@ object ExtensionKeyRegistry {
     private val keys = HashMap<String, MutableSet<String>>()
     private var loadedFile: File? = null
 
+    /** Monotonic counter bumped only when a preference write could affect the sandbox settings snapshot (skips watch-position & desktop_* writes). */
+    @JvmField
+    val syncRelevantEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+
     /** True if [key] matches an app-reserved prefix or name and must never be registered or synced as extension-owned. */
     fun isAppReserved(key: String): Boolean = key.isBlank() || appReservedKey.containsMatchIn(key)
 
@@ -116,12 +120,19 @@ object ExtensionKeyRegistry {
         Isolation.isSettingsSessionActive() && isUiThread()
 
     internal fun onPreferencesCommitted(store: String, putKeys: Set<String>, removedKeys: Set<String>, cleared: Boolean) {
-        if (store !in TRACKED_STORES) return
+        if (store !in TRACKED_STORES) {
+            // Extension-owned preference file (synced under "files" in settingsSnapshot)
+            if (cleared || putKeys.isNotEmpty() || removedKeys.isNotEmpty()) syncRelevantEpoch.incrementAndGet()
+            return
+        }
         // Fast path: normal app writes to app-reserved prefixes (0/..., desktop_*, result_*, auth_tokens/..., etc.)
-        // skip the stack walk completely so playback and UI writes incur minimal overhead.
+        // skip both the sandbox sync epoch bump and the stack walk so playback and UI writes incur minimal overhead.
         val candidatePuts = putKeys.filter { !isAppReserved(it) }
         val candidateRemovals = removedKeys.filter { !isAppReserved(it) }
         if (!cleared && candidatePuts.isEmpty() && candidateRemovals.isEmpty()) return
+
+        // Any non-reserved write in default/data store (e.g. DNS, NSFW, extension settings) may change settingsSnapshot.
+        syncRelevantEpoch.incrementAndGet()
 
         val inSettingsSession = isActiveSettingsSessionUiCommit()
         if (!inSettingsSession && !isExtensionOnStack()) return

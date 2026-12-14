@@ -43,6 +43,8 @@ abstract class AccountManager {
 
         // strong reference: the store keeps its listeners weakly (declared before the init block, whose code sets it)
         private var storeListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
+        // desktop: avoid reloading all 24 keys from prefs when this window itself wrote the change
+        private val selfWriting = ThreadLocal.withInitial { false }
 
         var cachedAccounts: MutableMap<String, Array<AuthData>>
         var cachedAccountIds: MutableMap<String, Int>
@@ -60,7 +62,12 @@ abstract class AccountManager {
 
         fun updateAccounts(prefix: String, array: Array<AuthData>) {
             require(prefix != "NONE")
-            setKey(ACCOUNT_TOKEN, "${prefix}/${DataStoreHelper.currentAccount}", array)
+            selfWriting.set(true)
+            try {
+                setKey(ACCOUNT_TOKEN, "${prefix}/${DataStoreHelper.currentAccount}", array)
+            } finally {
+                selfWriting.set(false)
+            }
             synchronized(cachedAccounts) {
                 cachedAccounts[prefix] = array
             }
@@ -69,26 +76,38 @@ abstract class AccountManager {
 
         fun updateAccountsId(prefix: String, id: Int) {
             require(prefix != "NONE")
-            setKey(ACCOUNT_IDS, "${prefix}/${DataStoreHelper.currentAccount}", id)
+            selfWriting.set(true)
+            try {
+                setKey(ACCOUNT_IDS, "${prefix}/${DataStoreHelper.currentAccount}", id)
+            } finally {
+                selfWriting.set(false)
+            }
             synchronized(cachedAccountIds) {
                 cachedAccountIds[prefix] = id
             }
             changes++
         }
 
-        val allApis = arrayOf(
+        val subtitleProviders = arrayOf(
+            SubtitleRepo(openSubtitlesApi),
+            SubtitleRepo(addic7ed),
+            SubtitleRepo(subDlApi),
+            SubtitleRepo(subSourceApi),
+            SubtitleRepo(subtitleCat),
+            SubtitleRepo(kitsunekko)
+        )
+        val syncApis = arrayOf(
             SyncRepo(malApi),
             SyncRepo(kitsuApi),
             SyncRepo(aniListApi),
             SyncRepo(simklApi),
-            SyncRepo(localListApi),
-            SubtitleRepo(openSubtitlesApi),
-            SubtitleRepo(addic7ed),
-            SubtitleRepo(subDlApi),
-            PlainAuthRepo(animeSkipApi),
-            SubtitleRepo(subSourceApi),
-            SubtitleRepo(subtitleCat),
-            SubtitleRepo(kitsunekko)
+            SyncRepo(localListApi)
+        )
+        // desktop: share repo wrapper instances with syncApis/subtitleProviders instead of duplicating them
+        val allApis: Array<AuthRepo> = arrayOf(
+            *syncApis,
+            *subtitleProviders,
+            PlainAuthRepo(animeSkipApi)
         )
 
         fun updateAccountIds() {
@@ -137,7 +156,7 @@ abstract class AccountManager {
                 val ctx = com.lagradost.cloudstream3.CloudStreamApp.context ?: return
                 val prefs = with(com.lagradost.cloudstream3.utils.DataStore) { ctx.getSharedPrefs() }
                 val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-                    if (key == null || key.startsWith("$ACCOUNT_TOKEN/") || key.startsWith("$ACCOUNT_IDS/")) reloadFromStore()
+                    if (!selfWriting.get() && (key == null || key.startsWith("$ACCOUNT_TOKEN/") || key.startsWith("$ACCOUNT_IDS/"))) reloadFromStore()
                 }
                 storeListener = listener
                 prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -162,22 +181,6 @@ abstract class AccountManager {
             LoadResponse.aniListIdPrefix = aniListApi.idPrefix
             LoadResponse.simklIdPrefix = simklApi.idPrefix
         }
-
-        val subtitleProviders = arrayOf(
-            SubtitleRepo(openSubtitlesApi),
-            SubtitleRepo(addic7ed),
-            SubtitleRepo(subDlApi),
-            SubtitleRepo(subSourceApi),
-            SubtitleRepo(subtitleCat),
-            SubtitleRepo(kitsunekko)
-        )
-        val syncApis = arrayOf(
-            SyncRepo(malApi),
-            SyncRepo(kitsuApi),
-            SyncRepo(aniListApi),
-            SyncRepo(simklApi),
-            SyncRepo(localListApi)
-        )
 
         const val APP_STRING = "cloudstreamapp"
         const val APP_STRING_REPO = "cloudstreamrepo"

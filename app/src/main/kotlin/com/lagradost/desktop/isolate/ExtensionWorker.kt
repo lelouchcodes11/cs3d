@@ -98,7 +98,22 @@ object ExtensionWorker {
             throw UnsupportedOperationException("a browser is not available in the extension sandbox")
         }
         rpc.start()
-        DesktopBootstrap.warmWorkerAsync(activity)
+        if (System.getProperty("cloudstream.workercds.train") == "true") {
+            // Load hot worker runtime classes before exiting so WorkerCds archives them in worker-*.jsa.
+            for (cls in arrayOf(
+                "com.lagradost.desktop.isolate.IsolationSerde",
+                "okhttp3.OkHttpClient\$Builder",
+                "com.lagradost.nicehttp.Requests",
+                "com.lagradost.cloudstream3.plugins.PluginManager",
+                "com.lagradost.desktop.dex.DexCache",
+                "com.lagradost.desktop.dex.DexConverter",
+                "org.jsoup.Jsoup",
+            )) {
+                runCatching { Class.forName(cls) }
+            }
+        } else {
+            DesktopBootstrap.warmWorkerAsync(activity)
+        }
         System.err.println("worker: ready (pid ${ProcessHandle.current().pid()})")
         Thread.currentThread().join()
     }
@@ -129,8 +144,16 @@ object ExtensionWorker {
             frames.map { it.declaringClass.classLoader }.filter { it is dalvik.system.BaseDexClassLoader }.findFirst().orElse(null)
         }?.let { PluginManager.pluginFileOfLoader(it) } ?: probeExtension
 
-    private fun provider(path: String, name: String): MainAPI =
-        APIHolder.allProviders.toList().firstOrNull { it.name == name && it.sourcePlugin == path } ?: error("no provider $name in $path")
+    private val providerCache = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, MainAPI>()
+
+    private fun provider(path: String, name: String): MainAPI {
+        val key = path to name
+        providerCache[key]?.let { return it }
+        val found = APIHolder.allProviders.toList().firstOrNull { it.name == name && it.sourcePlugin == path }
+            ?: error("no provider $name in $path")
+        providerCache[key] = found
+        return found
+    }
 
     private val cloneLock = Any()
 
@@ -154,6 +177,7 @@ object ExtensionWorker {
                 sourcePlugin = path
             }
             APIHolder.allProviders.add(copy)
+            providerCache[path to name] = copy
             System.err.println("worker: cloned site $name (${copy.mainUrl}) of $parentName")
         }
     }
@@ -191,6 +215,7 @@ object ExtensionWorker {
                 val path = b.get("path").asText()
                 WorkerVerifiers.stopForPlugin(path)
                 WorkerInterceptors.clearForPlugin(path)
+                providerCache.keys.removeIf { it.first == path }
                 PluginManager.unloadPlugin(path)
                 null
             }
@@ -362,6 +387,8 @@ object ExtensionWorker {
         if (!loaded) return result
         val plugin = PluginManager.plugins[path]
         val providers = APIHolder.allProviders.toList().filter { it.sourcePlugin == path }
+        providerCache.keys.removeIf { it.first == path }
+        for (p in providers) providerCache[path to p.name] = p
         // the extension's settings page is code that needs the app's window: the app runs it when the user opens it (see Isolation.openSettings), so it only says that it has one;
         // a video interceptor is run here, for the app's player (see WorkerInterceptors); a browser view gets a page in the app (see WorkerBrowser). The video actions an extension
         // registers (open in another player) have nothing to run in on the desktop (the app lists none), so they stay here, unused.

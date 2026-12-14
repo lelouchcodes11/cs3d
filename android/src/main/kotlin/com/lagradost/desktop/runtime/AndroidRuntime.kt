@@ -70,8 +70,7 @@ object AndroidRuntime {
         this.externalStorageDir = File(this.dataDir, "storage").also { it.mkdirs() }
         val prefsDir = File(this.dataDir, "shared_prefs")
         if (prefsDir.isDirectory) {
-            SharedPreferencesImpl.migrateLegacySidecars(prefsDir)
-            SharedPreferencesImpl.migrateLegacyHostPrefs(prefsDir, File(this.dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME))
+            SharedPreferencesImpl.migrateLegacyLayout(prefsDir, File(this.dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME))
         }
     }
 

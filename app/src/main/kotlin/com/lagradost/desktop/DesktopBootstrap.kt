@@ -354,7 +354,12 @@ object DesktopBootstrap {
             }
         }
         com.lagradost.desktop.net.ActiveProviders.install()
-        com.lagradost.cloudstream3.syncproviders.AccountManager.initMainAPI()
+        // Set LoadResponse sync prefixes directly so ExtensionWorker does not eagerly instantiate
+        // AccountManager's 12 sync/subtitle repos and read 24 preference keys it never uses.
+        com.lagradost.cloudstream3.LoadResponse.malIdPrefix = "mal"
+        com.lagradost.cloudstream3.LoadResponse.kitsuIdPrefix = "kitsu"
+        com.lagradost.cloudstream3.LoadResponse.aniListIdPrefix = "anilist"
+        com.lagradost.cloudstream3.LoadResponse.simklIdPrefix = "simkl"
         org.schabi.newpipe.extractor.NewPipe.init(com.lagradost.cloudstream3.DownloaderTestImpl.getInstance())
     }
 
@@ -455,7 +460,7 @@ object DesktopBootstrap {
             settingsManager.getBoolean(act.getString(R.string.enable_nsfw_on_providers_key), false)
         MainAPI.settingsForProvider = settingsForProvider
 
-        CommonActivity.loadThemes(act)
+        if (activityLifecycle) CommonActivity.loadThemes(act)
         act.updateLocale()
         com.lagradost.desktop.platform.StartupProfile.mark("onCreate: theme and locale")
         if (!activityLifecycle) MainActivity.afterPluginsLoadedEvent += ::loadClonedSites
@@ -468,8 +473,10 @@ object DesktopBootstrap {
             MainActivity.afterPluginsLoadedEvent += { ioSafe { com.lagradost.desktop.iptv.IptvPlaylists.syncProviders() } }
             com.lagradost.desktop.iptv.IptvPlaylists.start()
         }
-        if (activityLifecycle) act.performCreate(null as Bundle?)
-        act.updateTv()
+        if (activityLifecycle) {
+            act.performCreate(null as Bundle?)
+            act.updateTv()
+        }
 
         // backup when we update the app, I don't trust myself to not boot lock users, might want to make this a setting?
         if (!worker) safe {

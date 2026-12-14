@@ -112,6 +112,27 @@ fun buildDefaultClient(context: Context): OkHttpClient {
     return buildDefaultClient(context, false)
 }
 
+// desktop: cache DnsOverHttps resolvers per (dnsId, ignoreSSL) so app, insecureApp, and Coil build one OkHttpClient instead of 2-3 each.
+private val cachedDohResolvers = java.util.concurrent.ConcurrentHashMap<Pair<Int, Boolean>, okhttp3.Dns>()
+
+private fun resolveDesktopDns(dns: Int, ignoreSSL: Boolean, baseTemplate: OkHttpClient): okhttp3.Dns {
+    if (dns !in intArrayOf(1, 2, 4, 6, 7, 8)) return okhttp3.Dns.SYSTEM
+    return cachedDohResolvers.computeIfAbsent(dns to ignoreSSL) {
+        val dohBase = baseTemplate.newBuilder().apply {
+            if (ignoreSSL) ignoreAllSSLErrors() else com.lagradost.desktop.net.AiaTrust.install(this)
+        }.build()
+        when (dns) {
+            1 -> createGenericDns(dohBase, "https://dns.google/dns-query", listOf("8.8.4.4", "8.8.8.8"))
+            2 -> createGenericDns(dohBase, "https://cloudflare-dns.com/dns-query", listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"))
+            4 -> createGenericDns(dohBase, "https://dns.adguard.com/dns-query", listOf("94.140.14.140", "94.140.14.141"))
+            6 -> createGenericDns(dohBase, "https://dns.quad9.net/dns-query", listOf("9.9.9.9", "149.112.112.112"))
+            7 -> createGenericDns(dohBase, "https://doh.dns.sb/dns-query", listOf("185.222.222.222", "45.11.45.11", "2a09::", "2a11::"))
+            8 -> createGenericDns(dohBase, "https://private.canadianshield.cira.ca/dns-query", listOf("149.112.121.10", "149.112.122.10", "2620:10A:80BB::10", "2620:10A:80BC::10"))
+            else -> okhttp3.Dns.SYSTEM
+        }
+    }
+}
+
 /** Only use ignoreSSL if you know what you are doing*/
 fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClient {
     safe {
@@ -122,7 +143,8 @@ fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClie
     val settingsManager = PreferenceManager.getDefaultSharedPreferences(context)
     val dns = settingsManager.getInt(context.getString(R.string.dns_key), 0)
     val shared = getOrCreateSharedResources(httpCacheDir(context), settingsManager)
-    val baseClient = shared.baseTemplate.newBuilder()
+    val resolvedDns = resolveDesktopDns(dns, ignoreSSL, shared.baseTemplate)
+    return shared.baseTemplate.newBuilder()
         .apply {
             if (ignoreSSL) {
                 ignoreAllSSLErrors()
@@ -131,41 +153,23 @@ fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClie
                 com.lagradost.desktop.net.AiaTrust.install(this)
             }
         }
-        .apply {
-            when (dns) {
-                1 -> addGoogleDns()
-                2 -> addCloudFlareDns()
-//                3 -> addOpenDns()
-                4 -> addAdGuardDns()
-                // 5 was DNS.WATCH, which shut down: a choice of it saved earlier uses the system DNS (every lookup failed)
-                6 -> addQuad9Dns()
-                7 -> addDnsSbDns()
-                8 -> addCanadianShieldDns()
-            }
-        }
         // desktop: web pages are not written to the disk cache (see net/NoPageCache.kt)
         .addNetworkInterceptor(com.lagradost.desktop.net.NoPageCache)
-        // Needs to be build as otherwise the other builders will change this object
-        .build()
         // desktop: no IPv6 on this network -> do not try IPv6 addresses first ("Network is unreachable" on every other request);
         // addresses of a host that reset connections are tried last and a quick failure of a GET is repeated (net/ConnectionResilience.kt)
-        .let {
-            it.newBuilder()
-                .dns(com.lagradost.desktop.net.UsableAddresses.wrap(it.dns))
-                // the extension sandbox (a Windows AppContainer) stops the whole process when one thread closes a socket that another is still connecting
-                // (what the race between two addresses does to the slower one): there one address is tried after the other
-                // and a Cloudflare check that refuses a request is passed to the app's browser (see isolate/BrowserFetch.kt)
-                .apply { if (System.getProperty("cloudstream.worker") != null) { fastFallback(false); addInterceptor(com.lagradost.desktop.isolate.BrowserFetchInterceptor) } }
-                // a Cloudflare pass goes with the User-Agent of the browser that earned it (see net/CloudflarePass.kt). In the sandbox, whose connection Cloudflare
-                // refuses even then (measured), a refused request is made by the app instead (inside the browser fallback above, which is then not needed)
-                .apply { if (System.getProperty("cloudstream.cfpass") != "off") addInterceptor(if (System.getProperty("cloudstream.worker") != null) com.lagradost.desktop.net.CloudflarePass.sandbox else com.lagradost.desktop.net.CloudflarePass.requests) }
-                .eventListenerFactory(com.lagradost.desktop.net.Quarantine.listenerFactory)
-                .addInterceptor(com.lagradost.desktop.net.RetryQuickFailures)
-                // reads what AniList / MyAnimeList / Simkl / Kitsu answer (an outage, a refused sign-in) for the pages to say so; the answer itself is not changed
-                .addInterceptor(com.lagradost.desktop.net.ServiceOutage)
-                .build()
-        }
-    return baseClient
+        .dns(com.lagradost.desktop.net.UsableAddresses.wrap(resolvedDns))
+        // the extension sandbox (a Windows AppContainer) stops the whole process when one thread closes a socket that another is still connecting
+        // (what the race between two addresses does to the slower one): there one address is tried after the other
+        // and a Cloudflare check that refuses a request is passed to the app's browser (see isolate/BrowserFetch.kt)
+        .apply { if (System.getProperty("cloudstream.worker") != null) { fastFallback(false); addInterceptor(com.lagradost.desktop.isolate.BrowserFetchInterceptor) } }
+        // a Cloudflare pass goes with the User-Agent of the browser that earned it (see net/CloudflarePass.kt). In the sandbox, whose connection Cloudflare
+        // refuses even then (measured), a refused request is made by the app instead (inside the browser fallback above, which is then not needed)
+        .apply { if (System.getProperty("cloudstream.cfpass") != "off") addInterceptor(if (System.getProperty("cloudstream.worker") != null) com.lagradost.desktop.net.CloudflarePass.sandbox else com.lagradost.desktop.net.CloudflarePass.requests) }
+        .eventListenerFactory(com.lagradost.desktop.net.Quarantine.listenerFactory)
+        .addInterceptor(com.lagradost.desktop.net.RetryQuickFailures)
+        // reads what AniList / MyAnimeList / Simkl / Kitsu answer (an outage, a refused sign-in) for the pages to say so; the answer itself is not changed
+        .addInterceptor(com.lagradost.desktop.net.ServiceOutage)
+        .build()
 }
 
 private val DEFAULT_HEADERS = mapOf("user-agent" to USER_AGENT)

@@ -258,9 +258,11 @@ object Navigator {
     private val retryHandlers = mutableStateListOf<RetryHandler>()
     val current: Entry get() = stack.last()
     // the first-run set-up sits on top of Home but is not a page to go back from: its own "Skip setup" is the way out (the Back buttons stay dim)
-    val canGoBack: Boolean
-        get() = stack.lastOrNull()?.route !is Route.Setup &&
+    private val canGoBackState = androidx.compose.runtime.derivedStateOf {
+        stack.lastOrNull()?.route !is Route.Setup &&
             (stack.size > 1 || backInterceptors.any { it.enabled() })
+    }
+    val canGoBack: Boolean get() = canGoBackState.value
 
     fun registerBackInterceptor(enabled: () -> Boolean = { true }, onBack: () -> Boolean): () -> Unit {
         val interceptor = BackInterceptor(enabled, onBack)
@@ -290,7 +292,10 @@ object Navigator {
     }
 
     /** The nav pane item that stays selected: the last top level page in the stack */
-    val selectedTab: Tab get() = stack.asReversed().firstNotNullOfOrNull { it.route.tab() } ?: Tab.Home
+    private val selectedTabState = androidx.compose.runtime.derivedStateOf {
+        stack.asReversed().firstNotNullOfOrNull { it.route.tab() } ?: Tab.Home
+    }
+    val selectedTab: Tab get() = selectedTabState.value
 
     /** Bumped on every navigation, for transitions that need direction */
     var lastWasBack by mutableStateOf(false)

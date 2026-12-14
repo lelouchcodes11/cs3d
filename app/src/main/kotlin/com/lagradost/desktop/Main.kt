@@ -87,8 +87,8 @@ fun main(args: Array<String>) {
     // Conscrypt must be the first TLS provider before OkHttp is touched for the first time: OkHttp picks its platform (and with it the way
     // HTTP/2 is negotiated) once. Otherwise every connection of the app stayed on HTTP/1.1 (also the DoH lookups: "Incorrect protocol: http/1.1")
     DesktopBootstrap.prepareWindowProviders()
-    com.lagradost.desktop.platform.AppIcon.setAppId()
     DesktopBootstrap.preloadResourceIndexAsync()
+    val appIdReady = com.lagradost.desktop.platform.AppIcon.setAppIdAsync()
     com.lagradost.desktop.platform.AppIcon.prepareAsync()
     // the engine's start (UI thread) would otherwise initialise this one after the other: the JSON mappers
     com.lagradost.desktop.platform.StartupScheduler.submit(
@@ -262,6 +262,9 @@ fun main(args: Array<String>) {
 
     // Start the EDT hang watchdog after the EDT barrier so pre-window startup is not polled.
     com.lagradost.desktop.platform.HangWatchdog.start()
+
+    // Ensure the Windows AUMID is registered before the first window opens.
+    runCatching { appIdReady.get() }
 
     application(exitProcessOnExit = false) {
         // An exception in the UI (e.g. an extension view) is logged, the window keeps running.

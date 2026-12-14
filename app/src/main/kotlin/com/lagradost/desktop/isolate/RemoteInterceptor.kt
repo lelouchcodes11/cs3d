@@ -147,7 +147,8 @@ class RemoteInterceptor(private val api: RemoteMainAPI, private val link: Extrac
                 if (done) return -1
                 val reply = runBlocking { api.callRaw("interceptRead", mapper.createObjectNode().put("id", id).put("max", PIECE), 120_000) }
                 if (reply.get("eof")?.asBoolean() == true) { done = true; return -1 }
-                pending.write(Base64.getDecoder().decode(reply.get("data").asText()))
+                val bytes = reply.get("data")?.binaryValue() ?: Base64.getDecoder().decode(reply.get("data").asText())
+                pending.write(bytes)
                 if (reply.get("last")?.asBoolean() == true) done = true
             }
             return pending.read(sink, minOf(byteCount, pending.size))

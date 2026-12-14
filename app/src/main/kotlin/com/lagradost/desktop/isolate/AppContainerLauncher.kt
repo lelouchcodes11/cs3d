@@ -293,11 +293,19 @@ object AppContainerLauncher {
         override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
 
         override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
             var done = 0
+            val n = IntByReference()
             while (done < len) {
-                val chunk = b.copyOfRange(off + done, off + len)
-                val n = IntByReference()
-                if (!kernel.WriteFile(handle, chunk, chunk.size, n, null) || n.value <= 0) throw IOException("the pipe to the sandbox is closed")
+                val remaining = len - done
+                val ok = if (off == 0 && done == 0) {
+                    kernel.WriteFile(handle, b, remaining, n, null)
+                } else {
+                    val step = minOf(remaining, 64 * 1024)
+                    val chunk = b.copyOfRange(off + done, off + done + step)
+                    kernel.WriteFile(handle, chunk, step, n, null)
+                }
+                if (!ok || n.value <= 0) throw IOException("the pipe to the sandbox is closed")
                 done += n.value
             }
         }
@@ -316,7 +324,12 @@ object AppContainerLauncher {
         val inRead = PointerByReference(); val inWrite = PointerByReference()
         val outRead = PointerByReference(); val outWrite = PointerByReference()
         val errRead = PointerByReference(); val errWrite = PointerByReference()
-        check(kernel.CreatePipe(inRead, inWrite, sa, 0) && kernel.CreatePipe(outRead, outWrite, sa, 0) && kernel.CreatePipe(errRead, errWrite, sa, 0)) { "pipes: error ${Native.getLastError()}" }
+        // 256 KB pipe buffers for stdin/stdout cut kernel round-trips ~64x when streaming 1 MB video chunks.
+        check(
+            kernel.CreatePipe(inRead, inWrite, sa, 256 * 1024) &&
+                kernel.CreatePipe(outRead, outWrite, sa, 256 * 1024) &&
+                kernel.CreatePipe(errRead, errWrite, sa, 16 * 1024),
+        ) { "pipes: error ${Native.getLastError()}" }
         for (mine in listOf(inWrite.value, outRead.value, errRead.value)) kernel.SetHandleInformation(mine, 1, 0)
 
         // attributes: the container (with its capabilities) and the only handles the program inherits

@@ -32,6 +32,17 @@ public final class DexCache {
     private static final Object STAT_INDEX_LOCK = new Object();
     private static volatile File statIndexDir;
     private static final ConcurrentHashMap<String, StatEntry> STAT_INDEX = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.ScheduledExecutorService STAT_WRITER =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "dex-stat-index");
+                t.setDaemon(true);
+                return t;
+            });
+    private static java.util.concurrent.ScheduledFuture<?> pendingStatFlush;
+
+    static {
+        Runtime.getRuntime().addShutdownHook(new Thread(DexCache::flushStatIndexNow, "dex-stat-index-shutdown"));
+    }
 
     private static final class StatEntry {
         final long length;
@@ -105,6 +116,18 @@ public final class DexCache {
         }
         synchronized (STAT_INDEX_LOCK) {
             if (!dir.equals(statIndexDir)) return;
+            if (pendingStatFlush != null) {
+                pendingStatFlush.cancel(false);
+            }
+            pendingStatFlush = STAT_WRITER.schedule(DexCache::flushStatIndexNow, 500, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static void flushStatIndexNow() {
+        synchronized (STAT_INDEX_LOCK) {
+            pendingStatFlush = null;
+            File dir = statIndexDir;
+            if (dir == null || STAT_INDEX.isEmpty()) return;
             File idx = new File(dir, "stat-index.tsv");
             File tmp = new File(dir, "stat-index.tsv.tmp");
             try (BufferedWriter bw = Files.newBufferedWriter(tmp.toPath(), StandardCharsets.UTF_8)) {
@@ -239,21 +262,44 @@ public final class DexCache {
             return jvmCopy;
         }
 
-        if (!file.getName().endsWith(".dex") && isJvmJar(file)) {
-            // Already JVM bytecode: use a content addressed copy so the original is never locked
-            Object lock = LOCKS.computeIfAbsent(hash, k -> new Object());
-            synchronized (lock) {
-                if (!jvmCopy.isFile() || jvmCopy.length() != len) {
-                    File tmp = new File(jvmCopy.getPath() + ".tmp");
-                    Files.copy(file.toPath(), tmp.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    Files.move(tmp.toPath(), jvmCopy.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                }
-            }
-            recordStatEntry(dir, pathKey, len, mtime, jvmCopy.getName());
-            return jvmCopy;
-        }
+        // Cold cache miss: read bytes once and scan ZIP entries in a single pass for both JVM-jar detection and resources.
         byte[] data = Files.readAllBytes(file.toPath());
-        File out = jarForWithHash(data, file.getName(), hash);
+        boolean isDexFile = file.getName().endsWith(".dex");
+        java.util.Map<String, byte[]> resources = null;
+        if (!isDexFile && data.length >= 4 && data[0] == 0x50 && data[1] == 0x4b) {
+            boolean hasDex = false;
+            boolean hasClass = false;
+            java.util.Map<String, byte[]> collected = new java.util.LinkedHashMap<>();
+            try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(data))) {
+                ZipEntry e;
+                while ((e = zin.getNextEntry()) != null) {
+                    if (e.isDirectory()) continue;
+                    String name = e.getName();
+                    if (DEX_ENTRY.matcher(name).matches()) {
+                        hasDex = true;
+                        continue;
+                    }
+                    if (name.endsWith(".class")) hasClass = true;
+                    collected.put(name, zin.readAllBytes());
+                }
+            } catch (IOException ex) {
+                Log.w(TAG, "Could not scan container " + file.getName() + ": " + ex);
+            }
+            if (!hasDex && hasClass) {
+                Object lock = LOCKS.computeIfAbsent(hash, k -> new Object());
+                synchronized (lock) {
+                    if (!jvmCopy.isFile() || jvmCopy.length() != len) {
+                        File tmp = new File(jvmCopy.getPath() + ".tmp");
+                        Files.write(tmp.toPath(), data);
+                        Files.move(tmp.toPath(), jvmCopy.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+                recordStatEntry(dir, pathKey, len, mtime, jvmCopy.getName());
+                return jvmCopy;
+            }
+            resources = collected;
+        }
+        File out = jarForWithHash(data, file.getName(), hash, resources);
         recordStatEntry(dir, pathKey, len, mtime, out.getName());
         return out;
     }
@@ -265,10 +311,10 @@ public final class DexCache {
         } catch (Exception e) {
             throw new IOException(e);
         }
-        return jarForWithHash(data, displayName, hash);
+        return jarForWithHash(data, displayName, hash, null);
     }
 
-    private static File jarForWithHash(byte[] data, String displayName, String hash) throws IOException {
+    private static File jarForWithHash(byte[] data, String displayName, String hash, java.util.Map<String, byte[]> preScannedResources) throws IOException {
         String base = hash + "-v" + DexConverter.VERSION + (DexConverter.FORCE_AGGRESSIVE ? "-agg" : "");
         File out = new File(cacheDir(), base + ".jar");
         Object lock = LOCKS.computeIfAbsent(hash, k -> new Object());
@@ -280,7 +326,8 @@ public final class DexCache {
             try {
                 if (out.isFile() && out.length() > 0) return out;
                 start = System.currentTimeMillis();
-                result = DexConverter.convert(data, out, resourceEntries(data));
+                java.util.Map<String, byte[]> res = preScannedResources != null ? preScannedResources : resourceEntries(data);
+                result = DexConverter.convert(data, out, res);
             } finally {
                 CONVERT_LIMIT.release();
             }

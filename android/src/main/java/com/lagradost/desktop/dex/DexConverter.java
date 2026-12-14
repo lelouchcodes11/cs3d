@@ -252,6 +252,7 @@ public final class DexConverter {
         }
         File tmp = new File(outJar.getPath() + ".tmp");
         try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp), 64 * 1024))) {
+            zos.setLevel(java.util.zip.Deflater.BEST_SPEED);
             ClassVisitorFactory cvf = name -> {
                 final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
                 final LambadaNameSafeClassAdapter rca = new LambadaNameSafeClassAdapter(cw, true);

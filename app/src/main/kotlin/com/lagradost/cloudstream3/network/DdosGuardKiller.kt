@@ -30,6 +30,9 @@ class DdosGuardKiller(private val alwaysBypass: Boolean) : Interceptor {
         } else response
     }
 
+    // desktop: reuse a single Requests wrapper sharing app's OkHttp pool instead of leaking a new thread pool per bypass
+    private val bypassRequests: Requests by lazy { Requests(baseClient = app.baseClient.newBuilder().build()) }
+
     private suspend fun bypassDdosGuard(request: Request): Response {
         ddosBypassPath = ddosBypassPath ?: Regex("'(.*?)'").find(
             app.get(
@@ -42,7 +45,7 @@ class DdosGuardKiller(private val alwaysBypass: Boolean) : Interceptor {
             // If no cookies are found fetch and save em.
                 ?: (request.url.scheme + "://" + request.url.host + (ddosBypassPath ?: "")).let {
                     // Somehow app.get fails
-                    Requests().get(it).cookies.also { cookies ->
+                    bypassRequests.get(it).cookies.also { cookies ->
                         savedCookiesMap[request.url.host] = cookies
                     }
                 }

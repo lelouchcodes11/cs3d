@@ -105,7 +105,11 @@ internal object WorkerCds {
         val trainData = File(root, "cds-train").also { it.deleteRecursively(); it.mkdirs() }
         val trainTmp = File(trainData, "tmp").also { it.mkdirs() }
         val started = System.currentTimeMillis()
-        val command = listOf(javaExe.absolutePath, "-XX:ArchiveClassesAtExit=" + partial.absolutePath) + quietLog + args(trainData, trainTmp)
+        val command = listOf(
+            javaExe.absolutePath,
+            "-XX:ArchiveClassesAtExit=" + partial.absolutePath,
+            "-Dcloudstream.workercds.train=true",
+        ) + quietLog + args(trainData, trainTmp)
         val pb = ProcessBuilder(command).directory(trainData).redirectOutput(ProcessBuilder.Redirect.DISCARD)
         pb.environment().clear()
         pb.environment().putAll(env + mapOf("TEMP" to trainTmp.absolutePath, "TMP" to trainTmp.absolutePath, "LOCALAPPDATA" to trainData.absolutePath))

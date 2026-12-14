@@ -95,7 +95,11 @@ object DataKeep {
                 // nothing worth keeping yet (a first start that has not been set up): the copy of an earlier run stays
                 val main = File(hostSource, MARKER).takeIf { it.exists() } ?: File(extSource, MARKER)
                 val hasMarkerKeys = main.exists() && SharedPreferencesImpl.withFileLock(main) {
-                    main.exists() && runCatching { main.readText().let { "REPOSITORIES_KEY" in it || "PLUGINS_KEY" in it } }.getOrDefault(false)
+                    main.exists() && runCatching {
+                        main.bufferedReader().useLines { lines ->
+                            lines.any { "REPOSITORIES_KEY" in it || "PLUGINS_KEY" in it }
+                        }
+                    }.getOrDefault(false)
                 }
                 if (!hasMarkerKeys) return@runCatching
                 val keep = folder ?: return@runCatching

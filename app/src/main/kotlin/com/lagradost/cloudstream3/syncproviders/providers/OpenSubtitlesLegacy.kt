@@ -37,7 +37,7 @@ object OpenSubtitlesLegacy {
      * A client that resolves names with the system's DNS. The app's own client uses DNS over HTTPS (a setting), and the public resolvers
      * of such services answer for these two legacy hosts with an address that is not usable (blocked in India), while the system answers.
      */
-    private val systemDnsClient by lazy { okhttp3.OkHttpClient.Builder().dns(okhttp3.Dns.SYSTEM).proxy(java.net.Proxy.NO_PROXY).connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build() }
+    private val systemDnsClient by lazy { app.baseClient.newBuilder().dns(okhttp3.Dns.SYSTEM).proxy(java.net.Proxy.NO_PROXY).connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build() }
 
     private suspend fun getBytes(url: String, userAgent: String): Pair<Int, ByteArray> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val request = okhttp3.Request.Builder().url(url).header("User-Agent", userAgent).build()

@@ -47,7 +47,7 @@ class OpenSubtitlesApi : SubtitleAPI() {
 
         /** The token and the reason (in OpenSubtitles' words) of a login answer, whatever its shape */
         internal fun readLoginAnswer(text: String): Pair<String?, String?> {
-            val node = runCatching { com.fasterxml.jackson.databind.ObjectMapper().readTree(text) }.getOrNull()
+            val node = runCatching { com.lagradost.cloudstream3.mapper.readTree(text) }.getOrNull()
             if (node == null || !node.isObject) return null to null
             val token = node.path("token").asText("").takeIf { it.isNotBlank() && it != "null" }
             val reason = node.path("message").asText("").trim().takeIf { it.isNotEmpty() }

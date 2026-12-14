@@ -34,6 +34,7 @@ internal object WorkerInterceptors {
         val source: BufferedSource,
         val contentLength: Long,
         @Volatile var used: Long,
+        var readBuf: ByteArray? = null,
     )
 
     private data class CacheKey(
@@ -178,7 +179,8 @@ internal object WorkerInterceptors {
     fun read(b: JsonNode): JsonNode {
         val o = open[b.get("id").asLong()] ?: error("this answer is closed")
         o.used = System.currentTimeMillis()
-        val buffer = ByteArray(b.get("max").asInt(1_048_576).coerceIn(1, 4_194_304))
+        val max = b.get("max").asInt(1_048_576).coerceIn(1, 4_194_304)
+        val buffer = o.readBuf?.takeIf { it.size == max } ?: ByteArray(max).also { o.readBuf = it }
         var n = 0
         var ended = false
         if (o.contentLength >= 0L) {
@@ -204,11 +206,16 @@ internal object WorkerInterceptors {
             }
         }
         if (n == 0) return mapper.createObjectNode().put("eof", true)
-        return mapper.createObjectNode().put("data", Base64.getEncoder().encodeToString(if (n == buffer.size) buffer else buffer.copyOf(n))).put("last", ended)
+        // BinaryNode lets Jackson stream Base64 directly into the RPC frame without allocating a 1.33 MB String.
+        val slice = if (n == buffer.size) buffer else buffer.copyOf(n)
+        return mapper.createObjectNode().put("data", slice).put("last", ended)
     }
 
     fun close(id: Long) {
-        open.remove(id)?.response?.close()
+        open.remove(id)?.let {
+            it.readBuf = null
+            it.response.close()
+        }
     }
 
     /** An answer that the app stopped reading (the player moved on) is closed after a few minutes */

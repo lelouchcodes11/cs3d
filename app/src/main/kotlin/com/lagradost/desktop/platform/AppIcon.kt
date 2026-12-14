@@ -14,6 +14,7 @@ object AppIcon {
     private val SIZES = intArrayOf(16, 20, 24, 32, 40, 48, 64, 128, 256)
 
     private val started = java.util.concurrent.atomic.AtomicBoolean()
+    private val appIdFuture = java.util.concurrent.atomic.AtomicReference<CompletableFuture<Unit>?>(null)
     private val logo = CompletableFuture<ImageBitmap?>()
     private val icons = CompletableFuture<List<BufferedImage>?>()
 
@@ -22,17 +23,37 @@ object AppIcon {
         runCatching { com.sun.jna.platform.win32.Shell32.INSTANCE.SetCurrentProcessExplicitAppUserModelID(com.sun.jna.WString("CloudStream.Desktop")) }
     }
 
+    /** Runs [setAppId] off the main thread so JNA native load overlaps with runtime startup; join before creating the window. */
+    fun setAppIdAsync(): CompletableFuture<Unit> {
+        appIdFuture.get()?.let { return it }
+        val future = CompletableFuture<Unit>()
+        if (!appIdFuture.compareAndSet(null, future)) return appIdFuture.get() ?: future
+        StartupScheduler.submit(StartupTaskExecutor.Priority.CRITICAL_LEAF, "app-icon-aumid") {
+            try {
+                setAppId()
+            } finally {
+                future.complete(Unit)
+            }
+        }
+        return future
+    }
+
     /**
-     * Decodes the splash logo bitmap and scales the window taskbar icons in the background at start;
-     * getScaledInstance on the UI thread took 1.7 s while the window opened, and decoding the PNG
-     * during first composition stalled StartupReveal.
+     * Decodes the splash logo bitmap at high priority (needed by first composition in StartupReveal)
+     * and defers the 9 bicubic-scaled AWT taskbar icons to NON_CRITICAL, reusing the same PNG bytes.
      */
     fun prepareAsync() {
         if (!started.compareAndSet(false, true)) return
-        StartupScheduler.submit(StartupTaskExecutor.Priority.NON_CRITICAL, "app-icon") {
+        StartupScheduler.submit(StartupTaskExecutor.Priority.CRITICAL_LEAF, "app-icon-logo") {
             val bytes = runCatching { readIconBytes() }.getOrNull()
             logo.complete(bytes?.let { runCatching { decodeBitmap(it) }.getOrNull() })
-            icons.complete(bytes?.let { runCatching { buildFromBytes(it) }.getOrNull() })
+            if (bytes == null) {
+                icons.complete(null)
+            } else {
+                StartupScheduler.submit(StartupTaskExecutor.Priority.NON_CRITICAL, "app-icon-taskbar") {
+                    icons.complete(runCatching { buildFromBytes(bytes) }.getOrNull())
+                }
+            }
         }
     }
 
