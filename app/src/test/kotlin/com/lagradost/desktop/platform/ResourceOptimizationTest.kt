@@ -232,4 +232,84 @@ class ResourceOptimizationTest {
         )
         assertEquals(HangWatchdog.UNFOCUSED_INTERVAL_MS, monitor.prepareTick())
     }
+
+    @Test
+    fun subtitleFilesSinglePassCleanParsesSrtAndAssTimingsAccurately() {
+        val srt = """
+            1
+            00:00:02,500 --> 00:00:05,250
+            Hello world
+
+            2
+            00:01:10,000 --> 00:01:14,750
+            Second line
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val cleanSrt = com.lagradost.desktop.player.SubtitleFiles.normalize(srt)
+        assertTrue(cleanSrt != null, "expected valid cleaned SRT")
+        assertEquals(".srt", cleanSrt.extension)
+        assertEquals(2, cleanSrt.cues)
+        assertEquals(2_500L, cleanSrt.firstCueMs)
+        assertEquals(74_750L, cleanSrt.lastCueMs)
+        assertTrue(cleanSrt.profile.sum() == 2)
+
+        val ass = """
+            [Script Info]
+            Title: Test
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:02:00.00,0:02:05.50,Default,,0,0,0,,Later line
+            Dialogue: 0,0:00:01.25,0:00:03.00,Default,,0,0,0,,Earlier line
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val cleanAss = com.lagradost.desktop.player.SubtitleFiles.normalize(ass)
+        assertTrue(cleanAss != null, "expected valid cleaned ASS")
+        assertEquals(".ass", cleanAss.extension)
+        assertEquals(2, cleanAss.cues)
+        assertEquals(1_250L, cleanAss.firstCueMs)
+        assertEquals(125_500L, cleanAss.lastCueMs)
+    }
+
+    @Test
+    fun imageQualityDecodeHandlesDirectAndIntermediateScaleWithoutCopyingTwice() {
+        val bmp = org.jetbrains.skia.Bitmap().apply {
+            allocN32Pixels(240, 360, false)
+            erase(0xFF336699.toInt())
+            setImmutable()
+        }
+        val encoded = try {
+            org.jetbrains.skia.Image.makeFromBitmap(bmp).use { img ->
+                img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.bytes
+            }
+        } finally {
+            bmp.close()
+        }
+
+        // Direct 1:1 path
+        val direct = com.lagradost.desktop.ui.components.ImageQuality.decode(encoded) { w, h -> w to h }
+        assertEquals(240, direct.image.width)
+        assertEquals(360, direct.image.height)
+        assertEquals(false, direct.isSampled)
+
+        // Intermediate dominant scale path (w < srcW < 2*w)
+        val scaled = com.lagradost.desktop.ui.components.ImageQuality.decode(encoded) { _, _ -> 180 to 270 }
+        assertEquals(180, scaled.image.width)
+        assertEquals(270, scaled.image.height)
+        assertEquals(true, scaled.isSampled)
+    }
+
+    @Test
+    fun m3uAttributeScannerHandlesMultipleAttributesAndPoolsGroups() {
+        val lines = sequenceOf(
+            "#EXTM3U",
+            "#EXTINF:-1 tvg-id=\"id1\" tvg-name=\"Name 1\" tvg-logo=\"https://img.invalid/1.png\" group-title=\"Sports\",Channel 1",
+            "https://example.invalid/1.m3u8",
+            "#EXTINF:-1 tvg-id=\"id2\" group-title=\"Sports\",Channel 2",
+            "https://example.invalid/2.m3u8",
+        )
+        val (channels, _) = Channels.parseM3u(lines, "https://example.invalid/list.m3u")
+        assertEquals(2, channels.size)
+        assertEquals("id1", channels[0].tvgId)
+        assertEquals("https://img.invalid/1.png", channels[0].logo)
+        assertEquals("Sports", channels[0].group)
+        assertSame(channels[0].group, channels[1].group, "identical M3U group names should be interned/pooled")
+    }
 }

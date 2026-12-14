@@ -119,7 +119,7 @@ class Typeface private constructor(
 
         @JvmStatic
         fun fromBytes(bytes: ByteArray, name: String?): Typeface {
-            val tf = FontMgr.default.makeFromData(Data.makeFromBytes(bytes)) ?: return DEFAULT
+            val tf = Data.makeFromBytes(bytes).use { data -> FontMgr.default.makeFromData(data) } ?: return DEFAULT
             val style = (if (tf.isBold) BOLD else 0) or (if (tf.isItalic) ITALIC else 0)
             return Typeface(tf, style, tf.fontStyle.weight, tf.familyName.ifBlank { name })
         }

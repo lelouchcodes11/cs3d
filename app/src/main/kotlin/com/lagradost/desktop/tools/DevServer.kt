@@ -336,7 +336,11 @@ object DevServer {
         }
         val layer = find(target) ?: return null
         val bitmap = layer.screenshot() ?: return null
-        val png = org.jetbrains.skia.Image.makeFromBitmap(bitmap).encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.bytes ?: return null
+        val png = bitmap.use { bmp ->
+            org.jetbrains.skia.Image.makeFromBitmap(bmp).use { img ->
+                img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+            }
+        } ?: return null
         val src = ImageIO.read(java.io.ByteArrayInputStream(png))
         val out = BufferedImage(src.width, src.height, BufferedImage.TYPE_INT_RGB)
         val g = out.createGraphics()
@@ -573,8 +577,10 @@ object DevServer {
                 val t = com.lagradost.desktop.ui.screens.player.PlayerSession.active?.seekThumbs
                 val bmp = t?.frameAt(q["f"]?.toFloatOrNull() ?: 0.5f)
                 if (bmp == null) ok(ex, "none (frames: ${t?.ready})") else {
-                    val data = org.jetbrains.skia.Image.makeFromBitmap(bmp.asSkiaBitmap()).encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!
-                    respond(ex, 200, "image/png", data.bytes)
+                    val bytes = org.jetbrains.skia.Image.makeFromBitmap(bmp.asSkiaBitmap()).use { img ->
+                        img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                    } ?: ByteArray(0)
+                    respond(ex, 200, "image/png", bytes)
                 }
             }
             "/overlayshot" -> {

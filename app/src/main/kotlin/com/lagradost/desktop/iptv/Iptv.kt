@@ -253,7 +253,9 @@ internal object Channels {
     private const val MAX_PLAYLISTS = 8
     private val BARE_STREAM_URL = Regex("^(https?|rtmp|rtsp)://", RegexOption.IGNORE_CASE)
     private val HAS_SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
-    private class Cached(val at: Long, val channels: List<IptvChannel>, val guides: List<String>)
+    private class Cached(val at: Long, val channels: List<IptvChannel>, val guides: List<String>) {
+        val byUrl: Map<String, IptvChannel> by lazy { channels.associateBy { it.url } }
+    }
     private val cache = ConcurrentHashMap<String, Cached>()
     private val locks = ConcurrentHashMap<String, Mutex>()
 
@@ -272,6 +274,7 @@ internal object Channels {
     }
 
     suspend fun of(p: IptvPlaylist): List<IptvChannel> = cached(p).channels
+    suspend fun findByUrl(p: IptvPlaylist, url: String): IptvChannel? = cached(p).byUrl[url]
     suspend fun guides(p: IptvPlaylist): List<String> = cached(p).guides
 
     private suspend fun cached(p: IptvPlaylist): Cached = locks.getOrPut(p.id) { Mutex() }.withLock {
@@ -335,6 +338,7 @@ internal object Channels {
         val base = address?.takeIf { it.startsWith("http", true) }?.let { runCatching { java.net.URI(it.replace(" ", "%20")) }.getOrNull() }
         val out = ArrayList<IptvChannel>()
         val guides = ArrayList<String>()
+        val groupPool = HashMap<String, String>()
         var info: String? = null
         val headers = LinkedHashMap<String, String>()
         var key: String? = null
@@ -396,7 +400,37 @@ internal object Channels {
                             for (k in i.indices) { val ch = i[k]; if (ch == '"') quoted = !quoted else if (ch == ',' && !quoted) { at = k; break } }
                             if (at < 0) i.indexOf(',') else at // a quote never closed: the first comma, as before
                         }
-                        val a = attr.findAll(if (comma < 0) i else i.substring(0, comma)).associate { it.groupValues[1].lowercase() to it.groupValues[2] }
+                        // Single-pass scan for tvg-name, group-title, tvg-logo, tvg-id (avoids 50k LinkedHashMaps + 250k Regex matches)
+                        val attrEnd = if (comma < 0) i.length else comma
+                        var tvgName: String? = null
+                        var groupTitle: String? = null
+                        var tvgLogo: String? = null
+                        var tvgId: String? = null
+                        var pos = 0
+                        while (pos < attrEnd) {
+                            val eq = i.indexOf('=', pos)
+                            if (eq <= 0 || eq >= attrEnd - 1) break
+                            if (i[eq + 1] == '"') {
+                                val closeQ = i.indexOf('"', eq + 2)
+                                if (closeQ < 0 || closeQ >= attrEnd) break
+                                var ks = eq - 1
+                                while (ks >= pos && (i[ks].isLetterOrDigit() || i[ks] == '-' || i[ks] == '_')) ks--
+                                ks++
+                                val kLen = eq - ks
+                                if (kLen == 8 && i.regionMatches(ks, "tvg-name", 0, 8, ignoreCase = true)) {
+                                    tvgName = i.substring(eq + 2, closeQ)
+                                } else if (kLen == 11 && i.regionMatches(ks, "group-title", 0, 11, ignoreCase = true)) {
+                                    groupTitle = i.substring(eq + 2, closeQ)
+                                } else if (kLen == 8 && i.regionMatches(ks, "tvg-logo", 0, 8, ignoreCase = true)) {
+                                    tvgLogo = i.substring(eq + 2, closeQ)
+                                } else if (kLen == 6 && i.regionMatches(ks, "tvg-id", 0, 6, ignoreCase = true)) {
+                                    tvgId = i.substring(eq + 2, closeQ)
+                                }
+                                pos = closeQ + 1
+                            } else {
+                                pos = eq + 1
+                            }
+                        }
                         val title = if (comma < 0) "" else i.substring(comma + 1).trim()
                         // "url|User-Agent=..&Referer=.." (the form Kodi and many players read)
                         // a path without a scheme is relative to the playlist's own address
@@ -404,10 +438,11 @@ internal object Channels {
                             if (base != null && !HAS_SCHEME.containsMatchIn(u)) runCatching { base.resolve(u.replace(" ", "%20")).toString() }.getOrDefault(u) else u
                         }
                         if ('|' in line) addHeaders(line.substringAfter('|'))
-                        val name = title.ifBlank { a["tvg-name"].orEmpty() }.ifBlank { "Channel ${out.size + 1}" }
-                        val group = (a["group-title"]?.ifBlank { null } ?: extGroup ?: "Channels").intern()
+                        val name = title.ifBlank { tvgName.orEmpty() }.ifBlank { "Channel ${out.size + 1}" }
+                        val rawGroup = groupTitle?.ifBlank { null } ?: extGroup ?: "Channels"
+                        val group = groupPool.getOrPut(rawGroup) { rawGroup }
                         val chHeaders = if (headers.isEmpty()) emptyMap() else headers.toMap()
-                        out += IptvChannel(name, url, a["tvg-logo"]?.ifBlank { null }, group, a["tvg-id"]?.ifBlank { null }, chHeaders, key, licenseUrl)
+                        out += IptvChannel(name, url, tvgLogo?.ifBlank { null }, group, tvgId?.ifBlank { null }, chHeaders, key, licenseUrl)
                     }
                     reset()
                 }
@@ -421,28 +456,74 @@ internal object Channels {
         val base = p.url.trimEnd('/')
         val auth = "username=${java.net.URLEncoder.encode(p.user!!, "UTF-8")}&password=${java.net.URLEncoder.encode(p.pass!!, "UTF-8")}"
         val ua = mapOf("User-Agent" to IptvPlaylists.USER_AGENT)
-        val (cats, body) = kotlinx.coroutines.coroutineScope {
+        // (in a path a space is %20: URLEncoder's "+" stayed a plus, and a user name with a space got channels that never played)
+        val user = java.net.URLEncoder.encode(p.user!!, "UTF-8").replace("+", "%20")
+        val pass = java.net.URLEncoder.encode(p.pass!!, "UTF-8").replace("+", "%20")
+        val (catName, rawStreams) = kotlinx.coroutines.coroutineScope {
             val catsDeferred = async {
-                runCatching { JSONArray(app.get("$base/player_api.php?$auth&action=get_live_categories", headers = ua, timeout = 60).text) }.getOrNull()
+                runCatching {
+                    val map = HashMap<String, String>()
+                    val groupPool = HashMap<String, String>()
+                    app.get("$base/player_api.php?$auth&action=get_live_categories", headers = ua, timeout = 60).okhttpResponse.use { resp ->
+                        com.lagradost.cloudstream3.mapper.factory.createParser(resp.body.byteStream()).use { jp ->
+                            if (jp.nextToken() == com.fasterxml.jackson.core.JsonToken.START_ARRAY) {
+                                while (jp.nextToken() == com.fasterxml.jackson.core.JsonToken.START_OBJECT) {
+                                    var cid = ""; var cname = ""
+                                    while (jp.nextToken() != com.fasterxml.jackson.core.JsonToken.END_OBJECT) {
+                                        val field = jp.currentName
+                                        jp.nextToken()
+                                        when (field) {
+                                            "category_id" -> cid = jp.valueAsString.orEmpty()
+                                            "category_name" -> cname = jp.valueAsString.orEmpty()
+                                            else -> jp.skipChildren()
+                                        }
+                                    }
+                                    if (cid.isNotEmpty()) map[cid] = groupPool.getOrPut(cname) { cname }
+                                }
+                            }
+                        }
+                    }
+                    map
+                }.getOrDefault(emptyMap())
             }
+            // Stream get_live_streams directly via Jackson JsonParser instead of materializing a 200+ MB JSONArray DOM.
             val streamsDeferred = async {
-                app.get("$base/player_api.php?$auth&action=get_live_streams", headers = ua, timeout = 90).text
+                val parsed = ArrayList<Array<String?>>()
+                app.get("$base/player_api.php?$auth&action=get_live_streams", headers = ua, timeout = 90).okhttpResponse.use { resp ->
+                    com.lagradost.cloudstream3.mapper.factory.createParser(resp.body.byteStream()).use { jp ->
+                        if (jp.nextToken() != com.fasterxml.jackson.core.JsonToken.START_ARRAY) {
+                            throw IllegalStateException("the login was refused")
+                        }
+                        while (jp.nextToken() == com.fasterxml.jackson.core.JsonToken.START_OBJECT) {
+                            var name = ""; var streamId = ""; var icon = ""; var catId = ""; var epgId = ""
+                            while (jp.nextToken() != com.fasterxml.jackson.core.JsonToken.END_OBJECT) {
+                                val field = jp.currentName
+                                jp.nextToken()
+                                when (field) {
+                                    "name" -> name = jp.valueAsString.orEmpty()
+                                    "stream_id" -> streamId = jp.valueAsString.orEmpty()
+                                    "stream_icon" -> icon = jp.valueAsString.orEmpty()
+                                    "category_id" -> catId = jp.valueAsString.orEmpty()
+                                    "epg_channel_id" -> epgId = jp.valueAsString.orEmpty()
+                                    else -> jp.skipChildren()
+                                }
+                            }
+                            parsed.add(arrayOf(name, streamId, icon, catId, epgId))
+                        }
+                    }
+                }
+                parsed
             }
             catsDeferred.await() to streamsDeferred.await()
         }
-        val catName = cats?.let { a -> (0 until a.length()).associate { a.getJSONObject(it).optString("category_id") to a.getJSONObject(it).optString("category_name").intern() } }.orEmpty()
-        if (!body.trimStart().startsWith("[")) throw IllegalStateException("the login was refused")
-        val streams = JSONArray(body)
-        // (in a path a space is %20: URLEncoder's "+" stayed a plus, and a user name with a space got channels that never played)
-        val user = java.net.URLEncoder.encode(p.user!!, "UTF-8").replace("+", "%20"); val pass = java.net.URLEncoder.encode(p.pass!!, "UTF-8").replace("+", "%20")
-        val list = ArrayList<IptvChannel>(streams.length())
-        for (idx in 0 until streams.length()) {
-            val o = streams.getJSONObject(idx)
-            list += IptvChannel(
-                o.optString("name").trim().ifBlank { "Channel" }, "$base/live/$user/$pass/${o.optString("stream_id")}.m3u8",
-                o.optString("stream_icon").takeIf { it.startsWith("http") }, catName[o.optString("category_id")]?.ifBlank { null } ?: "Channels",
-                o.optString("epg_channel_id").ifBlank { null }, ua,
-            )
+        val list = ArrayList<IptvChannel>(rawStreams.size)
+        for (row in rawStreams) {
+            val name = row[0]!!.trim().ifBlank { "Channel" }
+            val streamId = row[1]!!
+            val icon = row[2]!!.takeIf { it.startsWith("http") }
+            val group = catName[row[3]!!]?.ifBlank { null } ?: "Channels"
+            val epgId = row[4]!!.ifBlank { null }
+            list += IptvChannel(name, "$base/live/$user/$pass/$streamId.m3u8", icon, group, epgId, ua)
         }
         list to listOf("$base/xmltv.php?$auth")
     }
@@ -592,18 +673,27 @@ internal object Guide {
         p: IptvPlaylist,
         maxRawBytes: Long = MAX_GUIDE_BYTES,
         maxUncompressedBytes: Long = MAX_GUIDE_UNCOMPRESSED_BYTES,
-    ): Loaded = readFromUrls(p, Channels.guides(p), maxRawBytes, maxUncompressedBytes)
+    ): Loaded {
+        val channels = runCatching { Channels.of(p) }.getOrDefault(emptyList())
+        val wantedIds = if (channels.isNotEmpty()) channels.mapNotNullTo(HashSet()) { it.tvgId } else null
+        val wantedNormNames = if (channels.isNotEmpty()) channels.mapTo(HashSet()) { norm(it.name) } else null
+        return readFromUrls(p, Channels.guides(p), maxRawBytes, maxUncompressedBytes, wantedIds, wantedNormNames)
+    }
 
     internal suspend fun readFromUrls(
         p: IptvPlaylist,
         urls: List<String>,
         maxRawBytes: Long = MAX_GUIDE_BYTES,
         maxUncompressedBytes: Long = MAX_GUIDE_UNCOMPRESSED_BYTES,
+        wantedIds: Set<String>? = null,
+        wantedNormNames: Set<String>? = null,
     ): Loaded = withContext(Dispatchers.IO) {
         val byId = HashMap<String, MutableList<Show>>()
         val idByName = HashMap<String, String>()
+        val zoneCache = HashMap<String, java.time.ZoneOffset>(8)
         val from = System.currentTimeMillis() - 2 * 3_600_000L
         val to = System.currentTimeMillis() + 24 * 3_600_000L
+        val filtering = wantedIds != null && wantedNormNames != null
         for (url in urls.take(3)) runCatching {
             val (fetchClient, targetUrl) = if (PrivateNetworkHttp.isAllowedHttpUrl(url)) {
                 client to PrivateNetworkHttp.requireAllowedHttpUrl(url)
@@ -618,6 +708,7 @@ internal object Guide {
                 .build()
             val guideById = HashMap<String, MutableList<Show>>()
             val guideIdByName = HashMap<String, String>()
+            val matchedIds = if (filtering) HashSet<String>() else null
             fetchClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("Guide server answered HTTP ${response.code}")
                 val body = response.body
@@ -651,24 +742,41 @@ internal object Guide {
                         var channelId: String? = null
                         var start = 0L; var stop = 0L; var title: String? = null; var desc: String? = null
                         var inProgramme = false
+                        var wantProgramme = false
                         while (r.hasNext()) {
                             when (r.next()) {
                                 javax.xml.stream.XMLStreamConstants.START_ELEMENT -> when (r.localName) {
                                     "channel" -> channelId = r.getAttributeValue(null, "id")
-                                    "display-name" -> if (!inProgramme) channelId?.let { id -> runCatching { r.elementText }.getOrNull()?.let { guideIdByName.putIfAbsent(norm(it), id) } }
+                                    "display-name" -> if (!inProgramme) channelId?.let { id ->
+                                        runCatching { r.elementText }.getOrNull()?.let { rawName ->
+                                            val n = norm(rawName)
+                                            if (!filtering || n in wantedNormNames!! || id in wantedIds!!) {
+                                                guideIdByName.putIfAbsent(n, id)
+                                                matchedIds?.add(id)
+                                            }
+                                        }
+                                    }
                                     "programme" -> {
                                         inProgramme = true
                                         channelId = r.getAttributeValue(null, "channel")
-                                        start = time(r.getAttributeValue(null, "start")); stop = time(r.getAttributeValue(null, "stop"))
+                                        val chMatch = channelId != null && (!filtering || channelId in wantedIds!! || channelId in matchedIds!!)
+                                        if (chMatch) {
+                                            start = time(r.getAttributeValue(null, "start"), zoneCache)
+                                            stop = time(r.getAttributeValue(null, "stop"), zoneCache)
+                                            wantProgramme = stop > from && start < to
+                                        } else {
+                                            wantProgramme = false
+                                        }
                                         title = null; desc = null
                                     }
-                                    "title" -> if (inProgramme && title == null) title = runCatching { r.elementText }.getOrNull()
-                                    "desc" -> if (inProgramme && desc == null) desc = runCatching { r.elementText }.getOrNull()
+                                    "title" -> if (inProgramme && wantProgramme && title == null) title = runCatching { r.elementText }.getOrNull()
+                                    "desc" -> if (inProgramme && wantProgramme && desc == null) desc = runCatching { r.elementText }.getOrNull()
                                 }
                                 javax.xml.stream.XMLStreamConstants.END_ELEMENT -> if (r.localName == "programme") {
-                                    inProgramme = false
                                     val id = channelId
-                                    if (id != null && title != null && stop > from && start < to) guideById.getOrPut(id) { ArrayList() } += Show(start, stop, title!!, desc)
+                                    if (wantProgramme && id != null && title != null) guideById.getOrPut(id) { ArrayList() } += Show(start, stop, title!!, desc)
+                                    inProgramme = false
+                                    wantProgramme = false
                                 }
                             }
                         }
@@ -684,8 +792,8 @@ internal object Guide {
         Loaded(System.currentTimeMillis(), byId, idByName)
     }
 
-    /** "20261029190000 +0100" -> epoch ms (direct digit parse: zero DateTimeFormatter allocations across 400k+ EPG entries) */
-    private fun time(s: String?): Long = runCatching {
+    /** "20261029190000 +0100" -> epoch ms (direct digit parse + memoized timezone offset across 400k+ EPG entries) */
+    private fun time(s: String?, zoneCache: MutableMap<String, java.time.ZoneOffset>): Long = runCatching {
         val t = s?.trim() ?: return@runCatching 0L
         var digitLen = 0
         while (digitLen < t.length && digitLen < 14 && t[digitLen] in '0'..'9') digitLen++
@@ -699,7 +807,7 @@ internal object Guide {
         val second = if (digitLen >= 14) d2(12) else 0
         val local = java.time.LocalDateTime.of(year, month, day, hour, minute, second)
         val zoneStr = if (digitLen < t.length) t.substring(digitLen).trim() else ""
-        val zone = if (zoneStr.isNotEmpty()) offset(zoneStr) else java.time.ZoneOffset.UTC
+        val zone = if (zoneStr.isNotEmpty()) zoneCache.getOrPut(zoneStr) { offset(zoneStr) } else java.time.ZoneOffset.UTC
         local.toInstant(zone).toEpochMilli()
     }.getOrDefault(0L)
 
@@ -717,6 +825,8 @@ internal object Guide {
         return java.time.ZoneOffset.ofHoursMinutes(sign * hours, sign * minutes)
     }
 }
+
+private val HH_MM_FORMATTER: java.time.format.DateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm")
 
 /** One playlist as a provider of the app */
 class IptvApi(val playlistId: String, displayName: String) : MainAPI() {
@@ -742,17 +852,21 @@ class IptvApi(val playlistId: String, displayName: String) : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = query.trim().lowercase()
+        val q = query.trim()
         if (q.isEmpty()) return emptyList()
-        return Channels.of(playlist()).filter { it.name.lowercase().contains(q) || it.group.lowercase().contains(q) }.take(200).map { card(it) }
+        return Channels.of(playlist()).asSequence()
+            .filter { it.name.contains(q, ignoreCase = true) || it.group.contains(q, ignoreCase = true) }
+            .take(200)
+            .map { card(it) }
+            .toList()
     }
 
     override suspend fun load(url: String): LoadResponse {
         val p = playlist()
-        val c = Channels.of(p).firstOrNull { it.url == url } ?: IptvChannel(url.substringAfterLast('/').substringBefore('?'), url, null, "", null, emptyMap())
+        val c = Channels.findByUrl(p, url) ?: IptvChannel(url.substringAfterLast('/').substringBefore('?'), url, null, "", null, emptyMap())
         val now = System.currentTimeMillis()
         val shows = runCatching { Guide.shows(p, c) }.getOrDefault(emptyList()).filter { it.stop > now }
-        val clock = java.time.format.DateTimeFormatter.ofPattern("HH:mm").withZone(java.time.ZoneId.systemDefault())
+        val clock = HH_MM_FORMATTER.withZone(java.time.ZoneId.systemDefault())
         fun at(ms: Long) = clock.format(java.time.Instant.ofEpochMilli(ms))
         val plot = shows.take(4).mapIndexed { i, s ->
             (if (i == 0 && s.start <= now) "Now" else at(s.start)) + " · " + s.title + (if (i == 0 && s.start <= now) " (until ${at(s.stop)})" else "") +

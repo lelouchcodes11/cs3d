@@ -110,11 +110,13 @@ data class VideoState(
         // played on another thread, a failure that is 30 min old in the middle of the sort, the "Prefer smooth sources" switch) gave one link two
         // different places, and a long list (Torrentio: 50+ releases) failed with "Comparison method violates its general contract"
         val smooth = com.lagradost.desktop.ui.fluent.Appearance.smoothSources
+        val torrentSnap = com.lagradost.desktop.torrent.TorrentEngine.sortSnapshot()
         return links.map { link ->
             // negative because we want to sort highest quality first
             link.toDisplayLink(qualityProfile, hideNegativeSources, hideErrorSources)
         }.map { d ->
             val l = d.link.first
+            val tm = com.lagradost.desktop.torrent.TorrentEngine.parseSortMeta(l, torrentSnap, checkHeavy = smooth)
             // direct sources before torrents (they start in seconds and need nothing turned on); then the highest quality first; among equal quality the kinds of source that failed lately go last
             // (desktop: HostHealth; a link that failed itself keeps its place, the order of what was tried must not change)
             // (torrents: by how many share them first, in steps (TorrentEngine.seedTier: under 3, 3-9, 10-29, 30-99, 100+), then by quality, then the most
@@ -122,15 +124,15 @@ data class VideoState(
             // (desktop: the source that played the last episode of this title comes first, setting "Last used source" in the sources list)
             d to longArrayOf(
                 if (com.lagradost.desktop.net.LastSource.isPreferred(l)) 0 else 1,
-                if (com.lagradost.desktop.torrent.TorrentEngine.isTorrent(l)) 1 else 0,
+                if (tm.isTorrent) 1 else 0,
                 // (torrents: the one that played the episode before first, the ones that failed lately last, see TorrentEngine.history)
-                com.lagradost.desktop.torrent.TorrentEngine.history(l).toLong(),
-                if (smooth && com.lagradost.desktop.torrent.TorrentEngine.tooHeavy(l)) 1 else 0,
-                -com.lagradost.desktop.torrent.TorrentEngine.seedTier(l).toLong(),
+                tm.history.toLong(),
+                if (tm.tooHeavy) 1 else 0,
+                -tm.seedTier.toLong(),
                 // 4K, REMUX and huge files after the lighter ones (setting "Prefer smooth sources"); they stay in the list
                 if (smooth && com.lagradost.desktop.net.SourceWeight.heavy(l)) 1 else 0,
                 -d.priority.toLong(),
-                -(com.lagradost.desktop.torrent.TorrentEngine.seeders(l) ?: 0).toLong(),
+                -tm.seeders.toLong(),
                 if (hasLinkErrored(d.link)) 0 else com.lagradost.desktop.net.HostHealth.penalty(l).toLong(),
             )
         }.sortedWith(Comparator { a, b -> java.util.Arrays.compare(a.second, b.second) })

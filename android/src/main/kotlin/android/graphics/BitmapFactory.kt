@@ -45,19 +45,22 @@ object BitmapFactory {
         if (bytes.isEmpty()) return null
         return try {
             if (opts?.inJustDecodeBounds == true) {
-                val codec = Codec.makeFromData(Data.makeFromBytes(bytes))
-                opts.outWidth = codec.width
-                opts.outHeight = codec.height
-                opts.outMimeType = mime(bytes)
-                opts.outConfig = Bitmap.Config.ARGB_8888
-                codec.close()
+                Data.makeFromBytes(bytes).use { data ->
+                    Codec.makeFromData(data).use { codec ->
+                        opts.outWidth = codec.width
+                        opts.outHeight = codec.height
+                        opts.outMimeType = mime(bytes)
+                        opts.outConfig = Bitmap.Config.ARGB_8888
+                    }
+                }
                 return null
             }
-            val image = Image.makeFromEncoded(bytes)
-            var bitmap = Bitmap.fromImage(image)
+            var bitmap = Image.makeFromEncoded(bytes).use { image -> Bitmap.fromImage(image) }
             val sample = opts?.inSampleSize ?: 0
             if (sample > 1) {
-                bitmap = Bitmap.createScaledBitmap(bitmap, kotlin.math.max(1, bitmap.getWidth() / sample), kotlin.math.max(1, bitmap.getHeight() / sample), true)
+                val scaled = Bitmap.createScaledBitmap(bitmap, kotlin.math.max(1, bitmap.getWidth() / sample), kotlin.math.max(1, bitmap.getHeight() / sample), true)
+                if (scaled !== bitmap) bitmap.recycle()
+                bitmap = scaled
             }
             opts?.apply {
                 outWidth = bitmap.getWidth()

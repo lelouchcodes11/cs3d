@@ -669,17 +669,45 @@ internal fun ModernSeekBar(
                 }
             },
     ) {
-        (hoverX ?: devHover?.let { it * width })?.let { x ->
-            val isLive = live()
-            val f = (x / width).coerceIn(0f, 1f)
-            val stamp = if (isLive) null else stampLabelAt((f * durationMs()).toLong())
-            val label = barLabelAt(f)
-            // the still of the scene (a second headless player makes them, see SeekThumbs); only the time while there is none yet
-            val thumb = if (isLive) null else thumbAt(f)
-            val crop = if (thumb != null) thumbCrop() else null
-            SeekBubble(thumb, crop, stamp, label, x, width, Modifier.align(Alignment.TopStart))
-        }
+        ModernSeekBubbleHost(
+            hoverX = { hoverX },
+            devHover = devHover,
+            width = { width },
+            live = live,
+            durationMs = durationMs,
+            stampLabelAt = stampLabelAt,
+            barLabelAt = barLabelAt,
+            thumbAt = thumbAt,
+            thumbCrop = thumbCrop,
+            modifier = Modifier.align(Alignment.TopStart),
+        )
     }
+}
+
+/** Isolated bubble host so 1px seek-bar hover updates never recompose [ModernSeekBar] itself. */
+@Composable
+private fun ModernSeekBubbleHost(
+    hoverX: () -> Float?,
+    devHover: Float?,
+    width: () -> Float,
+    live: () -> Boolean,
+    durationMs: () -> Long,
+    stampLabelAt: (Long) -> String?,
+    barLabelAt: (Float) -> String,
+    thumbAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap?,
+    thumbCrop: () -> IntArray?,
+    modifier: Modifier,
+) {
+    val w = width()
+    val x = hoverX() ?: devHover?.let { it * w } ?: return
+    val isLive = live()
+    val f = (x / w).coerceIn(0f, 1f)
+    val stamp = if (isLive) null else stampLabelAt((f * durationMs()).toLong())
+    val label = barLabelAt(f)
+    // the still of the scene (a second headless player makes them, see SeekThumbs); only the time while there is none yet
+    val thumb = if (isLive) null else thumbAt(f)
+    val crop = if (thumb != null) thumbCrop() else null
+    SeekBubble(thumb, crop, stamp, label, x, w, modifier)
 }
 
 /** Seek bar hover and drag handling, keyed only on [s] so live duration updates mid-drag never drop the release */
@@ -934,25 +962,31 @@ internal fun PauseInfo(s: PlayerSession, show: Boolean) {
                 )
             }
             if (s.durationMs > 0 && !s.live) {
-                FText(
-                    "${fmt(s.positionMs)} of ${fmt(s.durationMs)}   ·   ${fmt((s.durationMs - s.positionMs).coerceAtLeast(0))} left",
-                    Modifier.graphicsLayer { alpha = eased.transform(part(0.5f)) },
-                    style = Fluent.type.caption, color = Color(0x99FFFFFF), maxLines = 1,
-                )
+                PausePositionText(s, Modifier.graphicsLayer { alpha = eased.transform(part(0.5f)) })
             }
         }
         // how far into the film: a thin line along the bottom edge, drawn only here (the controls have the seek bar)
         if (s.durationMs > 0 && !s.live) {
-            val fraction = (s.positionMs.toFloat() / s.durationMs).coerceIn(0f, 1f)
             Box(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).graphicsLayer { alpha = part(0.4f) }
                     .drawBehind {
+                        val dur = s.durationMs.coerceAtLeast(1L)
+                        val fraction = (s.positionMs.toFloat() / dur).coerceIn(0f, 1f)
                         drawRect(Color(0x33FFFFFF))
                         drawRect(Color.White, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height))
                     },
             )
         }
     }
+}
+
+@Composable
+private fun PausePositionText(s: PlayerSession, modifier: Modifier) {
+    FText(
+        "${fmt(s.positionMs)} of ${fmt(s.durationMs)}   ·   ${fmt((s.durationMs - s.positionMs).coerceAtLeast(0))} left",
+        modifier,
+        style = Fluent.type.caption, color = Color(0x99FFFFFF), maxLines = 1, translate = false,
+    )
 }
 
 /** Play again after a pause: a soft disc that grows and fades where the picture is (a pause already has the round mark) */

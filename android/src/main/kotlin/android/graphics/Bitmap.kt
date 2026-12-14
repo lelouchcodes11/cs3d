@@ -126,7 +126,9 @@ class Bitmap private constructor(
             else -> EncodedImageFormat.PNG
         }
         val data = toImage().encodeToData(fmt, quality.coerceIn(0, 100)) ?: return false
-        stream.write(data.bytes)
+        data.use {
+            stream.write(it.bytes)
+        }
         stream.flush()
         return true
     }
@@ -139,6 +141,7 @@ class Bitmap private constructor(
         return Image.makeFromBitmap(skia).also {
             cachedImage = it
             cachedGeneration = gen
+            img?.close()
         }
     }
 

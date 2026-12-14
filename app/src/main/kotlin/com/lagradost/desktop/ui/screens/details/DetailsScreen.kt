@@ -592,12 +592,18 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
     val sentEpisodes = (episodes as? Resource.Success)?.value.orEmpty()
     val selectedSeason = seasons.orEmpty().getOrNull(seasonIdx ?: 0)?.second
     val missingSeasons = remember(sentEpisodes, selectedSeason) { missingTmdbSeasons(sentEpisodes, selectedSeason) }
+    var lastTmdbEpisodesId by com.lagradost.desktop.core.rememberEntryState("details:tmdbEpisodesId") { mutableStateOf<Int?>(null) }
     val tmdbEpisodes by com.lagradost.desktop.core.produceEntryState<Map<Int, Map<Int, com.lagradost.desktop.tmdb.Tmdb.TmdbEpisode>>>("details:tmdbEpisodes", emptyMap(), tmdb?.id, missingSeasons) {
-        value = emptyMap()
         val t = tmdb
-        if (t != null && !t.isMovie && missingSeasons.isNotEmpty()) {
-            loadTmdbSeasons(missingSeasons, fetch = { s -> com.lagradost.desktop.tmdb.Tmdb.season(t.id, s) }) { snapshot ->
-                value = snapshot
+        if (lastTmdbEpisodesId != t?.id) {
+            lastTmdbEpisodesId = t?.id
+            value = emptyMap()
+        }
+        val toFetch = missingSeasons.filter { it !in value }
+        if (t != null && !t.isMovie && toFetch.isNotEmpty()) {
+            val base = value
+            loadTmdbSeasons(toFetch, fetch = { s -> com.lagradost.desktop.tmdb.Tmdb.season(t.id, s) }) { snapshot ->
+                value = if (base.isEmpty()) snapshot else base + snapshot
             }
         }
     }

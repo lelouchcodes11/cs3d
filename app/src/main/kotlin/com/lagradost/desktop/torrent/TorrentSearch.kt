@@ -36,19 +36,36 @@ object TorrentSearch {
         /** Trackers the source names for this torrent (AnimeTosho's magnet: nekoBT releases are announced on its own tracker) */
         val ownTrackers: List<String> = emptyList(),
     ) {
-        val group: String? = Regex("""^\s*\[([^\]]{1,40})]""").find(name)?.groupValues?.get(1)
-        val resolution: Int? = Regex("""(?<!\d)(2160|1080|720|576|480|360)[pP]""").find(name)?.groupValues?.get(1)?.toIntOrNull()
-            ?: if (Regex("""\b4K\b|\bUHD\b""", RegexOption.IGNORE_CASE).containsMatchIn(name)) 2160 else null
-        /** A range of episodes or a whole season in one torrent */
-        val batch: Boolean = Regex("""\bbatch\b|\bcomplete\b|(?<!\d)\d{1,3}\s*[-~]\s*\d{1,3}(?!\d)(?![pP])|\bS\d{1,2}(?!\s*E\d)\b""", RegexOption.IGNORE_CASE).containsMatchIn(name.substringBefore(".mkv"))
-            && episode == null
-        val episode: Int? get() = episodeOf(name)
+        val group: String? = GROUP_REGEX.find(name)?.groupValues?.get(1)
+        val resolution: Int? = RES_REGEX.find(name)?.groupValues?.get(1)?.toIntOrNull()
+            ?: if (UHD_REGEX.containsMatchIn(name)) 2160 else null
+        val episode: Int? = episodeOf(name)
         /** The seasons a release says it holds ("S2", "Season 02", "2nd Season", "S01-S05"), null when it does not say */
-        val seasons: IntRange? get() = seasonsOf(name)
-        val dualAudio: Boolean = Regex("""dual[ -]?audio""", RegexOption.IGNORE_CASE).containsMatchIn(name)
-        val multiSubs: Boolean = Regex("""multi[ -]?subs?|multiple subtitle""", RegexOption.IGNORE_CASE).containsMatchIn(name)
+        val seasons: IntRange? = seasonsOf(name)
+        /** A range of episodes or a whole season in one torrent */
+        val batch: Boolean = episode == null && BATCH_REGEX.containsMatchIn(name.substringBefore(".mkv"))
+        val dualAudio: Boolean = DUAL_AUDIO_REGEX.containsMatchIn(name)
+        val multiSubs: Boolean = MULTI_SUBS_REGEX.containsMatchIn(name)
         val magnet: String get() = "magnet:?xt=urn:btih:$hash&dn=" + URLEncoder.encode(name, "UTF-8") + (ownTrackers + TRACKERS).distinct().joinToString("") { "&tr=" + URLEncoder.encode(it, "UTF-8") }
     }
+
+    private val GROUP_REGEX = Regex("""^\s*\[([^\]]{1,40})]""")
+    private val RES_REGEX = Regex("""(?<!\d)(2160|1080|720|576|480|360)[pP]""")
+    private val UHD_REGEX = Regex("""\b4K\b|\bUHD\b""", RegexOption.IGNORE_CASE)
+    private val BATCH_REGEX = Regex("""\bbatch\b|\bcomplete\b|(?<!\d)\d{1,3}\s*[-~]\s*\d{1,3}(?!\d)(?![pP])|\bS\d{1,2}(?!\s*E\d)\b""", RegexOption.IGNORE_CASE)
+    private val DUAL_AUDIO_REGEX = Regex("""dual[ -]?audio""", RegexOption.IGNORE_CASE)
+    private val MULTI_SUBS_REGEX = Regex("""multi[ -]?subs?|multiple subtitle""", RegexOption.IGNORE_CASE)
+    private val BRACKETS_REGEX = Regex("""\[[^\]]*]""")
+    private val BRACKETS_PARENS_REGEX = Regex("""\[[^\]]*]|\([^)]*\)""")
+    private val SEASON_RANGE_REGEX = Regex("""\bS(\d{1,2})\s*[-~]\s*S?(\d{1,2})\b|\bSeasons?\s*(\d{1,2})\s*[-~]\s*(\d{1,2})\b""", RegexOption.IGNORE_CASE)
+    private val SEASON_SINGLE_REGEX = Regex("""\bS(\d{1,2})(?=E\d|\b)|\bSeason\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b""", RegexOption.IGNORE_CASE)
+    private val EP_SE_REGEX = Regex("""S\d{1,2}\s*E(\d{1,4})(?!\d)""", RegexOption.IGNORE_CASE)
+    private val EP_WORD_REGEX = Regex("""(?:\bEP?|Episode|#)\s*\.?\s*(\d{1,4})(?:v\d)?(?!\d)""", RegexOption.IGNORE_CASE)
+    private val EP_DASH_REGEX = Regex("""\s-\s(\d{1,4})(?:v\d)?(?:\s|$|\.)""")
+    private val EP_DASH_RANGE_REGEX = Regex("""\s-\s\d{1,4}\s*[-~]\s*\d""")
+    private val ITEM_REGEX = Regex("""<item>(.*?)</item>""", RegexOption.DOT_MATCHES_ALL)
+    private val SIZE_REGEX = Regex("""([\d.]+)\s*([KMGT])i?B""", RegexOption.IGNORE_CASE)
+    private val TAG_REGEX_CACHE = java.util.concurrent.ConcurrentHashMap<String, Regex>()
 
     private val TRACKERS = listOf(
         "http://nyaa.tracker.wf:7777/announce", "udp://open.stealth.si:80/announce", "udp://tracker.opentrackr.org:1337/announce",
@@ -57,13 +74,13 @@ object TorrentSearch {
 
     /** The seasons a release name states: "S02", "S2E05", "Season 2", "2nd Season", a range "S01-S05" / "Season 1-3"; null when it states none */
     fun seasonsOf(name: String): IntRange? {
-        val clean = name.replace(Regex("""\[[^\]]*]"""), " ")
-        Regex("""\bS(\d{1,2})\s*[-~]\s*S?(\d{1,2})\b|\bSeasons?\s*(\d{1,2})\s*[-~]\s*(\d{1,2})\b""", RegexOption.IGNORE_CASE).find(clean)?.let { m ->
+        val clean = name.replace(BRACKETS_REGEX, " ")
+        SEASON_RANGE_REGEX.find(clean)?.let { m ->
             val a = m.groupValues[1].ifEmpty { m.groupValues[3] }.toInt()
             val b = m.groupValues[2].ifEmpty { m.groupValues[4] }.toInt()
             if (a <= b) return a..b
         }
-        Regex("""\bS(\d{1,2})(?=E\d|\b)|\bSeason\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b""", RegexOption.IGNORE_CASE).find(clean)?.let { m ->
+        SEASON_SINGLE_REGEX.find(clean)?.let { m ->
             val n = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }?.toIntOrNull() ?: return null
             return n..n
         }
@@ -72,12 +89,12 @@ object TorrentSearch {
 
     /** The episode a release name is about: "S01E06", "- 06", "EP06", "E06 ", "#06" (a version suffix v2 is fine); null for none or a range */
     fun episodeOf(name: String): Int? {
-        val clean = name.replace(Regex("""\[[^\]]*]|\([^)]*\)"""), " ")
-        Regex("""S\d{1,2}\s*E(\d{1,4})(?!\d)""", RegexOption.IGNORE_CASE).find(clean)?.let { return it.groupValues[1].toIntOrNull() }
-        Regex("""(?:\bEP?|Episode|#)\s*\.?\s*(\d{1,4})(?:v\d)?(?!\d)""", RegexOption.IGNORE_CASE).find(clean)?.let { return it.groupValues[1].toIntOrNull() }
-        Regex("""\s-\s(\d{1,4})(?:v\d)?(?:\s|$|\.)""").find(clean)?.let { m ->
+        val clean = name.replace(BRACKETS_PARENS_REGEX, " ")
+        EP_SE_REGEX.find(clean)?.let { return it.groupValues[1].toIntOrNull() }
+        EP_WORD_REGEX.find(clean)?.let { return it.groupValues[1].toIntOrNull() }
+        EP_DASH_REGEX.find(clean)?.let { m ->
             // "- 01 - 12" is a range
-            if (Regex("""\s-\s\d{1,4}\s*[-~]\s*\d""").containsMatchIn(clean)) return null
+            if (EP_DASH_RANGE_REGEX.containsMatchIn(clean)) return null
             return m.groupValues[1].toIntOrNull()
         }
         return null
@@ -123,12 +140,14 @@ object TorrentSearch {
         }
     }
 
-    private fun tag(item: String, name: String): String? =
-        Regex("""<$name>(?:<!\[CDATA\[)?(.*?)(?:]]>)?</$name>""", RegexOption.DOT_MATCHES_ALL).find(item)?.groupValues?.get(1)?.trim()
+    private fun tag(item: String, name: String): String? {
+        val rx = TAG_REGEX_CACHE.computeIfAbsent(name) { Regex("""<$it>(?:<!\[CDATA\[)?(.*?)(?:]]>)?</$it>""", RegexOption.DOT_MATCHES_ALL) }
+        return rx.find(item)?.groupValues?.get(1)?.trim()
+    }
 
     private fun unescape(s: String) = s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
 
-    private fun parseNyaa(xml: String): List<Result> = Regex("""<item>(.*?)</item>""", RegexOption.DOT_MATCHES_ALL).findAll(xml).mapNotNull { m ->
+    private fun parseNyaa(xml: String): List<Result> = ITEM_REGEX.findAll(xml).mapNotNull { m ->
         val it = m.groupValues[1]
         val hash = tag(it, "nyaa:infoHash") ?: return@mapNotNull null
         Result(
@@ -154,7 +173,7 @@ object TorrentSearch {
 
     /** "641.2 MiB", "1.4 GiB" */
     private fun sizeBytes(s: String?): Long {
-        val m = Regex("""([\d.]+)\s*([KMGT])i?B""", RegexOption.IGNORE_CASE).find(s ?: return 0) ?: return 0
+        val m = SIZE_REGEX.find(s ?: return 0) ?: return 0
         val n = m.groupValues[1].toDoubleOrNull() ?: return 0
         val mult = when (m.groupValues[2].uppercase()) { "K" -> 1L shl 10; "M" -> 1L shl 20; "G" -> 1L shl 30; else -> 1L shl 40 }
         return (n * mult).toLong()

@@ -21,17 +21,70 @@ object SubtitleFiles {
 
     private val endTime = Regex("""-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[,.]\d{1,3})""")
     private val assEnd = Regex("""(?m)^\s*Dialogue:\s*[^,]*,\s*[\d:.]+\s*,\s*(\d+:\d{2}:\d{2}[.:]\d{1,3})""")
+    private val cuePair = Regex("""((?:\d{1,2}:)?\d{1,2}:\d{2}[,.]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[,.]\d{1,3})""")
+    private val assPair = Regex("""(?m)^\s*Dialogue:\s*[^,]*,\s*(\d+:\d{2}:\d{2}[.:]\d{1,3})\s*,\s*(\d+:\d{2}:\d{2}[.:]\d{1,3})""")
+    private val ttmlWs = Regex("""[ \t\r]+""")
 
     private fun clock(t: String): Long {
-        val parts = t.replace(',', '.').split(':')
-        val sec = parts.last().toDoubleOrNull() ?: return -1L
-        var ms = (sec * 1000).toLong()
-        var unit = 60_000L
-        for (i in parts.size - 2 downTo 0) {
-            ms += (parts[i].toLongOrNull() ?: 0L) * unit
-            unit *= 60
+        val len = t.length
+        if (len < 4) return -1L
+        var a = 0L
+        var b = 0L
+        var c = 0L
+        var colons = 0
+        var i = 0
+        var cur = 0L
+        var hasDigits = false
+        while (i < len) {
+            val ch = t[i]
+            if (ch in '0'..'9') {
+                cur = cur * 10L + (ch - '0')
+                hasDigits = true
+                i++
+            } else if (ch == ':') {
+                if (!hasDigits) return -1L
+                when (colons) {
+                    0 -> a = cur
+                    1 -> b = cur
+                    else -> return -1L
+                }
+                colons++
+                cur = 0L
+                hasDigits = false
+                i++
+            } else if (ch == '.' || ch == ',') {
+                if (!hasDigits) return -1L
+                c = cur
+                i++
+                var frac = 0L
+                var scale = 100L
+                var fracDigits = 0
+                while (i < len && t[i] in '0'..'9') {
+                    if (scale >= 1L) {
+                        frac += (t[i] - '0') * scale
+                        scale /= 10L
+                    }
+                    fracDigits++
+                    i++
+                }
+                if (fracDigits == 0) return -1L
+                val totalSec = when (colons) {
+                    2 -> a * 3600L + b * 60L + c
+                    1 -> a * 60L + c
+                    else -> c
+                }
+                return totalSec * 1000L + frac
+            } else {
+                return -1L
+            }
         }
-        return ms
+        if (!hasDigits) return -1L
+        val totalSec = when (colons) {
+            2 -> a * 3600L + b * 60L + cur
+            1 -> a * 60L + cur
+            else -> cur
+        }
+        return totalSec * 1000L
     }
 
     // the latest end of all cues, not the end of the last line: ASS files are often sorted by style (songs and signs at the bottom) and SRTs
@@ -168,7 +221,7 @@ object SubtitleFiles {
                 xmlTag.replace(ttmlBr.replace(m.groupValues[2], "\n"), ""),
             )
             val lines = body.split('\n')
-                .map { it.replace(Regex("""[ \t\r]+"""), " ").trim() }
+                .map { it.replace(ttmlWs, " ").trim() }
                 .dropWhile { it.isEmpty() }
                 .dropLastWhile { it.isEmpty() }
             if (lines.isEmpty()) continue
@@ -220,6 +273,35 @@ object SubtitleFiles {
             else -> return null
         }
         if (cues == 0) return null
+        // Single-pass extraction of lastCueMs, timingProfile, and firstCueMs (replaces 3 full-file regex passes)
+        if (extension == ".srt" || extension == ".vtt" || extension == ".ass") {
+            val rx = if (extension == ".ass") assPair else cuePair
+            val isAss = extension == ".ass"
+            val bins = IntArray(PROFILE_BINS)
+            var lastMs = -1L
+            var firstMs = Long.MAX_VALUE
+            var seenStarts = 0
+            for (m in rx.findAll(text)) {
+                val startMs = clock(m.groupValues[1])
+                if (startMs >= 0L) {
+                    bins[(startMs / PROFILE_BIN_MS).toInt().coerceIn(0, PROFILE_BINS - 1)]++
+                    if (isAss || seenStarts < 5) {
+                        if (startMs < firstMs) firstMs = startMs
+                    }
+                    seenStarts++
+                }
+                val endMs = clock(m.groupValues[2])
+                if (endMs > lastMs) lastMs = endMs
+            }
+            return Clean(
+                text.toByteArray(Charsets.UTF_8),
+                extension,
+                cues,
+                lastMs,
+                bins,
+                if (firstMs == Long.MAX_VALUE) -1L else firstMs,
+            )
+        }
         return Clean(text.toByteArray(Charsets.UTF_8), extension, cues, lastCueEnd(text, extension), timingProfile(text, extension), firstCueStart(text, extension))
     }
 

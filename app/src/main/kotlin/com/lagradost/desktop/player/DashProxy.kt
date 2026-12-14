@@ -657,6 +657,8 @@ object DashProxy {
         }
     }
 
+    private val CACHED_RANGE_REGEX = Regex("""^bytes=(\d+)-(\d*)$""")
+
     /** Answers from a segment fetched ahead (whole, or the part of it a Range request names); false when the request is not one this can answer */
     private fun serveCached(ex: HttpExchange, hit: Cached): Boolean {
         val body = hit.body
@@ -664,7 +666,7 @@ object DashProxy {
         var start = 0L
         var end = body.size - 1L
         if (range != null) {
-            val m = Regex("""^bytes=(\d+)-(\d*)$""").find(range.trim()) ?: return false
+            val m = CACHED_RANGE_REGEX.find(range.trim()) ?: return false
             start = m.groupValues[1].toLong()
             end = m.groupValues[2].toLongOrNull()?.coerceAtMost(body.size - 1L) ?: (body.size - 1L)
             if (start > end) {
@@ -737,12 +739,23 @@ object DashProxy {
         @Volatile
         var hexUpper = false
 
+        @Volatile
+        private var hexRegexWidth = 0
+        @Volatile
+        private var hexRegex: Regex? = null
+
         /** The address of a segment as the server knows it: the decimal number the player asks for becomes hex again */
         fun serverPath(rest: String): String {
-            if (hexWidth == 0) return rest
-            val m = Regex("""^(.*/)?(\d{$hexWidth})(\.[A-Za-z0-9]+)$""").find(rest) ?: return rest
+            val hw = hexWidth
+            if (hw == 0) return rest
+            val rx = if (hexRegexWidth == hw) hexRegex else null
+            val effective = rx ?: Regex("""^(.*/)?(\d{$hw})(\.[A-Za-z0-9]+)$""").also {
+                hexRegexWidth = hw
+                hexRegex = it
+            }
+            val m = effective.find(rest) ?: return rest
             val number = m.groupValues[2].toLongOrNull() ?: return rest
-            val hex = java.lang.Long.toHexString(number).let { if (hexUpper) it.uppercase() else it }.padStart(hexWidth, '0')
+            val hex = java.lang.Long.toHexString(number).let { if (hexUpper) it.uppercase() else it }.padStart(hw, '0')
             return m.groupValues[1] + hex + m.groupValues[3]
         }
 

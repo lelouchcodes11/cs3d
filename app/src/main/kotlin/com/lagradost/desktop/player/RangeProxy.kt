@@ -67,6 +67,17 @@ object RangeProxy {
         var cancelled = false
         val activeCalls = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Call>()
 
+        val guardedSharedClient: okhttp3.OkHttpClient by lazy {
+            interceptor?.let {
+                PrivateNetworkHttp.guard(sharedClient.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it), sharedClient.dns).build()
+            } ?: sharedClient
+        }
+        val guardedFreshClient: okhttp3.OkHttpClient by lazy {
+            interceptor?.let {
+                PrivateNetworkHttp.guard(freshClient.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it), freshClient.dns).build()
+            } ?: freshClient
+        }
+
         fun cancel() {
             cancelled = true
             for (call in activeCalls) {
@@ -75,6 +86,9 @@ object RangeProxy {
             activeCalls.clear()
         }
     }
+
+    private val RANGE_HEADER_REGEX = Regex("bytes=(\\d*)-(\\d*)")
+    private val CONTENT_RANGE_SERVED_REGEX = Regex("""bytes (\d+)-(\d+)/""")
 
     private val entries = ConcurrentHashMap<String, Entry>()
 
@@ -211,10 +225,7 @@ object RangeProxy {
         if (fresh) builder.header("Connection", "close")
         if (head) builder.head()
         // the extension's video interceptor (getVideoInterceptor) sees every request, as with ExoPlayer on Android
-        val base = if (fresh) freshClient else sharedClient
-        val client = entry.interceptor?.let {
-            PrivateNetworkHttp.guard(base.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it), base.dns).build()
-        } ?: base
+        val client = if (fresh) entry.guardedFreshClient else entry.guardedSharedClient
         val call = client.newCall(builder.build())
         entry.activeCalls.add(call)
         val started = System.nanoTime()
@@ -376,7 +387,7 @@ object RangeProxy {
         var end = if (total >= 0) total - 1 else -1L
         var partial = false
         ex.requestHeaders.getFirst("Range")?.let { header ->
-            val m = Regex("bytes=(\\d*)-(\\d*)").find(header)
+            val m = RANGE_HEADER_REGEX.find(header)
             if (m != null && entry.ranges) {
                 val a = m.groupValues[1].toLongOrNull()
                 val b = m.groupValues[2].toLongOrNull()
@@ -491,7 +502,7 @@ object RangeProxy {
                         } else {
                             // a host that sends less than was asked (206 "bytes 0-1048575/..." for 0-4194303) is not a broken chunk: what it sent is used and the
                             // next chunk starts after it (asking the same range again got the same short piece, until the retries ran out and the player lost the link)
-                            val served = if (r.code == 206) Regex("""bytes (\d+)-(\d+)/""").find(r.header("Content-Range").orEmpty())?.let { m ->
+                            val served = if (r.code == 206) CONTENT_RANGE_SERVED_REGEX.find(r.header("Content-Range").orEmpty())?.let { m ->
                                 if (m.groupValues[1].toLongOrNull() == from) m.groupValues[2].toLongOrNull() else null
                             } else null
                             val upTo = if (served != null && served >= position) minOf(last, served) else last

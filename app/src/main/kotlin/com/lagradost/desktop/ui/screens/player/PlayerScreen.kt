@@ -192,8 +192,9 @@ fun PlayerScreen(entry: Entry, route: Route.Player) {
     androidx.compose.runtime.LaunchedEffect(session, SubtitleSync.automatic) {
         if (!SubtitleSync.automatic) return@LaunchedEffect
         while (true) {
-            kotlinx.coroutines.delay(1500)
-            SubtitleSync.tick(session)
+            val minimized = com.lagradost.desktop.DesktopLifecycle.windowMinimized
+            kotlinx.coroutines.delay(if (minimized) 5000L else 1500L)
+            if (!com.lagradost.desktop.DesktopLifecycle.windowMinimized) SubtitleSync.tick(session)
         }
     }
     DisposableEffect(session) {
@@ -1706,35 +1707,14 @@ internal fun LoadingOverlay(
             if (s.startingSource) {
                 s.sourceName?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { FText(it, color = Color(0xB3FFFFFF), maxLines = 1) }
                 s.sourcePosition?.let { FText(it, color = Color(0x99FFFFFF), style = Fluent.type.caption) }
-                // after a few seconds: how long the source has been given already
-                var waited by remember(s.sourceStartedAt) { mutableStateOf(0) }
-                LaunchedEffect(s.sourceStartedAt) {
-                    while (true) {
-                        waited = ((System.currentTimeMillis() - s.sourceStartedAt) / 1000).toInt()
-                        delay(1000)
-                    }
-                }
-                if (waited >= 6) FText("Waiting for the source… ${waited} s", color = Color(0x99FFFFFF), style = Fluent.type.caption)
-            }
-            // the best source found starts by itself a few seconds after the first one: the countdown says when
-            var autoPlayIn by remember(s.autoPlayAt) { mutableStateOf(0) }
-            LaunchedEffect(s.autoPlayAt) {
-                while (s.autoPlayAt > 0L) {
-                    autoPlayIn = ((s.autoPlayAt - System.currentTimeMillis() + 999) / 1000).toInt().coerceAtLeast(0)
-                    delay(250)
-                }
+                LoadingWaitLabel(s.sourceStartedAt)
             }
             val autoPlaying = s.autoPlayAt > 0L && s.canSkipLoading && !s.startingSource && !s.waitingForMoreSources
             // "Source 1 of 3" above already says how many there are: the count comes back when it has more to say (a countdown, still looking)
             val countSaid = s.startingSource && s.sourcePosition != null && !autoPlaying && !s.loadingMore
-            if (s.linksFound > 0 && !countSaid) FText(
-                "${s.linksFound} source${if (s.linksFound == 1) "" else "s"} found" + when {
-                    autoPlaying -> " · playing the best in $autoPlayIn s"
-                    s.loadingMore -> " · still looking"
-                    else -> ""
-                },
-                color = Color(0x99FFFFFF), style = Fluent.type.caption,
-            )
+            if (s.linksFound > 0 && !countSaid) {
+                LoadingSourcesCountLabel(s.linksFound, autoPlaying, s.autoPlayAt, s.loadingMore)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                 when {
                     // a source is starting: it can be skipped instead of waiting for it to give up
@@ -1752,6 +1732,40 @@ internal fun LoadingOverlay(
         if (listOpen) SourcesPanel(s, { listOpen = false }, Modifier.padding(end = 28.dp))
         }
     }
+}
+
+@Composable
+private fun LoadingWaitLabel(sourceStartedAt: Long) {
+    var waited by remember(sourceStartedAt) { mutableStateOf(0) }
+    LaunchedEffect(sourceStartedAt) {
+        while (true) {
+            waited = ((System.currentTimeMillis() - sourceStartedAt) / 1000).toInt()
+            delay(1000)
+        }
+    }
+    if (waited >= 6) FText("Waiting for the source… ${waited} s", color = Color(0x99FFFFFF), style = Fluent.type.caption)
+}
+
+@Composable
+private fun LoadingSourcesCountLabel(linksFound: Int, autoPlaying: Boolean, autoPlayAt: Long, loadingMore: Boolean) {
+    var autoPlayIn by remember(autoPlayAt) { mutableStateOf(0) }
+    if (autoPlaying && autoPlayAt > 0L) {
+        LaunchedEffect(autoPlayAt) {
+            while (true) {
+                autoPlayIn = ((autoPlayAt - System.currentTimeMillis() + 999) / 1000).toInt().coerceAtLeast(0)
+                if (autoPlayIn <= 0) break
+                delay(250)
+            }
+        }
+    }
+    FText(
+        "$linksFound source${if (linksFound == 1) "" else "s"} found" + when {
+            autoPlaying -> " · playing the best in $autoPlayIn s"
+            loadingMore -> " · still looking"
+            else -> ""
+        },
+        color = Color(0x99FFFFFF), style = Fluent.type.caption,
+    )
 }
 
 @Composable

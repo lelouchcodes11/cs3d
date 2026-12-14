@@ -345,11 +345,17 @@ open class MpvPlayer internal constructor(
             return jwkPairs(k)
         }
 
+        private val JWK_OBJ_REGEX = Regex("""\{[^{}]*\}""")
+        private val JWK_KID_REGEX = Regex(""""kid"\s*:\s*"([^"]+)"""")
+        private val JWK_K_REGEX = Regex(""""k"\s*:\s*"([^"]+)"""")
+        private val HTTP_ERROR_REGEX = Regex("HTTP error (\\d{3})")
+        private val LIVE_RANGE_REGEX = Regex("""\{"start":(-?[\d.eE+-]+),"end":(-?[\d.eE+-]+)\}""")
+
         private fun jwkObjects(value: String): List<Pair<String, String>> =
-            Regex("""\{[^{}]*\}""").findAll(value).mapNotNull { m ->
+            JWK_OBJ_REGEX.findAll(value).mapNotNull { m ->
                 val o = m.value
-                val kid = Regex(""""kid"\s*:\s*"([^"]+)"""").find(o)?.groupValues?.get(1)?.let { clearKeyHex(it) } ?: return@mapNotNull null
-                val k = Regex(""""k"\s*:\s*"([^"]+)"""").find(o)?.groupValues?.get(1)?.let { clearKeyHex(it) } ?: return@mapNotNull null
+                val kid = JWK_KID_REGEX.find(o)?.groupValues?.get(1)?.let { clearKeyHex(it) } ?: return@mapNotNull null
+                val k = JWK_K_REGEX.find(o)?.groupValues?.get(1)?.let { clearKeyHex(it) } ?: return@mapNotNull null
                 kid to k
             }.toList()
 
@@ -1205,7 +1211,7 @@ open class MpvPlayer internal constructor(
                             // "[curl] HTTP error 403" / "[ffmpeg] http: HTTP error 403 Forbidden": why a plain file did not open
                             if (it.prefix?.startsWith("ffmpeg/demuxer") == true) manifestRead = true
                             if (text != null && text.contains("HTTP error")) {
-                                Regex("HTTP error (\\d{3})").find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { code -> lastHttpStatus = code }
+                                HTTP_ERROR_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { code -> lastHttpStatus = code }
                             }
                             if (text != null && (text.contains("decrypt", ignoreCase = true) || text.contains("cenc", ignoreCase = true)) && text.contains("error", ignoreCase = true)) {
                                 invalidateClearKeyCache(currentLink)
@@ -1676,7 +1682,7 @@ open class MpvPlayer internal constructor(
     /** The buffered stretch (time-pos seconds) that playback can move in; null when mpv does not say */
     fun liveRange(): Pair<Double, Double>? {
         val state = getMpvPropertyString("demuxer-cache-state") ?: return null
-        val ranges = Regex("""\{"start":(-?[\d.eE+-]+),"end":(-?[\d.eE+-]+)\}""").findAll(state.substringAfter("seekable-ranges", ""))
+        val ranges = LIVE_RANGE_REGEX.findAll(state.substringAfter("seekable-ranges", ""))
             .mapNotNull { m -> val s = m.groupValues[1].toDoubleOrNull(); val e = m.groupValues[2].toDoubleOrNull(); if (s != null && e != null && e > s) s to e else null }.toList()
         if (ranges.isEmpty()) return null
         val pos = currentPositionMs / 1000.0

@@ -135,15 +135,25 @@ internal object ImageQuality {
     }
 
     /**
-     * Reuse a single native [Data] buffer for codec probe, direct 1:1 / reduced decode, and fallback image decode,
-     * avoiding duplicate byte copies and intermediate Canvas blits when no scaling is needed.
+     * Reuse a single native [Data] buffer for codec probe and pixel decode (1:1 direct, reduced decode,
+     * or full direct decode), closing the encoded native buffer before any Canvas rescaling so two copies
+     * of the encoded bytes are never held in off-heap memory simultaneously.
      */
     fun decode(bytes: ByteArray, light: Boolean = false, target: (Int, Int) -> Pair<Int, Int>): DecodeResult {
+        var decodedBitmap: Bitmap? = null
+        var targetW = 0
+        var targetH = 0
+        var sampled = false
+        var directReady = false
+
         Data.makeFromBytes(bytes).use { data ->
             runCatching { Codec.makeFromData(data) }.getOrNull()?.use { codec ->
                 val srcW = codec.width
                 val srcH = codec.height
                 val (w, h) = target(srcW, srcH)
+                targetW = w
+                targetH = h
+                sampled = w < srcW || h < srcH
                 if (w == srcW && h == srcH) {
                     val direct = Bitmap()
                     val ok = try {
@@ -155,23 +165,52 @@ internal object ImageQuality {
                         direct.close()
                         false
                     }
-                    if (ok) return DecodeResult(direct.asImage(), isSampled = false)
+                    if (ok) {
+                        decodedBitmap = direct
+                        directReady = true
+                        return@use
+                    }
                 }
                 val reduced = reducedDecode(codec, srcW, srcH, w, h)
                 if (reduced != null) {
-                    val output = if (reduced.width == w && reduced.height == h) reduced else reduced.use {
-                        Image.makeFromBitmap(it).use { image -> scaled(image, w, h, light = light) }
-                    }
-                    output.setImmutable()
-                    return DecodeResult(output.asImage(), isSampled = true)
+                    decodedBitmap = reduced
+                    sampled = true
+                    directReady = reduced.width == w && reduced.height == h
+                    return@use
+                }
+                // Dominant path (w < srcW < 2*w): decode directly from the already-open codec so we don't
+                // copy bytes a second time into native memory or re-parse image headers via makeFromEncoded.
+                val full = Bitmap()
+                val ok = try {
+                    full.allocN32Pixels(srcW, srcH, false)
+                    codec.readPixels(full)
+                    full.setImmutable()
+                    true
+                } catch (_: Exception) {
+                    full.close()
+                    false
+                }
+                if (ok) {
+                    decodedBitmap = full
                 }
             }
-            return Image.makeFromEncoded(bytes).use { image ->
-                val (w, h) = target(image.width, image.height)
-                val output = scaled(image, w, h, light = light)
-                output.setImmutable()
-                DecodeResult(output.asImage(), isSampled = w < image.width || h < image.height)
+        }
+
+        val bmp = decodedBitmap
+        if (bmp != null) {
+            if (directReady) return DecodeResult(bmp.asImage(), isSampled = sampled)
+            val output = bmp.use {
+                Image.makeFromBitmap(it).use { image -> scaled(image, targetW, targetH, light = light) }
             }
+            output.setImmutable()
+            return DecodeResult(output.asImage(), isSampled = sampled)
+        }
+
+        return Image.makeFromEncoded(bytes).use { image ->
+            val (w, h) = target(image.width, image.height)
+            val output = scaled(image, w, h, light = light)
+            output.setImmutable()
+            DecodeResult(output.asImage(), isSampled = w < image.width || h < image.height)
         }
     }
 

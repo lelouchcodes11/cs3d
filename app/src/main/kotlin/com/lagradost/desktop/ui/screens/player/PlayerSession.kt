@@ -1153,11 +1153,12 @@ class PlayerSession(
             source,
             duration,
             shouldPause = {
-                shouldPauseSeekThumbs(
-                    isPlaying = status == CSPlayerLoading.IsPlaying,
-                    bufferHeadroomMs = bufferedMs - positionMs,
-                    governorLevel = com.lagradost.desktop.player.PlaybackGovernor.level,
-                )
+                com.lagradost.desktop.DesktopLifecycle.windowMinimized ||
+                    shouldPauseSeekThumbs(
+                        isPlaying = status == CSPlayerLoading.IsPlaying,
+                        bufferHeadroomMs = bufferedMs - positionMs,
+                        governorLevel = com.lagradost.desktop.player.PlaybackGovernor.level,
+                    )
             },
         ).also { it.start() }
     }
@@ -1438,7 +1439,7 @@ class PlayerSession(
                         kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
                             if (isActive && epoch == subtitleEpoch.get() && !released) {
                                 subtitleChecks[id] = check
-                                listsVersion++
+                                subtitleCheckDirty = true
                             }
                         }
                     }
@@ -1447,12 +1448,41 @@ class PlayerSession(
                     if (isActive) {
                         kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
                             if (isActive && epoch == subtitleEpoch.get() && !released) {
-                                if (wantedLanguage) wantedUnchecked.updateAndGet { (it - 1).coerceAtLeast(0) }
-                                afterSubtitleCheck()
+                                val remaining = if (wantedLanguage) wantedUnchecked.updateAndGet { (it - 1).coerceAtLeast(0) } else wantedUnchecked.get()
+                                scheduleSubtitleCheckFlush(epoch, immediate = remaining == 0)
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private var subtitleCheckDirty = false
+    private var subtitleFlushJob: Job? = null
+
+    /** Coalesces rapid subtitle check completions (~150 ms) to avoid O(N²) EDT re-scoring and UI recompositions. */
+    private fun scheduleSubtitleCheckFlush(epoch: Int, immediate: Boolean) {
+        if (immediate) {
+            subtitleFlushJob?.cancel()
+            subtitleFlushJob = null
+            if (subtitleCheckDirty) {
+                subtitleCheckDirty = false
+                listsVersion++
+            }
+            afterSubtitleCheck()
+            return
+        }
+        if (subtitleFlushJob?.isActive == true) return
+        subtitleFlushJob = scope.launch(Dispatchers.Main.immediate) {
+            kotlinx.coroutines.delay(150)
+            subtitleFlushJob = null
+            if (epoch == subtitleEpoch.get() && !released) {
+                if (subtitleCheckDirty) {
+                    subtitleCheckDirty = false
+                    listsVersion++
+                }
+                afterSubtitleCheck()
             }
         }
     }
@@ -2321,11 +2351,21 @@ class PlayerSession(
         positionMs = ms
     }
 
-    fun stampRanges(): List<Pair<Long, Long>> = vm.state.stamps.map { it.timestamp.startMs to it.timestamp.endMs }
+    private var cachedStampsRef: Any? = null
+    private var cachedStampRanges: List<Pair<Long, Long>> = emptyList()
+
+    fun stampRanges(): List<Pair<Long, Long>> {
+        val current = vm.state.stamps
+        if (current === cachedStampsRef) return cachedStampRanges
+        val ranges = if (current.isEmpty()) emptyList() else current.map { it.timestamp.startMs to it.timestamp.endMs }
+        cachedStampsRef = current
+        cachedStampRanges = ranges
+        return ranges
+    }
 
     /** The name of the skip stamp (intro, recap, credits ...) at [ms], for the seek bar bubble */
     fun stampLabelAt(ms: Long): String? = vm.state.stamps.firstOrNull { ms >= it.timestamp.startMs && ms < it.timestamp.endMs }
-        ?.let { it.timestamp.label ?: it.timestamp.type.name.replace(Regex("(?<=[a-z])(?=[A-Z])"), " ") }
+        ?.let { it.timestamp.label ?: it.timestamp.type.name.replace(CAMEL_CASE_SPLIT, " ") }
 
     /**
      * A live channel. The model is the phone player's (ExoPlayer): a live channel keeps a window of the past, whatever length the channel keeps (20 s,
@@ -2817,6 +2857,8 @@ class PlayerSession(
             released: Boolean,
             graphicsRestricted: Boolean = com.lagradost.desktop.platform.Graphics.policy.restricted,
         ): Boolean = seekPreviewsOn && !lowEndActive && !graphicsRestricted && governorLevel <= 0 && !released
+
+        private val CAMEL_CASE_SPLIT = Regex("(?<=[a-z])(?=[A-Z])")
 
         internal fun shouldPauseSeekThumbs(
             isPlaying: Boolean,

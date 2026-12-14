@@ -81,6 +81,7 @@ object DesktopMemoryTrim {
         runCatching { Tmdb.trimCache(keep = 24) }
         runCatching { StremioClient.trimCache(keep = 16) }
         runCatching { HomeLayout.trimMixedCache(maxEntries = 4) }
+        runCatching { Guide.trimTo(keep = 1) }
         runCatching { org.jetbrains.skia.Graphics.purgeResourceCache() }
         Log.i(TAG, "playback memory trim completed (coilFreed=${coilFreed / (1024 * 1024)} MiB)")
     }

@@ -541,10 +541,7 @@ object HlsProxy {
                     for (attempt in 1..SEGMENT_RETRIES) {
                         if (incoming.cancelled) break
                         val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-                        val builder = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
-                            .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
-                            .apply { interceptor?.let { addInterceptor(it) } }
-                        val client = PrivateNetworkHttp.guard(builder, base.dns).build()
+                        val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L)
                         call = client.newCall(requestFor(url, headers, id))
                         incoming.call = call
                         if (incoming.cancelled) { call.cancel(); break }
@@ -712,11 +709,7 @@ object HlsProxy {
         val interceptor = interceptorsById[id]
         for (attempt in 1..SEGMENT_RETRIES) {
             val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-            val clientBuilder = base.newBuilder()
-                .callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
-                .apply { interceptor?.let { addInterceptor(it) } }
-            val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+            val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L)
             val call = client.newCall(requestFor(url, headers, id))
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
             var headersSent = false

@@ -194,6 +194,58 @@ object TorrentEngine {
         return u.startsWith("magnet:") || u.substringBefore('?').endsWith(".torrent")
     }
 
+    /** Pre-parsed per-link metadata so [sortLinks] parses `extractorData` once per link instead of 4 times. */
+    class SortMeta(
+        val isTorrent: Boolean,
+        val history: Int,
+        val tooHeavy: Boolean,
+        val seedTier: Int,
+        val seeders: Int,
+    )
+
+    class SortSnapshot(
+        val lastPlayedHash: String?,
+        val nowMs: Long,
+    )
+
+    fun sortSnapshot(): SortSnapshot = SortSnapshot(
+        lastPlayedHash = playedAt.maxByOrNull { it.value }?.key,
+        nowMs = System.currentTimeMillis(),
+    )
+
+    fun parseSortMeta(link: ExtractorLink?, snapshot: SortSnapshot, checkHeavy: Boolean): SortMeta {
+        if (!isTorrent(link)) return SortMeta(false, 1, false, 0, 0)
+        val json = link?.extractorData?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val namedHash = json?.optString("hash")?.takeIf { it.length == 40 }
+        val hash = (namedHash ?: link?.url?.let { btih.find(it)?.groupValues?.get(1) })?.lowercase()
+        val hist = when {
+            hash == null -> 1
+            hash == snapshot.lastPlayedHash -> 0
+            else -> {
+                val failed = failedAt[hash]
+                if (failed != null && snapshot.nowMs - failed < REMEMBER_FAILED_MS) 2 else 1
+            }
+        }
+        val seedersOpt = json?.optInt("seeders", -1)?.takeIf { it >= 0 }
+        val tier = when {
+            seedersOpt == null -> 1
+            seedersOpt < 3 -> 0
+            seedersOpt < 10 -> 1
+            seedersOpt < 30 -> 2
+            seedersOpt < 100 -> 3
+            else -> 4
+        }
+        val heavy = if (checkHeavy) {
+            val gb = com.lagradost.desktop.net.SourceWeight.sizeGb(link)
+            if (gb == null) false
+            else {
+                val minutes = if (json?.has("episode") == true) 45.0 else 110.0
+                gb * 1024 / (minutes * 60) > 1.2
+            }
+        } else false
+        return SortMeta(true, hist, heavy, tier, seedersOpt ?: 0)
+    }
+
     /** The seeders the add-on reported for a torrent source, null when it did not say */
     fun seeders(link: ExtractorLink?): Int? = runCatching { link?.extractorData?.let { JSONObject(it).optInt("seeders", -1) }?.takeIf { it >= 0 } }.getOrNull()
 
@@ -1387,7 +1439,7 @@ object TorrentEngine {
                     while (isActive && currentHash == hash) {
                         statsOf(hash)?.let { progress = progressOf(it, "Streaming") }
                         lastUse = System.currentTimeMillis()
-                        delay(1000)
+                        delay(if (com.lagradost.desktop.DesktopLifecycle.windowMinimized) 5000L else 1000L)
                     }
                 }
                 prev

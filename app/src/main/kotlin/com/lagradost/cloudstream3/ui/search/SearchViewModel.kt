@@ -259,20 +259,6 @@ class SearchViewModel : ViewModel() {
                 return@launchSafe
             }
 
-            if (!isQuickSearch) {
-                val key = query.hashCode().toString()
-                setKey(
-                    "$currentAccount/$SEARCH_HISTORY_KEY",
-                    key,
-                    SearchHistoryItem(
-                        searchedAt = System.currentTimeMillis(),
-                        searchText = query,
-                        type = emptyList(), // TODO implement tv type
-                        key = key,
-                    )
-                )
-            }
-
             refreshRepos()
             val homeApi = com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage
             val chosen = repos.filter { a ->
@@ -297,35 +283,81 @@ class SearchViewModel : ViewModel() {
             }
 
             withContext(Dispatchers.IO) { // This interrupts UI otherwise
+                if (!isQuickSearch) {
+                    val key = query.hashCode().toString()
+                    setKey(
+                        "$currentAccount/$SEARCH_HISTORY_KEY",
+                        key,
+                        SearchHistoryItem(
+                            searchedAt = System.currentTimeMillis(),
+                            searchText = query,
+                            type = emptyList(), // TODO implement tv type
+                            key = key,
+                        )
+                    )
+                }
+
+                // desktop: bound parallel search fan-out so pinned & Home providers are not starved by 40+ concurrent sockets,
+                // and coalesce rapid provider completions (~100ms) while publishing the first non-empty hit immediately.
+                val permits = kotlinx.coroutines.sync.Semaphore(10)
+                var publishedFirstHit = false
+                var lastPublishNs = 0L
+                var dirtySearches = false
+                var dirtyProgress = false
                 chosen.amap { a -> // Parallel
-                    val firstStartNs = System.nanoTime()
-                    var search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
-                    // desktop: retry once on fast transient failures (< 5 s); do not spend 30+ s retrying slow/dead hosts twice
-                    val maxRetries = if (System.nanoTime() - firstStartNs >= 5_000_000_000L) 0 else 1
-                    var attempt = 0
-                    while (search is Resource.Failure && attempt < maxRetries && currentSearchIndex == currentIndex && !noSuchHost(search.errorString)) {
-                        android.util.Log.w("SearchVM", "${a.name}: ${search.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(160)}, retrying")
-                        attempt++
-                        kotlinx.coroutines.delay(600L)
-                        search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                    permits.acquire()
+                    val search = try {
+                        val firstStartNs = System.nanoTime()
+                        var res = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                        // desktop: retry once on fast transient failures (< 5 s); do not spend 30+ s retrying slow/dead hosts twice
+                        val maxRetries = if (System.nanoTime() - firstStartNs >= 5_000_000_000L) 0 else 1
+                        var attempt = 0
+                        while (res is Resource.Failure && attempt < maxRetries && currentSearchIndex == currentIndex && !noSuchHost(res.errorString)) {
+                            android.util.Log.w("SearchVM", "${a.name}: ${res.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(160)}, retrying")
+                            attempt++
+                            kotlinx.coroutines.delay(600L)
+                            res = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                        }
+                        if (res is Resource.Failure) android.util.Log.w("SearchVM", "${a.name} failed: ${res.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(200)}")
+                        res
+                    } finally {
+                        permits.release()
                     }
-                    if (search is Resource.Failure) android.util.Log.w("SearchVM", "${a.name} failed: ${search.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(200)}")
                     // desktop: the check is made under the lock the next search clears the results with; made before it, an answer that came
                     // just as a new search started was put among the new query's results
                     synchronized(expandableSearches) {
                         if (currentSearchIndex != currentIndex) return@amap
+                        var isFirstHit = false
                         if (search is Resource.Success && search.value.items.isNotEmpty()) {
                             val result = search.value
                             expandableSearches[a.name] = ExpandableSearchList(result.items, 1, result.hasNext)
-                            publishSearches()
+                            dirtySearches = true
+                            if (!publishedFirstHit) {
+                                publishedFirstHit = true
+                                isFirstHit = true
+                            }
                         }
                         pending.remove(a.name)
-                        _progress.postValue(SearchProgress(pending.toList(), chosen.size))
+                        dirtyProgress = true
+                        val nowNs = System.nanoTime()
+                        if (isFirstHit || pending.isEmpty() || nowNs - lastPublishNs >= 100_000_000L) {
+                            if (dirtySearches) {
+                                publishSearches()
+                                dirtySearches = false
+                            }
+                            if (dirtyProgress) {
+                                _progress.postValue(SearchProgress(pending.toList(), chosen.size))
+                                dirtyProgress = false
+                            }
+                            lastPublishNs = nowNs
+                        }
                     }
                 }
 
                 synchronized(expandableSearches) {
                     if (currentSearchIndex == currentIndex) {
+                        if (dirtySearches) publishSearches()
+                        if (dirtyProgress) _progress.postValue(SearchProgress(pending.toList(), chosen.size))
                         _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
                     }
                 }
