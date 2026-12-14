@@ -97,16 +97,17 @@ fun SettingsCard(
     trailing: @Composable () -> Unit = {},
 ) {
     val c = Fluent.colors
-    val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
+    val clickable = onClick != null && enabled
+    val source = if (clickable) rememberInteraction() else null
+    val hovered = if (source != null) source.collectIsHoveredAsState().value else false
     val grouped = LocalRowGroup.current
     val shape = if (grouped) RoundedCornerShape(0.dp) else RoundedCornerShape(FluentShapes.card)
-    val lit = hovered && onClick != null && enabled
+    val lit = hovered && clickable
     // in a group the card is the group's (one rounded card, rows divided by a hairline); alone a row is a card of its own
     val base = if (grouped) Modifier.fillMaxWidth().heightIn(min = 60.dp).background(if (lit) c.subtleHover else Color.Transparent)
     else Modifier.fillMaxWidth().heightIn(min = 64.dp).lightShadow(shape).clip(shape).background(if (lit) c.cardHover else c.card, shape).hairBorder(c.stroke, shape)
     Row(
-        (if (onClick != null && enabled) base.fluentClickable(source, true, shape, Role.Button, onClick) else base).padding(horizontal = 16.dp, vertical = 12.dp),
+        (if (source != null && onClick != null) base.fluentClickable(source, true, shape, Role.Button, onClick) else base).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {

@@ -1375,6 +1375,7 @@ compose.desktop {
             "-XX:+UseStringDeduplication",
             // Cap host max heap and metaspace so Shenandoah's 5% evac reserve stays bounded (<=153 MB) on 16-64 GB PCs
             // while still leaving room for High Performance mode's 2 GB soft target.
+            "-Xms64m",
             "-Xmx3g",
             "-XX:MaxMetaspaceSize=384m",
             // without a target the collector lets garbage pile up towards the heap's limit (a quarter of the PC's memory) before it runs: measured
@@ -1382,10 +1383,10 @@ compose.desktop {
             // earlier (same case: 605 MB at most); the heap may still grow past it when the app really needs more. 512 MB, not 768 (2026-11-22): the
             // live data after a minute on Home was about 60 MB, the heap had grown to 603 MB of mostly garbage
             "-XX:SoftMaxHeapSize=512m",
-            // Return unused heap pages to Windows within 30 s of becoming idle (collection at least every 60 s).
+            // Return unused heap pages to Windows within 10 s of becoming idle (collection at least every 45 s).
             "-XX:+UnlockExperimentalVMOptions",
-            "-XX:ShenandoahUncommitDelay=30000",
-            "-XX:ShenandoahGuaranteedGCInterval=60000",
+            "-XX:ShenandoahUncommitDelay=10000",
+            "-XX:ShenandoahGuaranteedGCInterval=45000",
             // a library that asks for a full collection (System.gc()) gets a concurrent one instead of a pause with every thread stopped
             "-XX:+ExplicitGCInvokesConcurrent",
             // start-up: the app's classes (about 12k) are loaded from a class-data-sharing archive that portableDist creates
@@ -1741,12 +1742,13 @@ tasks.register<JavaExec>("runDev") {
     mainClass.set("com.lagradost.desktop.MainKt")
     classpath = sourceSets.main.get().runtimeClasspath
     jvmArgs(
+        "-Xms64m",
         "-Xmx3g",
         "-XX:SoftMaxHeapSize=512m",
         "-XX:MaxMetaspaceSize=384m",
         "-XX:+UnlockExperimentalVMOptions",
-        "-XX:ShenandoahUncommitDelay=30000",
-        "-XX:ShenandoahGuaranteedGCInterval=60000",
+        "-XX:ShenandoahUncommitDelay=10000",
+        "-XX:ShenandoahGuaranteedGCInterval=45000",
         "-XX:+ExplicitGCInvokesConcurrent",
         "--enable-native-access=ALL-UNNAMED",
         "--add-opens=java.base/java.lang=ALL-UNNAMED",

@@ -127,6 +127,8 @@ fun SearchResponse.watchedFraction(): Float? {
 
 private val CardInfoScrim = Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color(0xB3000000))
 private val OverlayBadgeShape = RoundedCornerShape(8.dp)
+private val StaticZeroFloat: State<Float> = androidx.compose.runtime.mutableFloatStateOf(0f)
+private val StaticOneFloat: State<Float> = androidx.compose.runtime.mutableFloatStateOf(1f)
 
 // A square cover can fill a portrait movie card. Keep wide artwork and channel logos intact.
 internal fun fitPoster(type: TvType?, picture: Float, slot: Float): Boolean {
@@ -158,7 +160,12 @@ private fun PosterArtwork(item: SearchResponse, modifier: Modifier, scale: Conte
         androidx.compose.runtime.derivedStateOf { scale == ContentScale.Crop && fitPoster(item.type, picRatio, placeRatio) }
     }
     var loaded by androidx.compose.runtime.remember(item.posterUrl) { androidx.compose.runtime.mutableStateOf(false) }
-    Box(modifier.background(c.card).onSizeChanged { if (it.height > 0) placeRatio = it.width.toFloat() / it.height }, contentAlignment = Alignment.Center) {
+    val boxMod = if (scale == ContentScale.Crop) {
+        modifier.background(c.card).onSizeChanged { if (it.height > 0) placeRatio = it.width.toFloat() / it.height }
+    } else {
+        modifier.background(c.card)
+    }
+    Box(boxMod, contentAlignment = Alignment.Center) {
         if (!loaded) Column(Modifier.padding(horizontal = 14.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Video, size = 24.dp, tint = c.textDisabled)
             if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.caption, color = c.textTertiary, maxLines = 3, textAlign = androidx.compose.ui.text.style.TextAlign.Center, translate = false)
@@ -206,12 +213,23 @@ fun PosterCard(
     val hovered by source.collectIsHoveredWhenStillAsState()
     val zoomOn = Appearance.hoverZoomOn
     val pressed by source.collectIsPressedAsState()
-    // Keep the lift inside the shelf gap and settle without bouncing.
-    val liftSpec = FluentMotion.tweenStd<Float>(FluentMotion.BASE)
-    val liftState = animateFloatAsState(if (pressed) 0.985f else if (hovered && zoomOn) 1.035f else 1f, liftSpec, label = "lift")
-    // the info that comes up on the card (title, play / add / more, score, year): a tween, so it never overshoots
-    val infoState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
-    val showInfo by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { infoState.value > 0.01f } }
+    // Defer creating lift/info animation coroutines until a card is actually hovered or pressed so
+    // dozens of idle cards on Home/Explore/Search/Library pay zero animation or graphicsLayer overhead.
+    var everInteracted by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    if ((hovered || pressed) && !everInteracted) everInteracted = true
+    val liftState = if (everInteracted) {
+        animateFloatAsState(if (pressed) 0.985f else if (hovered && zoomOn) 1.035f else 1f, FluentMotion.tweenStd<Float>(FluentMotion.BASE), label = "lift")
+    } else {
+        StaticOneFloat
+    }
+    val infoState = if (everInteracted) {
+        animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
+    } else {
+        StaticZeroFloat
+    }
+    val showInfo by androidx.compose.runtime.remember(everInteracted) {
+        androidx.compose.runtime.derivedStateOf { everInteracted && infoState.value > 0.01f }
+    }
     val shape = FluentShapes.cardShape
     val shadowsAllowed = fluentShadowsAllowed()
     val hasLightShadow = !c.dark && shadowsAllowed
@@ -233,12 +251,13 @@ fun PosterCard(
     // the mark follows a click at once (the library answers a moment later)
     var flipped by androidx.compose.runtime.remember(item.url, hovered) { androidx.compose.runtime.mutableStateOf<Boolean?>(null) }
     val saved = flipped ?: savedInLibrary
+    val needsLayer = everInteracted || hasLightShadow
     val body = @Composable {
         Column(
             modifier
                 .let { if (width != null) it.width(width) else it.fillMaxWidth() }
                 // the card under the pointer is drawn above its neighbours: it grows over them
-                .zIndex(if (hovered) 2f else 0f)
+                .let { if (hovered) it.zIndex(2f) else it }
                 // fluentClickable adds the hover tracking and the focus ring itself (they were added a second time here: two more nodes and a second focus collector per card)
                 .fluentClickable(source, true, shape, Role.Button, onClick),
         ) {
@@ -246,27 +265,29 @@ fun PosterCard(
                 Modifier
                     .fillMaxWidth()
                     .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
-                    .graphicsLayer {
-                        val s = liftState.value
-                        scaleX = s
-                        scaleY = s
-                        val i = infoState.value
-                        if (!shadowsAllowed) {
-                            shadowElevation = 0f
-                        } else if (i > 0.05f) {
-                            shadowElevation = (12f * i).dp.toPx()
-                            this.shape = shape
-                            clip = false
-                            ambientShadowColor = Color.Black
-                            spotShadowColor = Color.Black
-                        } else if (hasLightShadow) {
-                            shadowElevation = 4.dp.toPx()
-                            this.shape = shape
-                            clip = false
-                            ambientShadowColor = Color(0x12000000)
-                            spotShadowColor = Color(0x26000000)
-                        } else {
-                            shadowElevation = 0f
+                    .let { base ->
+                        if (!needsLayer) base else base.graphicsLayer {
+                            val s = liftState.value
+                            scaleX = s
+                            scaleY = s
+                            val i = infoState.value
+                            if (!shadowsAllowed) {
+                                shadowElevation = 0f
+                            } else if (i > 0.05f) {
+                                shadowElevation = (12f * i).dp.toPx()
+                                this.shape = shape
+                                clip = false
+                                ambientShadowColor = Color.Black
+                                spotShadowColor = Color.Black
+                            } else if (hasLightShadow) {
+                                shadowElevation = 4.dp.toPx()
+                                this.shape = shape
+                                clip = false
+                                ambientShadowColor = Color(0x12000000)
+                                spotShadowColor = Color(0x26000000)
+                            } else {
+                                shadowElevation = 0f
+                            }
                         }
                     }
                     .clip(shape)
@@ -304,7 +325,7 @@ fun PosterCard(
             }
             Box(Modifier.height(8.dp))
             // the title stays under the card; under the pointer it is a little brighter
-            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.body, color = if (hovered) c.text else c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 2.dp))
+            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.body, color = if (hovered) c.text else c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 2.dp), translate = false)
             val sub = subtitle ?: if (showType) typeLabel(item.type) else null
             if (sub != null) FText(sub, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 2.dp))
         }

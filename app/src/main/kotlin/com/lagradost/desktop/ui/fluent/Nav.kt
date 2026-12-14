@@ -41,6 +41,16 @@ fun NavIcon(item: NavItem, size: Dp, tint: androidx.compose.ui.graphics.Color) {
     }
 }
 
+@Composable
+fun NavIcon(item: NavItem, size: Dp, tintProvider: () -> androidx.compose.ui.graphics.Color) {
+    Box {
+        Icon(item.glyph, tintProvider = tintProvider, size = size)
+        if (item.badge()) Box(
+            Modifier.align(Alignment.TopEnd).offset(3.dp, (-2).dp).size(7.dp).background(Fluent.colors.accent, androidx.compose.foundation.shape.CircleShape),
+        )
+    }
+}
+
 const val NavPaneOpen = 240
 const val NavPaneCompact = 48
 

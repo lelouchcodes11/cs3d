@@ -306,8 +306,9 @@ private fun CapsuleItemVisual(
     showName: Boolean,
     tintState: androidx.compose.runtime.State<Color>,
 ) {
-    val tint = tintState.value
-    NavIcon(item, size = 18.dp, tint = tint)
+    // Defer tintState.value reads to BasicText's ColorProducer draw phase so color fade frames never recompose.
+    val tintProvider = remember(tintState) { { tintState.value } }
+    NavIcon(item, size = 18.dp, tintProvider = tintProvider)
     AnimatedVisibility(
         showName,
         enter = fadeIn(FluentMotion.tweenIn(200)) + expandHorizontally(FluentMotion.tweenIn(260)),
@@ -315,7 +316,7 @@ private fun CapsuleItemVisual(
     ) {
         Row {
             Box(Modifier.width(8.dp))
-            FText(item.label, style = Fluent.type.bodyStrong, color = tint, maxLines = 1, softWrap = false)
+            FText(item.label, colorProvider = tintProvider, style = Fluent.type.bodyStrong, maxLines = 1, softWrap = false)
         }
     }
 }

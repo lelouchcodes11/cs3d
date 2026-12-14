@@ -158,3 +158,23 @@ fun Icon(
         )
     }
 }
+
+/** Draw-phase animated tint variant of [Icon] so hover/selection color fades never recompose. */
+@Composable
+fun Icon(
+    glyph: String,
+    tintProvider: () -> Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 16.dp,
+) {
+    val mirror = glyph in Icons.pointing && androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val style = iconTextStyle(size, FluentFonts.icons)
+    Box(if (mirror) modifier.size(size).graphicsLayer { scaleX = -1f } else modifier.size(size), contentAlignment = Alignment.Center) {
+        BasicText(
+            if (FluentFonts.segoeIcons) glyph else Icons.portable(glyph),
+            style = style,
+            color = tintProvider,
+            softWrap = false,
+        )
+    }
+}

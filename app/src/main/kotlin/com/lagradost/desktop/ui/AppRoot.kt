@@ -86,11 +86,12 @@ fun LegacyOverlays() {
 }
 
 /**
- * Native UI: hosts content written for the old Compose settings/theme (Material 3 + Android Context
- * locals), such as the upstream preference screens and custom preference widgets.
+ * Lightweight Android/Navigation composition locals without Material 3 theme inflation.
+ * Used by pure-Fluent Settings screens so opening Settings avoids ~100 ms MaterialTheme setup;
+ * rare legacy Material preference widgets still wrap themselves in [LegacyContent].
  */
 @Composable
-fun LegacyContent(content: @Composable () -> Unit) {
+fun LegacyContextLocals(content: @Composable () -> Unit) {
     val top = DesktopBootstrap.activityOrNull() ?: return
     val providers = androidx.compose.runtime.remember(top) {
         buildList {
@@ -101,7 +102,16 @@ fun LegacyContent(content: @Composable () -> Unit) {
             add(DeviceLayout.LocalLayout provides PHONE)
         }.toTypedArray()
     }
-    CompositionLocalProvider(*providers) {
+    CompositionLocalProvider(*providers, content = content)
+}
+
+/**
+ * Native UI: hosts content written for the old Compose settings/theme (Material 3 + Android Context
+ * locals), such as the upstream preference screens and custom preference widgets.
+ */
+@Composable
+fun LegacyContent(content: @Composable () -> Unit) {
+    LegacyContextLocals {
         com.lagradost.desktop.ui.fluent.FluentMaterialTheme {
             Surface(Modifier, color = Color.Transparent) { content() }
         }

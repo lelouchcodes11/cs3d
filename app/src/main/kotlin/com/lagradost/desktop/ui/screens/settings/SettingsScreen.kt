@@ -237,7 +237,7 @@ fun SettingsScreen(route: Route.Settings) {
             FluentScrollbar(scroll)
             Column(Modifier.fillMaxSize().smoothWheel(scroll).verticalScroll(scroll).padding(bottom = com.lagradost.desktop.ui.shell.LocalDockInset.current), horizontalAlignment = Alignment.CenterHorizontally) {
                 Column(Modifier.widthIn(max = 940.dp).fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
-                    LegacyContent {
+                    com.lagradost.desktop.ui.LegacyContextLocals {
                         // a page comes in with a short fade (the old one goes at once: composing two settings pages at the same time would be a stall of its own);
                         // typing in the search keeps the same "search" target, so the results do not fade on every key
                         val shown: Any = if (searchQuery.isNotBlank()) "search" else page
@@ -360,9 +360,15 @@ private fun CategoryTile(title: String, about: String, glyph: String, tint: Colo
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(FluentShapes.card)
-    val fillState = androidx.compose.animation.animateColorAsState(if (hovered) c.cardHover else c.card, FluentMotion.tweenStd(FluentMotion.FAST), label = "tileFill")
+    var everHovered by remember { mutableStateOf(false) }
+    if (hovered && !everHovered) everHovered = true
+    val fillState = if (everHovered) {
+        androidx.compose.animation.animateColorAsState(if (hovered) c.cardHover else c.card, FluentMotion.tweenStd(FluentMotion.FAST), label = "tileFill")
+    } else {
+        null
+    }
     Row(
-        modifier.heightIn(min = 84.dp).clip(shape).drawBehind { drawRect(fillState.value) }.hairBorder(if (hovered) c.hoverEdge else c.stroke, shape)
+        modifier.heightIn(min = 84.dp).clip(shape).drawBehind { drawRect(fillState?.value ?: c.card) }.hairBorder(if (hovered) c.hoverEdge else c.stroke, shape)
             .fluentClickable(source, true, shape, Role.Button, onClick).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -484,10 +490,17 @@ private fun CategoryRow(title: String, glyph: String, tint: Color, selected: Boo
     val hovered by source.collectIsHoveredAsState()
     // the selected page is a lit pill like the one in the top bar (no blue edge mark)
     val shape = FluentShapes.pill
-    val fillState = androidx.compose.animation.animateColorAsState(if (selected) c.controlHover else if (hovered) c.subtleHover else Color.Transparent, FluentMotion.tweenStd(FluentMotion.FAST), label = "settingsNavFill")
+    var everActive by remember { mutableStateOf(selected) }
+    if ((hovered || selected) && !everActive) everActive = true
+    val fillTarget = if (selected) c.controlHover else if (hovered) c.subtleHover else Color.Transparent
+    val fillState = if (everActive) {
+        androidx.compose.animation.animateColorAsState(fillTarget, FluentMotion.tweenStd(FluentMotion.FAST), label = "settingsNavFill")
+    } else {
+        null
+    }
     Row(
         Modifier.padding(vertical = 1.dp).fillMaxWidth().heightIn(min = 40.dp).clip(shape)
-            .drawBehind { val col = fillState.value; if (col.alpha > 0f) drawRect(col) }
+            .drawBehind { val col = fillState?.value ?: fillTarget; if (col.alpha > 0f) drawRect(col) }
             .fluentClickable(source, true, shape, Role.Tab, onClick).padding(end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

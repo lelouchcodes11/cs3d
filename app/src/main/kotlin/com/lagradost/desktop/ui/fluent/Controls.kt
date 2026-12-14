@@ -172,6 +172,41 @@ fun FText(
 
 private val NoTextLayout: (androidx.compose.ui.text.TextLayoutResult) -> Unit = {}
 
+/** Draw-phase animated text color variant: avoids recomposition on every frame of hover/selection color fades. */
+@Composable
+fun FText(
+    text: String,
+    colorProvider: () -> Color,
+    modifier: Modifier = Modifier,
+    style: TextStyle = Fluent.type.body,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
+    textAlign: TextAlign? = null,
+    softWrap: Boolean = true,
+    minLines: Int = 1,
+    translate: Boolean = true,
+) {
+    val rtlPage = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val shown = if (translate) com.lagradost.desktop.i18n.Tr.t(text) else text
+    val resolvedStyle = remember(style, textAlign, rtlPage) {
+        style.copy(
+            textAlign = textAlign ?: if (rtlPage && style.textAlign == TextAlign.Unspecified) TextAlign.Right else TextAlign.Unspecified,
+            textDirection = if (style.textDirection == androidx.compose.ui.text.style.TextDirection.Unspecified) androidx.compose.ui.text.style.TextDirection.Content else style.textDirection,
+        )
+    }
+    BasicText(
+        shown,
+        modifier,
+        style = resolvedStyle,
+        color = colorProvider,
+        onTextLayout = if (TextAudit.on) TextAudit.watcher(shown, maxLines)!! else NoTextLayout,
+        maxLines = maxLines,
+        minLines = minLines,
+        overflow = overflow,
+        softWrap = softWrap,
+    )
+}
+
 @Composable
 fun FText(
     text: AnnotatedString,
@@ -192,16 +227,15 @@ fun FText(
 @Composable
 fun rememberInteraction(): MutableInteractionSource = remember { MutableInteractionSource() }
 
-/** The Fluent focus visual: a 2 dp ring that is only drawn when the keyboard moved the focus */
+/** The Fluent focus visual: a 2 dp ring that is only drawn when the keyboard moved the focus (read in draw phase to avoid app-wide recomposition on mouse/keyboard switch). */
 @Composable
 fun Modifier.focusRing(source: MutableInteractionSource, shape: Shape = RoundedCornerShape(FluentShapes.control)): Modifier {
-    val focused by source.collectIsFocusedAsState()
+    val focusedState = source.collectIsFocusedAsState()
     val ringColor = Fluent.colors.text
     val inner = Fluent.colors.bg
-    val show = focused && InputMode.keyboard
     return this.drawWithContent {
         drawContent()
-        if (show) {
+        if (focusedState.value && InputMode.keyboard) {
             // Keep both edges inside the clip, including on round buttons over bright video.
             val margin = 2.dp.toPx().coerceAtMost(size.minDimension / 4f)
             inset(margin) {

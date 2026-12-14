@@ -283,24 +283,37 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
                 val on = i == selected
-                val bg by animateColorAsState(if (hovered && !on) c.subtleHover else Color.Transparent, FluentMotion.tweenStd(180))
-                val fg by animateColorAsState(if (on) c.primaryContent() else if (hovered) c.text else c.textSecondary, FluentMotion.tweenStd(200), label = "pillText")
+                val everActiveState = remember { androidx.compose.runtime.mutableStateOf(on) }
+                if ((hovered || on) && !everActiveState.value) everActiveState.value = true
+                val everActive = everActiveState.value
+                val bgTarget = if (hovered && !on) c.subtleHover else Color.Transparent
+                val fgTarget = if (on) c.primaryContent() else if (hovered) c.text else c.textSecondary
+                val bgState = if (everActive) animateColorAsState(bgTarget, FluentMotion.tweenStd(180), label = "pillBg") else null
+                val fgState = if (everActive) animateColorAsState(fgTarget, FluentMotion.tweenStd(200), label = "pillText") else null
+                val fgProvider = remember(fgState, fgTarget) { { fgState?.value ?: fgTarget } }
                 Row(
                     Modifier.height(34.dp)
                         .onPlacedAt { x, w ->
                             val next = x to w
                             if (spots[i] != next) spots[i] = next
                         }
-                        .background(bg, shape)
+                        .clip(shape)
+                        .drawBehind {
+                            val col = bgState?.value ?: bgTarget
+                            if (col.alpha > 0f) drawRect(col)
+                        }
                         .semantics { this.selected = on }
                         .fluentClickable(source, true, shape, Role.Tab) { onSelect(i) }.padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FText(text, style = Fluent.type.bodyStrong, color = fg, maxLines = 1, softWrap = false)
+                    FText(text, colorProvider = fgProvider, style = Fluent.type.bodyStrong, maxLines = 1, softWrap = false)
                     counts?.getOrNull(i)?.let { n ->
                         Box(Modifier.width(8.dp))
-                        Box(Modifier.background(if (on) fg.copy(alpha = 0.16f) else c.control, RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp)) {
-                            FText(n.toString(), style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), color = fg, maxLines = 1, softWrap = false)
+                        val pillBadgeBg = remember(on, c.control, fgState, fgTarget) {
+                            { if (on) (fgState?.value ?: fgTarget).copy(alpha = 0.16f) else c.control }
+                        }
+                        Box(Modifier.clip(RoundedCornerShape(50)).drawBehind { drawRect(pillBadgeBg()) }.padding(horizontal = 7.dp, vertical = 1.dp)) {
+                            FText(n.toString(), colorProvider = fgProvider, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, softWrap = false, translate = false)
                         }
                     }
                 }
