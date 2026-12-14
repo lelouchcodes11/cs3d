@@ -158,9 +158,14 @@ fun BoxScope.RevealedTitleBar() {
     androidx.compose.runtime.SideEffect {
         activeRef.set(windowActive)
     }
-    androidx.compose.runtime.LaunchedEffect(autoHides) {
+    androidx.compose.runtime.LaunchedEffect(autoHides, windowActive) {
         if (!autoHides) {
             WinChrome.resetReveal()
+            return@LaunchedEffect
+        }
+        if (!windowActive) {
+            // Suspend Win32 cursor/geometry polling completely when unfocused or minimized (0 Hz / 0 JNA calls).
+            if (WinChrome.revealedSnapshot()) WinChrome.applyRevealed(false)
             return@LaunchedEffect
         }
         WinChrome.beginAutoHideReveal()

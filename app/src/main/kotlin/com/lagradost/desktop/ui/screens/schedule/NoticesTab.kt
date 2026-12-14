@@ -152,7 +152,15 @@ private fun UpcomingCard() {
     if (list.isEmpty()) return
     var index by remember { mutableStateOf(0) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
+    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    LaunchedEffect(timersActive) {
+        now = System.currentTimeMillis()
+        if (!timersActive) return@LaunchedEffect
+        while (true) {
+            delay(1000)
+            now = System.currentTimeMillis()
+        }
+    }
     val i = index.coerceIn(0, list.lastIndex)
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.card)

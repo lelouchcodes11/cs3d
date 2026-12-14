@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -143,14 +144,16 @@ internal fun rememberTimetable(active: Boolean = true): TimetableState {
         state.loaded = result
         state.loadedRefresh = state.refresh
     }
-    // the clock moves: "in 12 min" and the now line stay right while the page is open
-    LaunchedEffect(state) {
+    // the clock moves: "in 12 min" and the now line stay right while the page is open (paused when unfocused/minimized)
+    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    LaunchedEffect(state, timersActive) {
         state.nowMs = System.currentTimeMillis()
         LocalDate.now(zone).takeIf { it != state.first }?.let { newDay ->
             today = newDay
             state = TimetableState(newDay, zone)
             return@LaunchedEffect
         }
+        if (!timersActive) return@LaunchedEffect
         while (true) {
             delay(30_000)
             state.nowMs = System.currentTimeMillis()
@@ -238,9 +241,12 @@ private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate
     // the page colour behind the days only while they hold the top of the window over the list that scrolls under them (in their own place the page, and its glow, shows through)
     val coverState = androidx.compose.animation.core.animateFloatAsState(if (stuck) 1f else 0f, FluentMotion.tweenStd(160), label = "daysCover")
     Box(
-        Modifier.fillMaxWidth().drawBehind {
-            val cover = coverState.value
-            if (cover > 0.01f) drawRect(Brush.verticalGradient(0f to bg.copy(alpha = cover), 0.86f to bg.copy(alpha = cover), 1f to bg.copy(alpha = 0f)))
+        Modifier.fillMaxWidth().drawWithCache {
+            val coverBrush = Brush.verticalGradient(0f to bg, 0.86f to bg, 1f to bg.copy(alpha = 0f))
+            onDrawBehind {
+                val cover = coverState.value
+                if (cover > 0.01f) drawRect(coverBrush, alpha = cover)
+            }
         }.padding(top = top, bottom = 18.dp),
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

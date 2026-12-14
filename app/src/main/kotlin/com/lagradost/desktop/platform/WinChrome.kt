@@ -512,6 +512,8 @@ object WinChrome {
     internal const val WM_MOVE = 0x0003
     internal const val WM_SIZE = 0x0005
     private const val WM_ERASEBKGND = 0x0014
+    private const val WM_SETTINGCHANGE = 0x001A
+    private const val WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320
     internal const val WM_WINDOWPOSCHANGED = 0x0047
     internal const val WM_DISPLAYCHANGE = 0x007E
     internal const val WM_DPICHANGED = 0x02E0
@@ -711,6 +713,9 @@ object WinChrome {
             when (msg) {
                 WM_ERASEBKGND -> {
                     if (eraseBackground(api, hwnd, wParam)) return 1L
+                }
+                WM_SETTINGCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED -> {
+                    WinTheme.refreshAsync()
                 }
                 WM_NCACTIVATE -> {
                     // When using custom non-client frame (WM_NCCALCSIZE / DWM), DefWindowProcW with lParam = -1

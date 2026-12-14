@@ -19,6 +19,7 @@ object HangWatchdog {
     internal const val DEFAULT_JANK_MS = 700L
     internal const val HANG_DUMP_MS = 8_000L
     internal const val SLEEP_JUMP_MS = 5_000L
+    internal const val MINIMIZED_INTERVAL_MS = 4_000L
     private const val MAX_JANK_FILE = 400_000L
 
     private val started = AtomicBoolean(false)
@@ -33,6 +34,7 @@ object HangWatchdog {
         private val idleIntervalMs: Long = StartupPolicy.STANDARD_WATCHDOG_IDLE_MS,
         private val overdueIntervalMs: Long = StartupPolicy.WATCHDOG_OVERDUE_MS,
         private val clock: () -> Long = System::currentTimeMillis,
+        private val isMinimized: () -> Boolean = { false },
         private val postProbe: (() -> Unit) -> Unit,
         private val sampleEdtStack: (Thread?) -> String,
         private val onLogJank: (durationMs: Long, first: String, last: String) -> Unit,
@@ -67,6 +69,9 @@ object HangWatchdog {
         /** Enqueues a single EDT probe if none is currently pending, and returns the sleep interval for this tick. */
         fun prepareTick(): Long {
             val wasPending = probePending.get()
+            if (!wasPending && jankSince == 0L && isMinimized()) {
+                return MINIMIZED_INTERVAL_MS
+            }
             if (!wasPending && probePending.compareAndSet(false, true)) {
                 probeSentAt = clock()
                 postProbe {
@@ -127,6 +132,7 @@ object HangWatchdog {
             hangThresholdMs = HANG_DUMP_MS,
             idleIntervalMs = policy.watchdogIdleIntervalMs,
             overdueIntervalMs = policy.watchdogOverdueIntervalMs,
+            isMinimized = { com.lagradost.desktop.DesktopLifecycle.windowMinimized },
             postProbe = { runnable -> EventQueue.invokeLater(runnable) },
             sampleEdtStack = ::summary,
             onLogJank = ::logJank,

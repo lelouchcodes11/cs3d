@@ -215,16 +215,26 @@ private fun SoonHero(items: List<ComingSoon.Item>, today: LocalDate) {
     }
     val source = rememberInteraction()
     val hovering by source.collectIsHoveredAsState()
-    LaunchedEffect(items, hovering) {
-        if (hovering || items.size < 2) return@LaunchedEffect
-        while (true) { delay(7000); index = (index + 1) % items.size }
+    val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+    val autoRotate = policy.heroAutoRotateActive
+    val snapHero = policy.imageCrossfadeMs == 0
+    val shownSince = remember { System.currentTimeMillis() }
+    LaunchedEffect(items, hovering, autoRotate) {
+        if (hovering || items.size < 2 || !autoRotate) return@LaunchedEffect
+        while (true) {
+            delay(7000)
+            while (policy.isUserIdle(shownSince)) {
+                delay(1000)
+            }
+            index = (index + 1) % items.size
+        }
     }
     val shape = RoundedCornerShape(FluentShapes.card)
     // the text on this hero is white, so the shade over the picture is dark in the light theme too (the page colour made it a pale wash with white text on it)
     val bg = if (Fluent.colors.dark) Fluent.colors.bg else Color(0xFF0B0B0F)
     BoxWithConstraints(Modifier.fillMaxWidth().height(340.dp).clip(shape).hoverable(source)) {
         val roomy = maxWidth >= 820.dp
-        Crossfade(items[current], animationSpec = FluentMotion.tweenStd(600), label = "soonHero") { item ->
+        Crossfade(items[current], animationSpec = if (snapHero) androidx.compose.animation.core.snap() else FluentMotion.tweenStd(600), label = "soonHero") { item ->
             Box(Modifier.fillMaxSize()) {
                 if (item.backdrop != null) RemoteImage(item.backdrop, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
                 else SoftImage(item.poster, null, Modifier.fillMaxSize(), alpha = 0.9f)

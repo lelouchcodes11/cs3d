@@ -83,7 +83,21 @@ object WinTheme {
     @Volatile
     private var lastSnapshot: Pair<Boolean, Color> = true to AccentPalette.Default.base
 
-    /** Polled every few seconds by the theme provider on Windows (run on [kotlinx.coroutines.Dispatchers.IO]). */
+    private val refreshQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Coalesced off-thread refresh triggered by Windows theme/accent notifications (`WM_SETTINGCHANGE`). */
+    fun refreshAsync() {
+        if (!isWindows() || !refreshQueued.compareAndSet(false, true)) return
+        com.lagradost.desktop.core.ioTask {
+            try {
+                refreshIfChanged()
+            } finally {
+                refreshQueued.set(false)
+            }
+        }
+    }
+
+    /** Refreshes cached Windows dark mode & accent from the Registry (run on [kotlinx.coroutines.Dispatchers.IO]). */
     fun refreshIfChanged() {
         if (!isWindows()) return
         val dark = systemIsDark()
