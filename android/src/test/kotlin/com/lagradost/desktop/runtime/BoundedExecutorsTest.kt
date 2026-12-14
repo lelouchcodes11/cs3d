@@ -68,4 +68,83 @@ class BoundedExecutorsTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun resizeSafelyShrinksAndGrowsWhilePreservingCoreTimeout() {
+        val pool = BoundedExecutors.newBoundedPool(
+            maxThreads = 16,
+            name = "test-resize",
+            keepAliveSeconds = 1L,
+            queueCapacity = 32,
+        )
+        try {
+            assertEquals(16, pool.corePoolSize)
+            assertEquals(16, pool.maximumPoolSize)
+            assertTrue(pool.allowsCoreThreadTimeOut())
+
+            // Shrink from 16 -> 6
+            BoundedExecutors.resize(pool, 6)
+            assertEquals(6, pool.corePoolSize)
+            assertEquals(6, pool.maximumPoolSize)
+            assertTrue(pool.allowsCoreThreadTimeOut(), "Core thread timeout must remain enabled after shrink")
+
+            // Grow from 6 -> 16
+            BoundedExecutors.resize(pool, 16)
+            assertEquals(16, pool.corePoolSize)
+            assertEquals(16, pool.maximumPoolSize)
+            assertTrue(pool.allowsCoreThreadTimeOut(), "Core thread timeout must remain enabled after grow")
+
+            // Invalid size rejected
+            assertFailsWith<IllegalArgumentException> {
+                BoundedExecutors.resize(pool, 0)
+            }
+
+            // Concurrent shrink & grow must never throw IllegalArgumentException
+            val errors = AtomicInteger(0)
+            val t1 = Thread {
+                repeat(200) {
+                    runCatching { BoundedExecutors.resize(pool, 2) }.onFailure { errors.incrementAndGet() }
+                }
+            }
+            val t2 = Thread {
+                repeat(200) {
+                    runCatching { BoundedExecutors.resize(pool, 12) }.onFailure { errors.incrementAndGet() }
+                }
+            }
+            t1.start(); t2.start()
+            t1.join(5_000); t2.join(5_000)
+            assertEquals(0, errors.get(), "Concurrent resize calls must not fail")
+            assertEquals(pool.corePoolSize, pool.maximumPoolSize)
+            assertTrue(pool.allowsCoreThreadTimeOut())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun enforcesConfiguredThreadPriority() {
+        val pool = BoundedExecutors.newBoundedPool(
+            maxThreads = 1,
+            name = "test-min-prio",
+            keepAliveSeconds = 1L,
+            queueCapacity = 4,
+            threadPriority = Thread.MIN_PRIORITY,
+        )
+        try {
+            val observedPriority = AtomicInteger(-1)
+            val observedName = java.util.concurrent.atomic.AtomicReference<String>()
+            val done = CountDownLatch(1)
+            pool.execute {
+                observedPriority.set(Thread.currentThread().priority)
+                observedName.set(Thread.currentThread().name)
+                done.countDown()
+            }
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(Thread.MIN_PRIORITY, observedPriority.get())
+            assertEquals("test-min-prio", observedName.get())
+            assertTrue(pool.allowsCoreThreadTimeOut())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }

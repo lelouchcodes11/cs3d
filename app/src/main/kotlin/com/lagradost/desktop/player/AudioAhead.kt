@@ -12,9 +12,103 @@ import android.util.Log
  */
 object AudioAhead {
     private const val TAG = "AudioAhead"
+    private const val EXECUTOR_THREAD_NAME = "AudioAhead"
+
+    private val INHERITED_PROPERTIES = listOf(
+        "user-agent",
+        "referrer",
+        "http-header-fields",
+        "demuxer-lavf-o",
+        "stream-lavf-o",
+        "tls-verify",
+        "network-timeout",
+    )
+
+    /** Dedicated low-priority single-threaded bounded executor for auxiliary audio read-ahead decodes */
+    internal val executor: java.util.concurrent.ThreadPoolExecutor =
+        com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 1,
+            name = EXECUTOR_THREAD_NAME,
+            keepAliveSeconds = 30L,
+            queueCapacity = 8,
+            threadPriority = Thread.MIN_PRIORITY,
+        )
+
+    /** Builds the libmpv option list for an auxiliary audio read-ahead decode under [policy] */
+    internal fun buildMpvOptions(
+        from: Double,
+        seconds: Double,
+        policy: PlaybackResourceBudget.Policy = PlaybackResourceBudget.current(),
+        speedOverride: String? = System.getProperty("cloudstream.aheadspeed"),
+        aid: String? = null,
+        inheritedProperties: Map<String, String> = emptyMap(),
+        af: String? = null,
+    ): List<Pair<String, String>> = buildList {
+        add("config" to "no")
+        add("load-scripts" to "no")
+        add("terminal" to "no")
+        add("osc" to "no")
+        add("input-default-bindings" to "no")
+        add("ytdl" to "no")
+        add("vid" to "no")
+        add("sid" to "no")
+        add("vo" to "null")
+        add("audio-display" to "no")
+        // no speakers, played faster than realtime (pitch left alone: nothing is heard, and the filter needs the samples unchanged).
+        // "untimed" output was tried first: the null output reported an underrun at once and mpv took it for the end of the file, with nothing measured
+        add("ao" to "null")
+        add("speed" to (speedOverride?.takeIf { it.isNotBlank() } ?: policy.subtitleSync.aheadSpeed.toString()))
+        add("audio-pitch-correction" to "no")
+        add("cache" to "no")
+        add("demuxer-readahead-secs" to policy.audioAhead.demuxerReadaheadSecs)
+        add("demuxer-max-bytes" to policy.audioAhead.demuxerMaxBytes)
+        add("demuxer-max-back-bytes" to policy.audioAhead.demuxerMaxBackBytes)
+        add("start" to "%.3f".format(java.util.Locale.ROOT, from.coerceAtLeast(0.0)))
+        add("length" to "%.3f".format(java.util.Locale.ROOT, seconds))
+        aid?.takeIf { it != "no" && it != "auto" && it.isNotBlank() }?.let { add("aid" to it) }
+        for (name in INHERITED_PROPERTIES) {
+            inheritedProperties[name]?.takeIf { it.isNotBlank() }?.let { add(name to it) }
+        }
+        af?.takeIf { it.isNotBlank() }?.let { add("af" to it) }
+    }
 
     /** Loudness in dB per 100 ms of video time (key = time in tenths of a second), or null when the stream could not be read */
-    fun read(main: MpvPlayer, from: Double, seconds: Double, timeoutMs: Long, cancelled: () -> Boolean): Map<Int, Float>? {
+    fun read(
+        main: MpvPlayer,
+        from: Double,
+        seconds: Double,
+        timeoutMs: Long,
+        policy: PlaybackResourceBudget.Policy = PlaybackResourceBudget.current(),
+        cancelled: () -> Boolean,
+    ): Map<Int, Float>? {
+        if (Thread.currentThread().name.startsWith(EXECUTOR_THREAD_NAME)) {
+            return readOnWorker(main, from, seconds, timeoutMs, policy, cancelled)
+        }
+        val future = try {
+            executor.submit(java.util.concurrent.Callable {
+                readOnWorker(main, from, seconds, timeoutMs, policy, cancelled)
+            })
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not schedule audio read-ahead: ${t.message}")
+            return null
+        }
+        return try {
+            future.get(timeoutMs + 5_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            future.cancel(true)
+            Log.w(TAG, "audio read-ahead did not complete: ${t.message}")
+            null
+        }
+    }
+
+    private fun readOnWorker(
+        main: MpvPlayer,
+        from: Double,
+        seconds: Double,
+        timeoutMs: Long,
+        policy: PlaybackResourceBudget.Policy,
+        cancelled: () -> Boolean,
+    ): Map<Int, Float>? {
         val url = main.getMpvPropertyString("path")?.takeIf { it.isNotBlank() } ?: return null
         val mpv = Mpv.INSTANCE
         val ctx = mpv.mpv_create() ?: return null
@@ -23,31 +117,31 @@ object AudioAhead {
         val out = java.io.File.createTempFile("cs-subsync", ".txt")
         var destroyed = false
         try {
-            fun opt(name: String, value: String) = mpv.mpv_set_option_string(ctx, name, value)
-            opt("config", "no"); opt("terminal", "no"); opt("input-default-bindings", "no"); opt("ytdl", "no")
-            opt("vid", "no"); opt("sid", "no"); opt("vo", "null"); opt("audio-display", "no")
-            // no speakers, played 100x as fast (pitch left alone: nothing is heard, and the filter needs the samples unchanged). "untimed" output
-            // was tried first: the null output reported an underrun at once and mpv took it for the end of the file, with nothing measured
-            opt("ao", "null"); opt("speed", System.getProperty("cloudstream.aheadspeed") ?: "100"); opt("audio-pitch-correction", "no")
-            opt("start", "%.3f".format(java.util.Locale.ROOT, from.coerceAtLeast(0.0)))
-            opt("length", "%.3f".format(java.util.Locale.ROOT, seconds))
-            main.getMpvPropertyString("aid")?.takeIf { it != "no" && it != "auto" && it.isNotBlank() }?.let { opt("aid", it) }
-            // the playing video's way into the stream: its headers, cookies and demuxer options
-            for (name in listOf("user-agent", "referrer", "http-header-fields", "demuxer-lavf-o", "stream-lavf-o", "tls-verify", "network-timeout")) {
-                main.getMpvPropertyString(name)?.takeIf { it.isNotBlank() }?.let { opt(name, it) }
+            val inherited = buildMap {
+                for (name in INHERITED_PROPERTIES) {
+                    main.getMpvPropertyString(name)?.takeIf { it.isNotBlank() }?.let { put(name, it) }
+                }
             }
-            opt(
-                "af",
-                "lavfi=[aresample=8000,highpass=f=300,lowpass=f=3000,asetnsamples=n=800:p=0," +
-                    "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level," +
-                    "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file='" + out.absolutePath.replace('\\', '/').replace(":", "\\:") + "']",
+            val af = "lavfi=[aresample=8000,highpass=f=300,lowpass=f=3000,asetnsamples=n=800:p=0," +
+                "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level," +
+                "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file='" + out.absolutePath.replace('\\', '/').replace(":", "\\:") + "']"
+            val options = buildMpvOptions(
+                from = from,
+                seconds = seconds,
+                policy = policy,
+                aid = main.getMpvPropertyString("aid"),
+                inheritedProperties = inherited,
+                af = af,
             )
+            for ((name, value) in options) {
+                mpv.mpv_set_option_string(ctx, name, value)
+            }
             val debug = System.getProperty("cloudstream.aheadlog") != null
             if (debug) mpv.mpv_request_log_messages(ctx, "v")
             if (mpv.mpv_initialize(ctx) < 0) return null
             mpv.mpv_command(ctx, arrayOf("loadfile", url, null))
             val giveUp = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < giveUp && !cancelled()) {
+            while (System.currentTimeMillis() < giveUp && !cancelled() && !Thread.currentThread().isInterrupted) {
                 val ptr = mpv.mpv_wait_event(ctx, 0.1) ?: continue
                 val event = Mpv.MpvEvent(ptr)
                 when (event.event_id) {

@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -53,6 +54,7 @@ object SubtitleSync {
     private const val AHEAD_SECONDS = 150.0
 
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var audioAheadDispatcher: CoroutineDispatcher = com.lagradost.desktop.player.AudioAhead.executor.asCoroutineDispatcher()
     internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
     internal var mainImmediateDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
     internal var activePlayerProvider: () -> Any? = { MpvPlayer.active }
@@ -61,6 +63,17 @@ object SubtitleSync {
     internal var governorLevelProvider: () -> Int = { com.lagradost.desktop.player.PlaybackGovernor.level }
     internal var pausedForCacheProvider: () -> Boolean = {
         MpvPlayer.active?.getMpvPropertyString("paused-for-cache") == "yes"
+    }
+    internal var cuesLoader: suspend (MpvPlayer) -> List<Pair<Double, Double>>? = ::loadCues
+    internal var audioAheadReader: (
+        MpvPlayer,
+        Double,
+        Double,
+        Long,
+        com.lagradost.desktop.player.PlaybackResourceBudget.Policy,
+        () -> Boolean,
+    ) -> Map<Int, Float>? = { player, from, seconds, timeoutMs, policy, cancelled ->
+        com.lagradost.desktop.player.AudioAhead.read(player, from, seconds, timeoutMs, policy, cancelled)
     }
     internal var readAheadProvider: suspend (Any, Long) -> Pair<Int?, String?> = { player, delayMs ->
         readAhead(player as MpvPlayer, delayMs)
@@ -178,17 +191,26 @@ object SubtitleSync {
         }
     }
 
+    internal fun resolveResourcePolicy(): com.lagradost.desktop.player.PlaybackResourceBudget.Policy =
+        com.lagradost.desktop.player.PlaybackResourceBudget.resolve(
+            light = lowEndActiveProvider(),
+            governorLevel = governorLevelProvider(),
+        )
+
     /** The shift found from the subtitle file and the sound decoded ahead, or null and the reason it could not tell */
-    private suspend fun readAhead(player: MpvPlayer, delayMs: Long): Pair<Int?, String?> {
+    internal suspend fun readAhead(player: MpvPlayer, delayMs: Long): Pair<Int?, String?> {
         val duration = player.getMpvPropertyString("duration")?.toDoubleOrNull()
         if (player.getMpvPropertyString("seekable") == "no" || duration == null) return null to "Not for live streams"
         val from = player.getMpvPropertyString("time-pos")?.toDoubleOrNull() ?: return null to "Nothing is playing"
-        val length = minOf(AHEAD_SECONDS, duration - from)
+        val policy = resolveResourcePolicy()
+        val length = minOf(policy.subtitleSync.aheadSeconds, duration - from)
         if (length < 40.0) return null to "Too close to the end"
-        val cues = loadCues(player) ?: return null to "Works with subtitle files only"
+        val cues = cuesLoader(player) ?: return null to "Works with subtitle files only"
         if (cues.size < 10) return null to "Could not match the lines to the voices"
         val context = kotlinx.coroutines.currentCoroutineContext()
-        val loud = com.lagradost.desktop.player.AudioAhead.read(player, from, length, 45_000) { !context.isActive }?.takeIf { it.size >= 300 }
+        val loud = withContext(audioAheadDispatcher) {
+            audioAheadReader(player, from, length, 45_000, policy) { !context.isActive }
+        }?.takeIf { it.size >= 300 }
             ?: return null to "Could not read the video ahead"
         // the lines as they show now (file time + the current delay), over the stretch that was read and the shifts around it
         val d = delayMs / 1000.0
@@ -252,6 +274,7 @@ object SubtitleSync {
         doneFor = null
         stateSeq.incrementAndGet()
         ioDispatcher = Dispatchers.IO
+        audioAheadDispatcher = com.lagradost.desktop.player.AudioAhead.executor.asCoroutineDispatcher()
         mainDispatcher = Dispatchers.Main
         mainImmediateDispatcher = Dispatchers.Main.immediate
         activePlayerProvider = { MpvPlayer.active }
@@ -259,6 +282,10 @@ object SubtitleSync {
         lowEndActiveProvider = { com.lagradost.desktop.ui.fluent.Appearance.light }
         governorLevelProvider = { com.lagradost.desktop.player.PlaybackGovernor.level }
         pausedForCacheProvider = { MpvPlayer.active?.getMpvPropertyString("paused-for-cache") == "yes" }
+        cuesLoader = ::loadCues
+        audioAheadReader = { player, from, seconds, timeoutMs, policy, cancelled ->
+            com.lagradost.desktop.player.AudioAhead.read(player, from, seconds, timeoutMs, policy, cancelled)
+        }
         readAheadProvider = { player, delayMs -> readAhead(player as MpvPlayer, delayMs) }
         onStateWrite = null
         automaticState = false

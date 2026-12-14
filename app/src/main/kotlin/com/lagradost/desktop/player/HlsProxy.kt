@@ -211,22 +211,59 @@ object HlsProxy {
     internal const val MAX_INCOMING_BYTES = 16 * 1024 * 1024
     internal const val MAX_FIRST_SEGMENTS = 16
     internal const val MAX_FIRST_SEGMENTS_TOTAL_BYTES = 64L * 1024 * 1024
+    internal const val INCOMING_CHUNK_SIZE = 64 * 1024
 
     @Volatile
-    internal var maxIncomingBytes: Int = MAX_INCOMING_BYTES
+    private var maxIncomingBytesOverride: Int? = null
     @Volatile
-    internal var maxFirstSegments: Int = MAX_FIRST_SEGMENTS
+    private var maxFirstSegmentsOverride: Int? = null
     @Volatile
-    internal var maxFirstSegmentsTotalBytes: Long = MAX_FIRST_SEGMENTS_TOTAL_BYTES
+    private var maxFirstSegmentsTotalBytesOverride: Long? = null
+
+    internal var maxIncomingBytes: Int
+        get() = maxIncomingBytesOverride ?: PlaybackResourceBudget.current().hls.maxIncomingBytes
+        set(value) {
+            maxIncomingBytesOverride = if (value == PlaybackResourceBudget.current().hls.maxIncomingBytes) null else value
+        }
+
+    internal var maxFirstSegments: Int
+        get() = maxFirstSegmentsOverride ?: PlaybackResourceBudget.current().hls.maxFirstSegments
+        set(value) {
+            maxFirstSegmentsOverride = if (value == PlaybackResourceBudget.current().hls.maxFirstSegments) null else value
+        }
+
+    internal var maxFirstSegmentsTotalBytes: Long
+        get() = maxFirstSegmentsTotalBytesOverride ?: PlaybackResourceBudget.current().hls.maxFirstSegmentsTotalBytes
+        set(value) {
+            maxFirstSegmentsTotalBytesOverride = if (value == PlaybackResourceBudget.current().hls.maxFirstSegmentsTotalBytes) null else value
+        }
 
     /**
      * A segment on its way from its server: the bytes so far, which the player is given while the rest still comes. The player used to get a
      * segment only once all of it was here, so a slow server held the start: a 4.4 MB first segment at ~0.7 MB/s was 6 s before the first picture.
+     *
+     * Stores incoming bytes in fixed [INCOMING_CHUNK_SIZE] (64 KiB) chunks so [append] never copies prior bytes.
      */
-    private class Incoming(val at: Long, val maxBytes: Int = maxIncomingBytes) {
-        class Snap(val buf: ByteArray, val size: Int, val done: Boolean, val overflowed: Boolean = false)
+    internal class Incoming(val at: Long, val maxBytes: Int = maxIncomingBytes) {
+        class Snap(val chunks: Array<ByteArray>, val size: Int, val done: Boolean, val overflowed: Boolean = false) {
+            fun byteAt(index: Int): Byte = chunks[index / INCOMING_CHUNK_SIZE][index % INCOMING_CHUNK_SIZE]
+
+            fun writeTo(out: java.io.OutputStream, from: Int, to: Int) {
+                var pos = from
+                while (pos < to) {
+                    val chunkIdx = pos / INCOMING_CHUNK_SIZE
+                    val chunkOff = pos % INCOMING_CHUNK_SIZE
+                    val chunk = chunks[chunkIdx]
+                    val len = minOf(to - pos, chunk.size - chunkOff)
+                    out.write(chunk, chunkOff, len)
+                    pos += len
+                }
+            }
+        }
+
         private val lock = Object()
-        private var buf = ByteArray(minOf(64 * 1024, maxBytes.coerceAtLeast(1)))
+        private val chunks = ArrayList<ByteArray>()
+        private var chunkSnapshot: Array<ByteArray> = emptyArray()
         private var size = 0
         @Volatile var code = 0; private set
         @Volatile var length = -1L; private set
@@ -240,28 +277,45 @@ object HlsProxy {
 
         fun currentSize(): Int = synchronized(lock) { size }
 
+        internal fun chunkCount(): Int = synchronized(lock) { chunks.size }
+
+        internal fun chunkReference(index: Int): ByteArray = synchronized(lock) { chunks[index] }
+
         fun answered(status: Int, contentLength: Long) = synchronized(lock) {
             code = status; length = contentLength
             if (status in 200..299 && contentLength > maxBytes.toLong()) {
                 overflowed = true
-            } else if (contentLength in buf.size.toLong()..maxBytes.toLong()) {
-                buf = buf.copyOf(contentLength.toInt())
             }
             lock.notifyAll()
         }
 
         fun append(chunk: ByteArray, n: Int): Boolean = synchronized(lock) {
+            if (n <= 0) return true
             if (size.toLong() + n.toLong() > maxBytes.toLong()) {
                 overflowed = true
                 lock.notifyAll()
                 return false
             }
-            if (size + n > buf.size) {
-                val nextCap = minOf(maxOf(buf.size.toLong() * 2L, size.toLong() + n.toLong()), maxBytes.toLong()).toInt()
-                buf = buf.copyOf(nextCap)
+            var srcOff = 0
+            var rem = n
+            while (rem > 0) {
+                val chunkIdx = size / INCOMING_CHUNK_SIZE
+                val chunkOff = size % INCOMING_CHUNK_SIZE
+                val dst = if (chunkIdx < chunks.size) {
+                    chunks[chunkIdx]
+                } else {
+                    val cap = minOf(INCOMING_CHUNK_SIZE, (maxBytes - chunkIdx * INCOMING_CHUNK_SIZE).coerceAtLeast(1))
+                    ByteArray(cap).also {
+                        chunks.add(it)
+                        chunkSnapshot = chunks.toTypedArray()
+                    }
+                }
+                val take = minOf(rem, dst.size - chunkOff)
+                System.arraycopy(chunk, srcOff, dst, chunkOff, take)
+                srcOff += take
+                size += take
+                rem -= take
             }
-            System.arraycopy(chunk, 0, buf, size, n)
-            size += n
             lock.notifyAll()
             true
         }
@@ -284,7 +338,7 @@ object HlsProxy {
             code
         }
 
-        /** Waits up to [timeoutMs] until there are more than [have] bytes or the download ended. Bytes below the size never change, a later copy keeps them */
+        /** Waits up to [timeoutMs] until there are more than [have] bytes or the download ended. Bytes below the size never change. */
         fun await(have: Int, timeoutMs: Long): Snap = synchronized(lock) {
             val end = System.currentTimeMillis() + timeoutMs
             while (size <= have && !done && !overflowed) {
@@ -292,7 +346,7 @@ object HlsProxy {
                 if (left <= 0) break
                 lock.wait(left)
             }
-            Snap(buf, size, done, overflowed)
+            Snap(chunkSnapshot, size, done, overflowed)
         }
     }
     private val firstSegmentsLock = Any()
@@ -558,7 +612,7 @@ object HlsProxy {
             // where the video starts (behind a fake file header): known from its first bytes
             var snap = incoming.await(-1, 0)
             val probe = SegmentProbe()
-            var start = probe.scan(snap.buf, snap.size, snap.done)
+            var start = probe.scanChunks(snap.chunks, INCOMING_CHUNK_SIZE, snap.size, snap.done)
             while (start == null) {
                 if (snap.overflowed || incoming.overflowed) {
                     incoming.cancel()
@@ -573,7 +627,7 @@ object HlsProxy {
                 }
                 if (more.size == snap.size && !more.done) { ex.sendResponseHeaders(504, -1); ex.close(); return }
                 snap = more
-                start = probe.scan(snap.buf, snap.size, snap.done)
+                start = probe.scanChunks(snap.chunks, INCOMING_CHUNK_SIZE, snap.size, snap.done)
             }
             if (incoming.overflowed) {
                 incoming.cancel()
@@ -593,11 +647,11 @@ object HlsProxy {
                 while (true) {
                     val s = incoming.await(pos, 30_000)
                     if (s.size > pos) {
-                        out.write(s.buf, pos, s.size - pos)
+                        s.writeTo(out, pos, s.size)
                         out.flush()
                         pos = s.size
                     } else if (s.overflowed || incoming.overflowed) {
-                        // Unknown-length segment exceeded the 16 MiB Incoming buffer mid-stream: finish via direct pass-through
+                        // Unknown-length segment exceeded the Incoming buffer mid-stream: finish via direct pass-through
                         incoming.cancel()
                         resumePassThrough(url, id, pos.toLong(), out)
                         break
@@ -815,28 +869,34 @@ object HlsProxy {
     internal class SegmentProbe {
         private var next = 0
 
-        fun scan(b: ByteArray, n: Int, complete: Boolean): Int? {
-            if (n >= 3 && b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte()) return 0
+        fun scan(b: ByteArray, n: Int, complete: Boolean): Int? =
+            scanIndexed(n, complete) { b[it] }
+
+        fun scanChunks(chunks: Array<ByteArray>, chunkSize: Int, n: Int, complete: Boolean): Int? =
+            scanIndexed(n, complete) { chunks[it / chunkSize][it % chunkSize] }
+
+        private inline fun scanIndexed(n: Int, complete: Boolean, byteAt: (Int) -> Byte): Int? {
+            if (n >= 3 && byteAt(0) == 'I'.code.toByte() && byteAt(1) == 'D'.code.toByte() && byteAt(2) == '3'.code.toByte()) return 0
             val last = minOf(256 * 1024, n - if (complete) 8 else (4 * 188 + 1))
             while (next <= last) {
                 val at = next++
-                if (b[at] == 0x47.toByte() && at + 4 * 188 < n &&
-                    (1..4).all { b[at + it * 188] == 0x47.toByte() }
+                if (byteAt(at) == 0x47.toByte() && at + 4 * 188 < n &&
+                    (1..4).all { byteAt(at + it * 188) == 0x47.toByte() }
                 ) return at
-                if (isBox(b, at + 4)) return at
+                if (isBox(at + 4, byteAt)) return at
             }
             return if (complete || next > 256 * 1024) 0 else null
         }
 
-        private fun isBox(b: ByteArray, i: Int): Boolean = when (b[i].toInt()) {
-            'f'.code -> matches(b, i, "ftyp")
-            's'.code -> matches(b, i, "styp") || matches(b, i, "sidx")
-            'm'.code -> matches(b, i, "moof")
+        private inline fun isBox(i: Int, byteAt: (Int) -> Byte): Boolean = when (byteAt(i).toInt()) {
+            'f'.code -> matches(i, "ftyp", byteAt)
+            's'.code -> matches(i, "styp", byteAt) || matches(i, "sidx", byteAt)
+            'm'.code -> matches(i, "moof", byteAt)
             else -> false
         }
 
-        private fun matches(b: ByteArray, i: Int, box: String): Boolean =
-            (1..3).all { b[i + it] == box[it].code.toByte() }
+        private inline fun matches(i: Int, box: String, byteAt: (Int) -> Byte): Boolean =
+            (1..3).all { byteAt(i + it) == box[it].code.toByte() }
     }
 
     /** The bytes of a whole segment without a fake header in front (see [videoStart]) */
@@ -849,13 +909,13 @@ object HlsProxy {
     private val liveFirstRead: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val sidePool = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
-        maxThreads = 8,
+        maxThreads = PlaybackResourceBudget.current().hls.sideThreads,
         name = "HlsProxy-side",
         queueCapacity = 256,
     )
 
     private val hedgePool = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
-        maxThreads = 16,
+        maxThreads = PlaybackResourceBudget.current().hls.hedgeThreads,
         name = "HlsProxy-hedge",
         queueCapacity = 256,
     )
@@ -1017,16 +1077,41 @@ object HlsProxy {
     /** How many seconds the live playlist of a [wrap] address lists (what the channel keeps: 20 s on some channels, 10 minutes on others), null while unknown */
     fun windowSeconds(address: String): Double? = address.substringAfter("h=", "").substringBefore("&").takeIf { it.isNotEmpty() }?.let { liveWindows[it] }
 
+    @Volatile
+    private var serverPool: java.util.concurrent.ThreadPoolExecutor? = null
+
+    /** Applies [policy] thread-pool limits and evicts excess prefetched first segments. */
+    internal fun syncResourceBudget(policy: PlaybackResourceBudget.Policy = PlaybackResourceBudget.current()) {
+        val hls = policy.hls
+        com.lagradost.desktop.runtime.BoundedExecutors.resize(sidePool, hls.sideThreads)
+        com.lagradost.desktop.runtime.BoundedExecutors.resize(hedgePool, hls.hedgeThreads)
+        com.lagradost.desktop.runtime.BoundedExecutors.resize(pool, hls.fetchThreads)
+        serverPool?.let { com.lagradost.desktop.runtime.BoundedExecutors.resize(it, hls.serverThreads) }
+        evictFirstSegments()
+    }
+
+    internal fun poolMaxSizes(): Map<String, Int> = buildMap {
+        serverPool?.let { put("HlsProxy", it.maximumPoolSize) }
+        put("HlsProxy-hedge", hedgePool.maximumPoolSize)
+        put("HlsProxy-fetch", pool.maximumPoolSize)
+        put("HlsProxy-side", sidePool.maximumPoolSize)
+    }
+
     /** Starts the local server ahead of the first video (the warm-up after the start): the first video started it on the UI thread */
-    fun warmUp() { server }
+    fun warmUp() {
+        server
+        syncResourceBudget()
+    }
 
     private val server: HttpServer by lazy {
         HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32).apply {
-            executor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
-                maxThreads = 16,
+            val exec = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+                maxThreads = PlaybackResourceBudget.current().hls.serverThreads,
                 name = "HlsProxy",
                 queueCapacity = 128,
             )
+            serverPool = exec
+            executor = exec
             createContext("/pl") { ex -> runCatching { playlist(ex) }.onFailure { fail(ex, it) } }
             createContext("/gen") { ex -> runCatching { generated(ex) }.onFailure { fail(ex, it) } }
             createContext("/seg") { ex -> runCatching { firstSegment(ex) }.onFailure { fail(ex, it) } }
@@ -1049,6 +1134,7 @@ object HlsProxy {
         proxyMedia: Boolean = false,
     ): String {
         require(isAllowedUrl(url)) { "Blocked private-network URL" }
+        syncResourceBudget()
         val normalizedUrl = toUri(url).toString()
         val id = PrivateNetworkHttp.newSessionId()
         headersById[id] = headers
@@ -1116,6 +1202,7 @@ object HlsProxy {
         cookies: ProxyCookieStore? = null,
         streamSubtitles: List<StreamSubtitle> = emptyList(),
     ): String {
+        syncResourceBudget()
         val id = PrivateNetworkHttp.newSessionId()
         val served = try {
             rewriteGenerated(playlist, id)
@@ -1321,9 +1408,8 @@ object HlsProxy {
         }
     }
 
-    // eight at a time, in the order they were asked for
     private val pool = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
-        maxThreads = 8,
+        maxThreads = PlaybackResourceBudget.current().hls.fetchThreads,
         name = "HlsProxy-fetch",
         keepAliveSeconds = 30L,
         queueCapacity = 256,

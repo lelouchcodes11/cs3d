@@ -862,5 +862,54 @@ class DashProxyTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun readBoundedBytesHandlesExactLengthUnknownLengthChunksAndOverflow() {
+        // 1. Known-length multi-chunk body read directly into one exact-sized ByteArray
+        val knownData = ByteArray(150 * 1024) { (it * 31).toByte() }
+        val knownRead = DashProxy.readBoundedBytes(
+            java.io.ByteArrayInputStream(knownData),
+            declaredLength = knownData.size.toLong(),
+            maxBytes = 200L * 1024,
+        )
+        assertNotNull(knownRead)
+        assertTrue(knownRead.contentEquals(knownData))
+
+        // 2. Known-length exceeding maxBytes rejected immediately without reading
+        val knownOver = DashProxy.readBoundedBytes(
+            java.io.ByteArrayInputStream(knownData),
+            declaredLength = knownData.size.toLong(),
+            maxBytes = 100L * 1024,
+        )
+        kotlin.test.assertNull(knownOver)
+
+        // 3. Unknown-length multi-chunk (> 64 KiB) assembled across fixed 64 KiB chunks
+        val chunkedData = ByteArray(DashProxy.READ_CHUNK_SIZE * 2 + 12345) { (it * 17 + 3).toByte() }
+        val chunkedRead = DashProxy.readBoundedBytes(
+            java.io.ByteArrayInputStream(chunkedData),
+            declaredLength = -1L,
+            maxBytes = chunkedData.size.toLong(),
+        )
+        assertNotNull(chunkedRead)
+        assertTrue(chunkedRead.contentEquals(chunkedData))
+
+        // 4. Unknown-length 1 byte over maxBytes returns null
+        val chunkedOver = DashProxy.readBoundedBytes(
+            java.io.ByteArrayInputStream(chunkedData),
+            declaredLength = -1L,
+            maxBytes = chunkedData.size.toLong() - 1L,
+        )
+        kotlin.test.assertNull(chunkedOver)
+
+        // 5. Unknown-length single small chunk (< 64 KiB)
+        val smallData = ByteArray(1024) { it.toByte() }
+        val smallRead = DashProxy.readBoundedBytes(
+            java.io.ByteArrayInputStream(smallData),
+            declaredLength = -1L,
+            maxBytes = 4096L,
+        )
+        assertNotNull(smallRead)
+        assertTrue(smallRead.contentEquals(smallData))
+    }
 }
 

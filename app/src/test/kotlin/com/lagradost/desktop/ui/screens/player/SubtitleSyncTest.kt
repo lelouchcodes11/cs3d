@@ -387,4 +387,52 @@ class SubtitleSyncRuntimeTest {
         assertEquals(-300L, target.currentDelayMs())
         assertEquals(SubtitleSync.State.Done(-500L), SubtitleSync.state)
     }
+
+    @Test
+    fun readAheadScalesWindowSpeedAndUsesMinPriorityAudioAheadExecutor() = kotlinx.coroutines.runBlocking {
+        val fakePlayer = object : com.lagradost.desktop.player.MpvPlayer() {
+            override fun getMpvPropertyString(name: String): String? = when (name) {
+                "duration" -> "3600.0"
+                "seekable" -> "yes"
+                "time-pos" -> "100.0"
+                else -> null
+            }
+        }
+        val fakeCues = (0 until 20).map { i -> (100.0 + i * 3.0) to (100.0 + i * 3.0 + 1.5) }
+        var observedSeconds: Double? = null
+        var observedPolicy: com.lagradost.desktop.player.PlaybackResourceBudget.Policy? = null
+        var observedThreadPriority: Int? = null
+        var observedThreadName: String? = null
+
+        SubtitleSync.cuesLoader = { fakeCues }
+        SubtitleSync.audioAheadReader = { _, _, seconds, _, policy, _ ->
+            observedSeconds = seconds
+            observedPolicy = policy
+            observedThreadPriority = Thread.currentThread().priority
+            observedThreadName = Thread.currentThread().name
+            null
+        }
+
+        // Low-end mode: 60-second window, speed=30, executed on Thread.MIN_PRIORITY AudioAhead executor
+        SubtitleSync.lowEndActiveProvider = { true }
+        SubtitleSync.governorLevelProvider = { 0 }
+        SubtitleSync.readAhead(fakePlayer, 0L)
+        assertEquals(60.0, observedSeconds)
+        assertEquals(30, observedPolicy?.subtitleSync?.aheadSpeed)
+        assertEquals("8MiB", observedPolicy?.audioAhead?.demuxerMaxBytes)
+        assertEquals("2", observedPolicy?.audioAhead?.demuxerReadaheadSecs)
+        assertEquals(Thread.MIN_PRIORITY, observedThreadPriority)
+        kotlin.test.assertTrue(observedThreadName?.startsWith("AudioAhead") == true, "Expected AudioAhead thread, got $observedThreadName")
+
+        // Standard mode: 150-second window, speed=100, still on Thread.MIN_PRIORITY AudioAhead executor
+        SubtitleSync.lowEndActiveProvider = { false }
+        SubtitleSync.governorLevelProvider = { 0 }
+        SubtitleSync.readAhead(fakePlayer, 0L)
+        assertEquals(150.0, observedSeconds)
+        assertEquals(100, observedPolicy?.subtitleSync?.aheadSpeed)
+        assertEquals("16MiB", observedPolicy?.audioAhead?.demuxerMaxBytes)
+        assertEquals("5", observedPolicy?.audioAhead?.demuxerReadaheadSecs)
+        assertEquals(Thread.MIN_PRIORITY, observedThreadPriority)
+        kotlin.test.assertTrue(observedThreadName.startsWith("AudioAhead"), "Expected AudioAhead thread, got $observedThreadName")
+    }
 }

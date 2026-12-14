@@ -66,6 +66,8 @@ internal fun setPerformanceMode(mode: PerformanceMode) {
     }
     if (wasLight != Appearance.light) {
         com.lagradost.desktop.isolate.IsolatedHost.onPerformanceModeChanged(Appearance.light)
+        com.lagradost.desktop.player.HlsProxy.syncResourceBudget()
+        com.lagradost.desktop.player.DashProxy.syncResourceBudget()
         com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
     }
 }

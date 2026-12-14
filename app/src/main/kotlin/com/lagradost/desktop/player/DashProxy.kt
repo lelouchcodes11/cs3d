@@ -7,7 +7,6 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.StringReader
 import java.net.InetAddress
@@ -406,42 +405,170 @@ object DashProxy {
     internal const val AHEAD_LIMIT = 10
     internal const val AHEAD_MAX_BYTES = 8L * 1024 * 1024
     internal const val AHEAD_BUDGET_BYTES = 48L * 1024 * 1024
+    internal const val READ_CHUNK_SIZE = 64 * 1024
+
     @Volatile
-    internal var aheadLimit: Int = AHEAD_LIMIT
+    private var aheadCountOverride: Int? = null
     @Volatile
-    internal var aheadMaxBytes: Long = AHEAD_MAX_BYTES
+    private var aheadLimitOverride: Int? = null
     @Volatile
-    internal var aheadBudgetBytes: Long = AHEAD_BUDGET_BYTES
+    private var aheadMaxBytesOverride: Long? = null
+    @Volatile
+    private var aheadBudgetBytesOverride: Long? = null
+
+    internal var aheadCount: Int
+        get() = aheadCountOverride ?: PlaybackResourceBudget.current().dash.aheadCount
+        set(value) {
+            aheadCountOverride = if (value == PlaybackResourceBudget.current().dash.aheadCount) null else value
+        }
+
+    internal var aheadLimit: Int
+        get() = aheadLimitOverride ?: PlaybackResourceBudget.current().dash.aheadLimit
+        set(value) {
+            aheadLimitOverride = if (value == PlaybackResourceBudget.current().dash.aheadLimit) null else value
+        }
+
+    internal var aheadMaxBytes: Long
+        get() = aheadMaxBytesOverride ?: PlaybackResourceBudget.current().dash.aheadMaxBytes
+        set(value) {
+            aheadMaxBytesOverride = if (value == PlaybackResourceBudget.current().dash.aheadMaxBytes) null else value
+        }
+
+    internal var aheadBudgetBytes: Long
+        get() = aheadBudgetBytesOverride ?: PlaybackResourceBudget.current().dash.aheadBudgetBytes
+        set(value) {
+            aheadBudgetBytesOverride = if (value == PlaybackResourceBudget.current().dash.aheadBudgetBytes) null else value
+        }
+
     internal const val MAX_DECRYPT_SEGMENT_BYTES = 64L * 1024 * 1024
     @Volatile
     internal var maxDecryptSegmentBytes: Long = MAX_DECRYPT_SEGMENT_BYTES
     private const val MANIFEST_BG_REFRESH_MS = 1_800L
     private const val MANIFEST_CACHE_MAX_AGE_MS = 10_000L
+    @Volatile
+    private var aheadPoolRef: java.util.concurrent.ThreadPoolExecutor? = null
     private val aheadPool by lazy {
         com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
-            maxThreads = 6,
+            maxThreads = PlaybackResourceBudget.current().dash.aheadThreads,
             name = "DashAhead",
             keepAliveSeconds = 30L,
             queueCapacity = 64,
-        )
+        ).also { aheadPoolRef = it }
     }
 
-    private fun readBoundedBytes(body: okhttp3.ResponseBody, maxBytes: Long): ByteArray? {
-        val declared = body.contentLength()
-        if (declared > maxBytes) return null
-        val initialCap = if (declared in 1..Int.MAX_VALUE) declared.toInt() else 8192
-        val out = ByteArrayOutputStream(initialCap)
-        val input = body.byteStream()
-        val buf = ByteArray(16 * 1024)
-        var total = 0L
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            total += n
-            if (total > maxBytes) return null
-            out.write(buf, 0, n)
+    private fun readBoundedBytes(body: okhttp3.ResponseBody, maxBytes: Long): ByteArray? =
+        readBoundedBytes(body.byteStream(), body.contentLength(), maxBytes)
+
+    /**
+     * Reads up to [maxBytes] from [input], returning null if the response exceeds [maxBytes].
+     * Known-length responses are read directly into a single exact-sized [ByteArray]; unknown-length
+     * responses are accumulated in fixed 64 KiB chunks and assembled once without doubling copies.
+     */
+    internal fun readBoundedBytes(input: java.io.InputStream, declaredLength: Long, maxBytes: Long): ByteArray? {
+        if (maxBytes < 0L || declaredLength > maxBytes) return null
+        val limit = minOf(maxBytes, Int.MAX_VALUE.toLong()).toInt()
+        if (limit == 0) {
+            return if (input.read() >= 0) null else ByteArray(0)
         }
-        return out.toByteArray()
+        if (declaredLength >= 0L) {
+            val expected = declaredLength.toInt()
+            if (expected == 0) {
+                val extra = input.read()
+                return if (extra >= 0) readChunkedFromFirstByte(input, null, extra, limit) else ByteArray(0)
+            }
+            val out = ByteArray(expected)
+            var offset = 0
+            while (offset < expected) {
+                val n = input.read(out, offset, expected - offset)
+                if (n < 0) break
+                offset += n
+            }
+            if (offset < expected) {
+                return out.copyOf(offset)
+            }
+            val extra = input.read()
+            if (extra < 0) return out
+            if (expected >= limit) return null
+            return readChunkedFromFirstByte(input, out, extra, limit)
+        }
+        return readChunked(input, limit)
+    }
+
+    private fun readChunkedFromFirstByte(
+        input: java.io.InputStream,
+        prefix: ByteArray?,
+        firstExtraByte: Int,
+        limit: Int,
+    ): ByteArray? {
+        val chunks = ArrayList<ByteArray>()
+        var total = 0
+        if (prefix != null && prefix.isNotEmpty()) {
+            chunks.add(prefix)
+            total += prefix.size
+        }
+        val remainingAfterPrefix = limit - total
+        if (remainingAfterPrefix <= 0) return null
+        var current = ByteArray(minOf(READ_CHUNK_SIZE, remainingAfterPrefix))
+        var currentLen = 0
+        if (firstExtraByte >= 0) {
+            current[0] = firstExtraByte.toByte()
+            currentLen = 1
+            total += 1
+        }
+        return finishChunkedRead(input, chunks, current, currentLen, total, limit)
+    }
+
+    private fun readChunked(input: java.io.InputStream, limit: Int): ByteArray? {
+        val chunks = ArrayList<ByteArray>()
+        val current = ByteArray(minOf(READ_CHUNK_SIZE, limit))
+        return finishChunkedRead(input, chunks, current, 0, 0, limit)
+    }
+
+    private fun finishChunkedRead(
+        input: java.io.InputStream,
+        chunks: ArrayList<ByteArray>,
+        initialCurrent: ByteArray,
+        initialCurrentLen: Int,
+        initialTotal: Int,
+        limit: Int,
+    ): ByteArray? {
+        var current = initialCurrent
+        var currentLen = initialCurrentLen
+        var total = initialTotal
+        while (true) {
+            if (currentLen == current.size) {
+                chunks.add(current)
+                val remaining = limit - total
+                if (remaining == 0) {
+                    return if (input.read() >= 0) null else assembleChunks(chunks, null, 0, total)
+                }
+                current = ByteArray(minOf(READ_CHUNK_SIZE, remaining))
+                currentLen = 0
+            }
+            val n = input.read(current, currentLen, current.size - currentLen)
+            if (n < 0) break
+            if (n > 0) {
+                currentLen += n
+                total += n
+            }
+        }
+        if (chunks.isEmpty()) {
+            return if (currentLen == current.size) current else current.copyOf(currentLen)
+        }
+        return assembleChunks(chunks, current, currentLen, total)
+    }
+
+    private fun assembleChunks(chunks: List<ByteArray>, tail: ByteArray?, tailLen: Int, total: Int): ByteArray {
+        val out = ByteArray(total)
+        var pos = 0
+        for (chunk in chunks) {
+            System.arraycopy(chunk, 0, out, pos, chunk.size)
+            pos += chunk.size
+        }
+        if (tail != null && tailLen > 0) {
+            System.arraycopy(tail, 0, out, pos, tailLen)
+        }
+        return out
     }
 
     private fun resolveSegmentUrl(entry: Entry, routedBase: String?, serverRest: String, rawQuery: String?): String {
@@ -468,7 +595,7 @@ object DashProxy {
         if (System.getProperty("cloudstream.noreadahead") != null) return
         val (track, value) = m
         val withQuery = rest + (rawQuery?.let { "?$it" } ?: "")
-        for (v in track.following(value, AHEAD, entry.serverNow())) {
+        for (v in track.following(value, aheadCount, entry.serverNow())) {
             val next = track.withValue(withQuery, v) ?: continue
             val nextRest = next.substringBefore('?')
             val nextQuery = if (next.contains('?')) next.substringAfter('?') else null
@@ -764,6 +891,10 @@ object DashProxy {
             removed
         }
 
+        fun evictAhead() = synchronized(aheadLock) {
+            evictAheadLocked(keepKey = null)
+        }
+
         private fun evictAheadLocked(keepKey: String?) {
             val limit = aheadLimit.coerceAtLeast(1)
             val budget = aheadBudgetBytes.coerceAtLeast(0L)
@@ -977,16 +1108,40 @@ object DashProxy {
         client.newBuilder().connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS)).protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
     }
 
+    @Volatile
+    private var serverPool: java.util.concurrent.ThreadPoolExecutor? = null
+
+    /** Applies [policy] thread-pool limits and evicts excess prefetched segments on active entries. */
+    internal fun syncResourceBudget(policy: PlaybackResourceBudget.Policy = PlaybackResourceBudget.current()) {
+        val dash = policy.dash
+        serverPool?.let { com.lagradost.desktop.runtime.BoundedExecutors.resize(it, dash.serverThreads) }
+        aheadPoolRef?.let { com.lagradost.desktop.runtime.BoundedExecutors.resize(it, dash.aheadThreads) }
+        for ((_, entry) in entries) {
+            entry.evictAhead()
+        }
+    }
+
+    internal fun poolMaxSizes(): Map<String, Int> = buildMap {
+        serverPool?.let { put("DashProxy", it.maximumPoolSize) }
+        aheadPoolRef?.let { put("DashAhead", it.maximumPoolSize) }
+    }
+
     /** Starts the local server ahead of the first video (the warm-up after the start): the first video started it on the UI thread */
-    fun warmUp() { server }
+    fun warmUp() {
+        server
+        aheadPool
+        syncResourceBudget()
+    }
 
     private val server: HttpServer by lazy {
         HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32).apply {
-            executor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
-                maxThreads = 16,
+            val exec = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+                maxThreads = PlaybackResourceBudget.current().dash.serverThreads,
                 name = "DashProxy",
                 queueCapacity = 128,
             )
+            serverPool = exec
+            executor = exec
             createContext("/d") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: ${it.message}") }; ex.close() }
             start()
             com.lagradost.desktop.net.NetProxy.allowLocalPort(address.port)
@@ -1046,6 +1201,7 @@ object DashProxy {
         clearKeys: Map<String, String> = emptyMap(),
     ): String {
         require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
+        syncResourceBudget()
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
         val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "manifest.mpd" }
