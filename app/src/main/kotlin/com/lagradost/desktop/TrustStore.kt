@@ -111,7 +111,16 @@ object TrustStore {
                 // old: on nearly every start of someone who opens the app once a day. A day-old copy is used as it is and the new one is built
                 // in the background, for the next start; only a first start (no copy at all) waits for it.
                 if (!file.isFile) build(file)
-                else if (!fresh) Thread({ runCatching { build(next) } }, "trust-store-refresh").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+                else if (!fresh) {
+                    // In windowed runs, defer daily background rebuild until after startup reveal so it never competes with first-frame CPU.
+                    com.lagradost.desktop.core.ioTask {
+                        if (com.lagradost.desktop.core.NativeUi.active) {
+                            runCatching { com.lagradost.desktop.ui.Startup.awaitRevealed() }
+                            kotlinx.coroutines.delay(5_000L)
+                        }
+                        runCatching { build(next) }
+                    }
+                }
                 if (file.isFile) {
                     System.setProperty("javax.net.ssl.trustStore", file.absolutePath)
                     System.setProperty("javax.net.ssl.trustStoreType", "PKCS12")

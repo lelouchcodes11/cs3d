@@ -337,6 +337,8 @@ object DesktopBootstrap {
      * initializes `LoadResponse` sync prefixes and `NewPipe`, and defers heavy warmup to [warmWorkerAsync] after `RpcPeer.start()`.
      */
     fun onCreateWorker(act: MainActivity) {
+        // Single-process private worker storage does not need 1 Hz cross-process SharedPreferences disk polling.
+        com.lagradost.desktop.runtime.SharedPreferencesImpl.pollingEnabled = false
         CommonActivity.setActivityInstance(act)
         act.desktopSetResumed(true)
         if (!act.getWindow().getDecorView().isAttachedToWindow()) {

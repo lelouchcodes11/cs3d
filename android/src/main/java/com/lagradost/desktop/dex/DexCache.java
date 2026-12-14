@@ -4,11 +4,17 @@ import android.util.Log;
 
 import com.lagradost.desktop.runtime.AndroidRuntime;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -23,6 +29,25 @@ public final class DexCache {
     private static final java.util.regex.Pattern DEX_ENTRY = java.util.regex.Pattern.compile("classes\\d*\\.dex");
     /** Cap simultaneous CPU-heavy dex2jar conversions so cold runs never starve the UI thread. */
     private static final java.util.concurrent.Semaphore CONVERT_LIMIT = new java.util.concurrent.Semaphore(3);
+    private static final Object STAT_INDEX_LOCK = new Object();
+    private static volatile File statIndexDir;
+    private static final ConcurrentHashMap<String, StatEntry> STAT_INDEX = new ConcurrentHashMap<>();
+
+    private static final class StatEntry {
+        final long length;
+        final long lastModified;
+        final int version;
+        final boolean aggressive;
+        final String jarName;
+
+        StatEntry(long length, long lastModified, int version, boolean aggressive, String jarName) {
+            this.length = length;
+            this.lastModified = lastModified;
+            this.version = version;
+            this.aggressive = aggressive;
+            this.jarName = jarName;
+        }
+    }
 
     private DexCache() {
     }
@@ -31,6 +56,86 @@ public final class DexCache {
         File dir = new File(AndroidRuntime.INSTANCE.getDataDir(), "code_cache/dex-jvm");
         dir.mkdirs();
         return dir;
+    }
+
+    private static void ensureStatIndexLoaded(File dir) {
+        if (dir.equals(statIndexDir)) return;
+        synchronized (STAT_INDEX_LOCK) {
+            if (dir.equals(statIndexDir)) return;
+            STAT_INDEX.clear();
+            File idx = new File(dir, "stat-index.tsv");
+            if (idx.isFile()) {
+                try (BufferedReader br = Files.newBufferedReader(idx.toPath(), StandardCharsets.UTF_8)) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        int t1 = line.indexOf('\t');
+                        if (t1 <= 0) continue;
+                        int t2 = line.indexOf('\t', t1 + 1);
+                        int t3 = t2 > 0 ? line.indexOf('\t', t2 + 1) : -1;
+                        int t4 = t3 > 0 ? line.indexOf('\t', t3 + 1) : -1;
+                        int t5 = t4 > 0 ? line.indexOf('\t', t4 + 1) : -1;
+                        if (t5 <= 0) continue;
+                        try {
+                            String path = line.substring(0, t1);
+                            long len = Long.parseLong(line.substring(t1 + 1, t2));
+                            long mtime = Long.parseLong(line.substring(t2 + 1, t3));
+                            int ver = Integer.parseInt(line.substring(t3 + 1, t4));
+                            boolean agg = "1".equals(line.substring(t4 + 1, t5));
+                            String jarName = line.substring(t5 + 1);
+                            if (!jarName.isEmpty() && !jarName.contains("/") && !jarName.contains("\\")) {
+                                STAT_INDEX.put(path, new StatEntry(len, mtime, ver, agg, jarName));
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+            statIndexDir = dir;
+        }
+    }
+
+    private static void recordStatEntry(File dir, String pathKey, long len, long mtime, String jarName) {
+        if (pathKey.indexOf('\t') >= 0 || pathKey.indexOf('\n') >= 0) return;
+        StatEntry prev = STAT_INDEX.put(pathKey, new StatEntry(len, mtime, DexConverter.VERSION, DexConverter.FORCE_AGGRESSIVE, jarName));
+        if (prev != null && prev.length == len && prev.lastModified == mtime
+                && prev.version == DexConverter.VERSION && prev.aggressive == DexConverter.FORCE_AGGRESSIVE
+                && prev.jarName.equals(jarName)) {
+            return;
+        }
+        synchronized (STAT_INDEX_LOCK) {
+            if (!dir.equals(statIndexDir)) return;
+            File idx = new File(dir, "stat-index.tsv");
+            File tmp = new File(dir, "stat-index.tsv.tmp");
+            try (BufferedWriter bw = Files.newBufferedWriter(tmp.toPath(), StandardCharsets.UTF_8)) {
+                for (Map.Entry<String, StatEntry> e : STAT_INDEX.entrySet()) {
+                    StatEntry v = e.getValue();
+                    bw.write(e.getKey());
+                    bw.write('\t');
+                    bw.write(Long.toString(v.length));
+                    bw.write('\t');
+                    bw.write(Long.toString(v.lastModified));
+                    bw.write('\t');
+                    bw.write(Integer.toString(v.version));
+                    bw.write('\t');
+                    bw.write(v.aggressive ? '1' : '0');
+                    bw.write('\t');
+                    bw.write(v.jarName);
+                    bw.write('\n');
+                }
+            } catch (IOException ignored) {
+                return;
+            }
+            try {
+                Files.move(tmp.toPath(), idx.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                try {
+                    Files.move(tmp.toPath(), idx.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException ignored) {
+                    tmp.delete();
+                }
+            }
+        }
     }
 
     /** true if [file] is a zip that already contains JVM classes and no dex */
@@ -59,12 +164,38 @@ public final class DexCache {
         return false;
     }
 
+    private static String toHex(byte[] digest) {
+        char[] hex = new char[digest.length * 2];
+        final char[] digits = "0123456789abcdef".toCharArray();
+        for (int i = 0; i < digest.length; i++) {
+            int b = digest[i] & 0xff;
+            hex[i * 2] = digits[b >>> 4];
+            hex[i * 2 + 1] = digits[b & 0x0f];
+        }
+        return new String(hex);
+    }
+
     private static String sha256(byte[] data) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] digest = md.digest(data);
-        StringBuilder sb = new StringBuilder();
-        for (byte b : digest) sb.append(String.format("%02x", b));
-        return sb.toString();
+        return toHex(md.digest(data));
+    }
+
+    private static String sha256(File file) throws IOException {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[64 * 1024];
+            try (InputStream in = new FileInputStream(file)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    md.update(buf, 0, n);
+                }
+            }
+            return toHex(md.digest());
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
+        }
     }
 
     /**
@@ -72,24 +203,59 @@ public final class DexCache {
      * Jars without dex are returned as is.
      */
     public static File jarFor(File file) throws IOException {
-        byte[] data = Files.readAllBytes(file.toPath());
+        File dir = cacheDir();
+        ensureStatIndexLoaded(dir);
+        long len = file.length();
+        long mtime = file.lastModified();
+        String pathKey;
+        try {
+            pathKey = file.getCanonicalPath();
+        } catch (IOException ignored) {
+            pathKey = file.getAbsolutePath();
+        }
+        StatEntry cached = STAT_INDEX.get(pathKey);
+        if (cached != null
+                && cached.length == len
+                && cached.lastModified == mtime
+                && cached.version == DexConverter.VERSION
+                && cached.aggressive == DexConverter.FORCE_AGGRESSIVE) {
+            File out = new File(dir, cached.jarName);
+            if (out.isFile() && out.length() > 0) {
+                return out;
+            }
+        }
+
+        // Stream SHA-256 first so warm cache hits avoid loading the whole .cs3 into heap or scanning its ZIP
+        String hash = sha256(file);
+        String base = hash + "-v" + DexConverter.VERSION + (DexConverter.FORCE_AGGRESSIVE ? "-agg" : "");
+        File converted = new File(dir, base + ".jar");
+        if (converted.isFile() && converted.length() > 0) {
+            recordStatEntry(dir, pathKey, len, mtime, converted.getName());
+            return converted;
+        }
+        File jvmCopy = new File(dir, hash + ".jar");
+        if (!file.getName().endsWith(".dex") && jvmCopy.isFile() && jvmCopy.length() == len) {
+            recordStatEntry(dir, pathKey, len, mtime, jvmCopy.getName());
+            return jvmCopy;
+        }
+
         if (!file.getName().endsWith(".dex") && isJvmJar(file)) {
             // Already JVM bytecode: use a content addressed copy so the original is never locked
-            String hash;
-            try {
-                hash = sha256(data);
-            } catch (Exception e) {
-                throw new IOException(e);
+            Object lock = LOCKS.computeIfAbsent(hash, k -> new Object());
+            synchronized (lock) {
+                if (!jvmCopy.isFile() || jvmCopy.length() != len) {
+                    File tmp = new File(jvmCopy.getPath() + ".tmp");
+                    Files.copy(file.toPath(), tmp.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    Files.move(tmp.toPath(), jvmCopy.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
             }
-            File copy = new File(cacheDir(), hash + ".jar");
-            if (!copy.isFile() || copy.length() != data.length) {
-                File tmp = new File(copy.getPath() + ".tmp");
-                Files.write(tmp.toPath(), data);
-                Files.move(tmp.toPath(), copy.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
-            return copy;
+            recordStatEntry(dir, pathKey, len, mtime, jvmCopy.getName());
+            return jvmCopy;
         }
-        return jarFor(data, file.getName());
+        byte[] data = Files.readAllBytes(file.toPath());
+        File out = jarForWithHash(data, file.getName(), hash);
+        recordStatEntry(dir, pathKey, len, mtime, out.getName());
+        return out;
     }
 
     public static File jarFor(byte[] data, String displayName) throws IOException {
@@ -99,6 +265,10 @@ public final class DexCache {
         } catch (Exception e) {
             throw new IOException(e);
         }
+        return jarForWithHash(data, displayName, hash);
+    }
+
+    private static File jarForWithHash(byte[] data, String displayName, String hash) throws IOException {
         String base = hash + "-v" + DexConverter.VERSION + (DexConverter.FORCE_AGGRESSIVE ? "-agg" : "");
         File out = new File(cacheDir(), base + ".jar");
         Object lock = LOCKS.computeIfAbsent(hash, k -> new Object());

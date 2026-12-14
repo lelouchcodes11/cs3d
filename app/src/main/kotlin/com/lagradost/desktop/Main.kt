@@ -248,7 +248,7 @@ fun main(args: Array<String>) {
         com.lagradost.desktop.update.UpdateCheck.status
         // Pre-touch singletons holding Compose snapshot state that background startup threads (onCreate/updateLocale/plugins)
         // can also touch concurrently with the first composition snapshot.
-        com.lagradost.desktop.i18n.Tr.rtl
+        com.lagradost.desktop.i18n.Tr.preTouchState()
         com.lagradost.desktop.net.ExtensionIcons.version
         com.lagradost.desktop.net.ExtensionPriority.names
         com.lagradost.desktop.core.Kids.version

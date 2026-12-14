@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import java.util.zip.CRC32
@@ -38,6 +39,7 @@ import kotlin.concurrent.write
  */
 class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     private val walFile: File = walFileFor(file)
+    private val cachedLockKey: String by lazy { lockKeyFor(file) }
 
     private val lock = ReentrantReadWriteLock()
     private var map: MutableMap<String, Any?> = HashMap()
@@ -131,15 +133,27 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         @JvmStatic
         var pollIntervalProvider: () -> Long = { 1000L }
 
+        /** Set to false in single-process isolated workers to stop background preference polling completely. */
+        @Volatile
+        @JvmStatic
+        var pollingEnabled: Boolean = true
+
+        /** Global monotonic counter incremented whenever any SharedPreferencesImpl store mutates in memory or from disk. */
+        @JvmField
+        val globalMutationEpoch = AtomicLong(0L)
+
         init {
             Runtime.getRuntime().addShutdownHook(Thread { flushAll() })
             scheduleNextPoll(1500L)
         }
 
         private fun scheduleNextPoll(delayMs: Long) {
+            if (!pollingEnabled) return
             poller.schedule({
+                if (!pollingEnabled) return@schedule
                 val list = synchronized(instances) { instances.toList() }
                 for (p in list) runCatching { p.refreshFromDisk() }
+                if (!pollingEnabled) return@schedule
                 val next = runCatching { pollIntervalProvider() }.getOrDefault(1000L).coerceAtLeast(250L)
                 scheduleNextPoll(next)
             }, delayMs, TimeUnit.MILLISECONDS)
@@ -327,8 +341,10 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
 
         /** Runs [block] with [file]'s per-file lock held across threads and processes (when the OS lock cannot be had it runs with the in-process lock) */
-        fun <T> withFileLock(file: File, block: () -> T): T = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
-            val processFileLock = fileLockFor(lockKeyFor(file))
+        fun <T> withFileLock(file: File, block: () -> T): T = withFileLock(file, lockKeyFor(file), block)
+
+        internal fun <T> withFileLock(file: File, lockKey: String, block: () -> T): T = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+            val processFileLock = fileLockFor(lockKey)
             processFileLock.lock()
             var channel: FileChannel? = null
             var held: java.nio.channels.FileLock? = null
@@ -366,7 +382,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     })
 
     /** Runs [block] with this preference file's per-file lock held across threads and processes (when the OS lock cannot be had it runs with the in-process lock) */
-    private fun <T> exclusive(block: () -> T): T = withFileLock(file, block)
+    private fun <T> exclusive(block: () -> T): T = withFileLock(file, cachedLockKey, block)
 
     /** True when `<name>.xml` was modified externally after the last WAL was created (checked via WAL base-XML stamp when present, falling back to mtime for legacy WALs) */
     private fun isWalStaleExclusive(): Boolean {
@@ -850,6 +866,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             val wal = readWalFrom(walValidOffset)
             if (!wal.stale) {
                 val changed = mergeExternalDeltas(wal.deltas, ownDelta)
+                if (changed.isNotEmpty()) globalMutationEpoch.incrementAndGet()
                 walValidOffset = wal.validEndOffset
                 walRecords += wal.recordCount
                 diskStamp = currentStamp
@@ -887,6 +904,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         } else {
             emptyList()
         }
+        if (changed.isNotEmpty()) globalMutationEpoch.incrementAndGet()
         walValidOffset = wal.validEndOffset
         walRecords = wal.recordCount
         diskStamp = currentStamp
@@ -1213,6 +1231,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                     removed.clear()
                 }
             }
+            if (changed.isNotEmpty()) globalMutationEpoch.incrementAndGet()
             if (kept > 0) WipeGuard.report(file.nameWithoutExtension, kept, total.coerceAtLeast(kept), keptKeys)
             return CommitResult(changed, putKeys ?: emptySet(), removedKeys ?: emptySet(), wasCleared)
         }

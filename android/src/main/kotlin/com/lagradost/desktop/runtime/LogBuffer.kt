@@ -75,15 +75,30 @@ object LogBuffer {
                 w = file.bufferedWriter(Charsets.UTF_8); out = w
                 var written = 0L
                 var lastFlush = System.currentTimeMillis()
+                var dirty = false
                 while (true) {
-                    val line = fileQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    if (line != null) { w.write(line); w.write("\n"); written += line.length + 1 }
+                    val line = if (dirty) {
+                        fileQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    } else {
+                        // Zero idle wakeups when nothing is buffered for flush.
+                        fileQueue.take()
+                    }
+                    if (line != null) {
+                        w.write(line)
+                        w.write("\n")
+                        written += line.length + 1
+                        dirty = true
+                    }
                     val now = System.currentTimeMillis()
-                    if (line == null || now - lastFlush > 1000) { w.flush(); lastFlush = now }
+                    if (dirty && (line == null || now - lastFlush > 1000)) {
+                        w.flush()
+                        lastFlush = now
+                        if (line == null) dirty = false
+                    }
                     if (written > 3_000_000L) {
                         w.close()
                         File(dir, "$name.1").delete(); file.renameTo(File(dir, "$name.1"))
-                        w = file.bufferedWriter(Charsets.UTF_8); out = w; written = 0
+                        w = file.bufferedWriter(Charsets.UTF_8); out = w; written = 0; dirty = false
                     }
                 }
             } catch (_: Throwable) {

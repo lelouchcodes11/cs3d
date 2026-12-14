@@ -297,21 +297,21 @@ object Graphics {
                 return
             }
             val now = next(before)
-            writeState(now)
+            com.lagradost.desktop.core.ioTask { runCatching { writeState(now) } }
             updateApi(chain[now.level])
             System.setProperty("skiko.renderApi", api)
             fellBack = now.level > 0
             note = if (now.level == 0) "$api (automatic)" else "$api (automatic: the app did not start properly with the faster renderers)"
             Log.i(TAG, "renderer $api (level ${now.level}, start ${now.pending} since the last healthy one)")
             if (now.level > before.level) {
-                thread(name = "graphics-notice", isDaemon = true) {
-                    Thread.sleep(6_000)
+                com.lagradost.desktop.core.ioTask {
+                    kotlinx.coroutines.delay(6_000L)
                     com.lagradost.desktop.ui.Toasts.show("The app did not start properly last time, so it now draws with $api. Change it in Settings > General > Performance.", true)
                 }
             }
             autoLevel = now.level
-            thread(name = "graphics-healthy", isDaemon = true) {
-                Thread.sleep(HEALTHY_AFTER_MS)
+            com.lagradost.desktop.core.ioTask {
+                kotlinx.coroutines.delay(HEALTHY_AFTER_MS)
                 markHealthy()
             }
         }.onFailure { Log.w(TAG, "could not choose the renderer: ${it.message}") }
@@ -338,6 +338,6 @@ object Graphics {
         val level = autoLevel
         if (level < 0) return
         autoLevel = -1
-        thread(name = "graphics-healthy", isDaemon = true) { writeState(State(level, 0)) }
+        com.lagradost.desktop.core.ioTask { runCatching { writeState(State(level, 0)) } }
     }
 }

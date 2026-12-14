@@ -149,7 +149,7 @@ object IsolatedHost {
     }
 
     @Volatile private var process: AppContainerLauncher.Isolated? = null
-    private class Connection(val rpc: RpcPeer, val settings: SettingsSync = SettingsSync())
+    private class Connection(val rpc: RpcPeer, val settings: SettingsSync = SettingsSync(mutationEpoch = ::settingsMutationEpoch))
     @Volatile private var connection: Connection? = null
     private var peer: RpcPeer?
         get() = connection?.rpc
@@ -1037,23 +1037,47 @@ object IsolatedHost {
         return out
     }
 
+    /** Fast O(1) epoch combining SharedPreferences mutations and browser User-Agent changes so steady-state RPCs skip snapshotting all prefs every 1.5s. */
+    private fun settingsMutationEpoch(): Long {
+        val prefEpoch = com.lagradost.desktop.runtime.SharedPreferencesImpl.globalMutationEpoch.get()
+        val uaHash = runCatching {
+            (WebViewResolver.webViewUserAgent ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent)?.hashCode() ?: 0
+        }.getOrDefault(0)
+        return (prefEpoch shl 20) xor (uaHash.toLong() and 0xFFFFFL)
+    }
+
     /** A restarted worker needs its own full snapshot even if the previous RPC is still returning. */
-    internal class SettingsSync(private val nanoTime: () -> Long = System::nanoTime) {
+    internal class SettingsSync(
+        private val nanoTime: () -> Long = System::nanoTime,
+        private val mutationEpoch: (() -> Long)? = null,
+    ) {
         private val lock = Mutex()
         private val revision = java.util.concurrent.atomic.AtomicLong()
         @Volatile private var checkedRevision = -1L
+        @Volatile private var checkedEpoch = Long.MIN_VALUE
         @Volatile private var checkedAt = 0L
         private var sent: JsonNode? = null
 
         fun invalidate() { revision.incrementAndGet() }
 
-        private fun fresh() = checkedRevision == revision.get() && nanoTime() - checkedAt < 1_500_000_000L
+        private fun fresh(): Boolean {
+            if (checkedRevision != revision.get()) return false
+            val age = nanoTime() - checkedAt
+            val epochFn = mutationEpoch
+            return if (epochFn != null) {
+                if (checkedEpoch != epochFn()) false
+                else age < 30_000_000_000L
+            } else {
+                age < 1_500_000_000L
+            }
+        }
 
         suspend fun sync(snapshot: () -> JsonNode, send: suspend (JsonNode) -> Unit) {
             if (fresh()) return
             lock.withLock {
                 if (fresh()) return
                 val current = revision.get()
+                val epoch = mutationEpoch?.invoke() ?: Long.MIN_VALUE
                 val next = snapshot()
                 // Compare the trees directly. A serialized hash can miss changes and allocates the whole payload.
                 if (current != checkedRevision || next != sent) {
@@ -1061,6 +1085,7 @@ object IsolatedHost {
                     sent = next
                 }
                 checkedAt = nanoTime()
+                checkedEpoch = epoch
                 checkedRevision = current
             }
         }

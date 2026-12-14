@@ -36,8 +36,11 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TableSwitchInsnNode;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -45,9 +48,10 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -229,7 +233,7 @@ public final class DexConverter {
     public static Result convert(byte[] dexOrZip, File outJar, Map<String, byte[]> extraEntries) throws IOException {
         long start = System.currentTimeMillis();
         final Result result = new Result();
-        final Map<String, byte[]> classes = new LinkedHashMap<>();
+        final Set<String> writtenClasses = new HashSet<>();
 
         BaseDexFileReader reader = MultiDexFileReader.open(dexOrZip);
         DexFileNode fileNode = new DexFileNode();
@@ -242,175 +246,190 @@ public final class DexConverter {
 
         final Map<String, String[]> localClasses = findLocalClasses(fileNode);
 
-        ClassVisitorFactory cvf = name -> {
-            final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
-            final LambadaNameSafeClassAdapter rca = new LambadaNameSafeClassAdapter(cw, true);
-            return new ClassVisitor(Opcodes.ASM9, new LocalClassFix(rca, localClasses)) {
-                @Override
-                public void visitEnd() {
-                    super.visitEnd();
-                    String className = rca.getClassName();
-                    try {
-                        classes.put(className, cw.toByteArray());
-                    } catch (Exception ex) {
-                        result.errors.add("class " + className + ": " + ex);
-                    }
-                }
-            };
-        };
-
-        DexExceptionHandler handler = new DexExceptionHandler() {
-            @Override
-            public void handleFileException(Exception e) {
-                result.errors.add("file: " + e);
-            }
-
-            @Override
-            public void handleMethodTranslateException(Method method, DexMethodNode methodNode, MethodVisitor mv,
-                                                       Exception e) {
-                String where = method.getOwner() + "->" + method.getName() + method.getDesc();
-                result.failedMethods.add(where + " : " + e);
-                String msg = "CloudStream desktop could not translate " + where + ": " + e;
-                if (msg.length() > 4000) {
-                    msg = msg.substring(0, 4000);
-                }
-                mv.visitTypeInsn(Opcodes.NEW, "java/lang/RuntimeException");
-                mv.visitInsn(Opcodes.DUP);
-                mv.visitLdcInsn(msg);
-                mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/RuntimeException", "<init>",
-                        "(Ljava/lang/String;)V", false);
-                mv.visitInsn(Opcodes.ATHROW);
-            }
-        };
-
-        new ExDex2Asm(handler) {
-            /** register allocation mode of the method being translated */
-            private boolean aggressive = FORCE_AGGRESSIVE;
-            private final Transformer cleanLabel = new CleanLabel();
-            private final Transformer deadCode = new DeadCodeTransformer();
-            private final Transformer removeLocal = new RemoveLocalFromSSA();
-            private final Transformer removeConst = new RemoveConstantFromSSA();
-            private final Transformer zero = new ZeroTransformer();
-            private final NpeTransformer npe = new NpeTransformer();
-            private final Transformer newT = new NewTransformer();
-            private final Transformer fillArray = new FillArrayTransformer();
-            private final Transformer agg = new AggTransformer();
-            private final Transformer multiArray = new MultiArrayTransformer();
-            private final Transformer voidInvoke = new VoidInvokeTransformer();
-            private final Transformer type = new TypeTransformer();
-            private final Transformer trimEx = new ExceptionHandlerTrim();
-
-            @Override
-            public void optimize(IrMethod irMethod) {
-                cleanLabel.transform(irMethod);
-                deadCode.transform(irMethod);
-                removeLocal.transform(irMethod);
-                removeConst.transform(irMethod);
-                zero.transform(irMethod);
-                if (npe.transformReportChanged(irMethod)) {
-                    deadCode.transform(irMethod);
-                    removeLocal.transform(irMethod);
-                    removeConst.transform(irMethod);
-                }
-                newT.transform(irMethod);
-                fillArray.transform(irMethod);
-                agg.transform(irMethod);
-                multiArray.transform(irMethod);
-                voidInvoke.transform(irMethod);
-                // https://github.com/pxb1988/dex2jar/issues/477 dead code found in unssa, clean up
-                deadCode.transform(irMethod);
-                removeLocal.transform(irMethod);
-                removeConst.transform(irMethod);
-                type.transform(irMethod);
-                new LowMemUnSSATransformer().transform(irMethod);
-                new LowMemRegAssignTransformer(aggressive).transform(irMethod);
-                trimEx.transform(irMethod);
-            }
-
-            /**
-             * Same as ExDex2Asm, except that a method over the JVM's 64KB code limit is translated again
-             * with aggressive copy coalescing (Android has no such limit, dex code is much denser).
-             */
-            @Override
-            public void convertCode(DexMethodNode methodNode, MethodVisitor mv, ClzCtx clzCtx) {
-                MethodNode mn = translate(methodNode, clzCtx, FORCE_AGGRESSIVE);
-                int size = codeSize(mn);
-                if (size > MAX_CODE_SIZE && !FORCE_AGGRESSIVE) {
-                    MethodNode compact = translate(methodNode, clzCtx, true);
-                    int compactSize = codeSize(compact);
-                    String where = methodNode.method.getOwner() + "->" + methodNode.method.getName()
-                            + methodNode.method.getDesc();
-                    if (compactSize <= MAX_CODE_SIZE) {
-                        result.compactedMethods.add(where + " : " + size + " -> " + compactSize + " bytes");
-                        mn = compact;
-                        size = compactSize;
-                    } else {
-                        size = compactSize;
-                    }
-                }
-                if (size > MAX_CODE_SIZE) {
-                    mn = new MethodNode(Opcodes.ASM9, methodNode.access, methodNode.method.getName(),
-                            methodNode.method.getDesc(), null, null);
-                    exceptionHandler.handleMethodTranslateException(methodNode.method, methodNode, mn,
-                            new RuntimeException("method code is too large for the JVM (" + size + " bytes)"));
-                }
-                mn.accept(mv);
-            }
-
-            private MethodNode translate(DexMethodNode methodNode, ClzCtx clzCtx, boolean aggressiveMode) {
-                MethodNode mn = new MethodNode(Opcodes.ASM9, methodNode.access, methodNode.method.getName(),
-                        methodNode.method.getDesc(), null, null);
-                aggressive = aggressiveMode;
-                try {
-                    IrMethod irMethod = dex2ir(methodNode);
-                    optimize(irMethod);
-                    ir2j(irMethod, mn, clzCtx);
-                } catch (Exception ex) {
-                    mn.instructions.clear();
-                    mn.tryCatchBlocks.clear();
-                    exceptionHandler.handleMethodTranslateException(methodNode.method, methodNode, mn, ex);
-                } finally {
-                    aggressive = FORCE_AGGRESSIVE;
-                }
-                return mn;
-            }
-
-            @Override
-            public void ir2j(IrMethod irMethod, MethodVisitor mv, ClzCtx clzCtx) {
-                new IR2JConverter()
-                        .optimizeSynchronized(false)
-                        .clzCtx(clzCtx)
-                        .ir(irMethod)
-                        .asm(mv)
-                        .convert();
-            }
-        }.convertDex(fileNode, cvf);
-
         File parent = outJar.getAbsoluteFile().getParentFile();
         if (parent != null) {
             parent.mkdirs();
         }
         File tmp = new File(outJar.getPath() + ".tmp");
-        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tmp))) {
+        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp), 64 * 1024))) {
+            ClassVisitorFactory cvf = name -> {
+                final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+                final LambadaNameSafeClassAdapter rca = new LambadaNameSafeClassAdapter(cw, true);
+                return new ClassVisitor(Opcodes.ASM9, new LocalClassFix(rca, localClasses)) {
+                    @Override
+                    public void visitEnd() {
+                        super.visitEnd();
+                        String className = rca.getClassName();
+                        try {
+                            byte[] bytes = cw.toByteArray();
+                            if (writtenClasses.add(className)) {
+                                zos.putNextEntry(new ZipEntry(className + ".class"));
+                                zos.write(bytes);
+                                zos.closeEntry();
+                            }
+                        } catch (Exception ex) {
+                            result.errors.add("class " + className + ": " + ex);
+                        }
+                    }
+                };
+            };
+
+            DexExceptionHandler handler = new DexExceptionHandler() {
+                @Override
+                public void handleFileException(Exception e) {
+                    result.errors.add("file: " + e);
+                }
+
+                @Override
+                public void handleMethodTranslateException(Method method, DexMethodNode methodNode, MethodVisitor mv,
+                                                           Exception e) {
+                    String where = method.getOwner() + "->" + method.getName() + method.getDesc();
+                    result.failedMethods.add(where + " : " + e);
+                    String msg = "CloudStream desktop could not translate " + where + ": " + e;
+                    if (msg.length() > 4000) {
+                        msg = msg.substring(0, 4000);
+                    }
+                    mv.visitTypeInsn(Opcodes.NEW, "java/lang/RuntimeException");
+                    mv.visitInsn(Opcodes.DUP);
+                    mv.visitLdcInsn(msg);
+                    mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/RuntimeException", "<init>",
+                            "(Ljava/lang/String;)V", false);
+                    mv.visitInsn(Opcodes.ATHROW);
+                }
+            };
+
+            new ExDex2Asm(handler) {
+                /** register allocation mode of the method being translated */
+                private boolean aggressive = FORCE_AGGRESSIVE;
+                private final Transformer cleanLabel = new CleanLabel();
+                private final Transformer deadCode = new DeadCodeTransformer();
+                private final Transformer removeLocal = new RemoveLocalFromSSA();
+                private final Transformer removeConst = new RemoveConstantFromSSA();
+                private final Transformer zero = new ZeroTransformer();
+                private final NpeTransformer npe = new NpeTransformer();
+                private final Transformer newT = new NewTransformer();
+                private final Transformer fillArray = new FillArrayTransformer();
+                private final Transformer agg = new AggTransformer();
+                private final Transformer multiArray = new MultiArrayTransformer();
+                private final Transformer voidInvoke = new VoidInvokeTransformer();
+                private final Transformer type = new TypeTransformer();
+                private final Transformer trimEx = new ExceptionHandlerTrim();
+
+                @Override
+                public void optimize(IrMethod irMethod) {
+                    cleanLabel.transform(irMethod);
+                    deadCode.transform(irMethod);
+                    removeLocal.transform(irMethod);
+                    removeConst.transform(irMethod);
+                    zero.transform(irMethod);
+                    if (npe.transformReportChanged(irMethod)) {
+                        deadCode.transform(irMethod);
+                        removeLocal.transform(irMethod);
+                        removeConst.transform(irMethod);
+                    }
+                    newT.transform(irMethod);
+                    fillArray.transform(irMethod);
+                    agg.transform(irMethod);
+                    multiArray.transform(irMethod);
+                    voidInvoke.transform(irMethod);
+                    // https://github.com/pxb1988/dex2jar/issues/477 dead code found in unssa, clean up
+                    deadCode.transform(irMethod);
+                    removeLocal.transform(irMethod);
+                    removeConst.transform(irMethod);
+                    type.transform(irMethod);
+                    new LowMemUnSSATransformer().transform(irMethod);
+                    new LowMemRegAssignTransformer(aggressive).transform(irMethod);
+                    trimEx.transform(irMethod);
+                }
+
+                /**
+                 * Same as ExDex2Asm, except that a method over the JVM's 64KB code limit is translated again
+                 * with aggressive copy coalescing (Android has no such limit, dex code is much denser).
+                 */
+                @Override
+                public void convertCode(DexMethodNode methodNode, MethodVisitor mv, ClzCtx clzCtx) {
+                    MethodNode mn = translate(methodNode, clzCtx, FORCE_AGGRESSIVE);
+                    // Fast path: methods with <= 4000 instructions and no switch tables cannot approach the 65,535-byte
+                    // JVM code limit (even at worst-case ~8 bytes/insn), avoiding a redundant ClassWriter(COMPUTE_MAXS) pass.
+                    if (needsExactSizeCheck(mn)) {
+                        int size = codeSize(mn);
+                        if (size > MAX_CODE_SIZE && !FORCE_AGGRESSIVE) {
+                            MethodNode compact = translate(methodNode, clzCtx, true);
+                            int compactSize = codeSize(compact);
+                            String where = methodNode.method.getOwner() + "->" + methodNode.method.getName()
+                                    + methodNode.method.getDesc();
+                            if (compactSize <= MAX_CODE_SIZE) {
+                                result.compactedMethods.add(where + " : " + size + " -> " + compactSize + " bytes");
+                                mn = compact;
+                                size = compactSize;
+                            } else {
+                                size = compactSize;
+                            }
+                        }
+                        if (size > MAX_CODE_SIZE) {
+                            mn = new MethodNode(Opcodes.ASM9, methodNode.access, methodNode.method.getName(),
+                                    methodNode.method.getDesc(), null, null);
+                            exceptionHandler.handleMethodTranslateException(methodNode.method, methodNode, mn,
+                                    new RuntimeException("method code is too large for the JVM (" + size + " bytes)"));
+                        }
+                    }
+                    mn.accept(mv);
+                }
+
+                private MethodNode translate(DexMethodNode methodNode, ClzCtx clzCtx, boolean aggressiveMode) {
+                    MethodNode mn = new MethodNode(Opcodes.ASM9, methodNode.access, methodNode.method.getName(),
+                            methodNode.method.getDesc(), null, null);
+                    aggressive = aggressiveMode;
+                    try {
+                        IrMethod irMethod = dex2ir(methodNode);
+                        optimize(irMethod);
+                        ir2j(irMethod, mn, clzCtx);
+                    } catch (Exception ex) {
+                        mn.instructions.clear();
+                        mn.tryCatchBlocks.clear();
+                        exceptionHandler.handleMethodTranslateException(methodNode.method, methodNode, mn, ex);
+                    } finally {
+                        aggressive = FORCE_AGGRESSIVE;
+                    }
+                    return mn;
+                }
+
+                @Override
+                public void ir2j(IrMethod irMethod, MethodVisitor mv, ClzCtx clzCtx) {
+                    new IR2JConverter()
+                            .optimizeSynchronized(false)
+                            .clzCtx(clzCtx)
+                            .ir(irMethod)
+                            .asm(mv)
+                            .convert();
+                }
+            }.convertDex(fileNode, cvf);
+
             if (extraEntries != null) {
                 for (Map.Entry<String, byte[]> e : extraEntries.entrySet()) {
                     String key = e.getKey();
-                    if (key.endsWith(".class") && classes.containsKey(key.substring(0, key.length() - 6))) continue;
+                    if (key.endsWith(".class") && writtenClasses.contains(key.substring(0, key.length() - 6))) continue;
                     zos.putNextEntry(new ZipEntry(e.getKey()));
                     zos.write(e.getValue());
                     zos.closeEntry();
                 }
             }
-            for (Map.Entry<String, byte[]> e : classes.entrySet()) {
-                zos.putNextEntry(new ZipEntry(e.getKey() + ".class"));
-                zos.write(e.getValue());
-                zos.closeEntry();
-            }
         }
         Files.move(tmp.toPath(), outJar.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        result.classCount = classes.size();
+        result.classCount = writtenClasses.size();
         result.millis = System.currentTimeMillis() - start;
         return result;
+    }
+
+    /** True only when [mn] could plausibly approach the 64 KiB JVM bytecode limit. */
+    private static boolean needsExactSizeCheck(MethodNode mn) {
+        int count = mn.instructions.size();
+        if (count == 0) return false;
+        if (count > 4000) return true;
+        for (AbstractInsnNode insn : mn.instructions) {
+            if (insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode) return true;
+        }
+        return false;
     }
 
     /**

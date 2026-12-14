@@ -164,6 +164,9 @@ object PluginManager {
     private suspend fun setPluginData(data: PluginData) {
         // desktop: the sandbox worker receives PLUGINS_KEY from the host; writing it back per plugin wakes preference listeners needlessly
         if (System.getProperty("cloudstream.worker") != null) return
+        // desktop: lock-free fast path when the stored entry already matches (avoids N-way startup mutex contention)
+        if (data.isOnline && getPluginsOnline().any { it == data }) return
+        if (!data.isOnline && getPluginsLocal().any { it == data }) return
         lock.withLock {
             if (data.isOnline) {
                 val plugins = getPluginsOnline()
@@ -220,8 +223,25 @@ object PluginManager {
     }
 
 
+    // desktop: cache parsed + rebased PLUGINS_KEY array keyed by raw JSON string and filesDir path so warm startup & checks avoid O(N^2) JSON parsing and stat calls
+    private class OnlinePluginsCache(val rawJson: String, val filesDirPath: String, val plugins: Array<PluginData>)
+    @Volatile
+    private var onlinePluginsCache: OnlinePluginsCache? = null
+
     fun getPluginsOnline(): Array<PluginData> {
-        return (getKey<Array<PluginData>>(PLUGINS_KEY) ?: emptyArray()).let { saved -> Array(saved.size) { saved[it].rebased() } }
+        val raw = com.lagradost.cloudstream3.utils.DataStore.run {
+            com.lagradost.desktop.runtime.AndroidRuntime.context.getSharedPrefs().getString(PLUGINS_KEY, null)
+        } ?: return emptyArray()
+        val filesDirPath = com.lagradost.desktop.runtime.AndroidRuntime.filesDir().path
+        val hit = onlinePluginsCache
+        if (hit != null && hit.rawJson == raw && hit.filesDirPath == filesDirPath) {
+            return hit.plugins.copyOf()
+        }
+        val parsed = (getKey<Array<PluginData>>(PLUGINS_KEY) ?: emptyArray()).let { saved ->
+            Array(saved.size) { saved[it].rebased() }
+        }
+        onlinePluginsCache = OnlinePluginsCache(raw, filesDirPath, parsed)
+        return parsed.copyOf()
     }
 
     /**
@@ -1059,7 +1079,19 @@ object PluginManager {
 
     /** The extension was updated or removed: the next settings page is made from the new file */
     fun dropSettingsOnly(path: String) {
-        synchronized(settingsOnly) { settingsOnly.remove(path) }?.let { dropped -> synchronized(classLoaders) { classLoaders.values.removeIf { it === dropped } } }
+        val dropped = synchronized(settingsOnly) { settingsOnly.remove(path) } ?: return
+        val toClose = ArrayList<PathClassLoader>(1)
+        synchronized(classLoaders) {
+            val it = classLoaders.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.value === dropped) {
+                    toClose += e.key
+                    it.remove()
+                }
+            }
+        }
+        for (loader in toClose) runCatching { loader.close() }
     }
 
     /** desktop: file path -> (lower case internal name, version) of the loaded online and local plugins, to keep two copies of one extension from both loading */
@@ -1102,9 +1134,18 @@ object PluginManager {
             VideoClickActionHolder.allVideoClickActions.removeAll { action -> action.sourcePlugin == plugin.filename }
         }
 
+        val toClose = ArrayList<PathClassLoader>(1)
         synchronized(classLoaders) {
-            classLoaders.values.removeIf { v -> v == plugin }
+            val it = classLoaders.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.value == plugin) {
+                    toClose += e.key
+                    it.remove()
+                }
+            }
         }
+        for (loader in toClose) runCatching { loader.close() }
 
         synchronized(plugins) {
             plugins.remove(absolutePath)

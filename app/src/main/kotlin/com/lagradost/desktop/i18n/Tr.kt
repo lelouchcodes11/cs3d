@@ -48,8 +48,15 @@ object Tr {
         }
     }
 
+    /** Pre-touches Compose snapshot state on EDT without forcing synchronous strings.tsv parsing. */
+    internal fun preTouchState() {
+        version
+    }
+
     /** The app language changed ([java.util.Locale.setDefault] was called): everything that shows text is drawn again */
     fun localeChanged() {
+        val want = Locale.getDefault().language.ifBlank { "en" }
+        if (loadedFor == want) return
         loadedFor = null
         ensureLoaded()
         version++
@@ -284,6 +291,7 @@ object Tr {
             private val SEPARATORS = listOf("\n", " · ", " • ", " - ", ": ")
             private val PLACEHOLDER = Regex("""\{(\d+)}""")
             private val PLURAL_HEAD = Regex("""\{(\d+),plural,""")
+            private val WORD_START = Regex("""\p{L}{2,}""")
 
             /** The catalog of [language] from `i18n/strings.tsv` (null: that language has no column) */
             fun load(language: String): Catalog? {
@@ -304,21 +312,43 @@ object Tr {
                 for (raw in text.lineSequence()) {
                     val line = raw.trimEnd('\r')
                     if (line.isBlank() || line.startsWith("#")) continue
-                    val cells = line.split('\t')
                     if (column < 0) {
                         // the header
+                        val cells = line.split('\t')
                         column = cells.indexOf(language)
                         if (column < 0) return Catalog(language, exact, rawTemplates, values)
                         continue
                     }
-                    val key = unescape(cells[0])
-                    val value = unescape(cells.getOrNull(column).orEmpty())
+                    // Extract only column 0 and `column` without splitting all ~20 language columns into a List.
+                    val firstTab = line.indexOf('\t')
+                    if (firstTab <= 0) continue
+                    val rawKey = line.substring(0, firstTab)
+                    var rawVal = ""
+                    if (column == 0) {
+                        rawVal = rawKey
+                    } else {
+                        var col = 1
+                        var pos = firstTab + 1
+                        while (col < column) {
+                            val nextTab = line.indexOf('\t', pos)
+                            if (nextTab < 0) { pos = -1; break }
+                            pos = nextTab + 1
+                            col++
+                        }
+                        if (pos >= 0) {
+                            val endTab = line.indexOf('\t', pos)
+                            rawVal = if (endTab < 0) line.substring(pos) else line.substring(pos, endTab)
+                        }
+                    }
+                    if (rawKey.isEmpty() || rawVal.isEmpty()) continue
+                    val key = unescape(rawKey)
+                    val value = unescape(rawVal)
                     if (key.isEmpty() || value.isEmpty()) continue
-                    val found = PLACEHOLDER.findAll(key).toList()
+                    val found = if (key.indexOf('{') >= 0) PLACEHOLDER.findAll(key).toList() else emptyList()
                     if (found.isEmpty()) { exact[key] = value; continue }
                     // a key with hardly any words of its own ("E{0}", "{0} ep") is for numbers: it must not take any text that happens to start with an E
                     val letters = PLACEHOLDER.replace(key, "").count { it.isLetter() }
-                    val startsWithAWord = Regex("""\p{L}{2,}""").containsMatchIn(key.substring(0, found.first().range.first))
+                    val startsWithAWord = WORD_START.containsMatchIn(key.substring(0, found.first().range.first))
                     val capture = if (letters < 4 && !startsWithAWord) """([0-9][0-9 .,/+\-]*?)""" else "(.+?)"
                     val pattern = StringBuilder("^")
                     var from = 0

@@ -19,6 +19,7 @@ object HangWatchdog {
     internal const val DEFAULT_JANK_MS = 700L
     internal const val HANG_DUMP_MS = 8_000L
     internal const val SLEEP_JUMP_MS = 5_000L
+    internal const val UNFOCUSED_INTERVAL_MS = 2_000L
     internal const val MINIMIZED_INTERVAL_MS = 4_000L
     private const val MAX_JANK_FILE = 400_000L
 
@@ -35,6 +36,7 @@ object HangWatchdog {
         private val overdueIntervalMs: Long = StartupPolicy.WATCHDOG_OVERDUE_MS,
         private val clock: () -> Long = System::currentTimeMillis,
         private val isMinimized: () -> Boolean = { false },
+        private val isUnfocused: () -> Boolean = { false },
         private val postProbe: (() -> Unit) -> Unit,
         private val sampleEdtStack: (Thread?) -> String,
         private val onLogJank: (durationMs: Long, first: String, last: String) -> Unit,
@@ -66,6 +68,12 @@ object HangWatchdog {
         val effectiveOverdueIntervalMs: Long
             get() = minOf(overdueIntervalMs, jankThresholdMs.coerceAtLeast(50L))
 
+        private val probeCallback: () -> Unit = {
+            edt = Thread.currentThread()
+            lastAnswer = clock()
+            probePending.set(false)
+        }
+
         /** Enqueues a single EDT probe if none is currently pending, and returns the sleep interval for this tick. */
         fun prepareTick(): Long {
             val wasPending = probePending.get()
@@ -74,13 +82,11 @@ object HangWatchdog {
             }
             if (!wasPending && probePending.compareAndSet(false, true)) {
                 probeSentAt = clock()
-                postProbe {
-                    edt = Thread.currentThread()
-                    lastAnswer = clock()
-                    probePending.set(false)
-                }
+                postProbe(probeCallback)
             }
-            return if (wasPending || jankSince != 0L) effectiveOverdueIntervalMs else effectiveIdleIntervalMs
+            if (wasPending || jankSince != 0L) return effectiveOverdueIntervalMs
+            val base = effectiveIdleIntervalMs
+            return if (isUnfocused()) maxOf(base, UNFOCUSED_INTERVAL_MS) else base
         }
 
         /** Evaluates EDT responsiveness after sleeping from [beforeSleepMs] until [afterSleepMs]. */
@@ -133,6 +139,7 @@ object HangWatchdog {
             idleIntervalMs = policy.watchdogIdleIntervalMs,
             overdueIntervalMs = policy.watchdogOverdueIntervalMs,
             isMinimized = { com.lagradost.desktop.DesktopLifecycle.windowMinimized },
+            isUnfocused = { !com.lagradost.desktop.DesktopLifecycle.windowActive },
             postProbe = { runnable -> EventQueue.invokeLater(runnable) },
             sampleEdtStack = ::summary,
             onLogJank = ::logJank,
