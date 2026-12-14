@@ -41,14 +41,13 @@ class StartupReadinessTest {
         val local = CompletableDeferred(Unit)
         val online = CompletableDeferred(Unit)
         val warming = MutableStateFlow(false)
-        val setup = MutableStateFlow(false)
         val stages = mutableListOf<String>()
 
         val started = System.currentTimeMillis()
         awaitStartupReadiness(
             isSafeMode = false,
             isSetupNow = { false },
-            setupFlow = setup,
+            setupFlow = kotlinx.coroutines.flow.flow { error("Already ready, no setup watcher needed") },
             localPluginsReady = local,
             onlinePluginsReady = online,
             warmingFlow = warming,

@@ -34,7 +34,7 @@ internal fun rememberHeroArt(
     items: List<LoadResponse>, index: Int, width: Dp, height: Dp, active: Boolean,
 ): HeroArtState {
     val current = items[index.coerceIn(items.indices)]
-    val next = items.getOrNull((index + 1) % items.size)?.takeIf { it.url != current.url }
+    val next = if (active) items.getOrNull((index + 1) % items.size)?.takeIf { it.url != current.url } else null
     val enabled = Tmdb.enabled
     val art = remember(items.first().apiName, items.first().url, enabled) { mutableStateMapOf<String, TmdbInfo?>() }
     if (enabled) {
@@ -53,7 +53,7 @@ internal fun rememberHeroArt(
             }
         }
     }
-    if (active && next != null) {
+    if (next != null) {
         val own = next.backgroundPosterUrl
         val url = own ?: art[next.url]?.backdrop
         val request = rememberImageRequest(url, next.posterHeaders.takeIf { own != null }, inexact = own != null)

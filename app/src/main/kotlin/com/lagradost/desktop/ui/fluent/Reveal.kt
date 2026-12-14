@@ -37,7 +37,7 @@ private val SKIP_WHILE_SCROLLING = System.getProperty("cloudstream.revealscroll"
  */
 @Composable
 fun Modifier.reveal(key: Any, delayMs: Int = 0, rise: Dp = 10.dp): Modifier {
-    if (Appearance.motion == Motion.Off) return this
+    if (Appearance.motion == Motion.Off || Appearance.light) return this
     // a card or a row that comes into view while the page is being scrolled is shown at once: its fade is a render target per card (measured: a shelf
     // of 12 cards cost 300 ms of graphics work in its first draw with the fade and 25 ms without), and nobody waits for what they are scrolling to
     val first = remember(key) { val fresh = markShown(key); fresh && !(ScrollActivity.active && SKIP_WHILE_SCROLLING) }

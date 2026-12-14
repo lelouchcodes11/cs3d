@@ -122,6 +122,11 @@ internal suspend fun awaitStartupReadiness(
         engineReady.await()
     }
     if (isSetupNow()) return
+    // A warm start has nothing to observe. Avoid an extra dispatch and setup-flow
+    // subscription on the window thread when all required signals have arrived.
+    val pluginsReady = isSafeMode || homeReady?.isCompleted == true ||
+        (localPluginsReady.isCompleted && onlinePluginsReady.isCompleted)
+    if (pluginsReady && !warmingFlow.value) return
     val started = clockMs()
     fun remaining(capMs: Long): Long = (capMs - (clockMs() - started)).coerceAtLeast(0L)
 

@@ -518,21 +518,13 @@ private fun PageHost() {
     val currentRoute = entry.route
     val isPlayer = currentRoute is Route.Player
 
-    // Warm LRU map of top-level tab slots: key -> latest Entry for that tab
-    val warmSlots = remember { androidx.compose.runtime.mutableStateMapOf<String, Entry>() }
-    val warmOrder = remember { ArrayDeque<String>() }
     val currentWarmKey = PageHostCache.cacheKeyFor(currentRoute)
     val maxSlots = PageHostCache.maxSlots()
-
-    // Evict inactive tabs immediately when entering Player, switching to low-end mode, or on memory trim
+    // Rebuild the set on every trim, even when the slot budget is unchanged.
+    // The visible tab keeps its Compose key. A zero budget must never mount it twice.
     val trimTick = PageHostCache.version()
-    LaunchedEffect(trimTick, isPlayer, maxSlots) {
-        if (isPlayer || maxSlots <= 0) {
-            warmSlots.keys.toList().forEach { k -> if (k != currentWarmKey) warmSlots.remove(k) }
-            warmOrder.clear()
-            if (currentWarmKey != null && warmSlots.containsKey(currentWarmKey)) warmOrder.addLast(currentWarmKey)
-        }
-    }
+    val warmSlots = remember(trimTick, isPlayer, maxSlots) { androidx.compose.runtime.mutableStateMapOf<String, Entry>() }
+    val warmOrder = remember(trimTick, isPlayer, maxSlots) { ArrayDeque<String>() }
 
     if (currentWarmKey != null && !isPlayer && maxSlots > 0) {
         val existing = warmSlots[currentWarmKey]
@@ -550,15 +542,11 @@ private fun PageHost() {
         }
     }
 
-    // Pure-GPU fade-in on page switch (no dual-screen AnimatedContent simultaneous composition/measure overhead)
-    val motion = Appearance.motion
+    val animatePage = !isPlayer && !Appearance.light && Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
     val revealAlpha = remember { androidx.compose.animation.core.Animatable(1f) }
     val revealY = remember { androidx.compose.animation.core.Animatable(0f) }
-    LaunchedEffect(entry.id) {
-        if (isPlayer || motion == com.lagradost.desktop.ui.fluent.Motion.Off) {
-            revealAlpha.snapTo(1f)
-            revealY.snapTo(0f)
-        } else {
+    if (animatePage) {
+        LaunchedEffect(entry.id) {
             revealAlpha.snapTo(0f)
             revealY.snapTo(if (Navigator.lastWasBack) 0f else 10f)
             kotlinx.coroutines.coroutineScope {
@@ -574,7 +562,9 @@ private fun PageHost() {
             warmSlots.entries.forEach { (slotKey, slotEntry) ->
                 val isActive = currentWarmKey == slotKey
                 androidx.compose.runtime.key(slotKey) {
-                    val slotMod = if (isActive) {
+                    val slotMod = if (isActive && !animatePage) {
+                        Modifier.fillMaxSize()
+                    } else if (isActive) {
                         Modifier.fillMaxSize().graphicsLayer {
                             alpha = revealAlpha.value
                             translationY = revealY.value
@@ -601,7 +591,7 @@ private fun PageHost() {
         // Active non-cached page (Details, Person, Section, Player, Setup, query Search, subpage Settings)
         if (currentWarmKey == null || isPlayer || maxSlots <= 0) {
             androidx.compose.runtime.key(entry.id) {
-                val activeMod = if (isPlayer) {
+                val activeMod = if (!animatePage) {
                     Modifier.fillMaxSize()
                 } else {
                     Modifier.fillMaxSize().graphicsLayer {

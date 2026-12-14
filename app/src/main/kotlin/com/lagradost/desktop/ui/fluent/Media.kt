@@ -36,6 +36,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -212,32 +214,32 @@ fun PosterCard(
     // not while the page is moving under the pointer (see ScrollActivity); only the card under the pointer re-composes when that changes
     val hovered by source.collectIsHoveredWhenStillAsState()
     val zoomOn = Appearance.hoverZoomOn
-    val pressed by source.collectIsPressedAsState()
-    // Defer creating lift/info animation coroutines until a card is actually hovered or pressed so
-    // dozens of idle cards on Home/Explore/Search/Library pay zero animation or graphicsLayer overhead.
-    var everInteracted by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
-    if ((hovered || pressed) && !everInteracted) everInteracted = true
-    val liftState = if (everInteracted) {
+    val flat = Appearance.light || Appearance.motion == Motion.Off
+    val pressed = !flat && source.collectIsPressedAsState().value
+    // In Light mode, show the same controls immediately without retaining layers after hover.
+    var animating by remember(flat) { mutableStateOf(false) }
+    if (!flat && (hovered || pressed) && !animating) animating = true
+    val liftState = if (animating) {
         animateFloatAsState(if (pressed) 0.985f else if (hovered && zoomOn) 1.035f else 1f, FluentMotion.tweenStd<Float>(FluentMotion.BASE), label = "lift")
     } else {
         StaticOneFloat
     }
-    val infoState = if (everInteracted) {
-        animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
-    } else {
-        StaticZeroFloat
+    val infoState = when {
+        animating -> animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
+        hovered -> StaticOneFloat
+        else -> StaticZeroFloat
     }
-    val showInfo by androidx.compose.runtime.remember(everInteracted) {
-        androidx.compose.runtime.derivedStateOf { everInteracted && infoState.value > 0.01f }
-    }
+    val showInfo = if (animating) remember(infoState) {
+        androidx.compose.runtime.derivedStateOf { infoState.value > 0.01f }
+    }.value else hovered
     val shape = FluentShapes.cardShape
-    val shadowsAllowed = fluentShadowsAllowed()
+    val shadowsAllowed = !Appearance.light && fluentShadowsAllowed()
     val hasLightShadow = !c.dark && shadowsAllowed
     // a flat hairline gives the poster an edge on the black page (brighter under the pointer)
     val edge = Color.White.copy(alpha = if (hovered) 0.28f else 0.1f)
     // the list a title is on is read only while the pointer is on it (a database read per card otherwise)
     // only a title of an extension can be put on the library here (an AniList entry is already on a list, a TMDB title belongs to no extension)
-    val owned = androidx.compose.runtime.remember(item.apiName, item.url, item is com.lagradost.desktop.tmdb.TmdbCard) {
+    val owned = (hovered || showInfo) && remember(item.apiName, item.url, item is com.lagradost.desktop.tmdb.TmdbCard) {
         item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard && com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(item.apiName) != null
     }
     var savedInLibrary by androidx.compose.runtime.remember(item.url) { androidx.compose.runtime.mutableStateOf(false) }
@@ -251,7 +253,7 @@ fun PosterCard(
     // the mark follows a click at once (the library answers a moment later)
     var flipped by androidx.compose.runtime.remember(item.url, hovered) { androidx.compose.runtime.mutableStateOf<Boolean?>(null) }
     val saved = flipped ?: savedInLibrary
-    val needsLayer = everInteracted || hasLightShadow
+    val needsLayer = animating || hasLightShadow
     val body = @Composable {
         Column(
             modifier
@@ -302,10 +304,13 @@ fun PosterCard(
                 }
                 episodeCount(item)?.let { n ->
                     // it fades as the play / add buttons come up in the same corner (half of "6 eps" showed beside the play button)
-                    Box(Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (item.watchedFraction() != null) 10.dp else 6.dp).graphicsLayer { alpha = 1f - infoState.value }) { Overlay(if (n == 1) "1 ep" else "$n eps") }
+                    if (!flat || !hovered) Box(Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (item.watchedFraction() != null) 10.dp else 6.dp)
+                        .then(if (animating) Modifier.graphicsLayer { alpha = 1f - infoState.value } else Modifier)) {
+                        Overlay(if (n == 1) "1 ep" else "$n eps")
+                    }
                 }
                 if (showInfo) {
-                    Box(Modifier.fillMaxSize().graphicsLayer { alpha = infoState.value }) {
+                    Box(Modifier.fillMaxSize().then(if (animating) Modifier.graphicsLayer { alpha = infoState.value } else Modifier)) {
                         Box(Modifier.fillMaxSize().background(CardInfoScrim))
                         CardInfoPanel(item, width, subtitle, owned, saved, onPlay ?: onClick, onClick) {
                             val target = !saved
@@ -509,7 +514,8 @@ private fun BoxScope.ShelfArrows(
 
 @Composable
 private fun ShelfCard(reveals: Boolean, key: Any, index: Int, content: @Composable () -> Unit) {
-    if (!reveals || index > 12) content() else Box(Modifier.reveal("shelf/" + key, index * 45, rise = 18.dp)) { content() }
+    if (!reveals || index > 12 || Appearance.light || Appearance.motion == Motion.Off) content()
+    else Box(Modifier.reveal("shelf/" + key, index * 45, rise = 18.dp)) { content() }
 }
 
 @Composable

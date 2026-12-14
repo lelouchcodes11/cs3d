@@ -191,6 +191,7 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.StartupProfile.mark("application initialised")
     // upstream CloudStreamApp is the SingletonImageLoader.Factory, so the loader exists before any activity
     SingletonImageLoader.setSafe { buildImageLoader(AndroidRuntime.context) }
+    Warmups.startWindow(lightPc)
     // Attach MainActivity synchronously so DesktopBootstrap.activity is non-null before NativeWindow() composes,
     // and run engine startup (outbound clients, TrustStore await, themes/locale, cache, downloads, OAuth) on a background thread.
     DesktopBootstrap.startEngineAsync()

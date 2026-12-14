@@ -39,7 +39,8 @@ fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: B
         ImageRequest.Builder(context)
             .data(url)
             .also { if (inexact) it.precision(coil3.size.Precision.INEXACT) }
-            .also { if (crossfadeMs > 0) it.crossfade(crossfadeMs) }
+            // Zero explicitly overrides the loader's 200 ms default in Light and Motion Off.
+            .crossfade(crossfadeMs)
             .httpHeaders(imageHeadersFor(headers))
             .build()
     }
@@ -108,7 +109,7 @@ internal fun buildSoftImageRequest(
         .memoryCacheKey(if (tiny) "tiny:$url" else "soft:$url")
         .size(if (tiny) coil3.size.Size(10, 14) else coil3.size.Size(40, 60))
         .precision(coil3.size.Precision.INEXACT)
-        .also { if (crossfadeMs > 0) it.crossfade(crossfadeMs) }
+        .crossfade(crossfadeMs)
         .httpHeaders(imageHeadersFor(headers))
         .build()
 }
