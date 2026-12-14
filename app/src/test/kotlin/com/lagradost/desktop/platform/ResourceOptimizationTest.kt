@@ -312,4 +312,15 @@ class ResourceOptimizationTest {
         assertEquals("Sports", channels[0].group)
         assertSame(channels[0].group, channels[1].group, "identical M3U group names should be interned/pooled")
     }
+
+    @Test
+    fun pageHostCacheKeysOnlyPrimaryTopLevelTabs() {
+        assertEquals("tab:Home", com.lagradost.desktop.ui.shell.PageHostCache.cacheKeyFor(com.lagradost.desktop.core.Route.Home))
+        assertEquals("tab:Library", com.lagradost.desktop.ui.shell.PageHostCache.cacheKeyFor(com.lagradost.desktop.core.Route.Library))
+        assertEquals("tab:Search", com.lagradost.desktop.ui.shell.PageHostCache.cacheKeyFor(com.lagradost.desktop.core.Route.Search()))
+        assertEquals("tab:Settings", com.lagradost.desktop.ui.shell.PageHostCache.cacheKeyFor(com.lagradost.desktop.core.Route.Settings()))
+        assertEquals(null, com.lagradost.desktop.ui.shell.PageHostCache.cacheKeyFor(com.lagradost.desktop.core.Route.Search(query = "inception")))
+        assertEquals(null, com.lagradost.desktop.ui.shell.PageHostCache.cacheKeyFor(com.lagradost.desktop.core.Route.Settings(page = "player")))
+        assertEquals(null, com.lagradost.desktop.ui.shell.PageHostCache.cacheKeyFor(com.lagradost.desktop.core.Route.Details("https://example.invalid", "Api", "Title", null)))
+    }
 }

@@ -108,6 +108,9 @@ private fun Page.home(): Page = when (this) {
 /** In the list on the left and on the overview */
 private val Page.listed get() = !hidden && !folded
 
+private val PAGES_BY_SECTION: Map<Section, List<Page>> =
+    Section.entries.associateWith { s -> Page.entries.filter { it.section == s && it.listed } }
+
 /** Lets a preference row (built by upstream code) ask the settings screen to open a page */
 object SettingsNav {
     var page by androidx.compose.runtime.mutableStateOf<String?>(null)
@@ -169,7 +172,8 @@ fun SettingsScreen(route: Route.Settings) {
         searchQuery = query
         scroll.scrollTo(0)
     }
-    if (!warming) {
+    val pageActive = com.lagradost.desktop.ui.shell.LocalPageActive.current
+    if (!warming && pageActive) {
         androidx.compose.runtime.DisposableEffect(entryId) {
             val unregister = Navigator.registerBackInterceptor(
                 enabled = { query.isNotBlank() || page != page.home() },
@@ -202,8 +206,10 @@ fun SettingsScreen(route: Route.Settings) {
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxWidth < 800.dp
+        val sidebarWidth = if (compact) 220.dp else 290.dp
+        val overviewColumns = if ((maxWidth - sidebarWidth - 48.dp).coerceAtMost(940.dp) >= 620.dp) 2 else 1
         Row(Modifier.fillMaxSize().padding(top = TopBarHeight)) {
-            Column(Modifier.width(if (compact) 220.dp else 290.dp).fillMaxHeight().padding(start = 20.dp, end = 8.dp, top = 12.dp)) {
+            Column(Modifier.width(sidebarWidth).fillMaxHeight().padding(start = 20.dp, end = 8.dp, top = 12.dp)) {
                 AccountHeader()
                 Box(Modifier.height(12.dp))
                 TextBox(
@@ -212,7 +218,7 @@ fun SettingsScreen(route: Route.Settings) {
                     Modifier.fillMaxWidth(),
                     placeholder = "Search settings",
                     leadingIcon = Icons.Search,
-                    focusRequester = if (warming) null else com.lagradost.desktop.ui.shell.ShellState.settingsSearchFocus,
+                    focusRequester = if (warming || !pageActive) null else com.lagradost.desktop.ui.shell.ShellState.settingsSearchFocus,
                 )
                 Box(Modifier.height(12.dp))
                 // a long list scrolls inside its own column: a short window must still reach About
@@ -223,7 +229,7 @@ fun SettingsScreen(route: Route.Settings) {
                     row(Page.Overview)()
                     for (section in Section.entries) {
                         SectionCaption(section.title)
-                        Page.entries.filter { it.section == section && it.listed }.forEach { row(it)() }
+                        PAGES_BY_SECTION[section].orEmpty().forEach { row(it)() }
                     }
                 }
             }
@@ -243,7 +249,7 @@ fun SettingsScreen(route: Route.Settings) {
                             label = "settings page",
                         ) { target ->
                             Column(Modifier.fillMaxWidth()) {
-                                if (target == "search") SearchResults(searchQuery) else PageContent(target as Page)
+                                if (target == "search") SearchResults(searchQuery) else PageContent(target as Page, overviewColumns)
                             }
                         }
                     }
@@ -256,7 +262,7 @@ fun SettingsScreen(route: Route.Settings) {
 }
 
 @Composable
-private fun PageContent(page: Page) {
+private fun PageContent(page: Page, overviewColumns: Int = 2) {
     // a page reached from another one: the way back to it over the title
     page.home().takeIf { it != page }?.let { home ->
         Button(home.title, { SettingsNav.page = home.id }, kind = com.lagradost.desktop.ui.fluent.ButtonKind.Subtle, icon = Icons.ChevronLeft, modifier = Modifier.padding(bottom = 4.dp))
@@ -265,7 +271,7 @@ private fun PageContent(page: Page) {
     Box(Modifier.padding(bottom = 22.dp, top = 4.dp)) { com.lagradost.desktop.ui.fluent.PageHeader(if (page == Page.Overview) "Settings" else page.title) }
     androidx.compose.runtime.CompositionLocalProvider(LocalSettingsTint provides if (page == Page.Overview) Color.Unspecified else Color(page.tint)) {
         when (page) {
-            Page.Overview -> OverviewPage()
+            Page.Overview -> OverviewPage(overviewColumns)
             // a service that says it is down (or no longer accepts the sign-in) is said at the top of the page where it is signed in
             Page.Accounts -> { OutageNotices(); GroupList(groupsOf(page)) }
             Page.Stremio -> StremioPage()
@@ -322,7 +328,7 @@ internal fun quickItems(): List<SettingItem> {
 }
 
 @Composable
-private fun OverviewPage() {
+private fun OverviewPage(columns: Int) {
     val c = Fluent.colors
     val quick = quickItems()
     UpdateNotice()
@@ -333,15 +339,13 @@ private fun OverviewPage() {
     }
     for (section in Section.entries) {
         FText(section.title, style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val columns = if (maxWidth >= 620.dp) 2 else 1
-            val tiles = Page.entries.filter { it.section == section && it.listed }
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                tiles.chunked(columns).forEach { rowTiles ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        rowTiles.forEach { t -> CategoryTile(t.title, t.about, t.glyph, Color(t.tint), Modifier.weight(1f)) { SettingsNav.page = t.id } }
-                        repeat(columns - rowTiles.size) { Box(Modifier.weight(1f)) }
-                    }
+        val tiles = PAGES_BY_SECTION[section].orEmpty()
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val rows = remember(tiles, columns) { tiles.chunked(columns) }
+            rows.forEach { rowTiles ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    rowTiles.forEach { t -> CategoryTile(t.title, t.about, t.glyph, Color(t.tint), Modifier.weight(1f)) { SettingsNav.page = t.id } }
+                    repeat(columns - rowTiles.size) { Box(Modifier.weight(1f)) }
                 }
             }
         }

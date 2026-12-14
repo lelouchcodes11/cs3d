@@ -180,7 +180,8 @@ private fun HomeScrollTopBarOverlay(listState: androidx.compose.foundation.lazy.
 fun HomeScreen() {
     val vm = appVm<HomeViewModel>()
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
-    if (!warming) {
+    val pageActive = com.lagradost.desktop.ui.shell.LocalPageActive.current
+    if (!warming && pageActive) {
         androidx.compose.runtime.DisposableEffect(Route.Home) {
             val unregister = Navigator.registerRetryHandler(Route.Home) {
                 HomeLayout.clearMixedCache()

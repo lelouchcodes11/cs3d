@@ -56,13 +56,29 @@ fun rememberComposeAhead(step: Dp = 450.dp): State<Dp>? {
     val smooth = Appearance.highPerformance
     if (!shouldComposeAhead()) return null
     val ahead = remember { mutableStateOf(0.dp) }
-    LaunchedEffect(smooth) {
-        // after the page's first frames and its pictures, in steps so that the extra composition does not come as one long frame
-        delay(if (smooth) 900 else 1500)
-        ahead.value = step
-        delay(600)
-        ahead.value = step * 2
-        if (smooth) { delay(600); ahead.value = step * 3; delay(600); ahead.value = step * 4 }
+    val policy = LocalUiMotionPolicy.current
+    LaunchedEffect(smooth, policy.windowActive) {
+        if (!policy.windowActive) return@LaunchedEffect
+        suspend fun waitQuiet(baseMs: Long) {
+            delay(baseMs)
+            while (System.currentTimeMillis() - InputMode.lastInputAt < 400L) {
+                delay(200L)
+            }
+        }
+        // Step in half-step increments while the user is not actively scrolling so look-ahead never hitches a scroll frame
+        val half = step * 0.5f
+        val targets = if (smooth) {
+            listOf(half, step, step * 1.5f, step * 2f, step * 3f, step * 4f)
+        } else {
+            listOf(half, step, step * 1.5f, step * 2f)
+        }
+        var first = true
+        for (target in targets) {
+            if (ahead.value >= target) continue
+            waitQuiet(if (first) (if (smooth) 900L else 1500L) else 350L)
+            first = false
+            ahead.value = target
+        }
     }
     return ahead
 }

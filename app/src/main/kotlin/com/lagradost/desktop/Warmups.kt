@@ -43,6 +43,30 @@ object Warmups {
                 JcefRuntime.startAsync()
             }
         }
+        // Pre-warm Coil's SingletonImageLoader (DiskCache + OkHttp + MemoryCache) + default profile avatar
+        // + screen class definitions off EDT immediately so first visits never stall the UI thread.
+        ioSafe {
+            runCatching { coil3.SingletonImageLoader.get(coil3.PlatformContext.INSTANCE) }
+            runCatching {
+                val acc = DataStoreHelper.getCurrentAccount()
+                val defaultIcon = com.lagradost.desktop.ui.shell.ProfileIconCatalog.defaultFor(acc?.keyIndex ?: 0).id
+                com.lagradost.desktop.ui.shell.ProfileIconLoader.loadAsync(defaultIcon)
+            }
+            val cl = Warmups::class.java.classLoader
+            for (name in listOf(
+                "com.lagradost.desktop.ui.screens.search.SearchScreenKt",
+                "com.lagradost.desktop.ui.screens.library.LibraryScreenKt",
+                "com.lagradost.desktop.ui.screens.schedule.ScheduleScreenKt",
+                "com.lagradost.desktop.ui.screens.downloads.DownloadsScreenKt",
+                "com.lagradost.desktop.ui.screens.extensions.ExtensionsScreenKt",
+                "com.lagradost.desktop.ui.screens.settings.SettingsScreenKt",
+                "com.lagradost.desktop.ui.screens.details.DetailsScreenKt",
+                "com.lagradost.desktop.ui.screens.explore.ExploreScreenKt",
+                "com.lagradost.desktop.ui.screens.player.PlayerScreenKt",
+            )) {
+                runCatching { Class.forName(name, false, cl) }
+            }
+        }
         ioSafe {
             com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame()
             work()

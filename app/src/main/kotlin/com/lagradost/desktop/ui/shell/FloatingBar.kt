@@ -141,8 +141,8 @@ internal fun FloatingTopBar() {
  */
 @Composable
 internal fun ExtensionSearch(provider: String?) {
-    val warming = LocalWarmup.current
-    if (!warming) {
+    val active = !LocalWarmup.current && LocalPageActive.current
+    if (active) {
         androidx.compose.runtime.DisposableEffect(Unit) {
             val unregister = ShellState.registerExtensionSearchTarget()
             onDispose { unregister() }
@@ -175,9 +175,14 @@ internal fun NavCapsule(
     val c = Fluent.colors
     val items = remember(navItems, footerItems) { navItems + footerItems }
     val selected = items.indexOfFirst { it.id == Navigator.selectedTab.id() }
-    // where each item sits inside the capsule (px), so the pill can glide between them
-    val spots = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
-    val target = spots[selected]
+    // Store measured item bounds in plain arrays so sibling expand/shrink animations never trigger
+    // NavCapsule + 7x CapsuleItem recomposition cascades; only bump selectedSpotVersion when the selected item's rect changes.
+    val spotX = remember(items.size) { FloatArray(items.size) }
+    val spotW = remember(items.size) { FloatArray(items.size) }
+    val spotReady = remember(items.size) { BooleanArray(items.size) }
+    val selectedSpotVersion = remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    selectedSpotVersion.intValue
+    val target = if (selected in items.indices && spotReady[selected]) spotX[selected] to spotW[selected] else null
     val spec = com.lagradost.desktop.ui.fluent.FluentMotion.springSoft<Float>()
     val pillX = animateFloatAsState(target?.first ?: 0f, spec, label = "pillX")
     val pillW = animateFloatAsState(target?.second ?: 0f, spec, label = "pillW")
@@ -234,8 +239,15 @@ internal fun NavCapsule(
                     selected = i == selected,
                     showName = i < navItems.size && (!compact || i == selected),
                     onPlace = { x, w ->
-                        val next = x to w
-                        if (spots[i] != next) spots[i] = next
+                        val changed = !spotReady[i] || spotX[i] != x || spotW[i] != w
+                        if (changed) {
+                            spotX[i] = x
+                            spotW[i] = w
+                            spotReady[i] = true
+                            if (i == selected) {
+                                selectedSpotVersion.intValue++
+                            }
+                        }
                     },
                     onCompose = onItemCompose?.let { cb -> { cb(item.id) } },
                 )
@@ -261,7 +273,7 @@ private fun CapsuleItem(
     val shape = CapsuleItemShape
     val light = !c.dark
     val activeFg = if (Appearance.navAccentPill) c.onButton else Color.White
-    val tint by androidx.compose.animation.animateColorAsState(
+    val tintState = androidx.compose.animation.animateColorAsState(
         if (selected) activeFg else if (light) (if (hovered) c.text else c.textSecondary) else if (hovered) Color(0xE6FFFFFF) else Color(0x99FFFFFF),
         FluentMotion.tweenStd(160), label = "tint",
     )
@@ -277,17 +289,7 @@ private fun CapsuleItem(
                 .padding(horizontal = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NavIcon(item, size = 18.dp, tint = tint)
-            AnimatedVisibility(
-                showName,
-                enter = fadeIn(FluentMotion.tweenIn(200)) + expandHorizontally(FluentMotion.tweenIn(260)),
-                exit = fadeOut(FluentMotion.tweenOut(120)) + shrinkHorizontally(FluentMotion.tweenOut(200)),
-            ) {
-                Row {
-                    Box(Modifier.width(8.dp))
-                    FText(item.label, style = Fluent.type.bodyStrong, color = tint, maxLines = 1, softWrap = false)
-                }
-            }
+            CapsuleItemVisual(item, showName, tintState)
         }
     }
     // names that are not shown (a narrow window, the two utility pages) are in a tip
@@ -295,5 +297,25 @@ private fun CapsuleItem(
     // light pill at the left end (over Home) for every item that shows no name, Settings always
     Box(Modifier.onGloballyPositioned { onPlace(it.positionInParent().x, it.size.width.toFloat()) }) {
         if (showName) body() else Tooltip(item.label) { body() }
+    }
+}
+
+@Composable
+private fun CapsuleItemVisual(
+    item: NavItem,
+    showName: Boolean,
+    tintState: androidx.compose.runtime.State<Color>,
+) {
+    val tint = tintState.value
+    NavIcon(item, size = 18.dp, tint = tint)
+    AnimatedVisibility(
+        showName,
+        enter = fadeIn(FluentMotion.tweenIn(200)) + expandHorizontally(FluentMotion.tweenIn(260)),
+        exit = fadeOut(FluentMotion.tweenOut(120)) + shrinkHorizontally(FluentMotion.tweenOut(200)),
+    ) {
+        Row {
+            Box(Modifier.width(8.dp))
+            FText(item.label, style = Fluent.type.bodyStrong, color = tint, maxLines = 1, softWrap = false)
+        }
     }
 }

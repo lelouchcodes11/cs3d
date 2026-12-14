@@ -66,19 +66,23 @@ fun RemoteImage(
     onSuccess: (() -> Unit)? = null,
 ) {
     val request = rememberImageRequest(url, headers, inexact) ?: return
-    val handleSuccess: ((coil3.compose.AsyncImagePainter.State.Success) -> Unit)? =
+    val handleSuccess: ((coil3.compose.AsyncImagePainter.State.Success) -> Unit)? = remember(onSize, onSuccess) {
         if (onSize != null || onSuccess != null) {
-            { state ->
+            { state: coil3.compose.AsyncImagePainter.State.Success ->
                 onSize?.invoke(state.result.image.width, state.result.image.height)
                 onSuccess?.invoke()
             }
         } else {
             null
         }
+    }
+    val handleError: ((coil3.compose.AsyncImagePainter.State.Error) -> Unit)? = remember(onError) {
+        onError?.let { cb -> { _: coil3.compose.AsyncImagePainter.State.Error -> cb() } }
+    }
     AsyncImage(
         model = request,
         onSuccess = handleSuccess,
-        onError = onError?.let { cb -> { _ -> cb() } },
+        onError = handleError,
         alignment = alignment,
         contentDescription = contentDescription,
         modifier = modifier,

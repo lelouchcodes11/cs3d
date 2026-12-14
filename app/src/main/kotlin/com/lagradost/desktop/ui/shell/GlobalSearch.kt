@@ -62,8 +62,9 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
     val hadFocus = remember { booleanArrayOf(false) }
     val text = ShellState.searchText
     val warming = LocalWarmup.current
+    val pageActive = LocalPageActive.current
 
-    if (!warming) {
+    if (!warming && pageActive) {
         androidx.compose.runtime.DisposableEffect(Unit) {
             val unregister = ShellState.registerSearchFocusTarget()
             onDispose { unregister() }
@@ -72,7 +73,7 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
 
     // Navigation also changes the title bar text. Only an active input observes
     // suggestions and recent searches, so unfocused search updates never recompose the TopBar.
-    val rows: List<Pair<String, Boolean>> = if (focused && !warming) {
+    val rows: List<Pair<String, Boolean>> = if (focused && !warming && pageActive) {
         val suggestions by vm.searchSuggestions.observeAsState()
         val history by vm.currentHistory.observeAsState()
         LaunchedEffect(text) {

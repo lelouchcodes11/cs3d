@@ -55,6 +55,7 @@ object DesktopMemoryTrim {
 
     internal fun trimForMinimized() {
         val coilFreed = runCatching { ImageLoader.trimMemory(keepRatio = 0.0) }.getOrDefault(0L)
+        runCatching { com.lagradost.desktop.ui.shell.PageHostCache.trim() }
         runCatching { ProfileIconLoader.clearCache() }
         runCatching { com.lagradost.desktop.ui.shell.Clips.trimUnpinned() }
         runCatching { com.lagradost.desktop.ui.screens.explore.ExploreClient.trimCache(keep = 0) }
@@ -75,6 +76,7 @@ object DesktopMemoryTrim {
     internal fun trimForPlayback() {
         val keepRatio = if (Appearance.light) 0.0 else 0.25
         val coilFreed = runCatching { ImageLoader.trimMemory(keepRatio = keepRatio) }.getOrDefault(0L)
+        runCatching { com.lagradost.desktop.ui.shell.PageHostCache.trim() }
         runCatching { ProfileIconLoader.clearCache() }
         runCatching { com.lagradost.desktop.ui.shell.Clips.trimUnpinned() }
         runCatching { com.lagradost.desktop.ui.screens.explore.ExploreClient.trimCache(keep = 8) }

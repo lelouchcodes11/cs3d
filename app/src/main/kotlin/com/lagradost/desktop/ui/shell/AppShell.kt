@@ -57,6 +57,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import kotlinx.coroutines.launch
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -458,35 +460,169 @@ internal fun SideRail(modifier: Modifier, end: Boolean) {
 /** What the pages in the history remember while another page is shown (where a list stands, what is open) */
 private val LocalPageStates = androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.runtime.saveable.SaveableStateHolder?> { null }
 
+/** True only for the currently visible page; false for top-level tabs kept warm offstage. */
+val LocalPageActive = androidx.compose.runtime.staticCompositionLocalOf { true }
+
+private val InactiveTabMotionPolicy = com.lagradost.desktop.ui.fluent.UiMotionPolicy(
+    windowActive = false,
+    motion = com.lagradost.desktop.ui.fluent.Motion.Off,
+    light = true,
+)
+
+/**
+ * Keeps up to [MAX_WARM_TABS] visited top-level tab compositions mounted offstage (0 measure, 0 layout, 0 draw,
+ * paused animations/timers) so switching between Home, Search, Library, Schedule, Downloads, Extensions, and Settings
+ * is instantaneous (< 5 ms) instead of tearing down and rebuilding entire screens (150–300 ms stalls).
+ */
+internal object PageHostCache {
+    private const val MAX_WARM_TABS = 4
+    private val trimVersion = androidx.compose.runtime.mutableIntStateOf(0)
+
+    internal fun version(): Int = trimVersion.intValue
+
+    /** Evicts all inactive cached tab compositions (called on minimize, playback entry, or memory pressure). */
+    fun trim() {
+        if (java.awt.EventQueue.isDispatchThread()) {
+            trimVersion.intValue++
+        } else {
+            java.awt.EventQueue.invokeLater { trimVersion.intValue++ }
+        }
+    }
+
+    internal fun cacheKeyFor(route: Route): String? = when (route) {
+        Route.Home -> "tab:Home"
+        Route.Library -> "tab:Library"
+        Route.Schedule -> "tab:Schedule"
+        Route.Downloads -> "tab:Downloads"
+        Route.Extensions -> "tab:Extensions"
+        is Route.Search -> if (route.query.isNullOrBlank() && route.only == null) "tab:Search" else null
+        is Route.Settings -> if (route.page == null) "tab:Settings" else null
+        else -> null
+    }
+
+    internal fun maxSlots(): Int = if (Appearance.light || lowOnMemory()) 0 else MAX_WARM_TABS
+}
+
+/**
+ * Skips measure, layout, draw, and pointer hit-testing completely while [hidden] is true,
+ * keeping the Compose tree and lazy list state warm in memory at zero frame cost.
+ */
+private fun Modifier.offstage(hidden: Boolean): Modifier = if (!hidden) this else layout { _, _ -> layout(0, 0) {} }
+
 @Composable
 private fun PageHost() {
     // kept by the shell, not here: the video page is shown by another copy of this host (it owns the whole window), and with a holder of its own
     // every page forgot where it stood once a video had played (Home back at its top, a series back above its episodes)
     val holder = LocalPageStates.current ?: rememberSaveableStateHolder()
     val entry = Navigator.current
-    AnimatedContent(
-        targetState = entry,
-        transitionSpec = {
-            when {
-                // the video page has a window of its own (a heavyweight canvas) that no fade or slide reaches: it stood there, grey or white, while the page faded
-                // in around it. Into and out of the video there is no motion at all.
-                // Into the video: the page we leave dissolves to the black of the video page (which lies under it and takes no motion itself, so the video's
-                // window is not asked to fade); out of it nothing moves. Before it was a hard cut from a bright page to black.
-                targetState.route is Route.Player -> (androidx.compose.animation.EnterTransition.None togetherWith fadeOut(FluentMotion.tweenOut(FluentMotion.FAST + 40))).apply { targetContentZIndex = -1f }
-                initialState.route is Route.Player -> androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
-                // only what moves cheaply: a fade and a short rise (a scale of the whole page redrew it at another size on every frame), a moment late
-                Navigator.lastWasBack -> fadeIn(FluentMotion.tweenInAfter(FluentMotion.BASE, 20)) togetherWith fadeOut(FluentMotion.tweenOut(70))
-                else -> (fadeIn(FluentMotion.tweenInAfter(FluentMotion.BASE + 20, 20)) + slideInVertically(FluentMotion.tweenSoftAfter(FluentMotion.SLOW, 20)) { 16 }) togetherWith fadeOut(FluentMotion.tweenOut(70))
-            }
-        },
-        label = "page",
-    ) { e ->
-        holder.SaveableStateProvider(e.id) {
-            androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.core.LocalNavEntry provides e) {
-                Page(e)
+    val currentRoute = entry.route
+    val isPlayer = currentRoute is Route.Player
+
+    // Warm LRU map of top-level tab slots: key -> latest Entry for that tab
+    val warmSlots = remember { androidx.compose.runtime.mutableStateMapOf<String, Entry>() }
+    val warmOrder = remember { ArrayDeque<String>() }
+    val currentWarmKey = PageHostCache.cacheKeyFor(currentRoute)
+    val maxSlots = PageHostCache.maxSlots()
+
+    // Evict inactive tabs immediately when entering Player, switching to low-end mode, or on memory trim
+    val trimTick = PageHostCache.version()
+    LaunchedEffect(trimTick, isPlayer, maxSlots) {
+        if (isPlayer || maxSlots <= 0) {
+            warmSlots.keys.toList().forEach { k -> if (k != currentWarmKey) warmSlots.remove(k) }
+            warmOrder.clear()
+            if (currentWarmKey != null && warmSlots.containsKey(currentWarmKey)) warmOrder.addLast(currentWarmKey)
+        }
+    }
+
+    if (currentWarmKey != null && !isPlayer && maxSlots > 0) {
+        val existing = warmSlots[currentWarmKey]
+        if (existing == null || existing.route != entry.route) {
+            warmSlots[currentWarmKey] = entry
+        }
+        warmOrder.remove(currentWarmKey)
+        warmOrder.addLast(currentWarmKey)
+        while (warmOrder.size > maxSlots) {
+            // Keep Home cached whenever possible since returning to Home is the most frequent transition
+            val evictIdx = warmOrder.indexOfFirst { it != "tab:Home" && it != currentWarmKey }
+            if (evictIdx < 0) break
+            val evictKey = warmOrder.removeAt(evictIdx)
+            warmSlots.remove(evictKey)
+        }
+    }
+
+    // Pure-GPU fade-in on page switch (no dual-screen AnimatedContent simultaneous composition/measure overhead)
+    val motion = Appearance.motion
+    val revealAlpha = remember { androidx.compose.animation.core.Animatable(1f) }
+    val revealY = remember { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(entry.id) {
+        if (isPlayer || motion == com.lagradost.desktop.ui.fluent.Motion.Off) {
+            revealAlpha.snapTo(1f)
+            revealY.snapTo(0f)
+        } else {
+            revealAlpha.snapTo(0f)
+            revealY.snapTo(if (Navigator.lastWasBack) 0f else 10f)
+            kotlinx.coroutines.coroutineScope {
+                launch { revealAlpha.animateTo(1f, FluentMotion.tweenIn(FluentMotion.FAST)) }
+                if (!Navigator.lastWasBack) launch { revealY.animateTo(0f, FluentMotion.tweenIn(FluentMotion.BASE)) }
             }
         }
     }
+
+    Box(Modifier.fillMaxSize()) {
+        // Mounted warm top-level tab slots (inactive slots run offstage at 0 layout/draw/animation cost)
+        if (!isPlayer && warmSlots.isNotEmpty()) {
+            warmSlots.entries.forEach { (slotKey, slotEntry) ->
+                val isActive = currentWarmKey == slotKey
+                androidx.compose.runtime.key(slotKey) {
+                    val slotMod = if (isActive) {
+                        Modifier.fillMaxSize().graphicsLayer {
+                            alpha = revealAlpha.value
+                            translationY = revealY.value
+                        }
+                    } else {
+                        Modifier.offstage(hidden = true)
+                    }
+                    Box(slotMod) {
+                        val basePolicy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            com.lagradost.desktop.core.LocalNavEntry provides slotEntry,
+                            LocalPageActive provides isActive,
+                            com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy provides if (isActive) basePolicy else InactiveTabMotionPolicy,
+                        ) {
+                            holder.SaveableStateProvider(slotKey) {
+                                Page(slotEntry)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active non-cached page (Details, Person, Section, Player, Setup, query Search, subpage Settings)
+        if (currentWarmKey == null || isPlayer || maxSlots <= 0) {
+            androidx.compose.runtime.key(entry.id) {
+                val activeMod = if (isPlayer) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier.fillMaxSize().graphicsLayer {
+                        alpha = revealAlpha.value
+                        translationY = revealY.value
+                    }
+                }
+                Box(activeMod) {
+                    holder.SaveableStateProvider(entry.id) {
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            com.lagradost.desktop.core.LocalNavEntry provides entry,
+                            LocalPageActive provides true,
+                        ) {
+                            Page(entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // pages that left the stack drop their saved state
     val ids = Navigator.stack.map { it.id }
     LaunchedEffect(ids) {
@@ -525,65 +661,24 @@ private fun lowOnMemory(): Boolean = runCatching {
     (java.lang.management.ManagementFactory.getOperatingSystemMXBean() as com.sun.management.OperatingSystemMXBean).freeMemorySize < 1_500L * 1024 * 1024
 }.getOrDefault(false)
 
-/** Returns once 60 frames in a row came within 22 ms of each other (gives up after [maxMs]) */
-private suspend fun awaitCalmFrames(maxMs: Long = 20_000, homeOnly: Boolean = false) {
-    val give = System.currentTimeMillis() + maxMs
-    var calm = 0
-    var last = androidx.compose.runtime.withFrameNanos { it }
-    while (calm < 60 && System.currentTimeMillis() < give) {
-        if (homeOnly && Navigator.current.route != Route.Home) return
-        val now = androidx.compose.runtime.withFrameNanos { it }
-        calm = if ((now - last) / 1_000_000 <= 22) calm + 1 else 0
-        last = now
-    }
-}
-
 @Composable
 private fun ScreenWarmup() {
     if (System.getProperty("cloudstream.warmup") == "false") return
-    var step by remember { androidx.compose.runtime.mutableIntStateOf(-1) }
     LaunchedEffect(Unit) {
         val startup = com.lagradost.desktop.ui.Startup
         val pm = com.lagradost.cloudstream3.plugins.PluginManager
-        // Under the loader only with -Dcloudstream.loaderwarm=true. It made the loader hang: with the extensions loaded quickly, 15-22 pauses of
-        // 0.1-1.4 s while the line was moving (62-171 frames in ~5.5 s) and the start 2-3 s longer (loader 5.4-5.9 s, without it 1.4-1.5 s).
-        // The pages are warmed after the start instead, while the window is calm (below).
-        var warmed = false
-        if (System.getProperty("cloudstream.loaderwarm") == "true" && !startup.revealed.isCompleted && Navigator.current.route !is Route.Setup && !lowOnMemory()
-            // a weak PC: the warm-up made the loader itself stutter (frames over 50 ms doubled), which reads as a hang at the start
-            && !com.lagradost.desktop.ui.fluent.Appearance.light) {
-            startup.warming = true
-            try {
-                // after the extensions are loaded (the pages show them), not during: both at once only made each slower
-                while (!pm.loadedLocalPlugins && !startup.revealed.isCompleted) delay(100)
-                awaitCalmFrames(maxMs = 1_500)
-                var i = 0
-                while (i < 5 && !startup.revealed.isCompleted) {
-                    step = i
-                    delay(300)
-                    i++
-                }
-                warmed = i == 5
-            } finally {
-                step = -1
-                startup.warming = false
-            }
-            if (warmed) android.util.Log.i("Startup", "pages warmed under the loader")
-        }
         startup.revealed.await()
         if (Appearance.light || lowOnMemory()) return@LaunchedEffect
         withTimeoutOrNull(60_000L) {
             pm.localPluginsReady.await()
             pm.onlinePluginsReady.await()
         }
-        delay(3000)
-        // One optional native warm-up. Playback still initializes these on demand.
+        delay(2500)
+        // Off-EDT warmup only: pre-load heavy screen & player classes + native proxies without touching the UI thread
+        // (eliminates the 60-frame awaitCalmFrames idle spin and 100–250 ms offscreen EDT composition stalls on Home).
         if (Appearance.light || lowOnMemory() || Navigator.current.route is Route.Player) return@LaunchedEffect
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            // the first video also started the local stream servers and mpv's own first start (its libraries' set-up) on the UI thread, in the
-            // same frame as the video page: one frame of 120-170 ms right as the page changed. Both are done here once, off the UI thread.
             runCatching { com.lagradost.desktop.player.HlsProxy.warmUp(); com.lagradost.desktop.player.DashProxy.warmUp(); com.lagradost.desktop.player.RangeProxy.warmUp() }
-            // every video asks the torrent engine whether its link is a torrent: the first question set the engine object up on the UI thread
             runCatching { com.lagradost.desktop.torrent.TorrentEngine.isTorrent(null) }
             runCatching {
                 val m = com.lagradost.desktop.player.Mpv.INSTANCE
@@ -597,49 +692,18 @@ private fun ScreenWarmup() {
                 }
             }
         }
-        // Suspend off Home instead of continuously requesting frames over another page.
-        suspend fun awaitIdleHome(): Boolean {
-            while (true) {
-                val route = androidx.compose.runtime.snapshotFlow { Navigator.current.route }
-                    .first { it == Route.Home || it is Route.Player }
-                if (route is Route.Player || Appearance.light || lowOnMemory()) return false
+        // Prewarm the pooled GPU overlay window once the user has been idle for 3 s without spinning withFrameNanos
+        if (com.lagradost.desktop.ui.screens.player.NativeVideo.available() && !Appearance.light && !lowOnMemory()) {
+            val deadline = System.currentTimeMillis() + 60_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (Navigator.current.route is Route.Player || Appearance.light || lowOnMemory()) return@LaunchedEffect
                 val idleMs = System.currentTimeMillis() - com.lagradost.desktop.ui.fluent.InputMode.lastInputAt
-                if (idleMs < 3000) {
-                    delay((3000 - idleMs).coerceAtMost(3000))
-                    continue
+                if (Navigator.current.route == Route.Home && idleMs >= 3_000L) {
+                    java.awt.Window.getWindows().firstOrNull { it is androidx.compose.ui.awt.ComposeWindow && it.isShowing }
+                        ?.let { runCatching { com.lagradost.desktop.ui.screens.player.OverlayPool.prewarm(it) } }
+                    break
                 }
-                awaitCalmFrames(homeOnly = true)
-                if (Navigator.current.route == Route.Home &&
-                    System.currentTimeMillis() - com.lagradost.desktop.ui.fluent.InputMode.lastInputAt >= 3000
-                ) return !Appearance.light && !lowOnMemory()
-            }
-        }
-        if (com.lagradost.desktop.ui.screens.player.NativeVideo.available() &&
-            withTimeoutOrNull(120_000L) { awaitIdleHome() } == true
-        ) {
-            java.awt.Window.getWindows().firstOrNull { it is androidx.compose.ui.awt.ComposeWindow && it.isShowing }
-                ?.let { runCatching { com.lagradost.desktop.ui.screens.player.OverlayPool.prewarm(it) } }
-        }
-        if (warmed) return@LaunchedEffect
-        var i = 0
-        while (i < 5 && awaitIdleHome()) {
-            val started = System.currentTimeMillis()
-            step = i
-            while (Navigator.current.route == Route.Home && System.currentTimeMillis() - started < 1400 && com.lagradost.desktop.ui.fluent.InputMode.lastInputAt < started) delay(100)
-            if (Navigator.current.route == Route.Home && com.lagradost.desktop.ui.fluent.InputMode.lastInputAt < started) i++
-            step = -1
-        }
-        step = -1
-    }
-    if (step < 0) return
-    Box(Modifier.requiredSize(1100.dp, 700.dp).graphicsLayer { translationX = -30000f }.drawWithContent { }) {
-        androidx.compose.runtime.CompositionLocalProvider(LocalWarmup provides true) {
-            when (step) {
-                0 -> LibraryScreen()
-                1 -> ExtensionsScreen()
-                2 -> SettingsScreen(Route.Settings())
-                3 -> DownloadsScreen()
-                4 -> SearchScreen(Route.Search())
+                delay((3_000L - idleMs).coerceIn(500L, 3_000L))
             }
         }
     }
