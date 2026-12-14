@@ -52,12 +52,13 @@ fun Modifier.reveal(key: Any, delayMs: Int = 0, rise: Dp = 10.dp): Modifier {
     LaunchedEffect(key) {
         // Scale the stagger with the same motion preference as the fade.
         delay(FluentMotion.ms(delayMs.coerceIn(0, 80)).toLong())
-        progress.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
+        progress.animateTo(1f, FluentMotion.tweenIn(225))
         pending = false
     }
+    val slide = Appearance.motion == Motion.Full
     return this.graphicsLayer {
         alpha = progress.value
-        translationY = (1f - progress.value) * rise.coerceAtMost(10.dp).toPx()
+        translationY = if (slide) (1f - progress.value) * rise.coerceAtMost(10.dp).toPx() else 0f
         compositingStrategy = CompositingStrategy.ModulateAlpha
     }
 }

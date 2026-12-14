@@ -550,18 +550,21 @@ private fun PageHost() {
     }
 
     val animatePage = !isPlayer && !Appearance.light && Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
-    val revealAlpha = remember { androidx.compose.animation.core.Animatable(1f) }
-    val revealY = remember { androidx.compose.animation.core.Animatable(0f) }
-    if (animatePage) {
-        LaunchedEffect(entry.id) {
-            revealAlpha.snapTo(0f)
-            revealY.snapTo(if (Navigator.lastWasBack) 0f else 10f)
-            kotlinx.coroutines.coroutineScope {
-                launch { revealAlpha.animateTo(1f, FluentMotion.tweenIn(FluentMotion.FAST)) }
-                if (!Navigator.lastWasBack) launch { revealY.animateTo(0f, FluentMotion.tweenIn(FluentMotion.BASE)) }
-            }
+    // Seed the first frame before layout. Resetting opacity from a launched effect flashed the
+    // new page at full brightness and then blanked it, especially during rapid tab switches.
+    val pageModifier = if (animatePage) {
+        val progress = remember(entry.id) { androidx.compose.animation.core.Animatable(0f) }
+        val back = remember(entry.id) { Navigator.lastWasBack }
+        val slide = !back && Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Full
+        LaunchedEffect(progress) {
+            progress.animateTo(1f, FluentMotion.tweenIn(if (back) 160 else 235))
         }
-    }
+        Modifier.fillMaxSize().graphicsLayer {
+            val p = progress.value
+            alpha = 0.68f + 0.32f * p
+            translationY = if (slide) (1f - p) * 7.dp.toPx() else 0f
+        }
+    } else Modifier.fillMaxSize()
 
     Box(Modifier.fillMaxSize()) {
         // Mounted warm top-level tab slots (inactive slots run offstage at 0 layout/draw/animation cost)
@@ -569,16 +572,7 @@ private fun PageHost() {
             warmSlots.entries.forEach { (slotKey, slotEntry) ->
                 val isActive = currentWarmKey == slotKey
                 androidx.compose.runtime.key(slotKey) {
-                    val slotMod = if (isActive && !animatePage) {
-                        Modifier.fillMaxSize()
-                    } else if (isActive) {
-                        Modifier.fillMaxSize().graphicsLayer {
-                            alpha = revealAlpha.value
-                            translationY = revealY.value
-                        }
-                    } else {
-                        Modifier.offstage(hidden = true)
-                    }
+                    val slotMod = if (isActive) pageModifier else Modifier.offstage(hidden = true)
                     Box(slotMod) {
                         val basePolicy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
                         androidx.compose.runtime.CompositionLocalProvider(
@@ -598,15 +592,7 @@ private fun PageHost() {
         // Active non-cached page (Details, Person, Section, Player, Setup, query Search, subpage Settings)
         if (currentWarmKey == null || isPlayer || maxSlots <= 0) {
             androidx.compose.runtime.key(entry.id) {
-                val activeMod = if (!animatePage) {
-                    Modifier.fillMaxSize()
-                } else {
-                    Modifier.fillMaxSize().graphicsLayer {
-                        alpha = revealAlpha.value
-                        translationY = revealY.value
-                    }
-                }
-                Box(activeMod) {
+                Box(pageModifier) {
                     holder.SaveableStateProvider(entry.id) {
                         androidx.compose.runtime.CompositionLocalProvider(
                             com.lagradost.desktop.core.LocalNavEntry provides entry,

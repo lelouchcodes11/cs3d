@@ -10,6 +10,7 @@ import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.ContextImpl
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -84,7 +85,11 @@ class OnlinePluginReadinessTest {
     @Test
     fun updateAllOnlinePluginsAndLoadThemSignalsReadinessBeforeBackgroundDelay() = withCleanOnlinePluginState {
         val events = Collections.synchronizedList(mutableListOf<Boolean>())
-        val listener: (Boolean) -> Unit = { forceReload -> events.add(forceReload) }
+        val notified = CompletableDeferred<Unit>()
+        val listener: (Boolean) -> Unit = { forceReload ->
+            events.add(forceReload)
+            notified.complete(Unit)
+        }
         afterPluginsLoadedEvent += listener
         val updateJob = launch(Dispatchers.Default) {
             PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_updateAllOnlinePluginsAndLoadThem(DesktopBootstrap.activity)
@@ -93,6 +98,9 @@ class OnlinePluginReadinessTest {
             val started = System.currentTimeMillis()
             withTimeout(1_500L) {
                 PluginManager.onlinePluginsReady.await()
+                // Readiness is signalled just before listener dispatch on the loader thread.
+                // Wait for both under the same startup deadline before checking the event list.
+                notified.await()
             }
             val elapsed = System.currentTimeMillis() - started
 

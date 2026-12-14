@@ -745,13 +745,13 @@ object Appearance {
 /** Motion tokens: WinUI-like curves, durations scaled (or switched off) by [Appearance.motion] */
 object FluentMotion {
     /** decelerate: things that arrive */
-    val enter: Easing = CubicBezierEasing(0.1f, 0.9f, 0.2f, 1f)
+    val enter: Easing = CubicBezierEasing(0.16f, 0.55f, 0.28f, 1f)
 
     /** accelerate: things that leave */
     val exit: Easing = CubicBezierEasing(0.7f, 0f, 1f, 0.5f)
 
     /** standard point to point */
-    val standard: Easing = CubicBezierEasing(0.55f, 0.55f, 0f, 1f)
+    val standard: Easing = CubicBezierEasing(0.3f, 0f, 0.2f, 1f)
 
     fun ms(base: Int): Int = (base * Appearance.motion.factor).toInt()
 

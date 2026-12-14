@@ -90,9 +90,8 @@ internal fun SkinTopBar(spec: SkinSpec) {
             },
     ) {
         // a narrow window (half a screen, a snapped one): the mark instead of the name, then icons instead of the links
-        // the extension search opened as a box takes room: the bar then keeps its short form up to 1500 dp
         val searching = onHome && ShellState.homeSearchOpen
-        val narrow = maxWidth < 1040.dp || (searching && maxWidth < 1500.dp)
+        val narrow = maxWidth < 1040.dp
         val tiny = maxWidth < 780.dp
         Row(Modifier.fillMaxSize().padding(start = if (narrow) 4.dp else 24.dp, end = if (narrow) 12.dp else 36.dp), verticalAlignment = Alignment.CenterVertically) {
             if (!WinChrome.windowedBar) {
@@ -106,15 +105,15 @@ internal fun SkinTopBar(spec: SkinSpec) {
                 for (id in spec.links) SkinLink(spec, item(id), iconOnly = tiny)
             }
             Box(Modifier.weight(1f))
-            if (onHome) {
-                if (!narrow && !searching) ShellState.homeActions?.let { a ->
+            if (onHome && !searching) {
+                if (!narrow) ShellState.homeActions?.let { a ->
                     IconButton(Icons.Refresh, a.reload, Modifier.noWindowDrag("skinReload"), tooltip = "Reload the home page", kind = ButtonKind.Subtle, size = 36.dp, tint = Color.White)
                     Box(Modifier.width(2.dp))
                 }
                 ProviderSelector(Modifier.widthIn(max = if (narrow) 150.dp else 200.dp).noWindowDrag("skinProvider"))
                 Box(Modifier.width(8.dp))
             }
-            SkinSearch(onHome)
+            SkinSearch(onHome, if (tiny) 160.dp else if (narrow) 200.dp else 252.dp)
             Box(Modifier.width(2.dp))
             val schedule = item("schedule")
             if (!searching) Tooltip("Notifications and new episodes") {
@@ -131,9 +130,9 @@ internal fun SkinTopBar(spec: SkinSpec) {
 
 /** Home: the search of the extension that is shown there opens as a box (the same one as the floating bar's); elsewhere the search page */
 @Composable
-private fun SkinSearch(onHome: Boolean) {
+private fun SkinSearch(onHome: Boolean, fieldWidth: androidx.compose.ui.unit.Dp) {
     val provider = if (onHome) selectedHomeProvider() else null
-    if (provider != null) ExtensionSearch(provider)
+    if (provider != null) ExtensionSearch(provider, fieldWidth)
     else IconButton(Icons.Search, { Navigator.goTab(Tab.Search) }, Modifier.noWindowDrag("skinSearch"), tooltip = "Search (Ctrl+K)", kind = ButtonKind.Subtle, size = 36.dp, iconSize = 18.dp, tint = Color.White)
 }
 

@@ -187,27 +187,6 @@ fun SearchScreen(route: Route.Search) {
     }
 
 
-    val current by vm.currentSearch.observeAsState()
-    val response by vm.searchResponse.observeAsState()
-    val history by vm.currentHistory.observeAsState()
-    val progress by vm.progress.observeAsState()
-    val loading = response is Resource.Loading
-    val pending = progress?.pending.orEmpty()
-    val total = progress?.total ?: 0
-    // a search made while extensions are still loading finds nothing in the ones that are not there yet: when more of them have loaded
-    // and the page is still empty, ask again (every extension that loads raises the event, hence the wait)
-    var loadedEpoch by remember { mutableStateOf(0) }
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        // afterPluginsLoadedEvent fires on background worker threads; bump Compose state on the UI thread
-        val onLoaded: (Boolean) -> Unit = { java.awt.EventQueue.invokeLater { loadedEpoch++ } }
-        com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent += onLoaded
-        onDispose { com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent -= onLoaded }
-    }
-    LaunchedEffect(loadedEpoch) {
-        if (loadedEpoch == 0 || query.length <= 1) return@LaunchedEffect
-        kotlinx.coroutines.delay(2_000)
-        if (response !is Resource.Loading && current.orEmpty().values.none { it.list.isNotEmpty() }) run()
-    }
     val validTypes = remember(route.nonce) {
         DesktopBootstrap.activityOrNull()?.let { runCatching { it.filterProviderByPreferredMedia().flatMap { api -> api.supportedTypes }.distinct().filter { t -> t != TvType.Torrent }.sorted() }.getOrNull() }.orEmpty()
     }
@@ -219,11 +198,30 @@ fun SearchScreen(route: Route.Search) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val cardWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)
         if (query.isEmpty()) {
+            val history by vm.currentHistory.observeAsState()
             HistoryPage(history.orEmpty(), vm, validTypes, types, cardWidth, maxWidth) { types = it; DataStoreHelper.searchPreferenceTags = it }
             return@BoxWithConstraints
         }
-        LaunchedEffect(query) {
-            com.lagradost.desktop.ui.shell.ShellState.searchText = query
+        // The cached Explore page must not observe every progress tick of another tab's search.
+        val current by vm.currentSearch.observeAsState()
+        val response by vm.searchResponse.observeAsState()
+        val progress by vm.progress.observeAsState()
+        val loading = response is Resource.Loading
+        val pending = progress?.pending.orEmpty()
+        val total = progress?.total ?: 0
+        // Retry an empty search once newly loaded extensions have settled.
+        if (query.length > 1 && pageActive && !warming) {
+            var loadedEpoch by remember(query) { mutableStateOf(0) }
+            androidx.compose.runtime.DisposableEffect(query) {
+                val onLoaded: (Boolean) -> Unit = { java.awt.EventQueue.invokeLater { loadedEpoch++ } }
+                com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent += onLoaded
+                onDispose { com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent -= onLoaded }
+            }
+            LaunchedEffect(query, loadedEpoch) {
+                if (loadedEpoch == 0) return@LaunchedEffect
+                kotlinx.coroutines.delay(2_000)
+                if (response !is Resource.Loading && current.orEmpty().values.none { it.list.isNotEmpty() }) run()
+            }
         }
         val homeProvider = com.lagradost.desktop.ui.shell.selectedHomeProvider()
         val pinnedNames = com.lagradost.desktop.net.ExtensionPriority.names
@@ -367,7 +365,9 @@ private fun ResultsHeader(
         // the looks whose bar has no search box (the floating bar, the dock, the skins) show one here: the search is changed where its results are
         if (!com.lagradost.desktop.ui.shell.barHasSearchBox()) {
             Box(Modifier.height(12.dp))
-            com.lagradost.desktop.ui.shell.GlobalSearchBox(Modifier.fillMaxWidth().widthIn(max = 560.dp), only = only)
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                com.lagradost.desktop.ui.shell.GlobalSearchBox(Modifier.widthIn(max = landingWidth).fillMaxWidth(), only = only)
+            }
         }
         Box(Modifier.height(14.dp))
         // a slot of fixed height, so nothing below moves when the search ends
@@ -476,7 +476,7 @@ private fun NoResults(query: String, again: () -> Unit = {}) {
     else com.lagradost.desktop.ui.fluent.EmptyState(Icons.Search, "No results for “$query”", "Check the spelling, pick more extensions, or try fewer filters.")
 }
 
-private val landingWidth = 680.dp
+private val landingWidth = 760.dp
 
 /** The kinds of title to search in, in a small window: the Search page itself stays clean until a search is made */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -521,16 +521,15 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
     val pageState = rememberLazyListState()
     val compactPage = if (filters.compact) com.lagradost.desktop.ui.screens.explore.rememberCompactPage(filters, rows, width) else null
     // Keep the field mounted for Ctrl+K, including when the collection is scrolled far down.
-    Column(Modifier.fillMaxSize().padding(top = TopBarHeight + 12.dp)) {
+    Column(Modifier.fillMaxSize().padding(top = TopBarHeight + 14.dp)) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 16.dp),
+            Modifier.align(Alignment.CenterHorizontally)
+                .padding(horizontal = if (width < 680.dp) 18.dp else gutter)
+                .widthIn(max = landingWidth).fillMaxWidth().padding(bottom = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (width >= 680.dp) {
-                FText("Explore", Modifier.weight(1f), style = Fluent.type.title, maxLines = 1)
-            }
-            Box(if (width >= 680.dp) Modifier.width((width * 0.56f).coerceAtMost(landingWidth)) else Modifier.weight(1f)) {
+            Box(Modifier.weight(1f)) {
                 SearchDraft(focus)
             }
             if (validTypes.isNotEmpty()) {
@@ -585,9 +584,9 @@ internal fun SearchField(text: String, onText: (String) -> Unit, focus: androidx
     val c = Fluent.colors
     var focused by remember { mutableStateOf(false) }
     val shape = com.lagradost.desktop.ui.fluent.FluentShapes.pill
-    val borderState = androidx.compose.animation.animateColorAsState(if (focused) c.text.copy(alpha = 0.72f) else c.stroke, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(com.lagradost.desktop.ui.fluent.FluentMotion.FAST))
+    val borderState = androidx.compose.animation.animateColorAsState(if (focused) c.text.copy(alpha = 0.48f) else c.stroke, FluentMotion.tweenStd(FluentMotion.BASE))
     Row(
-        Modifier.fillMaxWidth().height(44.dp)
+        Modifier.fillMaxWidth().height(48.dp)
             .clip(shape).background(c.card, shape)
             .hairBorder(shape) { borderState.value }
             .padding(start = 20.dp, end = 6.dp),
@@ -601,12 +600,15 @@ internal fun SearchField(text: String, onText: (String) -> Unit, focus: androidx
                 text, onText,
                 Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused }
                     .onPreviewKeyEvent { e ->
-                        if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown ||
-                            (e.key != androidx.compose.ui.input.key.Key.Enter && e.key != androidx.compose.ui.input.key.Key.NumPadEnter)
-                        ) return@onPreviewKeyEvent false
+                        if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        if (e.key == androidx.compose.ui.input.key.Key.Escape && text.isNotEmpty()) {
+                            onText("")
+                            return@onPreviewKeyEvent true
+                        }
+                        if (e.key != androidx.compose.ui.input.key.Key.Enter && e.key != androidx.compose.ui.input.key.Key.NumPadEnter) return@onPreviewKeyEvent false
                         if (text.isNotBlank()) onSubmit(text)
                         true
-                    },
+                    }.padding(vertical = 10.dp),
                 singleLine = true,
                 textStyle = Fluent.type.bodyLarge.copy(color = c.text),
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(c.text),

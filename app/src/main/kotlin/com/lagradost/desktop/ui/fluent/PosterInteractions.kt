@@ -71,17 +71,17 @@ internal fun rememberPosterMotion(hovered: Boolean, pressed: Boolean, skin: Bool
     if (Appearance.light || Appearance.motion == Motion.Off) return null
     var current by remember { mutableStateOf<PosterMotion?>(null) }
     if (!hovered && !pressed && current == null) return null
-    val zoom = hovered && Appearance.hoverZoomOn
+    val zoom = hovered && Appearance.hoverZoomOn && Appearance.motion == Motion.Full
     LaunchedEffect(hovered, pressed, zoom, Appearance.motion) {
         val motion = current ?: PosterMotion().also { current = it }
         val target = when {
             pressed -> if (skin) 0.98f else 0.985f
-            zoom -> if (skin) 1.1f else 1.035f
+            zoom -> if (skin) 1.06f else 1.035f
             else -> 1f
         }
         coroutineScope {
             if (motion.lift.value != target) launch {
-                motion.lift.animateTo(target, if (skin) FluentMotion.springSoft() else FluentMotion.tweenStd(FluentMotion.BASE))
+                motion.lift.animateTo(target, if (pressed) FluentMotion.tweenIn(95) else FluentMotion.tweenIn(215))
             }
             val alpha = if (hovered) 1f else 0f
             if (motion.info.value != alpha) motion.info.animateTo(alpha, FluentMotion.tweenIn(if (skin) 200 else FluentMotion.BASE))

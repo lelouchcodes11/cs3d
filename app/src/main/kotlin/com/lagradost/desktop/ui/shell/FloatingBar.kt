@@ -41,9 +41,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import com.lagradost.desktop.ui.fluent.LeftToRight
 import com.lagradost.desktop.ui.fluent.visual
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -95,12 +97,15 @@ internal fun FloatingTopBar() {
                 }
             },
     ) {
-        // what is at the right decides how much room the capsule has: on Home the extension chooser is wide
-        // the same on every page, so the capsule does not move or change when you go from Home to another page
-        val rightNeed = if (ShellState.homeSearchOpen && onHome) 640.dp else 404.dp
-        val wide = maxWidth / 2 >= rightNeed + 250.dp
-        val tight = maxWidth / 2 < rightNeed + 150.dp
-        val narrow = maxWidth < 760.dp
+        // Search and the provider controls share one slot. Opening it must never relocate the tabs.
+        val integrated = !com.lagradost.desktop.platform.WinChrome.windowedBar
+        val leading = if (integrated) 94.dp else 16.dp
+        val actions = (maxWidth - leading - 304.dp - 56.dp).coerceIn(0.dp, 326.dp)
+        val trailing = actions + 56.dp
+        val room = maxWidth - leading - trailing
+        val showReload = actions >= 292.dp
+        val showSearch = actions >= 196.dp
+        val editing = showSearch && ShellState.homeSearchOpen
         // a see-through bar lies on a banner (Home, a title, a person): in Light mode its buttons were dark grey on the dark picture (the search and
         // reload buttons and the extension chooser could hardly be seen); there they take the dark set of the theme, like the banner's own text
         val overArt = !ShellState.topBarSolid && !Fluent.colors.dark
@@ -113,26 +118,37 @@ internal fun FloatingTopBar() {
             // a window with its title bar above the app already shows the logo there: not twice
             if (!com.lagradost.desktop.platform.WinChrome.windowedBar) brandLogo?.let { androidx.compose.foundation.Image(it, "CloudStream", Modifier.size(26.dp)) }
             Box(Modifier.weight(1f))
-            // a window of half a screen (snapped, or the smallest): the search and reload buttons would sit under the capsule; Ctrl+K and the Search page remain
             if (onHome) {
-                // no extension chosen yet: the same box searches all of them
-                if (!narrow) ExtensionSearch(selectedHomeProvider())
-                if (!narrow) ShellState.homeActions?.let { a ->
+                if (showSearch) ExtensionSearch(selectedHomeProvider(), actions - 46.dp)
+                if (!editing && showReload) ShellState.homeActions?.let { a ->
                     IconButton(Icons.Refresh, a.reload, Modifier.noWindowDrag("reload"), tooltip = "Reload the home page", kind = ButtonKind.Subtle, size = 36.dp)
                     Box(Modifier.width(6.dp))
                 }
-                ProviderSelector(Modifier.widthIn(max = if (narrow) 176.dp else 200.dp).noWindowDrag("provider"))
-                Box(Modifier.width(8.dp))
+                if (!editing) {
+                    val buttons = (if (showSearch) 42.dp else 0.dp) + (if (showReload) 42.dp else 0.dp)
+                    ProviderSelector(Modifier.widthIn(max = (actions - buttons - 8.dp).coerceIn(0.dp, 200.dp)).noWindowDrag("provider"))
+                    Box(Modifier.width(8.dp))
+                }
             }
             AccountAvatar()
             Box(Modifier.width(captionInset))
         }
         }
-        NavCapsule(
-            compact = !wide,
-            modifier = if (tight) Modifier.align(Alignment.CenterStart).padding(start = 64.dp) else Modifier.align(Alignment.Center),
-        )
+        // Place in the page direction before the capsule switches to its own LTR coordinate system.
+        val compact = maxWidth < 1308.dp
+        Box(Modifier.align(Alignment.Center).capsuleBounds(leading, trailing)) {
+            NavCapsule(compact = compact, iconsOnly = room < 420.dp, modifier = Modifier)
+        }
     }
+}
+
+/** Center in the window when possible, then constrain to the actual free span. */
+internal fun Modifier.capsuleBounds(leading: Dp, trailing: Dp): Modifier = layout { child, constraints ->
+    val start = leading.roundToPx()
+    val end = constraints.maxWidth - trailing.roundToPx()
+    val capsule = child.measure(constraints.copy(minWidth = 0, maxWidth = (end - start).coerceAtLeast(0)))
+    val x = ((constraints.maxWidth - capsule.width) / 2).coerceIn(start, maxOf(start, end - capsule.width))
+    layout(constraints.maxWidth, capsule.height) { capsule.placeRelative(x, 0) }
 }
 
 /**
@@ -140,7 +156,7 @@ internal fun FloatingTopBar() {
  * Ctrl+K opens it too, and it closes when it loses the focus.
  */
 @Composable
-internal fun ExtensionSearch(provider: String?) {
+internal fun ExtensionSearch(provider: String?, fieldWidth: Dp = 280.dp) {
     val active = !LocalWarmup.current && LocalPageActive.current
     if (active) {
         androidx.compose.runtime.DisposableEffect(Unit) {
@@ -151,7 +167,12 @@ internal fun ExtensionSearch(provider: String?) {
     if (ShellState.homeSearchOpen) {
         androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { ShellState.searchFocus.requestFocus() } }
         // it closes with its button, Esc, a search, or by itself when it loses the focus with nothing typed
-        GlobalSearchBox(Modifier.width(280.dp).noWindowDrag("extSearch"), only = provider, onBlur = { if (ShellState.searchText.isBlank()) ShellState.homeSearchOpen = false }, onDone = { ShellState.homeSearchOpen = false })
+        val entrance = if (Appearance.light || Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Off) Modifier else {
+            val progress = remember { androidx.compose.animation.core.Animatable(0f) }
+            androidx.compose.runtime.LaunchedEffect(progress) { progress.animateTo(1f, FluentMotion.tweenIn(180)) }
+            Modifier.graphicsLayer { alpha = 0.45f + 0.55f * progress.value }
+        }
+        GlobalSearchBox(Modifier.width(fieldWidth).then(entrance).noWindowDrag("extSearch"), only = provider, onBlur = { if (ShellState.searchText.isBlank()) ShellState.homeSearchOpen = false }, onDone = { ShellState.homeSearchOpen = false })
         Box(Modifier.width(4.dp))
         IconButton(Icons.Close, { ShellState.homeSearchOpen = false }, Modifier.noWindowDrag("extSearchClose"), tooltip = "Close the search (Esc)", kind = ButtonKind.Subtle, size = 36.dp)
     } else {
@@ -168,6 +189,7 @@ private val CapsuleItemShape = RoundedCornerShape(19.dp)
 internal fun NavCapsule(
     compact: Boolean,
     modifier: Modifier,
+    iconsOnly: Boolean = false,
     onCompose: (() -> Unit)? = null,
     onItemCompose: ((String) -> Unit)? = null,
 ) {
@@ -238,7 +260,8 @@ internal fun NavCapsule(
                 CapsuleItem(
                     item,
                     selected = i == selected,
-                    showName = i < navItems.size && (!compact || i == selected),
+                    showName = !iconsOnly && i < navItems.size && (!compact || i == selected),
+                    useTooltip = compact || i >= navItems.size,
                     staticFill = if (!glide && i == selected) pillColor else Color.Transparent,
                     onPlace = if (!glide) null else { x, w ->
                         val changed = !spotReady[i] || spotX[i] != x || spotW[i] != w
@@ -265,6 +288,7 @@ private fun CapsuleItem(
     item: NavItem,
     selected: Boolean,
     showName: Boolean,
+    useTooltip: Boolean,
     staticFill: Color,
     onPlace: ((Float, Float) -> Unit)?,
     onCompose: (() -> Unit)? = null,
@@ -303,7 +327,8 @@ private fun CapsuleItem(
     // the place is reported by a box that is a direct child of the capsule row: inside the tooltip wrapper the position is relative to the wrapper, which put the
     // light pill at the left end (over Home) for every item that shows no name, Settings always
     Box(if (onPlace == null) Modifier else Modifier.onGloballyPositioned { onPlace(it.positionInParent().x, it.size.width.toFloat()) }) {
-        if (showName) body() else Tooltip(item.label) { body() }
+        // Keep a stable parent when selection changes, otherwise the label animation restarts at its end.
+        if (useTooltip) Tooltip(item.label) { body() } else body()
     }
 }
 
@@ -318,8 +343,8 @@ private fun CapsuleItemVisual(
     NavIcon(item, size = 18.dp, tintProvider = tintProvider)
     AnimatedVisibility(
         showName,
-        enter = fadeIn(FluentMotion.tweenIn(200)) + expandHorizontally(FluentMotion.tweenIn(260)),
-        exit = fadeOut(FluentMotion.tweenOut(120)) + shrinkHorizontally(FluentMotion.tweenOut(200)),
+        enter = fadeIn(FluentMotion.tweenIn(180)) + expandHorizontally(FluentMotion.tweenStd(200), expandFrom = Alignment.Start),
+        exit = fadeOut(FluentMotion.tweenOut(100)) + shrinkHorizontally(FluentMotion.tweenStd(200), shrinkTowards = Alignment.Start),
     ) {
         Row {
             Box(Modifier.width(8.dp))

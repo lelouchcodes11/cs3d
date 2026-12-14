@@ -499,7 +499,7 @@ private fun BoxScope.ShelfArrows(
 @Composable
 private fun ShelfCard(reveals: Boolean, key: Any, index: Int, content: @Composable () -> Unit) {
     if (!reveals || index > 12 || Appearance.light || Appearance.motion == Motion.Off) content()
-    else Box(Modifier.reveal("shelf/" + key, index * 45, rise = 18.dp)) { content() }
+    else Box(Modifier.reveal("shelf/" + key, index * 14, rise = 7.dp)) { content() }
 }
 
 @Composable

@@ -2,6 +2,15 @@ package com.lagradost.desktop.ui.shell
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -22,6 +31,33 @@ import kotlin.test.assertEquals
 class NavCapsuleRecompositionTest {
     @get:Rule
     val compose = createComposeRule()
+
+    @Test
+    fun capsuleCentersWhenPossibleAndRespectsLogoAndActionBoundsInBothDirections() {
+        val rtl = mutableStateOf(false)
+        val width = mutableStateOf(600.dp)
+        compose.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides if (rtl.value) LayoutDirection.Rtl else LayoutDirection.Ltr) {
+                Box(Modifier.size(width.value, 52.dp).testTag("bar")) {
+                    Box(Modifier.capsuleBounds(94.dp, 200.dp)) {
+                        Box(Modifier.size(300.dp, 46.dp).testTag("tabs"))
+                    }
+                }
+            }
+        }
+        fun start() = compose.onNodeWithTag("tabs").getUnclippedBoundsInRoot().left -
+            compose.onNodeWithTag("bar").getUnclippedBoundsInRoot().left
+        assertEquals(100.dp, start())
+        rtl.value = true
+        assertEquals(200.dp, start())
+        width.value = 560.dp
+        val bounds = compose.onNodeWithTag("tabs").getUnclippedBoundsInRoot()
+        assertEquals(266.dp, bounds.right - bounds.left)
+        rtl.value = false
+        assertEquals(94.dp, start())
+        width.value = 760.dp
+        assertEquals(230.dp, start())
+    }
 
     @Test
     fun tabSwitchDoesNotRecomposeNavCapsuleOrItemsAcrossSpringAnimationFrames() {

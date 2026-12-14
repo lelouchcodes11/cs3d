@@ -103,7 +103,11 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
         text = text,
         onTextChange = { ShellState.searchText = it },
         rows = rows,
-        placeholder = if (only != null) "Search in $only…   (Ctrl+K)" else "Search all extensions…   (Ctrl+K)",
+        placeholder = when {
+            focused && only != null -> only
+            only != null -> "Search in $only…   (Ctrl+K)"
+            else -> "Search all extensions…   (Ctrl+K)"
+        },
         focusRequester = ShellState.searchFocus,
         onSubmit = ::submit,
         onFocusChange = { focused = it; if (it) hadFocus[0] = true else if (hadFocus[0]) { hadFocus[0] = false; onBlur() } },
