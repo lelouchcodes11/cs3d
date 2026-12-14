@@ -44,7 +44,10 @@ object TrustStore {
         synchronized(futureLock) {
             sharedTrustManagerFuture = future
         }
-        Thread({
+        com.lagradost.desktop.platform.StartupScheduler.submit(
+            com.lagradost.desktop.platform.StartupTaskExecutor.Priority.CRITICAL_LEAF,
+            "trust-store-init",
+        ) {
             try {
                 installStoreFiles(dataDir)
                 future.complete(initDefaultTrustManager())
@@ -52,7 +55,7 @@ object TrustStore {
                 Log.e(TAG, "Background trust store init failed: $t")
                 future.complete(null)
             }
-        }, "trust-store-init").apply { isDaemon = true }.start()
+        }
         return future
     }
 
@@ -80,9 +83,12 @@ object TrustStore {
     private fun startTrustManagerInitAsyncLocked(): CompletableFuture<X509TrustManager?> {
         val future = CompletableFuture<X509TrustManager?>()
         sharedTrustManagerFuture = future
-        Thread({
+        com.lagradost.desktop.platform.StartupScheduler.submit(
+            com.lagradost.desktop.platform.StartupTaskExecutor.Priority.CRITICAL_LEAF,
+            "trust-store-init",
+        ) {
             future.complete(runCatching { initDefaultTrustManager() }.getOrNull())
-        }, "trust-store-init").apply { isDaemon = true }.start()
+        }
         return future
     }
 

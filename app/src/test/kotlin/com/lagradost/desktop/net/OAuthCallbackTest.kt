@@ -23,6 +23,8 @@ class OAuthCallbackTest {
     @BeforeTest
     fun setUp() {
         OAuthCallback.clock = System::currentTimeMillis
+        OAuthCallback.windowMs = 15 * 60_000L
+        OAuthCallback.postConsumeShutdownDelayMs = 2_000L
         OAuthCallback.disarm()
         assertTrue(OAuthCallback.start(), "OAuthCallback loopback server should start")
     }
@@ -30,7 +32,10 @@ class OAuthCallbackTest {
     @AfterTest
     fun tearDown() {
         OAuthCallback.clock = System::currentTimeMillis
+        OAuthCallback.windowMs = 15 * 60_000L
+        OAuthCallback.postConsumeShutdownDelayMs = 2_000L
         OAuthCallback.disarm()
+        OAuthCallback.stop()
     }
 
     private fun sendRawRequest(
@@ -260,5 +265,60 @@ class OAuthCallbackTest {
         assertEquals(409, expiredRes.status, "Expired armed window must be rejected with HTTP 409")
         flushEdt()
         assertEquals(0, invoked.get(), "Expired handler must not be invoked")
+    }
+
+    @Test
+    fun staysUnboundUntilArmAndStopsAfterConsumption() {
+        OAuthCallback.stop()
+        assertFalse(OAuthCallback.isListening(), "Loopback servers must be stopped before arm()")
+        val connectBeforeArm = runCatching { Socket("127.0.0.1", OAuthCallback.PORT).close() }
+        assertTrue(connectBeforeArm.isFailure, "Port ${OAuthCallback.PORT} must not accept connections before arm()")
+
+        OAuthCallback.postConsumeShutdownDelayMs = 50L
+        val captured = AtomicReference<String?>(null)
+        val latch = CountDownLatch(1)
+        assertTrue(OAuthCallback.arm { link ->
+            captured.set(link)
+            latch.countDown()
+        })
+        assertTrue(OAuthCallback.isListening(), "arm() must bind loopback servers lazily")
+
+        val getRes = sendRawRequest(method = "GET", path = "/simkl")
+        assertEquals(200, getRes.status)
+        val nonce = extractNonce(getRes.body)
+        assertNotNull(nonce)
+
+        val postRes = sendRawRequest(
+            method = "POST",
+            path = "/_cb",
+            origin = "http://localhost:${OAuthCallback.PORT}",
+            nonce = nonce,
+            body = "simkl\n?code=xyz\n",
+        )
+        assertEquals(200, postRes.status)
+        assertTrue(latch.await(3, TimeUnit.SECONDS), "Callback handler should run")
+        assertEquals("http://localhost:${OAuthCallback.PORT}/simkl?code=xyz", captured.get())
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (OAuthCallback.isListening() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25)
+        }
+        assertFalse(OAuthCallback.isListening(), "Loopback servers must stop cleanly after callback consumption")
+    }
+
+    @Test
+    fun stopsLoopbackServersAfterArmedWindowExpires() {
+        OAuthCallback.stop()
+        assertFalse(OAuthCallback.isListening())
+
+        OAuthCallback.windowMs = 100L
+        assertTrue(OAuthCallback.arm { })
+        assertTrue(OAuthCallback.isListening(), "arm() must bind loopback servers")
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (OAuthCallback.isListening() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25)
+        }
+        assertFalse(OAuthCallback.isListening(), "Loopback servers must stop automatically after window expiry")
     }
 }

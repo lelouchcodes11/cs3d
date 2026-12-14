@@ -6,6 +6,7 @@ import java.awt.EventQueue
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -15,60 +16,135 @@ import kotlin.concurrent.thread
  * - a freeze of 8 s or more writes every thread's stack to `logs/hang-<time>.txt` in the data folder.
  */
 object HangWatchdog {
-    @Volatile
-    private var lastAnswer = System.currentTimeMillis()
-
-    @Volatile
-    private var edt: Thread? = null
-
-    // -Dcloudstream.jank=<ms> lowers it while hunting for stutters that are too short to be called a freeze
-    private val JANK_MS = System.getProperty("cloudstream.jank")?.toLongOrNull() ?: 700L
+    internal const val DEFAULT_JANK_MS = 700L
+    internal const val HANG_DUMP_MS = 8_000L
+    internal const val SLEEP_JUMP_MS = 5_000L
     private const val MAX_JANK_FILE = 400_000L
 
-    fun start() {
-        thread(name = "cloudstream-hang-watchdog", isDaemon = true) {
-            var reported = false
-            var jankSince = 0L
-            var firstStack = ""
-            var lastStack = ""
-            while (true) {
-                EventQueue.invokeLater {
+    private val started = AtomicBoolean(false)
+
+    // -Dcloudstream.jank=<ms> lowers it while hunting for stutters that are too short to be called a freeze
+    private val jankMs: Long
+        get() = System.getProperty("cloudstream.jank")?.toLongOrNull() ?: DEFAULT_JANK_MS
+
+    internal class WatchdogMonitor(
+        private val jankThresholdMs: Long = DEFAULT_JANK_MS,
+        private val hangThresholdMs: Long = HANG_DUMP_MS,
+        private val idleIntervalMs: Long = StartupPolicy.STANDARD_WATCHDOG_IDLE_MS,
+        private val overdueIntervalMs: Long = StartupPolicy.WATCHDOG_OVERDUE_MS,
+        private val clock: () -> Long = System::currentTimeMillis,
+        private val postProbe: (() -> Unit) -> Unit,
+        private val sampleEdtStack: (Thread?) -> String,
+        private val onLogJank: (durationMs: Long, first: String, last: String) -> Unit,
+        private val onDumpHang: (stuckMs: Long) -> Unit,
+    ) {
+        @Volatile
+        internal var edt: Thread? = null
+
+        @Volatile
+        private var lastAnswer = clock()
+
+        @Volatile
+        private var probeSentAt = clock()
+
+        internal val probePending = AtomicBoolean(false)
+
+        private var reported = false
+        private var jankSince = 0L
+        private var firstStack = ""
+        private var lastStack = ""
+
+        val effectiveIdleIntervalMs: Long
+            get() = if (jankThresholdMs < StartupPolicy.STANDARD_WATCHDOG_IDLE_MS) {
+                minOf(idleIntervalMs, jankThresholdMs.coerceAtLeast(50L))
+            } else {
+                idleIntervalMs
+            }
+
+        val effectiveOverdueIntervalMs: Long
+            get() = minOf(overdueIntervalMs, jankThresholdMs.coerceAtLeast(50L))
+
+        /** Enqueues a single EDT probe if none is currently pending, and returns the sleep interval for this tick. */
+        fun prepareTick(): Long {
+            val wasPending = probePending.get()
+            if (!wasPending && probePending.compareAndSet(false, true)) {
+                probeSentAt = clock()
+                postProbe {
                     edt = Thread.currentThread()
-                    lastAnswer = System.currentTimeMillis()
+                    lastAnswer = clock()
+                    probePending.set(false)
                 }
-                val before = System.currentTimeMillis()
-                Thread.sleep(200)
-                val now = System.currentTimeMillis()
-                // a 200 ms sleep that took seconds: the PC was asleep (or the app suspended), not the UI thread stuck. It wrote a
-                // "did not answer for 3140536 ms" hang report and a 52-minute freeze into jank.txt after the owner's PC slept (2026-11-10)
-                // (the wall clock: it jumps over the time asleep, the performance counter may not)
-                if (now - before > 5_000) {
-                    lastAnswer = now
-                    jankSince = 0L; firstStack = ""; lastStack = ""; reported = false
-                    continue
-                }
-                val stuck = now - lastAnswer
-                if (stuck >= JANK_MS) {
-                    if (jankSince == 0L) jankSince = lastAnswer
-                    val s = summary(Thread.getAllStackTraces().keys.firstOrNull { it.name.startsWith("AWT-EventQueue") } ?: edt)
-                    if (firstStack.isEmpty()) firstStack = s
-                    lastStack = s
-                } else if (jankSince != 0L && stuck < 300) {
-                    logJank(now - jankSince, firstStack, lastStack)
+            }
+            return if (wasPending || jankSince != 0L) effectiveOverdueIntervalMs else effectiveIdleIntervalMs
+        }
+
+        /** Evaluates EDT responsiveness after sleeping from [beforeSleepMs] until [afterSleepMs]. */
+        fun onAfterSleep(beforeSleepMs: Long, afterSleepMs: Long) {
+            // a short sleep that took seconds: the PC was asleep (or the app suspended), not the UI thread stuck.
+            if (afterSleepMs - beforeSleepMs > SLEEP_JUMP_MS) {
+                probeSentAt = afterSleepMs
+                lastAnswer = afterSleepMs
+                jankSince = 0L
+                firstStack = ""
+                lastStack = ""
+                reported = false
+                return
+            }
+
+            if (!probePending.get()) {
+                if (jankSince != 0L) {
+                    val duration = (lastAnswer - jankSince).coerceAtLeast(1L)
+                    onLogJank(duration, firstStack, lastStack)
                     jankSince = 0L
                     firstStack = ""
                     lastStack = ""
                 }
-                if (stuck > 8000 && !reported) {
-                    reported = true
-                    dump(stuck)
-                } else if (stuck < 3000) reported = false
+                reported = false
+                return
+            }
+
+            val stuck = (afterSleepMs - probeSentAt).coerceAtLeast(0L)
+            if (stuck >= jankThresholdMs) {
+                if (jankSince == 0L) jankSince = probeSentAt
+                val s = sampleEdtStack(edt)
+                if (firstStack.isEmpty()) firstStack = s
+                lastStack = s
+            }
+            if (stuck > hangThresholdMs && !reported) {
+                reported = true
+                onDumpHang(stuck)
+            } else if (stuck < 3_000L) {
+                reported = false
             }
         }
     }
 
-    /** The first frames of the UI thread that are not JDK class loading plumbing */
-    private fun summary(t: Thread?): String = runCatching {
+    fun start() {
+        if (!started.compareAndSet(false, true)) return
+        val policy = StartupPolicy.current()
+        val monitor = WatchdogMonitor(
+            jankThresholdMs = jankMs,
+            hangThresholdMs = HANG_DUMP_MS,
+            idleIntervalMs = policy.watchdogIdleIntervalMs,
+            overdueIntervalMs = policy.watchdogOverdueIntervalMs,
+            postProbe = { runnable -> EventQueue.invokeLater(runnable) },
+            sampleEdtStack = ::summary,
+            onLogJank = ::logJank,
+            onDumpHang = ::dump,
+        )
+        thread(name = "cloudstream-hang-watchdog", isDaemon = true) {
+            while (true) {
+                val sleepMs = monitor.prepareTick()
+                val before = System.currentTimeMillis()
+                Thread.sleep(sleepMs)
+                val now = System.currentTimeMillis()
+                monitor.onAfterSleep(before, now)
+            }
+        }
+    }
+
+    /** The first frames of the cached UI thread that are not JDK class loading plumbing */
+    internal fun summary(t: Thread?): String = runCatching {
         val frames = t?.stackTrace.orEmpty().filter {
             !it.className.startsWith("java.lang.ClassLoader") && !it.className.startsWith("jdk.internal.loader") &&
                 !it.className.startsWith("java.security.SecureClassLoader")
