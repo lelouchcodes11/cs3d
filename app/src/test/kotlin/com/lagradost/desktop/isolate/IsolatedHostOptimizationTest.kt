@@ -310,6 +310,11 @@ class IsolatedHostOptimizationTest {
             assertFalse(IsolatedHost.isIdleEligible(), "active RemoteBrowserHost page must block eviction")
             assertFalse(IsolatedHost.maybeEvictIdle())
             RemoteBrowserHost.closeFor(spec.path)
+            // closeFor() dispatches an async "closed" wvEvent RPC on wvhost-r1; wait for it to settle so activeCallCount() is 0.
+            val closeDeadline = System.nanoTime() + 2_000_000_000L
+            while ((IsolatedHost.rpcOrNull()?.activeCallCount() ?: 0) > 0 && System.nanoTime() < closeDeadline) {
+                delay(5)
+            }
 
             // Active RemoteInterceptor playback session must block eviction past both 65s and 400s even when
             // activeInterceptorStreams is empty (buffered playback or paused playback between HTTP requests).
