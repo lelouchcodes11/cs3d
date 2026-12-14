@@ -223,6 +223,7 @@ class IsolatedHostOptimizationTest {
         val starts = AtomicInteger(0)
         val reloadedPaths = CopyOnWriteArrayList<String>()
         val workerPeers = CopyOnWriteArrayList<RpcPeer>()
+        val wvClosedEvent = kotlinx.coroutines.CompletableDeferred<Unit>()
 
         IsolatedHost.clock = { now.get() }
         IsolatedHost.idleTimeoutMs = 300_000L
@@ -273,6 +274,10 @@ class IsolatedHostOptimizationTest {
                     "search" -> mapper.createObjectNode()
                         .put("hasNext", false)
                         .also { n -> n.set<com.fasterxml.jackson.databind.JsonNode>("items", mapper.createArrayNode()) }
+                    "wvEvent" -> {
+                        if (req.body.path("event").asText() == "closed") wvClosedEvent.complete(Unit)
+                        null
+                    }
                     else -> null
                 }
             }
@@ -311,7 +316,8 @@ class IsolatedHostOptimizationTest {
             assertFalse(IsolatedHost.isIdleEligible(), "active RemoteBrowserHost page must block eviction")
             assertFalse(IsolatedHost.maybeEvictIdle())
             RemoteBrowserHost.closeFor(spec.path)
-            // closeFor() dispatches an async "closed" wvEvent RPC on wvhost-r1; wait for it to settle so activeCallCount() is 0.
+            // closeFor() queues an async "closed" wvEvent RPC on wvhost-r1; wait until the worker receives it AND the host clears activeCallCount().
+            kotlinx.coroutines.withTimeout(2_000L) { wvClosedEvent.await() }
             val closeDeadline = System.nanoTime() + 2_000_000_000L
             while ((IsolatedHost.rpcOrNull()?.activeCallCount() ?: 0) > 0 && System.nanoTime() < closeDeadline) {
                 delay(5)
