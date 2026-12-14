@@ -441,6 +441,7 @@ class PlayerSession(
             ) startPlayer()
         }
         scope.launch {
+            var lastGovernorAt = System.currentTimeMillis()
             while (true) {
                 val more = playerActive && vm.isLoadingLinks
                 if (more != loadingMore) loadingMore = more
@@ -451,25 +452,29 @@ class PlayerSession(
                     val another = firstUsableLink()
                     if (another != null) loadLink(another.link, true, "Trying another source…") else noMoreSources()
                 }
+                val minimized = com.lagradost.desktop.DesktopLifecycle.windowMinimized
                 if (playerActive) {
-                    player.getPosition()?.let { positionMs = it }
+                    player.getPosition()?.let { if (it != positionMs) positionMs = it }
                     if (loadingText == null && positionMs > 0) resumeMs = positionMs
                     player.getDuration()?.let {
                         if (it > 0) {
                             val firstTime = durationMs <= 0L
-                            durationMs = it
+                            if (it != durationMs) durationMs = it
                             // the subtitles were waiting for the film's length (a file that fits can only be told from one that does not now)
                             if (firstTime && !subtitleChosenByUser) afterSubtitleCheck()
                         }
                     }
-                    bufferedMs = runCatching { (player.exoPlayer.bufferedPosition) }.getOrDefault(0L)
+                    val buf = runCatching { (player.exoPlayer.bufferedPosition) }.getOrDefault(0L)
+                    if (buf != bufferedMs) bufferedMs = buf
                     if (player.liveStream != live) {
                         live = player.liveStream
                         if (!live) { liveStartMs = 0L; liveEndMs = 0L; liveBehindMs = 0L; liveTicks = 0; barEdgeMs = 0L }
                     }
                     if (live) updateLive()
-                    // every 5 s: does this PC keep up with the picture (see PlaybackGovernor)
-                    if (++governorTicks % 20 == 0) {
+                    // every 5 s while visible: does this PC keep up with the picture (see PlaybackGovernor)
+                    val nowMs = System.currentTimeMillis()
+                    if (!minimized && nowMs - lastGovernorAt >= 5_000L) {
+                        lastGovernorAt = nowMs
                         try {
                             governor.check()
                         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -481,7 +486,15 @@ class PlayerSession(
                     val stamp = vm.state.stamps.firstOrNull { pos >= it.timestamp.startMs && pos < it.timestamp.endMs }
                     if (stamp != activeStamp) activeStamp = stamp
                 }
-                delay(250)
+                val hudShown = PlayerDev.controlsShown
+                val nearEnd = durationMs > 0L && (durationMs - positionMs) in 1..30_000L
+                val tickMs = when {
+                    minimized -> 1_000L
+                    hudShown || live || nearEnd || loadingText != null -> 250L
+                    status == CSPlayerLoading.IsPaused -> 1_000L
+                    else -> 500L
+                }
+                delay(tickMs)
             }
         }
         watchStalls()
@@ -1277,7 +1290,8 @@ class PlayerSession(
         val movie = meta?.tvType?.isMovieType() == true
         // counted over the page's episodes: only when a tracker is to be told
         val place by lazy { meta?.let { seasonPlace(it) } ?: (null to null) }
-        if (meta != null && prefs.getBoolean(ctx.getString(R.string.auto_status_sync_key), true)) {
+        val needsStatusSync = meta != null && ((!statusStartedSent && position > 20_000L) || (!statusFinishedSent && watched))
+        if (needsStatusSync && prefs.getBoolean(ctx.getString(R.string.auto_status_sync_key), true)) {
             val everyTitle = prefs.getBoolean(ctx.getString(R.string.auto_status_sync_all_key), false)
             if (!statusStartedSent && position > 20_000L) {
                 statusStartedSent = true

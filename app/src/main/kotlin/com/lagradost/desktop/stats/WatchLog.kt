@@ -68,7 +68,17 @@ object WatchLog {
         Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "watchlog-flush"))
     }
 
-    private fun today(): String = LocalDate.now(ZoneId.systemDefault()).toString()
+    @Volatile private var cachedDayMinute = -1L
+    @Volatile private var cachedDayStr = ""
+
+    private fun today(): String {
+        val minute = System.currentTimeMillis() / 60_000L
+        if (minute == cachedDayMinute && cachedDayStr.isNotEmpty()) return cachedDayStr
+        return LocalDate.now(ZoneId.systemDefault()).toString().also {
+            cachedDayStr = it
+            cachedDayMinute = minute
+        }
+    }
 
     private fun ensureLoaded() {
         if (loaded) return

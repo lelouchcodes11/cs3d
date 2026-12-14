@@ -68,18 +68,35 @@ open class MpvPlayer internal constructor(
         /** The most an online subtitle download is read (a zip of a whole season is a few MB) */
         internal const val SUBTITLE_DOWNLOAD_LIMIT = 24 * 1024 * 1024
 
+        private data class SubtitleClientKey(
+            val base: okhttp3.OkHttpClient,
+            val timeoutSeconds: Long,
+            val interceptor: okhttp3.Interceptor?,
+        )
+        private val subtitleClientCache = object : LinkedHashMap<SubtitleClientKey, okhttp3.OkHttpClient>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SubtitleClientKey, okhttp3.OkHttpClient>?) = size > 12
+        }
+
         /** Guarded OkHttpClient for host-side subtitle downloads (blocks loopback/private IPs, DNS rebinding, and private redirects). */
         internal fun subtitleHttpClient(
             timeoutSeconds: Long,
             interceptor: okhttp3.Interceptor? = null,
         ): okhttp3.OkHttpClient {
             val base = com.lagradost.cloudstream3.app.baseClient
+            val key = SubtitleClientKey(base, timeoutSeconds, interceptor)
+            synchronized(subtitleClientCache) {
+                subtitleClientCache[key]?.let { return it }
+            }
             val builder = base.newBuilder()
                 .callTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
                 .connectTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
                 .readTimeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
             if (interceptor != null) builder.addInterceptor(interceptor)
-            return com.lagradost.desktop.net.PrivateNetworkHttp.guard(builder, base.dns).build()
+            val built = com.lagradost.desktop.net.PrivateNetworkHttp.guard(builder, base.dns).build()
+            synchronized(subtitleClientCache) {
+                subtitleClientCache[key] = built
+            }
+            return built
         }
 
         /** Builds a subtitle HTTP GET request skipping hop-by-hop headers, preserving non-ASCII values via [com.lagradost.desktop.net.RawHeaders.set], and falling back to the app default User-Agent. */
@@ -923,6 +940,7 @@ open class MpvPlayer internal constructor(
                 // (mpv measured ~54 Hz, jitter 0.46 on a 60 Hz screen): 66 dropped and 155 mistimed frames in 40 s of 24p; audio timing: none
                 Log.i(TAG, "native video window 0x${java.lang.Long.toHexString(wid)}")
                 for ((k, v) in listOf("wid" to wid.toString(), "vo" to (if (System.getProperty("cloudstream.novo") != null) "null" else "gpu"), "gpu-api" to "d3d11", "hwdec" to hwdec,
+                    "vd-lavc-threads" to (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6).toString(),
                     "osc" to "no", "osd-level" to "0", "input-default-bindings" to "no", "input-vo-keyboard" to "no", "input-media-keys" to "no", "media-controls" to "no", "input-cursor" to "no", "cursor-autohide" to "no", "keepaspect" to "yes", "background-color" to "#000000"))
                     mpv.mpv_set_option_string(ctx, k, v)
                 // persist compiled GPU shader binaries across cold starts
@@ -1080,7 +1098,10 @@ open class MpvPlayer internal constructor(
         val thread = Thread({
             try {
                 while (core.isOpen()) {
-                    val eventPtr = mpv.mpv_wait_event(core.handle, 0.05) ?: continue
+                    // release() calls mpv_wakeup() so a 0.5 s idle wait wakes immediately on stop while cutting paused/idle wakeups 10x.
+                    val eventPtr = mpv.mpv_wait_event(core.handle, 0.5) ?: continue
+                    // Fast-path MPV_EVENT_NONE (0) directly from Pointer without allocating a JNA Structure.
+                    if (eventPtr.getInt(0) == Mpv.MPV_EVENT_NONE) continue
                 val event = Mpv.MpvEvent(eventPtr)
                 when (event.event_id) {
                     Mpv.MPV_EVENT_NONE -> {}
@@ -2580,14 +2601,14 @@ open class MpvPlayer internal constructor(
                             "%02d:%02d:%02d.%03d".format(t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
                         }
                     }
-                    java.io.File.createTempFile("streamsub-", ".vtt", cacheDir).apply { deleteOnExit(); writeText(shifted) }.absolutePath
+                    trackTempSubtitleFile(java.io.File.createTempFile("streamsub-", ".vtt", cacheDir).apply { writeText(shifted) }).absolutePath
                 } else {
                     val ext = when {
                         trimmed.startsWith("WEBVTT") -> ".vtt"
                         trimmed.startsWith("<?xml", ignoreCase = true) || trimmed.startsWith("<tt", ignoreCase = true) -> ".ttml"
                         else -> ".srt"
                     }
-                    java.io.File.createTempFile("streamsub-", ext, cacheDir).apply { deleteOnExit(); writeBytes(bytes) }.absolutePath
+                    trackTempSubtitleFile(java.io.File.createTempFile("streamsub-", ext, cacheDir).apply { writeBytes(bytes) }).absolutePath
                 }
             }.onFailure { err ->
                 if (err is com.lagradost.desktop.net.PrivateNetworkBlockedException) {
@@ -2600,6 +2621,12 @@ open class MpvPlayer internal constructor(
     }
 
     private val shiftedStreamSubs = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val tempSubtitleFiles = java.util.concurrent.ConcurrentHashMap.newKeySet<java.io.File>()
+
+    private fun trackTempSubtitleFile(file: java.io.File): java.io.File {
+        tempSubtitleFiles.add(file)
+        return file
+    }
 
     /** Called once the file is open: adds the external subtitles, lists the embedded ones, selects the preferred one */
     private fun syncSubtitles() {
@@ -2789,7 +2816,7 @@ open class MpvPlayer internal constructor(
                     DownloadedSubtitle(null, true)
                 } else {
                     Log.i(TAG, "subtitle ${clean.cues} cues (${clean.extension}) from ${bytes.size} bytes")
-                    DownloadedSubtitle(java.io.File.createTempFile("subtitle-", clean.extension, java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache").also { it.mkdirs() }).apply { deleteOnExit(); writeBytes(clean.bytes) }.absolutePath, false, clean.cues, clean.lastCueMs, clean.profile, clean.firstCueMs)
+                    DownloadedSubtitle(trackTempSubtitleFile(java.io.File.createTempFile("subtitle-", clean.extension, java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache").also { it.mkdirs() }).apply { writeBytes(clean.bytes) }).absolutePath, false, clean.cues, clean.lastCueMs, clean.profile, clean.firstCueMs)
                 }
             }
         } finally {
@@ -3087,6 +3114,13 @@ open class MpvPlayer internal constructor(
         detectedManifestType = null
         clearInterceptor()
         probedManifests.clear()
+        downloadedSubtitles.clear()
+        subtitleChecks.clear()
+        fetchLocks.clear()
+        shiftedStreamSubs.clear()
+        repeatedLog.clear()
+        val toDelete = tempSubtitleFiles.toList()
+        tempSubtitleFiles.clear()
         currentClearKeyCacheKey = null
         if (java.awt.EventQueue.isDispatchThread()) {
             softwareFallback = false
@@ -3100,7 +3134,10 @@ open class MpvPlayer internal constructor(
         // stuck network read, which froze the whole window when leaving a video.
         fileLoaded = false
         // without a core there is nothing to wait for: [destroyed] stays what it was (done, or the close of the core before still under way)
-        if (core == null) return
+        if (core == null) {
+            if (toDelete.isNotEmpty()) teardownPool.execute { toDelete.forEach { runCatching { it.delete() } } }
+            return
+        }
         core.close()
         val render = synchronized(renderLock) {
             val r = core.renderContext
@@ -3129,6 +3166,7 @@ open class MpvPlayer internal constructor(
             } catch (t: Throwable) {
                 Log.w(TAG, "Error terminating mpv: ${t.message}")
             } finally {
+                toDelete.forEach { runCatching { it.delete() } }
                 Log.i(TAG, "core destroyed after ${System.currentTimeMillis() - started} ms")
                 core.destroyed.complete(Unit)
             }

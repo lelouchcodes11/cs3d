@@ -27,11 +27,16 @@ object WinMedia {
     private const val ES_SYSTEM_REQUIRED = 0x00000001
     private const val ES_DISPLAY_REQUIRED = 0x00000002
 
-    // SetThreadExecutionState(ES_CONTINUOUS) belongs to the calling thread and ends with it: one long-lived thread owns it
-    private val awakeThread = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "keep-awake").apply { isDaemon = true } }
+    // SetThreadExecutionState(ES_CONTINUOUS) belongs to the calling thread and ends with it: one lazy thread owns it once used
+    private val awakeThread by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "keep-awake").apply { isDaemon = true } }
+    }
+    @Volatile private var awakeActive = false
 
     /** Keeps the screen on and the PC awake */
     fun keepAwake(on: Boolean) {
+        if (!on && !awakeActive) return
+        awakeActive = on
         val flags = if (on) ES_CONTINUOUS or ES_SYSTEM_REQUIRED or ES_DISPLAY_REQUIRED else ES_CONTINUOUS
         awakeThread.execute { runCatching { kernel?.SetThreadExecutionState(flags) } }
     }

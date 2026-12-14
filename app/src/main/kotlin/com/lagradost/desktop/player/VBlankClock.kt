@@ -40,13 +40,15 @@ internal object VBlankClock {
     private val user: User? by lazy { runCatching { Native.load("user32", User::class.java) }.getOrNull() }
     private val gdiDc: GdiDc? by lazy { runCatching { Native.load("gdi32", GdiDc::class.java) }.getOrNull() }
 
+    private val monitorInfoBuf by lazy { Memory(104) }
+
     /** The display ("\\.\DISPLAY2") the player window is on now; null when it cannot be told (the primary display is used then) */
     private fun windowDisplay(): String? = runCatching {
         val u = user ?: return null
         val window = com.lagradost.desktop.ui.DesktopUiHost.window ?: return null
         val hwnd = Native.getComponentPointer(window) ?: return null
         val monitor = u.MonitorFromWindow(hwnd, 2) ?: return null // MONITOR_DEFAULTTONEAREST
-        val info = Memory(104).also { it.clear(); it.setInt(0, 104) } // MONITORINFOEXW: 40 bytes of MONITORINFO, then the 32 characters of szDevice
+        val info = monitorInfoBuf.also { it.clear(); it.setInt(0, 104) } // MONITORINFOEXW: 40 bytes of MONITORINFO, then the 32 characters of szDevice
         if (u.GetMonitorInfoW(monitor, info) == 0) null else info.getWideString(40).takeIf { it.isNotBlank() }
     }.getOrNull()
 
@@ -101,6 +103,7 @@ internal object VBlankClock {
         var checkedAt = System.nanoTime()
         val wait = Memory(12).also { it.clear(); it.setInt(0, open.getInt(8)); it.setInt(8, open.getInt(20)) } // D3DKMT_WAITFORVERTICALBLANKEVENT {adapter; device; sourceId}
         val stamps = LongArray(48)
+        val diffs = LongArray(stamps.size - 1)
         var count = 0
         try {
             while (System.nanoTime() - lastAskedAt < 4_000_000_000L) {
@@ -117,9 +120,13 @@ internal object VBlankClock {
                 }
                 if (count >= 8) {
                     val n = minOf(count, stamps.size)
+                    val diffCount = n - 1
                     val first = stamps[(count - n) % stamps.size]
-                    val diffs = LongArray(n - 1) { i -> stamps[(count - n + i + 1) % stamps.size] - stamps[(count - n + i) % stamps.size] }.also { it.sort() }
-                    val median = diffs[diffs.size / 2]
+                    for (i in 0 until diffCount) {
+                        diffs[i] = stamps[(count - n + i + 1) % stamps.size] - stamps[(count - n + i) % stamps.size]
+                    }
+                    java.util.Arrays.sort(diffs, 0, diffCount)
+                    val median = diffs[diffCount / 2]
                     // the whole span divided by the number of refreshes in it: the average, without the jitter of single stamps
                     val refreshes = Math.round((now - first).toDouble() / median)
                     val period = if (refreshes > 0) (now - first) / refreshes else median

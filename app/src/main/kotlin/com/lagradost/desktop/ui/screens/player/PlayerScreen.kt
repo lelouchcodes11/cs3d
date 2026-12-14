@@ -197,9 +197,8 @@ fun PlayerScreen(entry: Entry, route: Route.Player) {
         }
     }
     DisposableEffect(session) {
+        com.lagradost.desktop.platform.DesktopMemoryTrim.onEnterPlayer()
         com.lagradost.desktop.platform.WinMedia.startMediaKeys()
-        // like on Android the screen stays on for as long as the player is open (also while paused)
-        com.lagradost.desktop.platform.WinMedia.keepAwake(true)
         com.lagradost.desktop.platform.WinMedia.handler = { key ->
             when (key) {
                 com.lagradost.desktop.platform.WinMedia.Key.PlayPause -> session.togglePlay()
@@ -216,6 +215,11 @@ fun PlayerScreen(entry: Entry, route: Route.Player) {
             if (session.pip) session.setPip(false)
             session.release()
         }
+    }
+    // Keep the display awake while playing/buffering so paused videos let the screen sleep.
+    val keepScreenAwake = session.status != CSPlayerLoading.IsPaused
+    LaunchedEffect(session, keepScreenAwake) {
+        com.lagradost.desktop.platform.WinMedia.keepAwake(keepScreenAwake)
     }
     // the taskbar shows what is playing
     LaunchedEffect(session.title, session.episodeLabel) {
@@ -387,8 +391,9 @@ private fun PlayerContent(s: PlayerSession) {
     // pointer event reached Compose; in the native player the controls window is watched too (never there, behind the video, or letting the pointer
     // through) and the standard player takes over when it can not be repaired.
     val guardOn = Appearance.controlsGuard
-    LaunchedEffect(guardOn, native) {
-        if (!guardOn || !com.lagradost.desktop.DesktopPlatform.isWindows) return@LaunchedEffect
+    val guardWindowActive = com.lagradost.desktop.DesktopLifecycle.windowActive
+    LaunchedEffect(guardOn, native, guardWindowActive) {
+        if (!guardOn || !guardWindowActive || !com.lagradost.desktop.DesktopPlatform.isWindows) return@LaunchedEffect
         ControlsGuard.note("watching (${if (native) "GPU player" else "standard player"})")
         val watch = ControlsGuard.PointerWatch()
         val health = ControlsGuard.OverlayHealth()
@@ -396,9 +401,10 @@ private fun PlayerContent(s: PlayerSession) {
         var pokesAtMove = 0
         var warnedDeaf = false
         var deaf = 0
+        val pollMs = if (native) 120L else 250L
         class Look(val sample: ControlsGuard.Sample?, val overlay: Long, val overlayVisible: Boolean, val overlayRect: IntArray?)
         while (true) {
-            delay(100)
+            delay(pollMs)
             if (s.closing || s.isReleased) continue
             val frame = com.lagradost.desktop.ui.DesktopUiHost.window
             if (isOverlayOwnerPaused(frame)) {
@@ -1095,8 +1101,10 @@ internal fun NextEpisodePrompt(
         derivedStateOf { (durationMs - positionMs()) in 1..25_000 }
     }
     AnimatedVisibility(showNext, modifier, enter = enter, exit = exit) {
-        val remaining = durationMs - positionMs()
-        SkipPill("Next episode in ${(remaining / 1000 + 1).coerceAtLeast(1)} s", (1f - remaining / 25_000f).coerceIn(0f, 1f), onNextEpisode)
+        val sec by remember(stateKey, durationMs) {
+            derivedStateOf { (((durationMs - positionMs()) / 1000L) + 1L).toInt().coerceIn(1, 25) }
+        }
+        SkipPill("Next episode in $sec s", (1f - sec / 25f).coerceIn(0f, 1f), onNextEpisode)
     }
 }
 

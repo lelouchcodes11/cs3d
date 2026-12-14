@@ -411,6 +411,10 @@ object HlsProxy {
             streamSubtitlesById.remove(id)
             variantsById.remove(id)
             trimmedById.remove(id); masterById.remove(id); audioById.remove(id); audioPickById.remove(id); audioWantedById.remove(id); audioMasterById.remove(id)
+            chosenByMaster.keys.removeIf { it.startsWith("$id|") || it == id }
+            chosenAudioByMaster.keys.removeIf { it.startsWith("$id|") || it == id }
+            playerReadAt.keys.removeIf { it.startsWith("$id|") || it == id }
+            if (headersById.isEmpty()) keyCache.clear()
             liveIds.remove(id)
             upstreamStatusById.remove(id)
             liveFirstRead.removeIf { it.startsWith("$id|") }
@@ -450,6 +454,7 @@ object HlsProxy {
         streamSubtitlesById.clear()
         variantsById.clear()
         trimmedById.clear(); masterById.clear(); audioById.clear(); audioPickById.clear(); audioWantedById.clear(); audioMasterById.clear()
+        chosenByMaster.clear(); chosenAudioByMaster.clear(); keyCache.clear(); playerReadAt.clear()
         liveIds.clear()
         upstreamStatusById.clear()
         timelines.clear()

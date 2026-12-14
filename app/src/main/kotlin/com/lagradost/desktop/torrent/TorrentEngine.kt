@@ -249,7 +249,14 @@ object TorrentEngine {
     private var installing = false
     private val installListeners = ArrayList<(Boolean) -> Unit>()
 
-    private val http: OkHttpClient by lazy { OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS).build() }
+    private val http: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dispatcher(com.lagradost.cloudstream3.app.baseClient.dispatcher)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .build()
+    }
     private val json = "application/json; charset=utf-8".toMediaType()
 
     /** Downloads TorrServer (about 60 MB) into the data folder; [onDone] once it is there or failed. Safe to call again while it runs. */

@@ -471,9 +471,11 @@ object NativeUi {
     }
 }
 
+private val sharedIoTaskScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+
 /** Background work for UI actions: runs on the IO dispatcher, failures are logged instead of crashing */
 fun ioTask(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit): kotlinx.coroutines.Job =
-    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob()).launch {
+    sharedIoTaskScope.launch {
         try {
             block()
         } catch (e: kotlinx.coroutines.CancellationException) {
