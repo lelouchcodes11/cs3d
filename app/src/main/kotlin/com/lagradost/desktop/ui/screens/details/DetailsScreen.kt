@@ -976,6 +976,14 @@ private fun Header(
             com.lagradost.desktop.ui.fluent.TitleMark(d.logoUrl, d.posterHeaders, d.title, 132.dp, 560.dp) {
                 FText(d.title, style = Fluent.type.titleLarge.copy(fontSize = 54.sp, lineHeight = 60.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Black, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), androidx.compose.ui.geometry.Offset(0f, 2f), 16f)), color = Color.White, maxLines = 3)
             }
+            rawSiteTitleSubtitle(route.name, d.title, d.logoUrl)?.let { raw ->
+                FText(
+                    raw,
+                    style = Fluent.type.body.copy(shadow = androidx.compose.ui.graphics.Shadow(Color(0xB3000000), androidx.compose.ui.geometry.Offset(0f, 1f), 8f)),
+                    color = Color(0xCCFFFFFF),
+                    maxLines = 2,
+                )
+            }
             // line one: when, how long, what it is, the age rating
             val facts = listOfNotNull(d.yearText.str(), d.durationText.str()?.takeIf { it.isNotBlank() } ?: tmdb?.runtime?.let { if (it >= 60) "${it / 60} h ${it % 60} min" else "$it min" }, d.typeText.str())
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1118,6 +1126,7 @@ private fun ActionRow(
                     buildList {
                         // the links of what Play opens are fetched again (an episode has this in its right-click / three dots menu too)
                         playEpisode?.let { ep -> add(MenuItem("Reload sources", Icons.Refresh) { vm.handleAction(EpisodeClickEvent(ACTION_RELOAD_EPISODE, ep)) }) }
+                        playEpisode?.takeIf { it.tvType != TvType.Live }?.let { ep -> add(MenuItem("Download from a source…", Icons.Download) { vm.handleAction(EpisodeClickEvent(com.lagradost.cloudstream3.ui.result.ACTION_DOWNLOAD_MIRROR, ep)) }) }
                         playEpisode?.let { ep -> add(MenuItem("Find torrents…", Icons.Download) { TorrentPicker.show(d.title, if (ep.tvType.isMovieType()) null else ep.episode, ep.poster, null, season = if (ep.tvType.isMovieType()) null else ep.season) }) }
                         favorite?.let { fav ->
                             add(MenuItem(if (fav) "Remove from favourites" else "Add to favourites", if (fav) Icons.FavoriteFilled else Icons.Favorite, checked = fav) {
@@ -1187,6 +1196,17 @@ private fun playTrailer(urls: List<String>) {
         }
         val samePage = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { Navigator.current === from }
         if (samePage) urls.firstOrNull()?.let { DesktopPlatform.openExternalBrowser(it) }
+    }
+}
+
+/** Returns the extension's raw title subtitle when a logo replaces the text title or the card's raw title differs from the cleaned page title. */
+internal fun rawSiteTitleSubtitle(routeName: String?, pageTitle: String?, logoUrl: String?): String? {
+    val card = routeName?.trim().orEmpty()
+    val page = pageTitle?.trim().orEmpty()
+    return when {
+        card.isNotEmpty() && !card.equals(page, ignoreCase = true) -> card
+        !logoUrl.isNullOrBlank() && page.isNotEmpty() -> page
+        else -> null
     }
 }
 

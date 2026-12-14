@@ -295,5 +295,23 @@ private fun SourceRow(row: LinkRow, onClick: () -> Unit) {
             }
         }
         if (row.quality.isNotBlank()) TagPill(row.quality, emphasized = true)
+        val url = row.link.url.trim()
+        if (url.isNotEmpty()) {
+            com.lagradost.desktop.ui.fluent.IconButton(
+                Icons.Copy,
+                onClick = {
+                    runCatching {
+                        java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(
+                            java.awt.datatransfer.StringSelection(url),
+                            null,
+                        )
+                        com.lagradost.desktop.ui.Toasts.show("Stream link copied", false)
+                    }
+                },
+                tooltip = "Copy direct link",
+                size = 30.dp,
+                iconSize = 14.dp,
+            )
+        }
     }
 }

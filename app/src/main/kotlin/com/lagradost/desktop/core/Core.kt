@@ -419,6 +419,7 @@ object Navigator {
     fun search(query: String?, only: String? = null) {
         // a link pasted into a search box plays (a video link, a magnet) or opens (a CloudStream link) instead of being searched for as words
         if (query != null && com.lagradost.desktop.ui.DropOpen.isLink(query) && com.lagradost.desktop.ui.DropOpen.openText(query)) return
+        if (query != null) com.lagradost.desktop.ui.shell.ShellState.searchText = query
         go(Route.Search(query, only = only))
     }
 }

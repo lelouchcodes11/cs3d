@@ -220,6 +220,9 @@ fun SearchScreen(route: Route.Search) {
             HistoryPage(history.orEmpty(), vm, validTypes, types, cardWidth) { types = it; DataStoreHelper.searchPreferenceTags = it }
             return@BoxWithConstraints
         }
+        LaunchedEffect(query) {
+            com.lagradost.desktop.ui.shell.ShellState.searchText = query
+        }
         val homeProvider = com.lagradost.desktop.ui.shell.selectedHomeProvider()
         val pinnedNames = com.lagradost.desktop.net.ExtensionPriority.names
         // every extension shows up as soon as it answers; the ones without results are left out
