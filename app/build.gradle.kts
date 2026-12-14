@@ -46,7 +46,9 @@ composeCompiler {
 val appVersion = "4.9.1"
 
 /** This desktop app's own release version: the installer, the About page and the update checker (a GitHub release tag `v<this>`) */
-val desktopVersion = "1.4.0"
+val desktopVersion = "1.5.0-beta.1"
+/** Numeric MAJOR.MINOR.PATCH for jpackage/MSI metadata (Windows PE/MSI versions reject suffixes such as -beta.1) */
+val desktopNumericVersion = desktopVersion.substringBefore('-')
 
 /**
  * Generates com.lagradost.cloudstream3.R and packages the resources: the Android libraries' res/
@@ -1410,7 +1412,7 @@ compose.desktop {
             appResourcesRootDir.set(project.layout.projectDirectory.dir("native"))
             targetFormats(TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb, TargetFormat.Dmg)
             packageName = "CloudStream"
-            packageVersion = desktopVersion
+            packageVersion = desktopNumericVersion
             description = "CloudStream for desktop"
             vendor = "CloudStream Desktop"
             modules("java.sql", "java.naming", "jdk.unsupported", "jdk.crypto.ec", "java.management", "jdk.management", "java.net.http", "jdk.accessibility", "jdk.httpserver", "jdk.localedata", "jdk.charsets")
@@ -1673,22 +1675,16 @@ tasks.register<Tar>("linuxTar") {
     destinationDirectory.set(rootProject.layout.projectDirectory.dir("dist/release"))
 }
 
-// Installer: ./gradlew :app:installerMsi -> dist/release/CloudStream-<version>-windows-x64.msi
-// One MSI for the current user (no administrator rights; start menu entry, desktop shortcut, folder of choice, default %LOCALAPPDATA%\CloudStream).
-// A newer MSI of the same product (same upgrade UUID) replaces the installed version, which is how the app's update checker installs a release.
-// The data of an installed copy lives in %APPDATA%\CloudStream (a portable copy keeps it next to the exe). jpackage needs the WiX Toolset 3.x
-// (candle.exe, light.exe) on PATH; the windows runners of GitHub Actions have it.
-tasks.register("installerMsi") {
+// Staged installer app image: ./gradlew :app:installerImage -> app/build/installer/CloudStream
+// The compressed, CDS-trained app image (without portable.txt) shared by both Inno Setup (-setup.exe) and installerMsi (.msi).
+tasks.register("installerImage") {
     group = "distribution"
-    description = "Windows installer (MSI) in dist/release"
+    description = "Staged Windows installer app image in app/build/installer/CloudStream"
     dependsOn("createDistributable")
     val image = layout.buildDirectory.dir("compose/binaries/main/app/CloudStream")
     val staging = layout.buildDirectory.dir("installer")
     val splash = layout.projectDirectory.dir("src/main/splash")
-    val icon = layout.projectDirectory.file("src/main/icons/icon.ico")
     val license = rootProject.layout.projectDirectory.file("LICENSE")
-    val dest = rootProject.layout.projectDirectory.dir("dist/release")
-    val version = desktopVersion
     doLast {
         val stage = staging.get().asFile.also { it.deleteRecursively(); it.mkdirs() }
         val root = File(stage, "CloudStream")
@@ -1697,10 +1693,32 @@ tasks.register("installerMsi") {
         license.asFile.copyTo(File(root, "LICENSE"), overwrite = true)
         compressRuntime(root)
         trainStartupArchive(root)
+        println("installerImage: ${root.absolutePath}")
+    }
+}
+
+// Installer: ./gradlew :app:installerMsi -> dist/release/CloudStream-<version>-windows-x64.msi
+// One MSI for the current user (no administrator rights; start menu entry, desktop shortcut, folder of choice, default %LOCALAPPDATA%\CloudStream).
+// A newer MSI of the same product (same upgrade UUID) replaces the installed version, which is how the app's update checker installs a release.
+// The data of an installed copy lives in %APPDATA%\CloudStream (a portable copy keeps it next to the exe). jpackage needs the WiX Toolset 3.x
+// (candle.exe, light.exe) on PATH; the windows runners of GitHub Actions have it.
+tasks.register("installerMsi") {
+    group = "distribution"
+    description = "Windows installer (MSI) in dist/release"
+    dependsOn("installerImage")
+    val staging = layout.buildDirectory.dir("installer")
+    val icon = layout.projectDirectory.file("src/main/icons/icon.ico")
+    val license = rootProject.layout.projectDirectory.file("LICENSE")
+    val dest = rootProject.layout.projectDirectory.dir("dist/release")
+    val version = desktopVersion
+    val numericVersion = desktopNumericVersion
+    doLast {
+        val stage = staging.get().asFile
+        val root = File(stage, "CloudStream")
         val jpackage = File(System.getProperty("java.home"), "bin/jpackage.exe")
         val command = listOf(
             jpackage.absolutePath, "--type", "msi", "--app-image", root.absolutePath, "--dest", stage.absolutePath,
-            "--name", "CloudStream", "--app-version", version, "--vendor", "CloudStream Desktop", "--description", "CloudStream for desktop",
+            "--name", "CloudStream", "--app-version", numericVersion, "--vendor", "CloudStream Desktop", "--description", "CloudStream for desktop",
             "--license-file", license.asFile.absolutePath,
             "--icon", icon.asFile.absolutePath, "--win-per-user-install", "--win-menu", "--win-menu-group", "CloudStream",
             "--win-shortcut", "--win-dir-chooser", "--win-upgrade-uuid", "8f7a1c2e-8d5a-4b1e-9f0e-6f1c9d3a2b7c",
@@ -1708,7 +1726,7 @@ tasks.register("installerMsi") {
         val proc = ProcessBuilder(command).directory(stage).redirectErrorStream(true).start()
         val log = proc.inputStream.bufferedReader().readText()
         if (proc.waitFor() != 0) throw GradleException("jpackage failed (is the WiX Toolset 3.x on PATH?):\n$log")
-        val built = File(stage, "CloudStream-$version.msi")
+        val built = File(stage, "CloudStream-$numericVersion.msi")
         // jpackage's installer deletes the whole install folder when an older version is removed, data folder included (it wiped 826 MB of a user's
         // data on an upgrade): tools/patch-msi.ps1 makes the upgrade keep the data and stops the product from wiping its folder
         val patcher = ProcessBuilder(

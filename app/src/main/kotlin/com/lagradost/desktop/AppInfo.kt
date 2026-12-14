@@ -35,6 +35,6 @@ object AppInfo {
 
     val version: String = BuildConfig.DESKTOP_VERSION
 
-    /** 0.x versions are pre-releases */
-    val isPreRelease: Boolean get() = version.startsWith("0.")
+    /** 0.x versions and suffixed builds (e.g. 1.5.0-beta.1) are pre-releases */
+    val isPreRelease: Boolean get() = version.startsWith("0.") || version.contains('-')
 }
