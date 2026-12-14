@@ -422,12 +422,7 @@ object HlsProxy {
     }
 
     internal class Fetched(val status: Int, val body: ByteArray, val final: Boolean)
-    private class CacheEntry(val result: java.util.concurrent.CompletableFuture<Fetched>, val at: Long) {
-        /** The player has asked for it already: a playlist that can still change (live) is fetched again next time */
-        @Volatile
-        var consumed = false
-    }
-    private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val cache = HlsPlaylistCache()
     private val activeCalls = ConcurrentHashMap<String, java.util.concurrent.CopyOnWriteArrayList<okhttp3.Call>>()
 
     /** Cancels any in-flight prefetch futures, active network calls and drops registered headers for [address] */
@@ -465,14 +460,7 @@ object HlsProxy {
                     it.remove()
                 }
             }
-            val cIt = cache.entries.iterator()
-            while (cIt.hasNext()) {
-                val entry = cIt.next()
-                if (entry.key.startsWith("$id|")) {
-                    runCatching { entry.value.result.cancel(true) }
-                    cIt.remove()
-                }
-            }
+            cache.cancel("$id|")
         }
     }
 
@@ -503,10 +491,7 @@ object HlsProxy {
         activeCalls.clear()
         for ((_, p) in firstSegments) p.cancel()
         firstSegments.clear()
-        for ((_, c) in cache) {
-            runCatching { c.result.cancel(true) }
-        }
-        cache.clear()
+        cache.cancel()
     }
 
     /**
@@ -970,7 +955,7 @@ object HlsProxy {
         }
         // a playlist of several files stays in the master and the player asks for it next: it gets this copy. It was fetched again after this
         // check (one more wait: 0.8 s of a 1.4 s start with ten subtitle languages, 0.2 s per request on a test server)
-        cache.putIfAbsent("$id|$url", CacheEntry(java.util.concurrent.CompletableFuture.completedFuture(Fetched(200, rewrite(text, finalUrl, id, headers).toByteArray(Charsets.UTF_8), true)), System.currentTimeMillis()))
+        cache.seed("$id|$url", Fetched(200, rewrite(text, finalUrl, id, headers).toByteArray(Charsets.UTF_8), true))
         null
     }.getOrNull()
     private val keyCache = ConcurrentHashMap<String, String>()
@@ -1441,61 +1426,28 @@ object HlsProxy {
     )
 
     /** [runner]: where the fetch runs; [pool] unless the caller is itself one of its threads and waits for the result (see the master probe in [rewrite]) */
-    internal fun fetch(url: String, id: String, headers: Map<String, String>, forPlayer: Boolean, runner: java.util.concurrent.Executor = pool): java.util.concurrent.CompletableFuture<Fetched> {
-        if (cache.size > 300) cache.clear()
-        val key = "$id|$url"
-        val now = System.currentTimeMillis()
-        cache[key]?.let { e ->
-            val done = e.result.getNow(null)
-            val reusable = when {
-                !e.result.isDone -> true // on its way
-                done == null || done.status !in 200..299 -> false
-                done.final -> true // a finished (VOD) playlist never changes
-                else -> !e.consumed && now - e.at < 20_000 // fetched ahead of time and not asked for yet
+    internal fun fetch(url: String, id: String, headers: Map<String, String>, forPlayer: Boolean, runner: java.util.concurrent.Executor = pool): java.util.concurrent.CompletableFuture<Fetched> = cache.fetch("$id|$url", forPlayer, runner) {
+        val (code, bytes, finalUrl) = getHedged(url, headers, interceptorsById[id], id)
+        if (code !in 200..299) {
+            upstreamStatusById[id] = code
+            Log.w(TAG, "playlist $code: ${url.take(120)}")
+            Fetched(code, ByteArray(0), false)
+        } else {
+            upstreamStatusById.remove(id)
+            requireAllowedUrl(finalUrl)
+            val text = String(bytes, Charsets.UTF_8)
+            if (finalUrl.substringBefore('?') != url.substringBefore('?')) Log.i(TAG, "playlist redirected: segments come from ${finalUrl.substringBefore('?').take(100)}")
+            val isLive = text.contains("#EXTINF") && !text.contains("#EXT-X-ENDLIST")
+            // what the player is given may start behind the live edge (see [wrap]); everything known about the window is taken from the whole playlist
+            val served = if (isLive) startBehindCut(id, url, text) else text
+            val body = rewrite(served, finalUrl, id, headers).toByteArray(Charsets.UTF_8)
+            if (isLive) {
+                liveIds.add(id)
+                liveWindows[id] = extInf.findAll(text).sumOf { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
+                track(id, url, text)
             }
-            if (reusable) {
-                if (forPlayer) e.consumed = true
-                return e.result
-            }
+            Fetched(200, body, text.contains("#EXT-X-ENDLIST"))
         }
-        val future = java.util.concurrent.CompletableFuture<Fetched>()
-        val entry = CacheEntry(future, now).also { it.consumed = forPlayer }
-        cache[key] = entry
-        try {
-            runner.execute {
-                try {
-                    val (code, bytes, finalUrl) = getHedged(url, headers, interceptorsById[id], id)
-                    if (code !in 200..299) {
-                        upstreamStatusById[id] = code
-                        Log.w(TAG, "playlist $code: ${url.take(120)}")
-                        cache.remove(key, entry)
-                        future.complete(Fetched(code, ByteArray(0), false))
-                    } else {
-                        upstreamStatusById.remove(id)
-                        requireAllowedUrl(finalUrl)
-                        val text = String(bytes, Charsets.UTF_8)
-                        if (finalUrl.substringBefore('?') != url.substringBefore('?')) Log.i(TAG, "playlist redirected: segments come from ${finalUrl.substringBefore('?').take(100)}")
-                        val isLive = text.contains("#EXTINF") && !text.contains("#EXT-X-ENDLIST")
-                        // what the player is given may start behind the live edge (see [wrap]); everything known about the window is taken from the whole playlist
-                        val served = if (isLive) startBehindCut(id, url, text) else text
-                        val body = rewrite(served, finalUrl, id, headers).toByteArray(Charsets.UTF_8)
-                        if (isLive) {
-                            liveIds.add(id)
-                            liveWindows[id] = extInf.findAll(text).sumOf { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
-                            track(id, url, text)
-                        }
-                        future.complete(Fetched(200, body, text.contains("#EXT-X-ENDLIST")))
-                    }
-                } catch (t: Throwable) {
-                    cache.remove(key, entry)
-                    future.completeExceptionally(t)
-                }
-            }
-        } catch (t: Throwable) {
-            cache.remove(key, entry)
-            future.completeExceptionally(t)
-        }
-        return future
     }
 
     private fun playlist(ex: HttpExchange) {

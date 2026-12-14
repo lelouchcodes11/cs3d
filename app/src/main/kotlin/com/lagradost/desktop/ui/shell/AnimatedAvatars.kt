@@ -168,17 +168,22 @@ internal class CodecClip(
     override val isClosed: Boolean
         get() = closed
 
+    private val frameEnds = IntArray(frames.size).also { ends ->
+        var elapsed = 0
+        for (i in ends.indices) {
+            elapsed += durationsMs.getOrElse(i) { 70 }
+            ends[i] = elapsed
+        }
+    }
+
     private fun frameAt(at: Float): Image? {
         if (frames.isEmpty()) return null
         if (frames.size == 1) return frames[0]
         val totalMs = (seconds * 1000).toInt().coerceAtLeast(1)
         val currentMs = ((at * 1000).toLong() % totalMs).toInt()
-        var elapsed = 0
-        for (i in frames.indices) {
-            elapsed += durationsMs.getOrElse(i) { 70 }
-            if (currentMs < elapsed) return frames[i]
-        }
-        return frames.last()
+        val end = frameEnds.binarySearch(currentMs + 1)
+        val index = if (end >= 0) end else end.inv()
+        return frames[index.coerceAtMost(frames.lastIndex)]
     }
 
     override fun draw(canvas: org.jetbrains.skia.Canvas, size: Float, at: Float, zoom: Float) {
@@ -498,8 +503,41 @@ internal object Clips {
     }
 }
 
-/** No input for this long: the profile pictures stop playing until the next press, wheel turn or key */
-private const val USER_AWAY_MS = 60_000L
+/** One cycle for occasional animations, continuous playback for editor previews. */
+internal suspend fun playAvatarFrames(
+    seconds: Float,
+    playing: Boolean,
+    durations: List<Int>?,
+    idle: () -> Boolean,
+    pause: suspend (Long) -> Unit = { delay(it) },
+    draw: (Float) -> Unit,
+) {
+    if (seconds <= 0f || (durations != null && durations.size < 2)) return
+    if (durations != null) {
+        do {
+            var elapsed = 0
+            for (duration in durations) {
+                while (idle()) pause(2_000)
+                draw(elapsed / 1000f)
+                pause(duration.toLong().coerceAtLeast(33L))
+                elapsed += duration
+            }
+        } while (playing)
+    } else {
+        var start = System.nanoTime()
+        while (true) {
+            if (idle()) {
+                val pausedAt = System.nanoTime()
+                do { pause(2_000) } while (idle())
+                start += System.nanoTime() - pausedAt
+            }
+            val elapsed = (System.nanoTime() - start) / 1e9f
+            if (!playing && elapsed >= seconds) return
+            draw(elapsed % seconds)
+            pause(33)
+        }
+    }
+}
 
 /**
  * Where an animated picture is in its animation, seconds (0 = at rest, the first frame). With [playing] it loops for as long as it is true.
@@ -518,39 +556,21 @@ private fun rememberClipTime(
     val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
     val active = if (playing) policy.timersActive else policy.continuousAnimationsActive
     val allowed = seconds != null && active && Appearance.motion != Motion.Off && Appearance.profilesMove && (animated || playing)
-    LaunchedEffect(allowed, playing, seconds, frameDurationsMs) {
+    LaunchedEffect(allowed, playing, seconds, frameDurationsMs, policy) {
         time.floatValue = 0f
         val len = seconds ?: return@LaunchedEffect
-        if (!allowed) return@LaunchedEffect
+        if (!allowed || len <= 0f || (frameDurationsMs != null && frameDurationsMs.size < 2)) return@LaunchedEffect
         val rnd = java.util.Random(seed * 7919L + System.nanoTime())
         if (!playing) delay(1200L + rnd.nextInt(4000))
         val since = System.currentTimeMillis()
-        while (true) {
-            // Pause while idle so unattended windows (including an open ProfileEditor) do zero background redraws.
-            while (System.currentTimeMillis() - maxOf(com.lagradost.desktop.ui.fluent.InputMode.lastInputAt, since) > USER_AWAY_MS) delay(2_000)
-            if (frameDurationsMs != null && frameDurationsMs.size > 1) {
-                // Step strictly at the WebP/GIF frame cadence instead of redrawing the window at 30 Hz for unchanged 70-100 ms frames.
-                var elapsedMs = 0
-                for (i in frameDurationsMs.indices) {
-                    time.floatValue = elapsedMs / 1000f
-                    val dur = frameDurationsMs[i].toLong().coerceAtLeast(33L)
-                    delay(dur)
-                    elapsedMs += frameDurationsMs[i]
-                }
-            } else {
-                val start = System.nanoTime()
-                while (true) {
-                    val k = (System.nanoTime() - start) / 1e9f
-                    if (!playing && k >= len) break
-                    time.floatValue = if (len > 0f) k % len else 0f
-                    delay(33)
-                }
-            }
+        val idle = { policy.isUserIdle(since) }
+        do {
+            playAvatarFrames(len, playing, frameDurationsMs, idle) { time.floatValue = it }
             if (!playing) {
                 time.floatValue = 0f
                 delay(8_000L + rnd.nextInt(8_000))
             }
-        }
+        } while (!playing)
     }
     return time
 }

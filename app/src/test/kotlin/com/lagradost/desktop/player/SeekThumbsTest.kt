@@ -45,6 +45,23 @@ class SeekThumbsTest {
     )
 
     @Test
+    fun limitedPreloadingReducesLongVideoGridAndKeepsShortVideoCoverage() {
+        val normal = SeekThumbs(source(), 3_600_000L, limited = false)
+        val limited = SeekThumbs(source(), 3_600_000L, limited = true)
+        assertEquals(72, normal.count)
+        assertEquals(320, normal.previewWidth)
+        assertEquals(48, limited.count)
+        assertEquals(256, limited.previewWidth)
+        assertEquals(20, SeekThumbs(source(), 120_000L, limited = true).count)
+        val last = ImageBitmap(32, 18)
+        limited.publishFrame(limited.count - 1, last)
+        assertEquals(last, limited.frameAt(1f))
+        limited.close()
+        limited.publishFrame(0, last)
+        assertNull(limited.frameAt(0f))
+    }
+
+    @Test
     fun publishFrameDispatchesReadyIncrementThroughUiDispatcher() {
         val queued = CopyOnWriteArrayList<Runnable>()
         val thumbs = SeekThumbs(

@@ -19,6 +19,10 @@ import com.lagradost.desktop.ui.fluent.FluentTheme
 import com.lagradost.desktop.ui.fluent.Motion
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.skia.Surface
 import org.junit.After
@@ -71,6 +75,33 @@ class AnimatedAvatarsTest {
         val bmp = ImageBitmap(96, 96)
         CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, Canvas(bmp), Size(96f, 96f)) { drawAvatarArt(avatarArt.getValue(id), t) }
         return bmp.toPixelMap().buffer
+    }
+
+    @Test
+    fun continuousPreviewsPauseWithinTheLoopAndResumeAfterInput() = runBlocking {
+        for (durations in listOf(null, listOf(80, 90))) {
+            val waits = mutableListOf<Long>()
+            val frames = mutableListOf<Float>()
+            var idle = false
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                playAvatarFrames(3f, true, durations, idle = { idle }, pause = { ms ->
+                    waits.add(ms)
+                    if (waits.size == 3) awaitCancellation()
+                    idle = waits.size == 1
+                }) { frames.add(it) }
+            }
+            job.cancelAndJoin()
+            assertEquals(if (durations == null) listOf(33L, 2000L, 33L) else listOf(80L, 2000L, 90L), waits)
+            assertEquals(2, frames.size)
+            if (durations != null) assertEquals(0.08f, frames.last(), 0.0001f)
+        }
+    }
+
+    @Test
+    fun singleFramePicturesScheduleNoRedraws() = runBlocking {
+        playAvatarFrames(1f, true, listOf(1000), idle = { false }, pause = { error("timer") }) {
+            error("redraw")
+        }
     }
 
     @Test
