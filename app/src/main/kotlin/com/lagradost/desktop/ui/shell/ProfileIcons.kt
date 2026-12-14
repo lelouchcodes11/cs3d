@@ -15,7 +15,11 @@ import java.util.concurrent.ConcurrentHashMap
 data class ProfileIcon(val id: String, val name: String, val category: String)
 
 object ProfileIconLoader {
-    private val cache = ConcurrentHashMap<String, ImageBitmap>()
+    internal const val MAX_CACHED_ICONS = 32
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<String, ImageBitmap>(MAX_CACHED_ICONS + 8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > MAX_CACHED_ICONS
+    }
     private val missing = ConcurrentHashMap.newKeySet<String>()
     private val inFlight = ConcurrentHashMap<String, Deferred<ImageBitmap?>>()
 
@@ -26,18 +30,20 @@ object ProfileIconLoader {
     @Volatile
     internal var onDecodeForTest: ((String) -> Unit)? = null
 
-    fun cached(id: String): ImageBitmap? = cache[id]
+    fun cached(id: String): ImageBitmap? = synchronized(cacheLock) { cache[id] }
+
+    internal fun cachedCount(): Int = synchronized(cacheLock) { cache.size }
 
     internal fun isMissing(id: String): Boolean = id in missing
 
     fun load(id: String): ImageBitmap? {
-        cache[id]?.let { return it }
+        cached(id)?.let { return it }
         if (id in missing) return null
         return decodeAndCache(id)
     }
 
     suspend fun loadAsync(id: String): ImageBitmap? {
-        cache[id]?.let { return it }
+        cached(id)?.let { return it }
         if (id in missing) return null
         val deferred = inFlight.computeIfAbsent(id) {
             loadScope.async(start = CoroutineStart.LAZY) {
@@ -51,7 +57,7 @@ object ProfileIconLoader {
     }
 
     private fun decodeAndCache(id: String): ImageBitmap? {
-        cache[id]?.let { return it }
+        cached(id)?.let { return it }
         if (id in missing) return null
         onDecodeForTest?.invoke(id)
         val bmp = runCatching {
@@ -61,15 +67,20 @@ object ProfileIconLoader {
             Image.makeFromEncoded(bytes).use { it.toComposeImageBitmap() }
         }.getOrNull()
         if (bmp != null) {
-            cache[id] = bmp
+            synchronized(cacheLock) { cache[id] = bmp }
         } else {
             missing.add(id)
         }
         return bmp
     }
 
+    /** Releases cached native Skia profile icon bitmaps when minimized or entering video playback. */
+    fun clearCache() {
+        synchronized(cacheLock) { cache.clear() }
+    }
+
     internal fun clearCacheForTest() {
-        cache.clear()
+        synchronized(cacheLock) { cache.clear() }
         missing.clear()
         inFlight.clear()
     }

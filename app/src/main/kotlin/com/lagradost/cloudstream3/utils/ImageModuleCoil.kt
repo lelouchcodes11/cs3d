@@ -115,6 +115,18 @@ object ImageLoader {
         com.lagradost.desktop.ui.components.ImageQuality.applyPerformanceMode(light = light, highPerformance = highPerformance)
     }
 
+    /**
+     * Evicts decoded native Skia bitmaps down to [keepRatio] of the current max size without
+     * altering [MemoryCache.maxSize], so background/minimized or video-playback states reclaim RAM.
+     */
+    fun trimMemory(keepRatio: Double = 0.0): Long {
+        val cache = activeMemoryCache ?: return 0L
+        val before = cache.size
+        val target = (cache.maxSize * keepRatio.coerceIn(0.0, 1.0)).toLong().coerceAtLeast(0L)
+        if (before > target) cache.trimToSize(target)
+        return (before - cache.size).coerceAtLeast(0L)
+    }
+
     internal fun resetActiveModeForTest() {
         activeMode = null
         activeMemoryCache = null

@@ -432,7 +432,7 @@ private fun applyBounds(d: java.awt.Window, position: WindowPosition, size: DpSi
  * Cancelling the timer on checkout prevents it from hiding live controls.
  */
 internal class IdleOverlay<W : java.awt.Window>(
-    private val idleMs: Int = 10 * 60_000,
+    private val idleMs: Int = 90_000,
     private val warmMs: Int = 400,
 ) {
     private var window: W? = null
@@ -489,9 +489,22 @@ internal object OverlayPool {
 
     fun release(d: androidx.compose.ui.awt.ComposeDialog) {
         d.isVisible = false
-        // the page's controls end with the page (their effects stop now); the window and its drawing surface stay
+        // the page's controls end with the page (their effects stop now); the window and its drawing surface stay briefly for quick next-episode reuse
         runCatching { d.setContent { } }
-        if (System.getProperty("cloudstream.overlaypool") == "off") d.dispose() else idle.keep(d)
+        if (System.getProperty("cloudstream.overlaypool") == "off" || com.lagradost.desktop.ui.fluent.Appearance.light) {
+            d.dispose()
+        } else {
+            idle.keep(d)
+        }
+    }
+
+    /** Disposes any hidden pooled overlay window immediately (called when the app is minimized). */
+    fun trimIdle() {
+        val dispose = {
+            idle.take()?.dispose()
+            Unit
+        }
+        if (java.awt.EventQueue.isDispatchThread()) dispose() else java.awt.EventQueue.invokeLater(dispose)
     }
 
     /**

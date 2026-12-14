@@ -109,6 +109,16 @@ object HomeLayout {
         mixedInFlight.clear()
     }
 
+    /** Sweeps expired mixed-home rows and bounds retained entries across source/profile switches. */
+    fun trimMixedCache(maxEntries: Int = 8) {
+        val now = nowMs()
+        mixedCache.entries.removeIf { now - it.value.first >= MIX_TTL_MS }
+        val limit = maxEntries.coerceAtLeast(0)
+        if (mixedCache.size > limit) {
+            mixedCache.entries.sortedBy { it.value.first }.take(mixedCache.size - limit).forEach { mixedCache.remove(it.key, it.value) }
+        }
+    }
+
     /** The first rows of every mixed-in source but [current], named "Row · Source"; loaded after the source's own rows, slow ones are left out */
     suspend fun loadMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> {
         val sources = mixed()
@@ -145,6 +155,7 @@ object HomeLayout {
                 }
                 if (rows.isNotEmpty() && !timedOut.get() && mixedCacheGen.get() == gen) {
                     mixedCache[key] = nowMs() to rows
+                    trimMixedCache()
                 }
                 rows
             }.also { d ->

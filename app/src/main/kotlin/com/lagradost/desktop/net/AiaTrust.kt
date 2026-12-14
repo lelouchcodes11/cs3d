@@ -224,6 +224,12 @@ object AiaTrust {
             }
             if (certs.isNotEmpty() || !retry) break
         }
+        if (fetched.size >= 64) {
+            fetched.entries.removeIf { it.value.certs.isEmpty() && now - it.value.at >= NEGATIVE_TTL_MS }
+            if (fetched.size >= 64) {
+                fetched.entries.sortedBy { it.value.at }.take(fetched.size - 48).forEach { fetched.remove(it.key, it.value) }
+            }
+        }
         fetched[url] = Fetched(certs, now)
         return certs
     }

@@ -119,7 +119,7 @@ object Tmdb {
     private object Disk {
         private const val FRESH_MS = 3L * 24 * 3_600_000L
         private const val GIVE_UP_MS = 30L * 24 * 3_600_000L
-        private var writes = 0
+        private val writes = java.util.concurrent.atomic.AtomicInteger(0)
 
         private fun dir() = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache/tmdb")
 
@@ -152,7 +152,7 @@ object Tmdb {
                 tmp.writeText(text)
                 java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                 // now and then: no more than ~600 answers (a title's page is ~100 KB), the oldest go first
-                if (++writes % 40 == 0) {
+                if (writes.incrementAndGet() % 40 == 0) {
                     val all = f.parentFile?.listFiles { x -> x.name.endsWith(".json") }.orEmpty()
                     if (all.size > 600) all.sortedBy { it.lastModified() }.take(all.size - 500).forEach { it.delete() }
                 }
@@ -190,6 +190,24 @@ object Tmdb {
         return deferred.await()
     }
 
+    internal const val STALE_REVALIDATE_COOLDOWN_MS = 60_000L
+
+    /** Evicts oldest in-memory TMDB JSON trees down to [keep] entries to reclaim heap when minimized or playing video. */
+    fun trimCache(keep: Int = 16) {
+        val target = keep.coerceAtLeast(0)
+        synchronized(cache) {
+            if (target == 0) {
+                cache.clear()
+                return
+            }
+            val it = cache.entries.iterator()
+            while (cache.size > target && it.hasNext()) {
+                it.next()
+                it.remove()
+            }
+        }
+    }
+
     internal fun clearCacheForTest() {
         synchronized(cache) { cache.clear() }
         inFlight.clear()
@@ -205,7 +223,15 @@ object Tmdb {
         }
         if (parsed != null) {
             val (j, age) = parsed
-            synchronized(cache) { cache[url] = (System.currentTimeMillis() - age).coerceAtLeast(0L) to j }
+            val now = System.currentTimeMillis()
+            // Stale disk entries get a short in-memory cooldown so repeated calls while offline or during
+            // background refresh do not repeatedly re-read/re-parse the disk file and re-launch fetches.
+            val cachedAt = if (age >= TTL_MS) {
+                (now - TTL_MS + STALE_REVALIDATE_COOLDOWN_MS).coerceAtLeast(0L)
+            } else {
+                (now - age).coerceAtLeast(0L)
+            }
+            synchronized(cache) { cache[url] = cachedAt to j }
             // Stale-while-revalidate: serve cached Explore/metadata immediately so Search never stalls on skeletons, refreshing in background.
             if (age >= TTL_MS || !Disk.fresh(url, age)) background.launch { fetch(url) }
             return j

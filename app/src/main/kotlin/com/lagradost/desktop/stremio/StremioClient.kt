@@ -67,12 +67,34 @@ object StremioClient {
 
     private class Cached(val at: Long, val body: String)
 
-    private val cache = ConcurrentHashMap<String, Cached>()
+    private const val MAX_CACHE_ENTRIES = 64
+    private const val MAX_CACHE_CHARS = 8 * 1024 * 1024 // ~16 MiB UTF-16 cap
+    private val cacheLock = Any()
+    private val cache = LinkedHashMap<String, Cached>(MAX_CACHE_ENTRIES + 8, 0.75f, true)
+    private var cacheChars = 0L
+
+    private fun putCache(url: String, entry: Cached) {
+        synchronized(cacheLock) {
+            cache.remove(url)?.let { cacheChars -= it.body.length }
+            if (entry.body.length > MAX_CACHE_CHARS) return
+            cache[url] = entry
+            cacheChars += entry.body.length
+            val it = cache.entries.iterator()
+            while ((cache.size > MAX_CACHE_ENTRIES || cacheChars > MAX_CACHE_CHARS) && it.hasNext()) {
+                val removed = it.next()
+                cacheChars -= removed.value.body.length
+                it.remove()
+            }
+        }
+    }
 
     /** The JSON at [url]; null when the add-on did not answer in time or sent something else. Answers are kept for [ttlMs]. */
     suspend fun getJson(url: String, ttlMs: Long = 0L, timeoutSec: Long = 15): JSONObject? {
         val now = System.currentTimeMillis()
-        if (ttlMs > 0) cache[url]?.takeIf { now - it.at < ttlMs }?.let { return runCatching { JSONObject(it.body) }.getOrNull() }
+        if (ttlMs > 0) {
+            val hit = synchronized(cacheLock) { cache[url]?.takeIf { now - it.at < ttlMs } }
+            if (hit != null) return runCatching { JSONObject(hit.body) }.getOrNull()
+        }
         return try {
             val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.get(url, timeout = timeoutSec, headers = mapOf("Accept" to "application/json")).also { runCatching { it.text } } }
             if (!r.isSuccessful) {
@@ -82,8 +104,7 @@ object StremioClient {
             val text = r.text
             val json = JSONObject(text)
             if (ttlMs > 0) {
-                if (cache.size > 300) cache.clear()
-                cache[url] = Cached(now, text)
+                putCache(url, Cached(now, text))
             }
             json
         } catch (t: Throwable) {
@@ -108,7 +129,25 @@ object StremioClient {
         }
     }
 
-    fun clearCache() = cache.clear()
+    fun clearCache() = synchronized(cacheLock) {
+        cache.clear()
+        cacheChars = 0L
+    }
+
+    fun trimCache(keep: Int = 0) = synchronized(cacheLock) {
+        val target = keep.coerceAtLeast(0)
+        if (target == 0) {
+            cache.clear()
+            cacheChars = 0L
+            return
+        }
+        val it = cache.entries.iterator()
+        while (cache.size > target && it.hasNext()) {
+            val removed = it.next()
+            cacheChars -= removed.value.body.length
+            it.remove()
+        }
+    }
 
     // ------------------------------------------------------------------ reading
 

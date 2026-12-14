@@ -33,6 +33,13 @@ object DesktopLifecycle {
     fun install(act: MainActivity) {
         activity = act
         act.desktopSetResumed(true)
+        com.lagradost.desktop.runtime.SharedPreferencesImpl.pollIntervalProvider = {
+            when {
+                windowMinimized -> 15_000L
+                !windowActive -> 5_000L
+                else -> 2_000L
+            }
+        }
         val app = AndroidRuntime.applicationContext as? Application ?: return
         app.onLifecycleCallbackRegistered = { callback ->
             // the plugin has finished its own start by then
@@ -73,6 +80,7 @@ object DesktopLifecycle {
     /** The main window was minimized (iconified) or restored (called on the UI thread). */
     fun windowMinimized(minimized: Boolean) {
         windowMinimized = minimized
+        com.lagradost.desktop.platform.DesktopMemoryTrim.onWindowMinimized(minimized)
     }
 
     /** The main window gained or lost the keyboard focus (called on the UI thread) */
