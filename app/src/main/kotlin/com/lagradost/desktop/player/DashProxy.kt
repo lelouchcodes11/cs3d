@@ -823,8 +823,8 @@ object DashProxy {
         if (entry.live && System.getProperty("cloudstream.livetrim") != "off") {
             if (entry.reps.isEmpty()) entry.reps = DashQuality.videoReps(xml)
             if (entry.reps.size > 1) {
-                val screen = runCatching { java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.maxOf { it.displayMode.height } }.getOrDefault(1080).coerceAtLeast(1080)
-                val pick = DashQuality.pick(entry.reps, screen, entry.maxBandwidth, entry.exactBandwidth)
+                val cap = SoftwarePlaybackPolicy.autoHeightCap()
+                val pick = DashQuality.pick(entry.reps, cap, entry.maxBandwidth, entry.exactBandwidth)
                 if (pick != null) {
                     if (entry.given != pick.bandwidth) Log.i(TAG, "live manifest: the player gets one quality, ${pick.height ?: "?"}p (${pick.bandwidth / 1000} kb/s, ${entry.reps.size} in the manifest)")
                     entry.given = pick.bandwidth

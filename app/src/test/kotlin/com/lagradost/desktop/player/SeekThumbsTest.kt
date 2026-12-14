@@ -188,6 +188,16 @@ class SeekThumbsTest {
             ),
             "Overloaded governor must pause active SeekThumbs",
         )
+        assertTrue(
+            !com.lagradost.desktop.ui.screens.player.PlayerSession.shouldAllowSeekThumbsStart(
+                seekPreviewsOn = true,
+                lowEndActive = false,
+                governorLevel = 0,
+                released = false,
+                graphicsRestricted = true,
+            ),
+            "Restricted graphics must block starting SeekThumbs even if governorLevel is 0",
+        )
     }
 
     @Test
