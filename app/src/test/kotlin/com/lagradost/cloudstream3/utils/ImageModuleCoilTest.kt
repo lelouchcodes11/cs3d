@@ -255,6 +255,7 @@ class ImageModuleCoilTest {
 
     @Test
     fun `applyPerformanceMode reconfigures live memory cache, dispatcher, and decoder concurrency in place`() {
+        ImageLoader.resetActiveModeForTest()
         val loader = ImageLoader.buildImageLoader(
             context = ContextImpl.create(),
             lightAtStart = false,
@@ -299,6 +300,7 @@ class ImageModuleCoilTest {
             )
         } finally {
             loader.shutdown()
+            ImageLoader.resetActiveModeForTest()
         }
     }
 }

@@ -187,7 +187,7 @@ class RequestsHelperSharedResourcesTest {
     @Test
     fun coilOkHttpClientDisablesOkHttpCacheAndPreservesDispatcherAndInterceptors() = withIsolatedContext { ctx, _, _ ->
         val defaultClient = buildDefaultClient(ctx, ignoreSSL = false)
-        val coilClient = ImageLoader.buildCoilOkHttpClient(ctx)
+        val coilClient = ImageLoader.buildCoilOkHttpClient(ctx, light = false, highPerformance = false)
 
         assertNull(coilClient.cache, "Coil OkHttpClient must explicitly disable OkHttp disk cache via .cache(null)")
         assertSame(defaultClient.connectionPool, coilClient.connectionPool, "Coil client should reuse the shared ConnectionPool")

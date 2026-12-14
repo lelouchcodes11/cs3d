@@ -52,6 +52,7 @@ class IsolatedHostOptimizationTest {
     fun tearDown() {
         RemoteBrowserHost.closeFor(null)
         Appearance.performance = previousPerformance
+        com.lagradost.cloudstream3.utils.ImageLoader.resetActiveModeForTest()
         IsolatedHost.resetIdleStateForTest()
         if (::tempDir.isInitialized) tempDir.deleteRecursively()
     }

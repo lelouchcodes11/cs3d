@@ -115,6 +115,12 @@ object ImageLoader {
         com.lagradost.desktop.ui.components.ImageQuality.applyPerformanceMode(light = light, highPerformance = highPerformance)
     }
 
+    internal fun resetActiveModeForTest() {
+        activeMode = null
+        activeMemoryCache = null
+        activeDispatcher = null
+    }
+
     // desktop: coil's PlatformContext is not an android Context on the JVM, so take the Context
     internal fun buildImageLoader(
         context: android.content.Context,
