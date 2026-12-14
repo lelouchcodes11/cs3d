@@ -232,7 +232,7 @@ object ExploreClient {
         private const val FRESH_MS = 12L * 3_600_000L
         private const val GIVE_UP_MS = 14L * 24 * 3_600_000L
         @Volatile internal var dirOverride: File? = null
-        private var writes = 0
+        private val writes = java.util.concurrent.atomic.AtomicInteger(0)
 
         private fun dir(): File = dirOverride ?: File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache/explore")
 
@@ -254,13 +254,32 @@ object ExploreClient {
             runCatching {
                 val f = file(key)
                 f.parentFile?.mkdirs()
-                val tmp = File(f.parentFile, f.name + ".tmp")
+                val tmp = File(f.parentFile, "${f.name}.${Thread.currentThread().threadId()}.${System.nanoTime()}.tmp")
                 tmp.writeText(text)
-                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                if (++writes % 30 == 0) {
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: Exception) {
+                    runCatching { java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+                        .onFailure { tmp.delete() }
+                }
+                if (writes.incrementAndGet() % 30 == 0) {
                     val all = f.parentFile?.listFiles { x -> x.name.endsWith(".json") }.orEmpty()
                     if (all.size > 120) all.sortedBy { it.lastModified() }.take(all.size - 100).forEach { it.delete() }
                 }
+            }
+        }
+    }
+
+    /** Drops expired entries and trims the Explore memory cache to at most [keep] newest entries. */
+    fun trimCache(keep: Int = 8) {
+        val now = System.currentTimeMillis()
+        val limit = keep.coerceAtLeast(0)
+        synchronized(cache) {
+            cache.entries.removeIf { now - it.value.first >= TTL_MS }
+            val it = cache.entries.iterator()
+            while (cache.size > limit && it.hasNext()) {
+                it.next()
+                it.remove()
             }
         }
     }

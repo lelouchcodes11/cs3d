@@ -137,4 +137,99 @@ class ResourceOptimizationTest {
         DesktopMemoryTrim.trimForMinimized()
         assertEquals(0, ProfileIconLoader.cachedCount())
     }
+
+    @Test
+    fun accentPaletteAndFluentColorsHaveStructuralEqualityForFocusStability() {
+        val a1 = AccentPalette(
+            androidx.compose.ui.graphics.Color(0xFF99EBFF),
+            androidx.compose.ui.graphics.Color(0xFF4CC2FF),
+            androidx.compose.ui.graphics.Color(0xFF0091F8),
+            androidx.compose.ui.graphics.Color(0xFF0078D4),
+            androidx.compose.ui.graphics.Color(0xFF0067C0),
+            androidx.compose.ui.graphics.Color(0xFF003E92),
+            androidx.compose.ui.graphics.Color(0xFF001A68),
+        )
+        val a2 = AccentPalette(
+            androidx.compose.ui.graphics.Color(0xFF99EBFF),
+            androidx.compose.ui.graphics.Color(0xFF4CC2FF),
+            androidx.compose.ui.graphics.Color(0xFF0091F8),
+            androidx.compose.ui.graphics.Color(0xFF0078D4),
+            androidx.compose.ui.graphics.Color(0xFF0067C0),
+            androidx.compose.ui.graphics.Color(0xFF003E92),
+            androidx.compose.ui.graphics.Color(0xFF001A68),
+        )
+        assertEquals(a1, a2)
+        val c1 = com.lagradost.desktop.ui.fluent.fluentColors(dark = true, a = a1)
+        val c2 = com.lagradost.desktop.ui.fluent.fluentColors(dark = true, a = a2)
+        assertEquals(c1, c2)
+    }
+
+    @Test
+    fun settingsSyncEpochGatingSkipsSnapshotsUntilMutationOccurs() = kotlinx.coroutines.runBlocking {
+        var now = 0L
+        var epoch = 1L
+        var snapshots = 0
+        val sync = com.lagradost.desktop.isolate.IsolatedHost.SettingsSync(
+            nanoTime = { now },
+            mutationEpoch = { epoch },
+        )
+        suspend fun runSync() = sync.sync(
+            snapshot = {
+                snapshots++
+                com.lagradost.cloudstream3.mapper.createObjectNode().put("epoch", epoch)
+            },
+            send = {},
+        )
+        runSync()
+        assertEquals(1, snapshots)
+        // 10s later with unchanged epoch: must skip snapshot completely
+        now += 10_000_000_000L
+        runSync()
+        assertEquals(1, snapshots, "unchanged mutationEpoch must skip redundant preference snapshot")
+        // Mutation bumps epoch: must immediately snapshot even 1ms later
+        epoch++
+        now += 1_000_000L
+        runSync()
+        assertEquals(2, snapshots, "bumped mutationEpoch must trigger immediate snapshot")
+    }
+
+    @Test
+    fun softImageUsesDistinctMemoryCacheKeyFromRemoteImage() {
+        val url = "https://example.invalid/poster.jpg"
+        val soft = com.lagradost.desktop.ui.components.buildSoftImageRequest(
+            coil3.PlatformContext.INSTANCE,
+            url,
+            null,
+            tiny = false,
+            crossfadeMs = 0,
+        )
+        val tiny = com.lagradost.desktop.ui.components.buildSoftImageRequest(
+            coil3.PlatformContext.INSTANCE,
+            url,
+            null,
+            tiny = true,
+            crossfadeMs = 0,
+        )
+        assertEquals("soft:$url", soft?.memoryCacheKey)
+        assertEquals("tiny:$url", tiny?.memoryCacheKey)
+    }
+
+    @Test
+    fun hangWatchdogBacksOffIntervalWhenUnfocused() {
+        var now = 10_000L
+        val monitor = HangWatchdog.WatchdogMonitor(
+            jankThresholdMs = 700L,
+            hangThresholdMs = 8_000L,
+            idleIntervalMs = 500L,
+            overdueIntervalMs = 200L,
+            clock = { now },
+            isMinimized = { false },
+            isUnfocused = { true },
+            postProbe = {},
+            sampleEdtStack = { "" },
+            onLogJank = { _, _, _ -> },
+            onDumpHang = { _ -> },
+        )
+        assertEquals(HangWatchdog.UNFOCUSED_INTERVAL_MS, monitor.prepareTick())
+    }
 }

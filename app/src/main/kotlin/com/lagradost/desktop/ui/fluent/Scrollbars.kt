@@ -38,13 +38,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 
+private val ScrollbarThumbShape = RoundedCornerShape(3.dp)
+
 @Composable
 private fun fluentScrollbarStyle(): ScrollbarStyle {
-    val c = Fluent.colors
-    return ScrollbarStyle(
-        minimalHeight = 36.dp, thickness = 6.dp, shape = RoundedCornerShape(3.dp), hoverDurationMillis = 200,
-        unhoverColor = c.textSecondary.copy(alpha = 0.32f), hoverColor = c.textSecondary.copy(alpha = 0.75f),
-    )
+    val secondary = Fluent.colors.textSecondary
+    return remember(secondary) {
+        ScrollbarStyle(
+            minimalHeight = 36.dp, thickness = 6.dp, shape = ScrollbarThumbShape, hoverDurationMillis = 200,
+            unhoverColor = secondary.copy(alpha = 0.32f), hoverColor = secondary.copy(alpha = 0.75f),
+        )
+    }
 }
 
 /**

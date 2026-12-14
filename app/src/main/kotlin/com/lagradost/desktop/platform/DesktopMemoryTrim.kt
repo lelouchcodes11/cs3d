@@ -56,12 +56,14 @@ object DesktopMemoryTrim {
     internal fun trimForMinimized() {
         val coilFreed = runCatching { ImageLoader.trimMemory(keepRatio = 0.0) }.getOrDefault(0L)
         runCatching { ProfileIconLoader.clearCache() }
+        runCatching { com.lagradost.desktop.ui.shell.Clips.trimUnpinned() }
+        runCatching { com.lagradost.desktop.ui.screens.explore.ExploreClient.trimCache(keep = 0) }
         runCatching { OverlayPool.trimIdle() }
         runCatching { Tmdb.trimCache(keep = 12) }
         runCatching { StremioClient.trimCache(keep = 0) }
         runCatching { HomeLayout.trimMixedCache(maxEntries = 2) }
         runCatching { Channels.trimExpired() }
-        runCatching { Guide.trimExpired() }
+        runCatching { Guide.trimTo(keep = 1) }
         runCatching { org.jetbrains.skia.Graphics.purgeAllCaches() }
         runCatching { app.baseClient.connectionPool.evictAll() }
         runCatching { IsolatedHost.maybeEvictIdle() }
@@ -74,6 +76,8 @@ object DesktopMemoryTrim {
         val keepRatio = if (Appearance.light) 0.0 else 0.25
         val coilFreed = runCatching { ImageLoader.trimMemory(keepRatio = keepRatio) }.getOrDefault(0L)
         runCatching { ProfileIconLoader.clearCache() }
+        runCatching { com.lagradost.desktop.ui.shell.Clips.trimUnpinned() }
+        runCatching { com.lagradost.desktop.ui.screens.explore.ExploreClient.trimCache(keep = 8) }
         runCatching { Tmdb.trimCache(keep = 24) }
         runCatching { StremioClient.trimCache(keep = 16) }
         runCatching { HomeLayout.trimMixedCache(maxEntries = 4) }

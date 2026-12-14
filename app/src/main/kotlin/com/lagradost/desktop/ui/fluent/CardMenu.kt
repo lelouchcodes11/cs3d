@@ -147,19 +147,17 @@ object CardLibrary {
 fun CatalogCardMenu(card: SearchResponse, content: @Composable () -> Unit) {
     var point by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
     var libraryState by remember(card.url) { mutableStateOf<Pair<WatchType, Boolean>?>(null) }
-    LaunchedEffect(point, card.url) {
-        if (point == null) {
-            libraryState = null
-            return@LaunchedEffect
-        }
-        libraryState = withContext(Dispatchers.IO) {
-            runCatching { CardLibrary.status(card) to CardLibrary.isFavourite(card) }.getOrNull()
+    if (point != null) {
+        LaunchedEffect(point, card.url) {
+            libraryState = withContext(Dispatchers.IO) {
+                runCatching { CardLibrary.status(card) to CardLibrary.isFavourite(card) }.getOrNull()
+            }
         }
     }
-    Box(Modifier.onSecondaryClick { point = it }) {
+    Box(Modifier.onSecondaryClick { libraryState = null; point = it }) {
         content()
         point?.let { p ->
-            MenuFlyout(cardEntries(card, libraryState), { point = null }, AtPoint(p))
+            MenuFlyout(cardEntries(card, libraryState), { point = null; libraryState = null }, AtPoint(p))
         }
     }
 }

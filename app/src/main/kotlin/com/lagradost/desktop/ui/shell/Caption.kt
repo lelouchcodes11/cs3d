@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -143,8 +144,18 @@ private fun TitleBarRow(modifier: Modifier = Modifier) {
 @Composable
 fun ExternalTitleBar() {
     val show = WinChrome.windowedBar
-    val h by androidx.compose.animation.core.animateDpAsState(if (show) TitleBarHeight else 0.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(140))
-    if (h > 0.dp) Box(Modifier.fillMaxWidth().height(h).clip(androidx.compose.ui.graphics.RectangleShape)) {
+    val hState = androidx.compose.animation.core.animateDpAsState(if (show) TitleBarHeight else 0.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(140))
+    val visible by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { hState.value > 0.dp } }
+    if (visible) Box(
+        Modifier
+            .fillMaxWidth()
+            .layout { measurable, constraints ->
+                val targetH = hState.value.roundToPx().coerceAtLeast(0)
+                val placeable = measurable.measure(constraints.copy(minHeight = targetH, maxHeight = targetH))
+                layout(placeable.width, targetH) { placeable.place(0, 0) }
+            }
+            .clip(androidx.compose.ui.graphics.RectangleShape),
+    ) {
         TitleBarRow(Modifier.requiredHeight(TitleBarHeight))
     }
 }

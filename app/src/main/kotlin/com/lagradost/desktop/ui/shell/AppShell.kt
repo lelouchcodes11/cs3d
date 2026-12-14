@@ -234,9 +234,28 @@ private val DockInset = 78.dp
 @Composable
 fun AppShell() {
     val c = Fluent.colors
-    LaunchedEffect(Navigator.current.id) {
-        ShellState.dockHidden = false
-        ShellState.homeSearchOpen = false
+    // Isolate Navigator.current reads behind derivedStateOf booleans so regular route changes
+    // (Home <-> Search <-> Library <-> Details <-> Settings) do not recompose AppShell itself.
+    val isFullWindow by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val r = Navigator.current.route
+            r is Route.Player || r is Route.Setup
+        }
+    }
+    val isPlayerRoute by remember {
+        androidx.compose.runtime.derivedStateOf { Navigator.current.route is Route.Player }
+    }
+    val showNewEpisodesPopup by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val r = Navigator.current.route
+            r !is Route.Player && r != Route.Schedule
+        }
+    }
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { Navigator.current.id }.collect {
+            ShellState.dockHidden = false
+            ShellState.homeSearchOpen = false
+        }
     }
     // Arabic (and the other right-to-left languages): the screens are laid out from the right; the title bar above stays as Windows draws it
     androidx.compose.runtime.CompositionLocalProvider(
@@ -246,9 +265,9 @@ fun AppShell() {
     Box(Modifier.fillMaxSize().background(c.bg)) {
         ScreenWarmup()
         SupportPrompt.Effect()
-        if (Navigator.current.route is Route.Player || Navigator.current.route is Route.Setup) {
+        if (isFullWindow) {
             // the player and the setup wizard own the whole window; the player keeps the usual left-to-right order of a video player (time line, buttons)
-            if (Navigator.current.route is Route.Player) androidx.compose.runtime.CompositionLocalProvider(
+            if (isPlayerRoute) androidx.compose.runtime.CompositionLocalProvider(
                 androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
             ) { PageHost() } else PageHost()
         } else {
@@ -301,7 +320,7 @@ fun AppShell() {
             }
         }
         ToastLayer()
-        com.lagradost.desktop.core.Navigator.current.route.let { r -> if (r !is com.lagradost.desktop.core.Route.Player && r != com.lagradost.desktop.core.Route.Schedule) NewEpisodesPopup() }
+        if (showNewEpisodesPopup) NewEpisodesPopup()
         if (com.lagradost.desktop.tools.FrameStats.enabled) com.lagradost.desktop.tools.GpuBenchLayer()
         com.lagradost.desktop.ui.CloudflareSolveBar()
         com.lagradost.desktop.update.UpdateUi.Banner()
@@ -333,7 +352,10 @@ internal fun AmbientBackdrop() {
             )
         }
     }
-    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(c.bg.copy(alpha = 0.5f), c.bg.copy(alpha = 0.8f), c.bg.copy(alpha = 0.92f)))))
+    val scrimBrush = remember(c.bg) {
+        Brush.verticalGradient(listOf(c.bg.copy(alpha = 0.5f), c.bg.copy(alpha = 0.8f), c.bg.copy(alpha = 0.92f)))
+    }
+    Box(Modifier.fillMaxSize().background(scrimBrush))
 }
 
 /** The page layer: rounded where it meets the navigation, see-through to the ambient backdrop */
@@ -351,8 +373,20 @@ private fun ContentArea(shape: Shape, topNav: Boolean = false, edge: Boolean = f
         // the user's own picture, dimmed with the page colour so the text stays readable
         if (Appearance.wallpaper.isNotBlank()) {
             val ctx = coil3.compose.LocalPlatformContext.current
-            val request = remember(Appearance.wallpaper) { coil3.request.ImageRequest.Builder(ctx).data(java.io.File(Appearance.wallpaper)).size(1920, 1080).build() }
-            coil3.compose.AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+            val request = remember(Appearance.wallpaper) {
+                coil3.request.ImageRequest.Builder(ctx)
+                    .data(java.io.File(Appearance.wallpaper))
+                    .size(1920, 1080)
+                    .precision(coil3.size.Precision.INEXACT)
+                    .build()
+            }
+            coil3.compose.AsyncImage(
+                request,
+                null,
+                Modifier.fillMaxSize(),
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
+            )
             Box(Modifier.fillMaxSize().background(layer.copy(alpha = Appearance.wallpaperDim)))
         }
         // with the dock the page runs the whole height and scrolls under the floating dock (a page that ended above it left a flat band across the bottom);

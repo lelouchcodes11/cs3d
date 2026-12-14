@@ -39,7 +39,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -88,12 +90,21 @@ fun RichSectionHeader(title: String, modifier: Modifier = Modifier, subtitle: St
                 // the title and its arrow are one control: the arrow slides a little under the pointer
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
-                val shift by animateDpAsState(if (hovered) 3.dp else 0.dp, FluentMotion.tweenIn(160))
+                val shiftState = animateDpAsState(if (hovered) 3.dp else 0.dp, FluentMotion.tweenIn(160))
+                val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
                 val shape = FluentShapes.pill
                 Row(Modifier.clip(shape).fluentClickable(source, true, shape, Role.Button, onSeeAll), verticalAlignment = Alignment.CenterVertically) {
                     FText(title, style = Fluent.type.subtitle.copy(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), maxLines = 1)
-                    Box(Modifier.width(7.dp + shift))
-                    Icon(Icons.ChevronRight, size = 14.dp, tint = if (hovered) c.text else c.textTertiary)
+                    Box(Modifier.width(7.dp))
+                    Icon(
+                        Icons.ChevronRight,
+                        size = 14.dp,
+                        tint = if (hovered) c.text else c.textTertiary,
+                        modifier = Modifier.graphicsLayer {
+                            val px = shiftState.value.toPx()
+                            translationX = if (rtl) -px else px
+                        },
+                    )
                 }
             } else {
                 FText(title, style = Fluent.type.subtitle.copy(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), maxLines = 1)
@@ -123,10 +134,9 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, mo
             launch { lineWAnim.animateTo(t.second, spec) }
         }
     }
-    val lineX = lineXAnim.value
-    val lineW = lineWAnim.value
     val density = androidx.compose.ui.platform.LocalDensity.current
     val customBtn = FluentSettings.buttonColorOverride != null || Appearance.buttonStyle != ButtonStyle.White
+    val lineColor = if (customBtn) c.button else c.text
     val measurer = androidx.compose.ui.text.rememberTextMeasurer()
     val base = Fluent.type.subtitle.copy(fontWeight = FontWeight.SemiBold)
     LeftToRight { rtl ->
@@ -160,7 +170,10 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, mo
                 val tint by animateColorAsState(if (on) c.text else if (hovered) c.textSecondary else c.textTertiary, FluentMotion.tweenStd(160), label = "tabTint")
                 Column(
                     Modifier
-                        .onPlacedAt { x, w -> spots[i] = x to w }
+                        .onPlacedAt { x, w ->
+                            val next = x to w
+                            if (spots[i] != next) spots[i] = next
+                        }
                         .semantics { this.selected = on }
                         .fluentClickable(source, true, FluentShapes.pill, Role.Tab) { onSelect(i) },
                 ) {
@@ -174,15 +187,25 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, mo
                 }
             }
         }
-        // one tab is a heading: a line under it points at nothing
+        // one tab is a heading: a line under it points at nothing.
+        // Read animated X/W in drawBehind so tab-switch spring frames never recompose UnderlineTabs.
         if (target != null && tabs.size > 1) {
             Box(
                 Modifier
-                    .align(Alignment.BottomStart)
-                    .offset { androidx.compose.ui.unit.IntOffset(lineX.toInt(), 0) }
-                    .width(with(density) { lineW.toDp() })
-                    .height(2.dp)
-                    .background(if (customBtn) c.button else c.text, RoundedCornerShape(1.dp)),
+                    .matchParentSize()
+                    .drawBehind {
+                        val w = lineWAnim.value
+                        if (w > 0f) {
+                            val h = 2.dp.toPx()
+                            val r = 1.dp.toPx()
+                            drawRoundRect(
+                                color = lineColor,
+                                topLeft = Offset(lineXAnim.value, this.size.height - h),
+                                size = Size(w, h),
+                                cornerRadius = CornerRadius(r, r),
+                            )
+                        }
+                    },
             )
         }
     }
@@ -221,14 +244,37 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
             }
         }
     }
-    val density = androidx.compose.ui.platform.LocalDensity.current
+    val pillFill = c.primaryFill(false, false)
+    val pillBorder = c.primaryBorder(false)
     LeftToRight { rtl ->
     Box(modifier.cardSurface(shape).padding(4.dp)) {
         if (placed) {
+            // Read animated X/W in drawBehind so pill glide frames never recompose PillTabs.
             Box(
-                Modifier.offset { androidx.compose.ui.unit.IntOffset(glideX.value.toInt(), 0) }
-                    .width(with(density) { glideW.value.toDp() }).height(34.dp)
-                    .background(c.primaryFill(false, false), shape).hairBorder(c.primaryBorder(false), shape),
+                Modifier
+                    .matchParentSize()
+                    .drawBehind {
+                        val w = glideW.value
+                        if (w > 0f) {
+                            val h = 34.dp.toPx().coerceAtMost(size.height)
+                            val y = (size.height - h) / 2f
+                            val r = h / 2f
+                            drawRoundRect(
+                                brush = pillFill,
+                                topLeft = Offset(glideX.value, y),
+                                size = Size(w, h),
+                                cornerRadius = CornerRadius(r, r),
+                            )
+                            val strokeW = 1.dp.toPx()
+                            drawRoundRect(
+                                color = pillBorder,
+                                topLeft = Offset(glideX.value + strokeW / 2f, y + strokeW / 2f),
+                                size = Size((w - strokeW).coerceAtLeast(0f), (h - strokeW).coerceAtLeast(0f)),
+                                cornerRadius = CornerRadius(r, r),
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(strokeW),
+                            )
+                        }
+                    },
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -241,7 +287,10 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
                 val fg by animateColorAsState(if (on) c.primaryContent() else if (hovered) c.text else c.textSecondary, FluentMotion.tweenStd(200), label = "pillText")
                 Row(
                     Modifier.height(34.dp)
-                        .onPlacedAt { x, w -> spots[i] = x to w }
+                        .onPlacedAt { x, w ->
+                            val next = x to w
+                            if (spots[i] != next) spots[i] = next
+                        }
                         .background(bg, shape)
                         .semantics { this.selected = on }
                         .fluentClickable(source, true, shape, Role.Tab) { onSelect(i) }.padding(horizontal = 16.dp),

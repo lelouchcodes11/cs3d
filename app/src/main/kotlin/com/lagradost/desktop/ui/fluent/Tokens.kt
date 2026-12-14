@@ -41,7 +41,7 @@ import java.io.File
 
 /** Design tokens of the app: pure black pages with solid grey grouped surfaces and translucent grey controls (the Apple TV look); see docs/PLAN.md section 2. */
 @Immutable
-class FluentColors(
+data class FluentColors(
     val dark: Boolean,
     val accent: Color,
     val accentHover: Color,
@@ -245,6 +245,18 @@ object FluentShapes {
     /** a row inside a menu or list: the overlay radius less its 4 dp inset, so the curves are concentric */
     val row: androidx.compose.ui.unit.Dp get() = (overlay - 4.dp).coerceAtLeast(6.dp)
 
+    private val shapeCache = java.util.concurrent.ConcurrentHashMap<Float, androidx.compose.foundation.shape.RoundedCornerShape>()
+
+    /** Cached RoundedCornerShape for any radius, eliminating per-card allocations during scrolling. */
+    fun rounded(dp: androidx.compose.ui.unit.Dp): androidx.compose.foundation.shape.RoundedCornerShape =
+        shapeCache.computeIfAbsent(dp.value) { androidx.compose.foundation.shape.RoundedCornerShape(dp) }
+
+    val cardShape: androidx.compose.foundation.shape.RoundedCornerShape get() = rounded(card)
+    val controlShape: androidx.compose.foundation.shape.RoundedCornerShape get() = rounded(control)
+    val overlayShape: androidx.compose.foundation.shape.RoundedCornerShape get() = rounded(overlay)
+    val smallShape: androidx.compose.foundation.shape.RoundedCornerShape get() = rounded(small)
+    val rowShape: androidx.compose.foundation.shape.RoundedCornerShape get() = rounded(row)
+
     /** buttons, drop-downs, text boxes, chips and tags */
     val pill: androidx.compose.ui.graphics.Shape get() = Skins.pill
 
@@ -338,11 +350,13 @@ fun FluentTheme(content: @Composable () -> Unit) {
     val preset = Skins.preset
     // the accent the user picked wins, then the theme's own, then the Windows one
     val override = FluentSettings.accentOverride ?: preset.accent
-    val accent = if (override == null) system else AccentPalette(
-        androidx.compose.ui.graphics.lerp(override, Color.White, 0.6f), androidx.compose.ui.graphics.lerp(override, Color.White, 0.35f),
-        androidx.compose.ui.graphics.lerp(override, Color.White, 0.15f), override, androidx.compose.ui.graphics.lerp(override, Color.Black, 0.15f),
-        androidx.compose.ui.graphics.lerp(override, Color.Black, 0.3f), androidx.compose.ui.graphics.lerp(override, Color.Black, 0.45f),
-    )
+    val accent = remember(override, system) {
+        if (override == null) system else AccentPalette(
+            androidx.compose.ui.graphics.lerp(override, Color.White, 0.6f), androidx.compose.ui.graphics.lerp(override, Color.White, 0.35f),
+            androidx.compose.ui.graphics.lerp(override, Color.White, 0.15f), override, androidx.compose.ui.graphics.lerp(override, Color.Black, 0.15f),
+            androidx.compose.ui.graphics.lerp(override, Color.Black, 0.3f), androidx.compose.ui.graphics.lerp(override, Color.Black, 0.45f),
+        )
+    }
     // "Pure black" is a look of the Classic theme: a colour theme brings its own page colour (with pure black under it the theme was nothing
     // but a different accent, and Black is the default look)
     val black = Appearance.backdrop == Backdrop.Black && preset.id == "classic"

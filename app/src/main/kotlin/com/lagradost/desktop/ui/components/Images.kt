@@ -30,7 +30,7 @@ private fun imageHeadersFor(headers: Map<String, String>?): NetworkHeaders {
 
 /** Image request with CloudStream's default user agent plus extension provided headers */
 @Composable
-fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: Boolean = false): ImageRequest? {
+fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: Boolean = true): ImageRequest? {
     val context = coil3.compose.LocalPlatformContext.current
     val crossfadeMs = com.lagradost.desktop.ui.fluent.LocalImageRenderPolicy.current?.imageCrossfadeMs
         ?: com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.imageCrossfadeMs
@@ -59,7 +59,7 @@ fun RemoteImage(
     /** told the picture's size in pixels once it is loaded (a layout that follows its shape) */
     onSize: ((width: Int, height: Int) -> Unit)? = null,
     /** never enlarged while decoding: [onSize] then tells the picture's own size when it is smaller than its place (the draw still fills the place) */
-    inexact: Boolean = false,
+    inexact: Boolean = true,
     /** told when the picture could not be had (an error answer, not an image) */
     onError: (() -> Unit)? = null,
     /** told once the picture has loaded successfully */
@@ -101,7 +101,7 @@ internal fun buildSoftImageRequest(
     if (url.isNullOrBlank()) return null
     return ImageRequest.Builder(context)
         .data(url)
-        .memoryCacheKey(if (tiny) "tiny:$url" else null)
+        .memoryCacheKey(if (tiny) "tiny:$url" else "soft:$url")
         .size(if (tiny) coil3.size.Size(10, 14) else coil3.size.Size(40, 60))
         .precision(coil3.size.Precision.INEXACT)
         .also { if (crossfadeMs > 0) it.crossfade(crossfadeMs) }

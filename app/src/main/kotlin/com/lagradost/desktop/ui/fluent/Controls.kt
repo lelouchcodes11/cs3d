@@ -5,6 +5,7 @@ package com.lagradost.desktop.ui.fluent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -142,20 +143,25 @@ fun FText(
     textAlign: TextAlign? = null,
     softWrap: Boolean = true,
     minLines: Int = 1,
+    /** Set false for dynamic untranslated data (movie titles, synopses, actor names) so non-English locales skip Tr.t() LRU/regex lookup while keeping RTL alignment. */
+    translate: Boolean = true,
 ) {
     // a line follows the direction of its own first letter (an English title inside an Arabic page keeps its "!" at its end); in a right-to-left
     // page a line without an alignment of its own is flush right, so English and Arabic lines stand on the same edge
     val rtlPage = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     // the screens are written in English; this is the one place where their words become the language of the app
-    val shown = com.lagradost.desktop.i18n.Tr.t(text)
-    BasicText(
-        shown,
-        modifier,
-        style = style.copy(
+    val shown = if (translate) com.lagradost.desktop.i18n.Tr.t(text) else text
+    val resolvedStyle = remember(style, color, textAlign, rtlPage) {
+        style.copy(
             color = color,
             textAlign = textAlign ?: if (rtlPage && style.textAlign == TextAlign.Unspecified) TextAlign.Right else TextAlign.Unspecified,
             textDirection = if (style.textDirection == androidx.compose.ui.text.style.TextDirection.Unspecified) androidx.compose.ui.text.style.TextDirection.Content else style.textDirection,
-        ),
+        )
+    }
+    BasicText(
+        shown,
+        modifier,
+        style = resolvedStyle,
         onTextLayout = if (TextAudit.on) TextAudit.watcher(shown, maxLines)!! else NoTextLayout,
         maxLines = maxLines,
         minLines = minLines,
@@ -822,32 +828,30 @@ fun Badge(text: String, modifier: Modifier = Modifier, accent: Boolean = false) 
     ) { FText(text, style = Fluent.type.caption, color = if (accent) c.onButton else c.textSecondary, maxLines = 1) }
 }
 
+private val StremioLogoGradient = Brush.linearGradient(listOf(Color(0xFFA055F5), Color(0xFF6B26A6)))
+
 /** Stremio logo icon: purple rounded disc with white forward-pointing play triangle */
 @Composable
 fun StremioLogo(size: Dp = 14.dp, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(size * 0.28f)
     Box(
         modifier = modifier
             .size(size)
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFFA055F5), Color(0xFF6B26A6))
-                )
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.size(size * 0.55f)) {
-            val w = this.size.width
-            val h = this.size.height
-            val path = Path().apply {
-                moveTo(w * 0.2f, h * 0.1f)
-                lineTo(w * 0.9f, h * 0.5f)
-                lineTo(w * 0.2f, h * 0.9f)
-                close()
-            }
-            drawPath(path, color = Color.White)
-        }
-    }
+            .background(StremioLogoGradient)
+            .drawWithCache {
+                val inset = this.size.width * 0.225f
+                val w = this.size.width - inset * 2f
+                val h = this.size.height - inset * 2f
+                val path = Path().apply {
+                    moveTo(inset + w * 0.2f, inset + h * 0.1f)
+                    lineTo(inset + w * 0.9f, inset + h * 0.5f)
+                    lineTo(inset + w * 0.2f, inset + h * 0.9f)
+                    close()
+                }
+                onDrawBehind {
+                    drawPath(path, color = Color.White)
+                }
+            },
+    )
 }
 
 /** Purple Stremio badge with logo for Stremio add-on providers */

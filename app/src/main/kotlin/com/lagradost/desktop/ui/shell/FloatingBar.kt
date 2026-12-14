@@ -161,6 +161,9 @@ internal fun ExtensionSearch(provider: String?) {
 }
 
 /** The pages in one capsule: a pill glides (spring) from the page you leave to the one you open; names show beside the icons while there is room */
+private val CapsuleOuterShape = RoundedCornerShape(26.dp)
+private val CapsuleItemShape = RoundedCornerShape(19.dp)
+
 @Composable
 internal fun NavCapsule(
     compact: Boolean,
@@ -170,7 +173,7 @@ internal fun NavCapsule(
 ) {
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
-    val items = navItems + footerItems
+    val items = remember(navItems, footerItems) { navItems + footerItems }
     val selected = items.indexOfFirst { it.id == Navigator.selectedTab.id() }
     // where each item sits inside the capsule (px), so the pill can glide between them
     val spots = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
@@ -178,7 +181,7 @@ internal fun NavCapsule(
     val spec = com.lagradost.desktop.ui.fluent.FluentMotion.springSoft<Float>()
     val pillX = animateFloatAsState(target?.first ?: 0f, spec, label = "pillX")
     val pillW = animateFloatAsState(target?.second ?: 0f, spec, label = "pillW")
-    val shape = RoundedCornerShape(26.dp)
+    val shape = CapsuleOuterShape
     val coloredPill = Appearance.navAccentPill
     // the default (classic) look is a dark glass capsule; in Light mode it is white glass with dark ink and a dark selected pill (a dark slab on a light page looked heavy)
     val light = !c.dark
@@ -255,7 +258,7 @@ private fun CapsuleItem(
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(19.dp)
+    val shape = CapsuleItemShape
     val light = !c.dark
     val activeFg = if (Appearance.navAccentPill) c.onButton else Color.White
     val tint by androidx.compose.animation.animateColorAsState(

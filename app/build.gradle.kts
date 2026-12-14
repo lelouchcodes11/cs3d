@@ -38,6 +38,10 @@ kotlin {
     }
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))
+}
+
 /** The CloudStream engine this app is built on: extensions look at it (BuildConfig.VERSION_NAME), so it follows upstream */
 val appVersion = "4.9.1"
 
@@ -1731,6 +1735,12 @@ tasks.register<JavaExec>("runDev") {
     classpath = sourceSets.main.get().runtimeClasspath
     jvmArgs(
         "-Xmx3g",
+        "-XX:SoftMaxHeapSize=512m",
+        "-XX:MaxMetaspaceSize=384m",
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:ShenandoahUncommitDelay=30000",
+        "-XX:ShenandoahGuaranteedGCInterval=60000",
+        "-XX:+ExplicitGCInvokesConcurrent",
         "--enable-native-access=ALL-UNNAMED",
         "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",

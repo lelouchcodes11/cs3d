@@ -428,10 +428,12 @@ private fun GroupList(groups: List<SettingGroup>, firstGap: Boolean = false) {
     }
 }
 
+private val SettingsWhitespaceRegex = Regex("\\s+")
+
 /** Every row of every page whose title, description or name of its group or page has all the words of [query], working where it stands */
 @Composable
 private fun SearchResults(query: String) {
-    val words = com.lagradost.desktop.i18n.Tr.lower(query.trim()).split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val words = remember(query) { com.lagradost.desktop.i18n.Tr.lower(query.trim()).split(SettingsWhitespaceRegex).filter { it.isNotEmpty() } }
     val bundle = SettingsUpstreamBundle(
         general = Upstream(com.lagradost.cloudstream3.ui.settings.SettingsGeneralScreen.getPreferences()),
         player = Upstream(com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen.getPreferences()),

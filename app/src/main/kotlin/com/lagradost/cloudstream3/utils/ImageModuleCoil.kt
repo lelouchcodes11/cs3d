@@ -209,13 +209,17 @@ object ImageLoader {
         context: android.content.Context,
         lightAtStart: Boolean,
         highPerformanceAtStart: Boolean,
-    ): DiskCache =
-        DiskCache.Builder()
-            .directory(context.cacheDir.resolve("cs3_image_cache").toOkioPath())
+    ): DiskCache {
+        val instance = com.lagradost.desktop.platform.MultiInstance.number
+        val dirName = if (instance > 1) "cs3_image_cache_w$instance" else "cs3_image_cache"
+        return DiskCache.Builder()
+            .directory(context.cacheDir.resolve(dirName).toOkioPath())
+            .fileSystem(com.lagradost.desktop.net.CacheFileSystem())
             // desktop: a fixed size (the percentage of the disk, capped at 250 MB, made it the largest folder of the data). 400 MB keeps the posters of
             // many visits: on a slow connection a picture that is on the disk is the difference between a page that is there and one that fills in
             .maxSizeBytes(diskCacheMaxBytes(light = lightAtStart, highPerformance = highPerformanceAtStart))
             .build()
+    }
 
     internal fun buildCoilOkHttpClient(
         context: android.content.Context,

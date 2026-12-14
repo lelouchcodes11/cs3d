@@ -34,12 +34,34 @@ import com.lagradost.desktop.ui.fluent.ToggleSwitch
 object HomeLayout {
     private const val SEP = "\u0001"
     private var version by mutableIntStateOf(0)
+    // Cache parsed preference lists in memory keyed by (key, rawString) so Home recompositions skip split/toSet churn.
+    private val listCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, List<String>>>()
+    private val setCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Set<String>>>()
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
-    private fun read(key: String): List<String> = runCatching { prefs().getString(key, "").orEmpty().split(SEP).filter { it.isNotEmpty() } }.getOrDefault(emptyList())
-    private fun write(key: String, list: List<String>) { runCatching { prefs().edit().putString(key, list.joinToString(SEP)).apply() }; version++ }
+    private fun read(key: String): List<String> = runCatching {
+        val raw = prefs().getString(key, "").orEmpty()
+        listCache[key]?.let { if (it.first == raw) return@runCatching it.second }
+        val parsed = if (raw.isEmpty()) emptyList() else raw.split(SEP).filter { it.isNotEmpty() }
+        listCache[key] = raw to parsed
+        parsed
+    }.getOrDefault(emptyList())
+    private fun readSet(key: String): Set<String> = runCatching {
+        val raw = prefs().getString(key, "").orEmpty()
+        setCache[key]?.let { if (it.first == raw) return@runCatching it.second }
+        val parsed = if (raw.isEmpty()) emptySet() else raw.split(SEP).filter { it.isNotEmpty() }.toSet()
+        setCache[key] = raw to parsed
+        parsed
+    }.getOrDefault(emptySet())
+    private fun write(key: String, list: List<String>) {
+        val raw = list.joinToString(SEP)
+        runCatching { prefs().edit().putString(key, raw).apply() }
+        listCache[key] = raw to list
+        setCache[key] = raw to list.toSet()
+        version++
+    }
 
-    fun hidden(api: String): Set<String> { version; return read("desktop_home_hidden/$api").toSet() }
+    fun hidden(api: String): Set<String> { version; return readSet("desktop_home_hidden/$api") }
     fun order(api: String): List<String> { version; return read("desktop_home_order/$api") }
 
     fun save(api: String, order: List<String>, hidden: Set<String>) {
@@ -53,7 +75,9 @@ object HomeLayout {
     fun <T> rowsFor(api: String, rows: List<Pair<String, T>>): List<Pair<String, T>> {
         val hide = hidden(api)
         val order = order(api)
-        return rows.filter { it.first !in hide }.sortedBy { (name, _) -> order.indexOf(name).let { if (it < 0) Int.MAX_VALUE else it } }
+        if (hide.isEmpty() && order.isEmpty()) return rows
+        val rank = if (order.isEmpty()) emptyMap() else order.withIndex().associate { (i, n) -> n to i }
+        return rows.filter { it.first !in hide }.sortedBy { (name, _) -> rank[name] ?: Int.MAX_VALUE }
     }
 
     // ------------------------------------------------------------------ rows of other sources on the same Home

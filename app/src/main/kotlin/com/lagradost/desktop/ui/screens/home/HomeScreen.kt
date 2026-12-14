@@ -167,6 +167,15 @@ fun playCard(card: SearchResponse) {
     Navigator.go(Route.Details(card.url, card.apiName, card.name, card.posterUrl, START_ACTION_RESUME_LATEST))
 }
 
+/** Isolated leaf reading [listState] so crossing the hero scroll threshold never recomposes HomeScreen's LazyColumn. */
+@Composable
+private fun HomeScrollTopBarOverlay(listState: androidx.compose.foundation.lazy.LazyListState, hasTopHero: Boolean) {
+    val scrolled by remember(listState) {
+        derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 160 }
+    }
+    TopBarOverlay(scrolled || !hasTopHero)
+}
+
 @Composable
 fun HomeScreen() {
     val vm = appVm<HomeViewModel>()
@@ -219,7 +228,7 @@ fun HomeScreen() {
     // the page of the last visit is on screen because the fresh one could not be loaded
 
     // customise and reload live in the top bar of the floating-dock look (no "Browse" header on Home)
-    val rowNames = (page as? Resource.Success)?.value?.entries?.filter { it.value.list.list.isNotEmpty() }?.map { it.key }.orEmpty()
+    val rowNames = remember(page) { (page as? Resource.Success)?.value?.entries?.filter { it.value.list.list.isNotEmpty() }?.map { it.key }.orEmpty() }
     androidx.compose.runtime.DisposableEffect(apiName, rowNames) {
         val name = apiName
         com.lagradost.desktop.ui.shell.ShellState.homeActions = com.lagradost.desktop.ui.shell.HomeActions(
@@ -246,8 +255,7 @@ fun HomeScreen() {
         }
         val heroItems = (preview as? Resource.Success)?.value?.second.orEmpty()
         val hasTopHero = showBanner && (heroItems.isNotEmpty() || ((preview == null || preview is Resource.Loading) && page !is Resource.Failure))
-        val scrolled by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 160 } }
-        TopBarOverlay(scrolled || !hasTopHero)
+        HomeScrollTopBarOverlay(listState, hasTopHero)
         val cardWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)
         val space = com.lagradost.desktop.ui.fluent.Appearance.space(38.dp)
 
@@ -255,8 +263,19 @@ fun HomeScreen() {
         // the rows of the next screenful are composed while the page is idle (see composeAhead), not in the frames of the first scroll
         val ahead = com.lagradost.desktop.ui.fluent.rememberComposeAhead()
         val resumeList = remember(resume) { oneCardPerTitle(resume.orEmpty()) }
+        val successPage = page as? Resource.Success
+        val layoutHidden = if (successPage != null) HomeLayout.hidden(apiName.orEmpty()) else emptySet()
+        val layoutOrder = if (successPage != null) HomeLayout.order(apiName.orEmpty()) else emptyList()
+        val (ownRows, allRows) = remember(successPage, apiName, mixedRows, layoutHidden, layoutOrder) {
+            if (successPage == null) emptyList<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>>() to emptyList()
+            else {
+                val own = HomeLayout.rowsFor(apiName.orEmpty(), successPage.value.entries.filter { it.value.list.list.isNotEmpty() }.map { it.key to it.value })
+                val ownNames = own.mapTo(HashSet(own.size)) { it.first }
+                own to (own + mixedRows.filter { it.first !in ownNames })
+            }
+        }
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize().followKeyboardFocus(listState).composeAhead(ahead).smoothWheel(listState), contentPadding = com.lagradost.desktop.ui.fluent.lazyPadding(ahead, bottom = com.lagradost.desktop.ui.shell.LocalDockInset.current)) {
-            item(key = "hero") {
+            item(key = "hero", contentType = "hero") {
                 val res = preview
                 val items = (res as? Resource.Success)?.value?.second.orEmpty()
                 if (!showBanner) {
@@ -270,13 +289,13 @@ fun HomeScreen() {
                 } else Box(Modifier.height(72.dp))
             }
             // the other looks keep their "Browse" header with the customise and reload buttons
-            if (skin == null && com.lagradost.desktop.ui.fluent.Appearance.navPosition.let { it != com.lagradost.desktop.ui.fluent.NavPosition.Floating && it != com.lagradost.desktop.ui.fluent.NavPosition.Dock }) item(key = "header") {
+            if (skin == null && com.lagradost.desktop.ui.fluent.Appearance.navPosition.let { it != com.lagradost.desktop.ui.fluent.NavPosition.Floating && it != com.lagradost.desktop.ui.fluent.NavPosition.Dock }) item(key = "header", contentType = "header") {
                 HomeHeader(vm, apiName, rowNames)
             }
             val resumeShown = resumeList.isNotEmpty() && com.lagradost.desktop.ui.fluent.Appearance.homeContinue
             val bookmarksShown = bookmarks?.second?.isNotEmpty() == true
             if (resumeShown) {
-                item(key = "resume") {
+                item(key = "resume", contentType = "resume") {
                     LaunchedEffect(Unit) { com.lagradost.desktop.stats.ResumeExtras.loadAsync() }
                     Column(Modifier.let { if (resumeShown) it.climb() else it }.reveal("home/$apiName/resume", 60).padding(bottom = space)) {
                         if (skin != null) com.lagradost.desktop.ui.fluent.SkinRowHeader(skin, "Continue watching", Modifier.padding(horizontal = gutter), onSeeAll = { Navigator.go(Route.History) })
@@ -308,7 +327,7 @@ fun HomeScreen() {
             }
             val bm = bookmarks
             if (bm != null && bm.second.isNotEmpty()) {
-                item(key = "bookmarks") {
+                item(key = "bookmarks", contentType = "shelf") {
                     Column(Modifier.let { if (!resumeShown) it.climb() else it }.reveal("home/$apiName/bookmarks", 120).padding(bottom = space)) {
                         BookmarksHeader(vm, statusTypes, skin)
                         Box(Modifier.height(12.dp))
@@ -319,9 +338,9 @@ fun HomeScreen() {
                 }
             }
             when (val res = page) {
-                null, is Resource.Loading -> items(3, key = { "sk$it" }) { SkeletonRow(cardWidth) }
+                null, is Resource.Loading -> items(3, key = { "sk$it" }, contentType = { "skeleton" }) { SkeletonRow(cardWidth) }
                 is Resource.Failure -> {
-                    item(key = "error") {
+                    item(key = "error", contentType = "notice") {
                         val problems = com.lagradost.desktop.ui.components.ProblemText
                         // a source that only needs setting up (Ultima before its sections are chosen) was announced as "could not be reached", with a
                         // "Try again" that could never help: it says what to do and opens its settings page
@@ -347,10 +366,10 @@ fun HomeScreen() {
                     discoverSections(cardWidth)
                 }
                 is Resource.Success -> {
-                    val own = HomeLayout.rowsFor(apiName.orEmpty(), res.value.entries.filter { it.value.list.list.isNotEmpty() }.map { it.key to it.value })
-                    val rows = own + mixedRows.filter { m -> own.none { it.first == m.first } }
+                    val own = ownRows
+                    val rows = allRows
                     if (own.isEmpty()) {
-                        item(key = "empty") {
+                        item(key = "empty", contentType = "notice") {
                             // extensions that are not loaded because the sandbox cannot start: say that, not "install an extension"
                             val held = com.lagradost.desktop.isolate.Isolation.blockedNames()
                             // no internet at all: say that, not "pick another source" (Home loads again by itself when it is back)
@@ -378,7 +397,7 @@ fun HomeScreen() {
                         discoverSections(cardWidth)
                     }
                     rows.forEachIndexed { rowIndex, (name, row) ->
-                        item(key = "row-$name") {
+                        item(key = "row-$name", contentType = "shelf") {
                             Column(Modifier.let { if (rowIndex == 0 && !resumeShown && !bookmarksShown) it.climb() else it }.reveal("home/$apiName/row-$name", 60 + rowIndex.coerceAtMost(4) * 70).padding(bottom = space)) {
                                 val chart = chartSize(name)
                                 val ranked = chart != null && !row.list.isHorizontalImages
@@ -405,9 +424,9 @@ fun HomeScreen() {
                                     }
                                 }
                                 if (ranked) {
-                                    val shown = row.list.list.take(chart)
-                                    Shelf(shown, w, gutter = gutter, spacing = 6.dp, state = state, key = { it.url }) { card ->
-                                        com.lagradost.desktop.ui.fluent.RankedPoster(shown.indexOf(card) + 1, w) {
+                                    val shown = remember(row.list.list, chart) { row.list.list.take(chart).withIndex().toList() }
+                                    Shelf(shown, w, gutter = gutter, spacing = 6.dp, state = state, key = { it.value.url }) { (rankIdx, card) ->
+                                        com.lagradost.desktop.ui.fluent.RankedPoster(rankIdx + 1, w) {
                                             PosterCard(card, { openCard(card) }, null)
                                         }
                                     }
@@ -421,7 +440,7 @@ fun HomeScreen() {
                     }
                 }
             }
-            item(key = "end") {
+            item(key = "end", contentType = "footer") {
                 // choosing and ordering the rows: at the foot of the page, not in the top bar (the other looks have it in their Browse header)
                 val customise = com.lagradost.desktop.ui.shell.ShellState.homeActions?.customise
                 val inHeader = skin == null && com.lagradost.desktop.ui.fluent.Appearance.navPosition.let { it != com.lagradost.desktop.ui.fluent.NavPosition.Floating && it != com.lagradost.desktop.ui.fluent.NavPosition.Dock }

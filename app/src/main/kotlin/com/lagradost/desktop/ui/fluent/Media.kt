@@ -161,17 +161,19 @@ private fun PosterArtwork(item: SearchResponse, modifier: Modifier, scale: Conte
     Box(modifier.background(c.card).onSizeChanged { if (it.height > 0) placeRatio = it.width.toFloat() / it.height }, contentAlignment = Alignment.Center) {
         if (!loaded) Column(Modifier.padding(horizontal = 14.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Video, size = 24.dp, tint = c.textDisabled)
-            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.caption, color = c.textTertiary, maxLines = 3, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.caption, color = c.textTertiary, maxLines = 3, textAlign = androidx.compose.ui.text.style.TextAlign.Center, translate = false)
         }
         // the extension's picture could not be had (a site that refuses pictures asked for without its cookies, as AnimePahe's in History, or a
         // title saved without one): TMDB's poster of the same title instead, when its name matches
         var failed by androidx.compose.runtime.remember(item.posterUrl) { androidx.compose.runtime.mutableStateOf(item.posterUrl.isNullOrBlank()) }
-        val stand by androidx.compose.runtime.produceState<String?>(null, failed, item.name) {
-            if (!failed || item.name.isBlank() || !com.lagradost.desktop.tmdb.Tmdb.enabled) return@produceState
-            val info = try {
-                com.lagradost.desktop.tmdb.Tmdb.info(item.name, null, item.type?.isMovieType() == true, emptyList())
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Throwable) { null }
-            value = info?.takeIf { com.lagradost.desktop.tmdb.Tmdb.sameTitle(item.name, it.title) }?.poster
+        var stand by androidx.compose.runtime.remember(item.posterUrl, item.name) { androidx.compose.runtime.mutableStateOf<String?>(null) }
+        if (failed && item.name.isNotBlank() && com.lagradost.desktop.tmdb.Tmdb.enabled) {
+            androidx.compose.runtime.LaunchedEffect(item.name, item.type) {
+                val info = try {
+                    com.lagradost.desktop.tmdb.Tmdb.info(item.name, null, item.type?.isMovieType() == true, emptyList())
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Throwable) { null }
+                stand = info?.takeIf { com.lagradost.desktop.tmdb.Tmdb.sameTitle(item.name, it.title) }?.poster
+            }
         }
         val shown = if (failed) stand else item.posterUrl
         if (shown != null) RemoteImage(shown, if (failed) null else item.posterHeaders, item.name, Modifier.fillMaxSize(), if (whole) ContentScale.Fit else scale,
@@ -210,7 +212,7 @@ fun PosterCard(
     // the info that comes up on the card (title, play / add / more, score, year): a tween, so it never overshoots
     val infoState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
     val showInfo by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { infoState.value > 0.01f } }
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     val shadowsAllowed = fluentShadowsAllowed()
     val hasLightShadow = !c.dark && shadowsAllowed
     // a flat hairline gives the poster an edge on the black page (brighter under the pointer)
@@ -221,8 +223,8 @@ fun PosterCard(
         item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard && com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(item.apiName) != null
     }
     var savedInLibrary by androidx.compose.runtime.remember(item.url) { androidx.compose.runtime.mutableStateOf(false) }
-    androidx.compose.runtime.LaunchedEffect(item.url, hovered) {
-        if (hovered && owned) {
+    if (hovered && owned) {
+        androidx.compose.runtime.LaunchedEffect(item.url) {
             savedInLibrary = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching { CardLibrary.status(item) != com.lagradost.cloudstream3.ui.WatchType.NONE }.getOrDefault(false)
             }
@@ -455,8 +457,8 @@ fun <T> Shelf(
             horizontalArrangement = Arrangement.spacedBy(spacing),
         ) {
             // the first cards of a shelf arrive one after the other (fade and rise, once per card and run of the app); rows without a gutter are chips and stay still
-            if (key != null) itemsIndexed(shown, key = { _, item -> key(item) }) { i, item -> ShelfCard(gutter != 0.dp, key(item), i) { content(item) } }
-            else itemsIndexed(keyedFallback, key = { _, (k, _) -> k }) { i, (k, item) -> ShelfCard(gutter != 0.dp, k, i) { content(item) } }
+            if (key != null) itemsIndexed(shown, key = { _, item -> key(item) }, contentType = { _, _ -> "shelf_item" }) { i, item -> ShelfCard(gutter != 0.dp, key(item), i) { content(item) } }
+            else itemsIndexed(keyedFallback, key = { _, (k, _) -> k }, contentType = { _, _ -> "shelf_item" }) { i, (k, item) -> ShelfCard(gutter != 0.dp, k, i) { content(item) } }
         }
         ShelfArrows(source, state, gutter != 0.dp, { widthPx[0] }, scope)
     }

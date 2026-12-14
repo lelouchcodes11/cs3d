@@ -152,8 +152,7 @@ fun ApplicationScope.NativeWindow() {
             val sceneInfo = androidx.compose.ui.platform.LocalWindowInfo.current
             val currentBgArgb = androidx.compose.runtime.rememberUpdatedState(c.bg.toArgb())
             LaunchedEffect(window) { watchSceneSize(window, { sceneInfo.containerSize }, { currentBgArgb.value }) }
-            val fullscreenNow = com.lagradost.desktop.platform.WinChrome.fullscreen
-            SideEffect { WinTheme.styleWindow(window, c.dark, c.bg, c.text, fullscreenNow) }
+            WindowChromeStyleSync(window, c)
             // integrated title bar (falls back to the native one if the window procedure can not be hooked)
             LaunchedEffect(window) {
                 com.lagradost.desktop.platform.WinChrome.setBackgroundColor(c.bg.toArgb())
@@ -165,28 +164,17 @@ fun ApplicationScope.NativeWindow() {
                     delay(25)
                 }
             }
-            // Compose can recreate its canvas. Refresh both hooks when active/restored instead of
-            // enumerating child HWNDs every 2 seconds while idle, unfocused, or minimized.
-            val windowActiveForHooks = com.lagradost.desktop.DesktopLifecycle.windowActive
-            LaunchedEffect(window, windowActiveForHooks) {
-                if (!DesktopPlatform.isWindows || !windowActiveForHooks) return@LaunchedEffect
-                while (true) {
-                    if (window.isShowing && !state.isMinimized) {
-                        if (com.lagradost.desktop.platform.WinChrome.enabled) {
-                            com.lagradost.desktop.platform.WinChrome.refreshChildren(window)
-                        }
-                        com.lagradost.desktop.platform.WindowsTouch.installAsync(window)
-                    }
-                    delay(10_000)
-                }
-            }
+            // Compose can recreate its canvas. Refresh both hooks when active/restored in an isolated leaf
+            // so Alt-Tab focus changes do not recompose NativeWindow's root FluentTheme scope.
+            WindowHooksKeeper(window, state)
             // tracker changes that could not be sent last time (service down, offline) are tried again, a minute after the start
             LaunchedEffect(Unit) {
                 delay(60_000)
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.core.SyncRetry.resume() }
             }
-            // Android widgets (extension screens, engine dialogs) follow the same colours
-            SideEffect {
+            // Android widgets (extension screens, engine dialogs) follow the same colours.
+            // Update volatile color fields immediately and populate Android Theme off the EDT so first frame never stalls on IndexedResourceTable.
+            LaunchedEffect(c) {
                 ThemeBridge.colorPrimary = c.accent.toArgb()
                 ThemeBridge.colorOnPrimary = c.onAccent.toArgb()
                 ThemeBridge.background = c.bg.toArgb()
@@ -195,10 +183,11 @@ fun ApplicationScope.NativeWindow() {
                 ThemeBridge.textColorPrimary = c.text.toArgb()
                 ThemeBridge.textColorSecondary = c.textSecondary.toArgb()
                 ThemeBridge.isDark = c.dark
-                // the themes of the contexts were made with the first colours: the next dialog or extension screen reads the current ones
-                runCatching {
-                    ThemeBridge.populate(com.lagradost.desktop.DesktopBootstrap.activity.theme)
-                    ThemeBridge.populate(com.lagradost.desktop.runtime.AndroidRuntime.context.theme)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        ThemeBridge.populate(com.lagradost.desktop.DesktopBootstrap.activity.theme)
+                        ThemeBridge.populate(com.lagradost.desktop.runtime.AndroidRuntime.context.theme)
+                    }
                 }
             }
             LaunchedEffect(Unit) {
@@ -256,7 +245,9 @@ fun ApplicationScope.NativeWindow() {
                                         com.lagradost.desktop.platform.WindowsTouch.lastPrimaryWasTouch
                                 }
                                 // the pointer is over the app, not over a caption button
-                                if (e.type == PointerEventType.Move) com.lagradost.desktop.platform.WinChrome.hover = 0
+                                if (e.type == PointerEventType.Move && com.lagradost.desktop.platform.WinChrome.hover != 0) {
+                                    com.lagradost.desktop.platform.WinChrome.hover = 0
+                                }
                             }
                         }
                     },
@@ -268,19 +259,13 @@ fun ApplicationScope.NativeWindow() {
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                         com.lagradost.desktop.ui.fluent.ScaledContent {
                             val pageFocus = remember { FocusRequester() }
-                            var pageHasFocus by remember { mutableStateOf(false) }
-                            val dialogOpen = Overlays.dialogs.isNotEmpty()
-                            var hadDialog by remember { mutableStateOf(false) }
-                            LaunchedEffect(dialogOpen) {
-                                // when the last dialog closes, put keyboard focus back on the page control that had it before
-                                if (!dialogOpen && hadDialog && !pageHasFocus) runCatching { pageFocus.restoreFocusedChild() }
-                                hadDialog = dialogOpen
-                            }
+                            val pageHasFocus = remember { booleanArrayOf(false) }
+                            DialogFocusRestorer(pageFocus, pageHasFocus)
                             Box(
                                 Modifier
                                     .fillMaxSize()
                                     .focusRequester(pageFocus)
-                                    .onFocusChanged { pageHasFocus = it.hasFocus }
+                                    .onFocusChanged { pageHasFocus[0] = it.hasFocus }
                                     .focusRestorer()
                                     .focusGroup(),
                             ) {
@@ -293,19 +278,12 @@ fun ApplicationScope.NativeWindow() {
                             // the page dims for a moment before a video page takes its place (see Navigator.go)
                             PlayerEntryDimOverlay()
                             // the native video player draws these in its controls window (this layer is behind the video then)
-                            if (!com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive) {
-                                com.lagradost.desktop.ui.FluentRequestDialogs()
-                                LegacyOverlays()
-                                // above the engine's Android dialogs: a prompt raised by an extension's settings sheet must be seen
-                                com.lagradost.desktop.ui.fluent.DialogLayer()
-                            }
+                            WindowModalOverlays()
                         }
                     }
                 }
                 // a maximized or fullscreen window shows it over the app while the pointer is at the top edge
-                if (!com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive) {
-                    RevealedTitleBar()
-                }
+                WindowRevealedTitleBar()
                 com.lagradost.desktop.ui.DropHint()
                 com.lagradost.desktop.ui.fluent.DimmerLayer()
                 // Linux: the edges of the frameless window resize it
@@ -519,6 +497,63 @@ internal fun paintBackground(window: java.awt.Window, argb: Int) {
     com.lagradost.desktop.platform.WinChrome.setBackgroundColor(argb)
     // and the native class brush, which is what Windows erases the window with (white by default) when a child window appears over a part of it
     if (System.getProperty("cloudstream.noclassbrush") == null) com.lagradost.desktop.ui.screens.player.NativeVideo.paintClassBackground(window, argb)
+}
+
+/** Isolated leaf for DWM window frame styling so fullscreen transitions do not recompose the root FluentTheme block. */
+@Composable
+private fun WindowChromeStyleSync(window: java.awt.Window, c: com.lagradost.desktop.ui.fluent.FluentColors) {
+    val fullscreenNow = com.lagradost.desktop.platform.WinChrome.fullscreen
+    LaunchedEffect(window, c.dark, c.bg, c.text, fullscreenNow) {
+        WinTheme.styleWindow(window, c.dark, c.bg, c.text, fullscreenNow)
+    }
+}
+
+/** Isolated leaf for periodic WinChrome/WindowsTouch hook maintenance when focused. */
+@Composable
+private fun WindowHooksKeeper(window: java.awt.Window, state: androidx.compose.ui.window.WindowState) {
+    val active = com.lagradost.desktop.DesktopLifecycle.windowActive
+    LaunchedEffect(window, active) {
+        if (!DesktopPlatform.isWindows || !active) return@LaunchedEffect
+        while (true) {
+            if (window.isShowing && !state.isMinimized) {
+                if (com.lagradost.desktop.platform.WinChrome.enabled) {
+                    com.lagradost.desktop.platform.WinChrome.refreshChildren(window)
+                }
+                com.lagradost.desktop.platform.WindowsTouch.installAsync(window)
+            }
+            delay(10_000)
+        }
+    }
+}
+
+/** Isolated leaf restoring keyboard focus when the last Fluent dialog closes, without recomposing ScaledContent. */
+@Composable
+private fun DialogFocusRestorer(pageFocus: FocusRequester, pageHasFocus: BooleanArray) {
+    val dialogOpen = Overlays.dialogs.isNotEmpty()
+    val hadDialog = remember { booleanArrayOf(false) }
+    LaunchedEffect(dialogOpen) {
+        if (!dialogOpen && hadDialog[0] && !pageHasFocus[0]) runCatching { pageFocus.restoreFocusedChild() }
+        hadDialog[0] = dialogOpen
+    }
+}
+
+/** Isolated leaf gating main-window modal overlays on NativeVideo.overlayActive. */
+@Composable
+private fun WindowModalOverlays() {
+    if (!com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive) {
+        com.lagradost.desktop.ui.FluentRequestDialogs()
+        LegacyOverlays()
+        // above the engine's Android dialogs: a prompt raised by an extension's settings sheet must be seen
+        com.lagradost.desktop.ui.fluent.DialogLayer()
+    }
+}
+
+/** Isolated leaf gating RevealedTitleBar on NativeVideo.overlayActive. */
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.WindowRevealedTitleBar() {
+    if (!com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive) {
+        RevealedTitleBar()
+    }
 }
 
 internal fun sceneSizeMismatch(

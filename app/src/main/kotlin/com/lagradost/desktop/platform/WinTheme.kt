@@ -15,7 +15,8 @@ import com.sun.jna.ptr.IntByReference
 import java.awt.Window
 
 /** The Windows accent palette (Light3 .. Dark3), as in the Settings > Personalization > Colors page */
-class AccentPalette(
+@androidx.compose.runtime.Immutable
+data class AccentPalette(
     val light3: Color,
     val light2: Color,
     val light1: Color,

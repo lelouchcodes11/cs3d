@@ -360,6 +360,23 @@ internal object Clips {
         }
     }
 
+    /** Releases all unpinned off-heap Skia avatar clips (called by DesktopMemoryTrim when minimized or entering playback). */
+    fun trimUnpinned() {
+        val toClose = ArrayList<Clip>()
+        synchronized(cacheLock) {
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                val clip = it.next().value
+                if ((pinCounts[clip] ?: 0) > 0) continue
+                it.remove()
+                cachedBytes = (cachedBytes - clip.estimatedBytes).coerceAtLeast(0L)
+                pendingClose.remove(clip)
+                toClose.add(clip)
+            }
+        }
+        for (clip in toClose) runCatching { clip.close() }
+    }
+
     private fun decodeAndCache(id: String, firstFrameOnly: Boolean = false): Clip? {
         synchronized(cacheLock) {
             if (missing.contains(id)) return null

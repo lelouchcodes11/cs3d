@@ -84,7 +84,7 @@ fun PosterGrid(
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         header?.invoke(this)
-        itemsIndexed(unique, key = { _, it -> it.posterKey() }) { i, card ->
+        itemsIndexed(unique, key = { _, it -> it.posterKey() }, contentType = { _, _ -> "poster" }) { i, card ->
             // the first posters of a page arrive one after the other (once per poster and run of the app)
             Box(Modifier.reveal(card.posterKey(), (i % 8) * 40 + (i / 8).coerceAtMost(3) * 40, rise = 18.dp)) {
                 PosterCard(card, { if (onOpen != null) onOpen(card) else openCard(card) }, width = null, subtitle = subtitle?.invoke(card), showType = showType, menu = menu?.let { m -> { m(card) } })

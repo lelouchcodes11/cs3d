@@ -101,6 +101,10 @@ internal object ImageQuality {
      * null when it is not worth it or the format cannot (the caller then decodes it whole). Same look as the halving loop: a box average, made by the decoder.
      */
     fun reducedDecode(codec: Codec, srcW: Int, srcH: Int, w: Int, h: Int): Bitmap? {
+        val fmt = runCatching { codec.encodedImageFormat }.getOrNull()
+        if (fmt != null && fmt != org.jetbrains.skia.EncodedImageFormat.JPEG && fmt != org.jetbrains.skia.EncodedImageFormat.WEBP) {
+            return null
+        }
         var denom = 1
         while (denom < 8 && srcW / (denom * 2) >= w && srcH / (denom * 2) >= h) denom *= 2
         if (denom == 1) return null
@@ -130,14 +134,30 @@ internal object ImageQuality {
         }
     }
 
-    /** Reuse an exact-size decoder result directly. Release temporary native buffers before
-     * the fallback allocates its own copy of the encoded image.
+    /**
+     * Reuse a single native [Data] buffer for codec probe, direct 1:1 / reduced decode, and fallback image decode,
+     * avoiding duplicate byte copies and intermediate Canvas blits when no scaling is needed.
      */
     fun decode(bytes: ByteArray, light: Boolean = false, target: (Int, Int) -> Pair<Int, Int>): DecodeResult {
         Data.makeFromBytes(bytes).use { data ->
             runCatching { Codec.makeFromData(data) }.getOrNull()?.use { codec ->
-                val (w, h) = target(codec.width, codec.height)
-                val reduced = reducedDecode(codec, codec.width, codec.height, w, h)
+                val srcW = codec.width
+                val srcH = codec.height
+                val (w, h) = target(srcW, srcH)
+                if (w == srcW && h == srcH) {
+                    val direct = Bitmap()
+                    val ok = try {
+                        direct.allocN32Pixels(srcW, srcH, false)
+                        codec.readPixels(direct)
+                        direct.setImmutable()
+                        true
+                    } catch (_: Exception) {
+                        direct.close()
+                        false
+                    }
+                    if (ok) return DecodeResult(direct.asImage(), isSampled = false)
+                }
+                val reduced = reducedDecode(codec, srcW, srcH, w, h)
                 if (reduced != null) {
                     val output = if (reduced.width == w && reduced.height == h) reduced else reduced.use {
                         Image.makeFromBitmap(it).use { image -> scaled(image, w, h, light = light) }
@@ -146,12 +166,12 @@ internal object ImageQuality {
                     return DecodeResult(output.asImage(), isSampled = true)
                 }
             }
-        }
-        return Image.makeFromEncoded(bytes).use { image ->
-            val (w, h) = target(image.width, image.height)
-            val output = scaled(image, w, h, light = light)
-            output.setImmutable()
-            DecodeResult(output.asImage(), isSampled = w < image.width || h < image.height)
+            return Image.makeFromEncoded(bytes).use { image ->
+                val (w, h) = target(image.width, image.height)
+                val output = scaled(image, w, h, light = light)
+                output.setImmutable()
+                DecodeResult(output.asImage(), isSampled = w < image.width || h < image.height)
+            }
         }
     }
 

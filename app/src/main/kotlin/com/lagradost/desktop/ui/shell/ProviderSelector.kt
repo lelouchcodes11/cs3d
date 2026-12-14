@@ -148,12 +148,11 @@ internal fun buildProviderSelectorEntries(
 @Composable
 fun ProviderSelector(modifier: Modifier = Modifier) {
     val vm = appVm<HomeViewModel>()
-    val page by vm.page.observeAsState()
     val apiName by vm.apiName.observeAsState()
     val loadState by PluginLoadState.state.collectAsState()
     LaunchedEffect(Unit) { PluginLoadState.initCacheAsync() }
     val random = APIRepository.randomApi.name
-    val entries = remember(page, apiName, loadState.revision, loadState.isLoading, loadState.loadingPaths) {
+    val entries = remember(apiName, loadState.revision, loadState.isLoading, loadState.loadingPaths) {
         val ctx = DesktopBootstrap.activityOrNull()
         val loaded = runCatching {
             ctx?.filterProviderByPreferredMedia().orEmpty().map { api ->

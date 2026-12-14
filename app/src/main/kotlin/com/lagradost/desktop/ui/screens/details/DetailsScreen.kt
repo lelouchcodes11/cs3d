@@ -531,6 +531,15 @@ internal fun packParts(name: String): Pair<String, List<String>> {
     return spaced.ifBlank { name } to meta
 }
 
+/** Isolated leaf reading [listState] so crossing the header scroll threshold never recomposes DetailsContent. */
+@Composable
+private fun DetailsScrollTopBarOverlay(listState: androidx.compose.foundation.lazy.LazyListState) {
+    val scrolled by remember(listState) {
+        derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 200 }
+    }
+    TopBarOverlay(scrolled)
+}
+
 @Composable
 private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Route.Details, d: ResultData) {
     val c = Fluent.colors
@@ -598,20 +607,23 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 900.dp
         val headerHeight = (maxHeight * 0.8f).coerceIn(520.dp, 840.dp)
-        val scrolled by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 200 } }
-        TopBarOverlay(scrolled)
+        DetailsScrollTopBarOverlay(listState)
         FluentScrollbar(listState, com.lagradost.desktop.ui.shell.TopBarHeight)
         val cast = d.actors.orEmpty()
         val recs = recommendations.orEmpty().ifEmpty { tmdb?.similar.orEmpty() }
         val tmdbCast = tmdb?.cast.orEmpty()
         val isMovie = movie != null
-        val tabs = buildList {
-            if (!isMovie) add(DetailsTab.Episodes)
-            if (related.isNotEmpty()) add(DetailsTab.Related)
-            if (anilistRecs.isNotEmpty() || recs.isNotEmpty()) add(DetailsTab.More)
-            if (cast.isNotEmpty() || tmdbCast.isNotEmpty() || d.actorsText.str() != null) add(DetailsTab.Cast)
-            if (tmdb != null) add(DetailsTab.About)
+        val actorsTextStr = d.actorsText.str()
+        val tabs = remember(isMovie, related.isNotEmpty(), anilistRecs.isNotEmpty(), recs.isNotEmpty(), cast.isNotEmpty(), tmdbCast.isNotEmpty(), actorsTextStr, tmdb != null) {
+            buildList {
+                if (!isMovie) add(DetailsTab.Episodes)
+                if (related.isNotEmpty()) add(DetailsTab.Related)
+                if (anilistRecs.isNotEmpty() || recs.isNotEmpty()) add(DetailsTab.More)
+                if (cast.isNotEmpty() || tmdbCast.isNotEmpty() || actorsTextStr != null) add(DetailsTab.Cast)
+                if (tmdb != null) add(DetailsTab.About)
+            }
         }
+        val tabLabels = remember(tabs) { tabs.map { it.label } }
         var tab by com.lagradost.desktop.core.rememberEntryState("details:tab") { mutableStateOf<DetailsTab?>(null) }
         // dev: /details?...&tab=Cast picks a tab (and scrolls down to it)
         LaunchedEffect(DetailsDev.tab, tabs) { DetailsDev.tab?.let { n -> tabs.firstOrNull { it.name.equals(n, true) }?.let { tab = it; DetailsDev.tab = null; listState.scrollToItem(1) } } }
@@ -624,20 +636,24 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
         val posterPerRow = ((pageWidth - pageGutter * 2 + 16.dp) / (posterWidth + 16.dp)).toInt().coerceAtLeast(2)
         val relatedRows = remember(related, posterPerRow) { related.chunked(posterPerRow) }
         val anilistRecRows = remember(anilistRecs, posterPerRow) { anilistRecs.chunked(posterPerRow) }
+        val (realEpisodes, seasonPacks) = remember(shownEpisodes) { shownEpisodes.partition { !isSeasonPack(it) } }
+        val episodeRows = remember(realEpisodes, columns) { realEpisodes.chunked(columns) }
+        val packRows = remember(seasonPacks, columns) { seasonPacks.chunked(columns) }
+        val openIds = remember(realEpisodes, hideSpoilers) { if (!hideSpoilers) null else openEpisodeIds(realEpisodes) }
         var addedAnilist by com.lagradost.desktop.core.rememberEntryState("details:addedAnilist") { mutableStateOf(setOf<Int>()) }
         val anilistScope = androidx.compose.runtime.rememberCoroutineScope()
 
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize().smoothWheel(listState), contentPadding = PaddingValues(bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current)) {
-            item(key = "header") {
+            item(key = "header", contentType = "header") {
                 Header(vm, shownData, route, wide, headerHeight, watch, favorite, subscribed, resume?.result ?: (movie as? Resource.Success)?.value?.second ?: firstToPlay((episodes as? Resource.Success)?.value.orEmpty()), resume?.progress?.progressLeft.str(), trailers.orEmpty().isNotEmpty() || tmdbTrailer != null, (trailers.orEmpty().flatMap { t -> t.mirros.map { it.second } } + listOfNotNull(tmdbTrailer)).distinct(), tmdbLinks, tmdb,
                     scroll = { if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else Float.MAX_VALUE },
                     filmLike = (episodes as? Resource.Success)?.value?.size == 1 && seasons.orEmpty().size <= 1 && shownData.onGoingText.str()?.contains("ongoing", true) != true)
             }
-            item(key = "trackers") { TrackerCard(sync) }
-            if (tabs.isNotEmpty()) item(key = "tabs") {
+            item(key = "trackers", contentType = "trackers") { TrackerCard(sync) }
+            if (tabs.isNotEmpty()) item(key = "tabs", contentType = "tabs") {
                 // the part under the picture comes up a moment after it (a soft landing for the content of a title page)
                 Row(Modifier.reveal("details-tabs/" + route.url, 140).fillMaxWidth().padding(horizontal = gutter).padding(top = 4.dp, bottom = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    com.lagradost.desktop.ui.fluent.UnderlineTabs(tabs.map { it.label }, tabs.indexOf(shown).coerceAtLeast(0), { tab = tabs[it] }, Modifier.weight(1f))
+                    com.lagradost.desktop.ui.fluent.UnderlineTabs(tabLabels, tabs.indexOf(shown).coerceAtLeast(0), { tab = tabs[it] }, Modifier.weight(1f))
                 }
             }
             when (shown) {
@@ -670,8 +686,8 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
                         ) {
                             // how many episodes there are: beside the tabs it covered the last of them in a window that was not maximised
                             // (the season packs an extension lists among the episodes are not counted as episodes)
-                            val packCount = shownEpisodes.count { isSeasonPack(it) }
-                            val text = if (packCount > 0 && shownEpisodes.size > packCount) "${shownEpisodes.size - packCount} episodes · $packCount season pack${if (packCount == 1) "" else "s"}" else count.str()
+                            val packCount = seasonPacks.size
+                            val text = if (packCount > 0 && realEpisodes.isNotEmpty()) "${realEpisodes.size} episodes · $packCount season pack${if (packCount == 1) "" else "s"}" else count.str()
                             Box(Modifier.weight(1f)) { text?.let { FText(it, color = c.textSecondary, maxLines = 1) } }
                             // spoilers: one click hides or shows the stills and descriptions of the episodes ahead
                             com.lagradost.desktop.ui.fluent.Chip(
@@ -680,7 +696,7 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
                                 icon = if (hideSpoilers) Icons.Hide else Icons.Eye,
                             )
                             // the whole season (or the range picked) in one go: one download per episode was the only way
-                            val downloadable = shownEpisodes.filter { !isSeasonPack(it) }
+                            val downloadable = realEpisodes
                             if (downloadable.size >= 2 && episodes is Resource.Success) {
                                 val what = d.title + (seasonList.getOrNull(seasonIdx ?: 0)?.first.str()?.let { " · $it" } ?: "")
                                 com.lagradost.desktop.ui.fluent.Chip("Download all", false, onClick = { downloadAll(vm, downloadable, what) }, icon = Icons.Download)
@@ -705,25 +721,20 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
                             }
                             // some extensions (4KHDHub) end the list with the whole season as one archive: those are no episodes, they have
                             // no still or synopsis and nothing to spoil, so they are shown apart, under the episodes
-                            val real = shownEpisodes.filter { !isSeasonPack(it) }
-                            val packs = shownEpisodes.filter { isSeasonPack(it) }
-                            val rows = real.chunked(columns)
-                            // spoilers: episodes up to current episode stay open; unviewed episodes after current episode are covered
-                            val openIds = if (!hideSpoilers) null else openEpisodeIds(real)
-                            items(rows.size, key = { i -> "eprow-" + (rows[i].firstOrNull()?.id ?: i) + "-" + i }) { i ->
+                            val rows = episodeRows
+                            items(rows.size, key = { i -> "eprow-" + (rows[i].firstOrNull()?.id ?: i) + "-" + i }, contentType = { "episode_row" }) { i ->
                                 Row(Modifier.reveal("eprow/" + route.url + "/" + (rows[i].firstOrNull()?.id ?: i), 200 + i.coerceAtMost(6) * 60).fillMaxWidth().padding(horizontal = gutter).padding(bottom = 22.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                                     rows[i].forEach { ep -> Box(Modifier.weight(1f)) { EpisodeCard(vm, ep, d.backgroundPosterUrl ?: d.posterImage, d.posterHeaders, spoiler = openIds != null && ep.id !in openIds) } }
                                     repeat(columns - rows[i].size) { Box(Modifier.weight(1f)) }
                                 }
                             }
-                            if (packs.isNotEmpty()) {
-                                item(key = "pack-head") {
+                            if (seasonPacks.isNotEmpty()) {
+                                item(key = "pack-head", contentType = "section_head") {
                                     Column(Modifier.padding(horizontal = gutter).padding(top = 6.dp, bottom = 14.dp)) {
                                         FText("Season packs", style = Fluent.type.bodyStrong)
                                     }
                                 }
-                                val packRows = packs.chunked(columns)
-                                items(packRows.size, key = { i -> "packrow-" + (packRows[i].firstOrNull()?.id ?: i) + "-" + i }) { i ->
+                                items(packRows.size, key = { i -> "packrow-" + (packRows[i].firstOrNull()?.id ?: i) + "-" + i }, contentType = { "pack_row" }) { i ->
                                     Row(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 22.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                                         packRows[i].forEach { ep -> Box(Modifier.weight(1f)) { EpisodeCard(vm, ep, null, null, pack = true) } }
                                         repeat(columns - packRows[i].size) { Box(Modifier.weight(1f)) }
@@ -1283,7 +1294,7 @@ private fun EpisodeCard(vm: ResultViewModel2, ep: ResultEpisode, fallback: Strin
         }
     }
     ContextMenuArea(menu) {
-        Column(Modifier.fillMaxWidth().hoverable(source).fluentClickable(source, true, shape, Role.Button) { vm.handleAction(EpisodeClickEvent(if (pack) ACTION_SHOW_OPTIONS else ACTION_CLICK_DEFAULT, ep)) }) {
+        Column(Modifier.fillMaxWidth().fluentClickable(source, true, shape, Role.Button) { vm.handleAction(EpisodeClickEvent(if (pack) ACTION_SHOW_OPTIONS else ACTION_CLICK_DEFAULT, ep)) }) {
             Box(
                 Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                     .graphicsLayer {
