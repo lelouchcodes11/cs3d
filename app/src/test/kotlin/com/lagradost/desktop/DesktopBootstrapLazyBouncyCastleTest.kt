@@ -103,19 +103,28 @@ class DesktopBootstrapLazyBouncyCastleTest {
 
     @Test
     fun hostBootstrapDoesNotRegisterBouncyCastleWhenNoInProcessPluginsLoad() {
-        Security.removeProvider("BC")
-        assertNull(Security.getProvider("BC"))
+        val prevProp = System.getProperty("cloudstream.data")
+        val prevDir = if (AndroidRuntime.isInitialized) AndroidRuntime.dataDir else null
+        val isolatedDir = File(tempDir, "host-bootstrap-data").also { it.mkdirs() }
+        System.setProperty("cloudstream.data", isolatedDir.absolutePath)
+        try {
+            Security.removeProvider("BC")
+            assertNull(Security.getProvider("BC"))
 
-        DesktopBootstrap.prepareWindowProviders()
-        assertEquals("Conscrypt", Security.getProviders().first().name, "Conscrypt must be installed at position 1")
-        assertNull(Security.getProvider("BC"), "prepareWindowProviders must not register BouncyCastle")
+            DesktopBootstrap.prepareWindowProviders()
+            assertEquals("Conscrypt", Security.getProviders().first().name, "Conscrypt must be installed at position 1")
+            assertNull(Security.getProvider("BC"), "prepareWindowProviders must not register BouncyCastle")
 
-        DesktopBootstrap.init(testDataDir())
-        assertNull(Security.getProvider("BC"), "DesktopBootstrap.init must not register BouncyCastle eagerly")
+            DesktopBootstrap.init(isolatedDir)
+            assertNull(Security.getProvider("BC"), "DesktopBootstrap.init must not register BouncyCastle eagerly")
 
-        DesktopBootstrap.startEngine()
-        assertTrue(DesktopBootstrap.engineReady.isCompleted, "startEngine must complete engineReady")
-        assertNull(Security.getProvider("BC"), "Host startEngine with no in-process plugins must not register BouncyCastle")
+            DesktopBootstrap.startEngine()
+            assertTrue(DesktopBootstrap.engineReady.isCompleted, "startEngine must complete engineReady")
+            assertNull(Security.getProvider("BC"), "Host startEngine with no in-process plugins must not register BouncyCastle")
+        } finally {
+            if (prevProp == null) System.clearProperty("cloudstream.data") else System.setProperty("cloudstream.data", prevProp)
+            if (prevDir != null) AndroidRuntime.init(prevDir)
+        }
     }
 
     @Test

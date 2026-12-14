@@ -178,9 +178,10 @@ object DesktopBootstrap {
     fun initApplication(dataDir: File? = null) {
         if (!appInitialised.compareAndSet(false, true)) return
         installConscrypt() // before OkHttp is first used, see main()
-        if (dataDir != null) AndroidRuntime.init(dataDir) else AndroidRuntime.init()
+        val wasInitialized = AndroidRuntime.isInitialized
+        if (dataDir != null) AndroidRuntime.init(dataDir) else if (!wasInitialized) AndroidRuntime.init()
         // a new data folder after an update (a fresh portable copy, a wiped install folder) gets the settings of the last version back
-        if (dataDir == null) {
+        if (dataDir == null && !wasInitialized) {
             com.lagradost.desktop.platform.DataKeep.restoreIfFresh(AndroidRuntime.dataDir)
             com.lagradost.desktop.platform.DataKeep.start()
         }

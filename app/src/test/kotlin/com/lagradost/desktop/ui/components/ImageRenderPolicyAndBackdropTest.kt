@@ -159,9 +159,9 @@ class ImageRenderPolicyAndBackdropTest {
             override var name = "BackdropTestApi"
             override var mainUrl = "https://example.invalid"
         }
-        val posterUri = validPosterFile.toURI().toString()
-        val backdropUri = validBackdropFile.toURI().toString()
-        val missingUri = missingBackdropFile.toURI().toString()
+        val posterUri = validPosterFile.absolutePath
+        val backdropUri = validBackdropFile.absolutePath
+        val missingUri = missingBackdropFile.absolutePath
 
         var tmdbBackdrop by mutableStateOf<String?>(null)
         val item = runBlocking {
@@ -203,9 +203,9 @@ class ImageRenderPolicyAndBackdropTest {
 
     @Test
     fun detailsBackdropUnmountsSoftImageAfterRemoteImageLoadsAndRestoresOnFailureOrUrlChange() {
-        val posterUri = validPosterFile.toURI().toString()
-        val backdropUri = validBackdropFile.toURI().toString()
-        val missingUri = missingBackdropFile.toURI().toString()
+        val posterUri = validPosterFile.absolutePath
+        val backdropUri = validBackdropFile.absolutePath
+        val missingUri = missingBackdropFile.absolutePath
 
         var backdropUrl by mutableStateOf<String?>(null)
 
@@ -239,7 +239,7 @@ class ImageRenderPolicyAndBackdropTest {
         compose.onNodeWithTag("details-soft-backdrop").assertExists()
 
         // Recovering with another valid backdrop unmounts SoftImage again
-        backdropUrl = validBackdropFile2.toURI().toString()
+        backdropUrl = validBackdropFile2.absolutePath
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.onAllNodesWithTag("details-soft-backdrop").fetchSemanticsNodes().isEmpty()
         }
@@ -248,7 +248,7 @@ class ImageRenderPolicyAndBackdropTest {
     @Test
     fun ambientBackdropOmitsSoftImageInLightModeAndSoftwareRenderer() {
         Appearance.backdrop = Backdrop.Ambient
-        ShellState.ambientUrl = validPosterFile.toURI().toString()
+        ShellState.ambientUrl = validPosterFile.absolutePath
 
         compose.setContent {
             FluentTheme {
