@@ -6,7 +6,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.preference.PreferenceManager
 import com.lagradost.desktop.runtime.AndroidRuntime
+import com.lagradost.desktop.runtime.web.BrowserRuntimePolicy
 import com.lagradost.desktop.runtime.web.JcefRuntime
+import com.lagradost.desktop.runtime.web.WebRuntime
 import java.io.File
 import java.util.Locale
 import kotlin.concurrent.thread
@@ -101,7 +103,20 @@ object Graphics {
     private var safeGraphicsRequested = false
 
     init {
-        JcefRuntime.gpuAllowedProvider = { gpuVideoAllowed && !safeGraphicsRequested }
+        installBrowserRuntimePolicy()
+    }
+
+    internal fun installBrowserRuntimePolicy(lowEndFallback: Boolean? = null) {
+        val gpuAllowed: () -> Boolean = { gpuVideoAllowed && !safeGraphicsRequested }
+        JcefRuntime.gpuAllowedProvider = gpuAllowed
+        WebRuntime.policyProvider = {
+            BrowserRuntimePolicy(
+                gpuAllowed = gpuAllowed(),
+                lowEnd = runCatching {
+                    com.lagradost.desktop.ui.fluent.Appearance.effectiveLight(lowEndFallback)
+                }.getOrElse { lowEndFallback ?: false },
+            )
+        }
     }
 
     /** Runtime graphics and playback capability gates derived from the active window renderer and fallback state */
@@ -248,7 +263,7 @@ object Graphics {
 
     /** Called once at the start, after the preferences exist and before the first window: sets `skiko.renderApi` and starts the health timer */
     fun applyAtStart(explicitProperty: Boolean, fromArgs: RenderChoice? = null) {
-        JcefRuntime.gpuAllowedProvider = { gpuVideoAllowed && !safeGraphicsRequested }
+        installBrowserRuntimePolicy()
         safeGraphicsRequested = fromArgs == RenderChoice.Software
         runCatching {
             if (fromArgs != null) {

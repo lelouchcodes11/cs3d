@@ -150,7 +150,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     override fun parkIfForgotten(now: Long) {
         if (!isReady || destroyed || screenParent != null || (attached && !wasOnScreen) || resuming) return
-        if (now - lastActivity < (if (wasOnScreen) WebView2Runtime.PARK_AFTER_SHOWN_MS else WebView2Runtime.PARK_AFTER_MS)) return
+        if (now - lastActivity < (if (wasOnScreen) WebView2Runtime.PARK_AFTER_SHOWN_MS else WebView2Runtime.parkAfterMs())) return
         Log.i(TAG, "closing an unused page (${lastUrl ?: "blank"}), it reopens when used")
         resumeUrl = loadedUrl ?: lastUrl
         bridgeScriptId = null

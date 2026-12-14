@@ -2,9 +2,11 @@ package com.lagradost.desktop.runtime.web.wv2
 
 import android.util.Log
 import com.lagradost.desktop.runtime.AndroidRuntime
+import com.lagradost.desktop.runtime.web.BrowserRuntimePolicy
 import com.lagradost.desktop.runtime.web.NativeFiles
 import com.lagradost.desktop.runtime.web.WebCookie
 import com.lagradost.desktop.runtime.web.WebCookies
+import com.lagradost.desktop.runtime.web.WebRuntime
 import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer
@@ -40,6 +42,32 @@ object WebView2Runtime {
 
     /** The same for a WebView that was on screen (a dialog) and is not any more */
     const val PARK_AFTER_SHOWN_MS = 20_000L
+
+    fun parkAfterMs(policy: BrowserRuntimePolicy = WebRuntime.policy): Long = policy.wv2ParkAfterMs
+
+    fun idleShutdownMs(policy: BrowserRuntimePolicy = WebRuntime.policy): Long = policy.wv2IdleShutdownMs
+
+    internal fun buildBrowserArgs(policy: BrowserRuntimePolicy = WebRuntime.policy): List<String> = buildList {
+        // Background pages must run at full speed (Cloudflare checks use timers); no Edge extras the app does not use
+        add("--disable-background-timer-throttling")
+        add("--disable-renderer-backgrounding")
+        add("--disable-backgrounding-occluded-windows")
+        add("--disable-features=CalculateNativeWinOcclusion,msSmartScreenProtection,msEdgeShoppingAssistant,msWebOOUI,msPdfOOUI,HardwareMediaKeyHandling,MediaSessionService")
+        add("--autoplay-policy=no-user-gesture-required")
+        // a page that is not the app's player (a hidden extension page, a check, an advert in one) is never heard: the video of the app plays in its own player
+        add("--mute-audio")
+        // no page may ask for the camera, the microphone, the location or notifications (it is refused without a prompt)
+        add("--deny-permission-prompts")
+        add("--use-fake-device-for-media-stream")
+        add("--disable-blink-features=AutomationControlled")
+        add("--renderer-process-limit=${policy.rendererProcessLimit}")
+        add("--no-first-run")
+        add("--disable-component-update")
+        if (!policy.gpuAllowed) {
+            add("--disable-gpu")
+            add("--disable-gpu-compositing")
+        }
+    }
 
     private val IID_ENV_DONE = Com.iid("4e8a3389-c9d8-4bd2-b6b5-124fee6cc14d")
     private val IID_ENV2 = Com.iid("41f3632b-5ef4-404f-ad82-2d606c5a9a21")
@@ -247,25 +275,14 @@ object WebView2Runtime {
             finishEnv(null)
             return
         }
-        // Background pages must run at full speed (Cloudflare checks use timers); no Edge extras the app does not use
+        val policy = WebRuntime.policy
+        val browserArgs = buildBrowserArgs(policy)
+        if (!policy.gpuAllowed || policy.lowEnd) {
+            Log.i(TAG, "WebView2 policy: gpuAllowed=${policy.gpuAllowed}, lowEnd=${policy.lowEnd}, renderers=${policy.rendererProcessLimit}")
+        }
         Kernel32.INSTANCE.SetEnvironmentVariable(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            listOf(
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-features=CalculateNativeWinOcclusion,msSmartScreenProtection,msEdgeShoppingAssistant,msWebOOUI,msPdfOOUI,HardwareMediaKeyHandling,MediaSessionService",
-                "--autoplay-policy=no-user-gesture-required",
-                // a page that is not the app's player (a hidden extension page, a check, an advert in one) is never heard: the video of the app plays in its own player
-                "--mute-audio",
-                // no page may ask for the camera, the microphone, the location or notifications (it is refused without a prompt)
-                "--deny-permission-prompts",
-                "--use-fake-device-for-media-stream",
-                "--disable-blink-features=AutomationControlled",
-                "--renderer-process-limit=4",
-                "--no-first-run",
-                "--disable-component-update",
-            ).joinToString(" "),
+            browserArgs.joinToString(" "),
         )
         val dataDir = File(AndroidRuntime.dataDir, "webview2").also { it.mkdirs() }
         val started = System.currentTimeMillis()
@@ -322,10 +339,10 @@ object WebView2Runtime {
         if (users.remove(b) && users.isEmpty()) lastUserLeft = System.currentTimeMillis()
     }
 
-    /** No page for [IDLE_SHUTDOWN_MS]: the environment is released, which ends every WebView2 process of the app */
-    private fun shutdownIfIdle() {
-        if (env == null || creatingEnv || users.isNotEmpty()) return
-        if (System.currentTimeMillis() - lastUserLeft < IDLE_SHUTDOWN_MS) return
+    /** No page for [idleShutdownMs]: the environment is released, which ends every WebView2 process of the app */
+    internal fun shutdownIfIdle(now: Long = System.currentTimeMillis(), policy: BrowserRuntimePolicy = WebRuntime.policy): Boolean {
+        if (env == null || creatingEnv || users.isNotEmpty()) return false
+        if (now - lastUserLeft < idleShutdownMs(policy)) return false
         Log.i(TAG, "no page in use: WebView2 stopped")
         cores.clear()
         cookiesGiven = false
@@ -334,6 +351,7 @@ object WebView2Runtime {
         Com.release(env)
         env2 = null
         env = null
+        return true
     }
 
     /** The browser process ended (crash or update): every page starts again on its next use */
@@ -357,6 +375,10 @@ object WebView2Runtime {
         env2 = testEnv2
     }
 
+    internal fun setLastUserLeftForTest(timestampMs: Long) {
+        lastUserLeft = timestampMs
+    }
+
     internal fun setCookieStateForTest(core2: Pointer?, given: Boolean, installBackend: Boolean) {
         cores.clear()
         if (core2 != null) cores.add(core2)
@@ -371,15 +393,17 @@ object WebView2Runtime {
     internal fun isCookieBackendInstalledForTest(): Boolean = WebCookies.backend === cookieBackend
 
     private fun startTimers() {
-        timer.scheduleWithFixedDelay({ post { shutdownIfIdle() } }, 10, 10, TimeUnit.SECONDS)
+        timer.scheduleWithFixedDelay({ if (env != null) post { shutdownIfIdle() } }, 5, 5, TimeUnit.SECONDS)
         // a page sets cookies without a new navigation (a Cloudflare check's answer): they reach the jar within a second and a half
         timer.scheduleWithFixedDelay({ if (browsers.any { it.isReady }) post { pullCookies {} } }, 1500, 1500, TimeUnit.MILLISECONDS)
         timer.scheduleWithFixedDelay({
-            post {
-                val now = System.currentTimeMillis()
-                for (b in browsers.toList()) runCatching { b.parkIfForgotten(now) }
+            if (browsers.isNotEmpty()) {
+                post {
+                    val now = System.currentTimeMillis()
+                    for (b in browsers.toList()) runCatching { b.parkIfForgotten(now) }
+                }
             }
-        }, 10, 10, TimeUnit.SECONDS)
+        }, 5, 5, TimeUnit.SECONDS)
     }
 
     // ------------------------------------------------------------------ cookies (the app's jar is the one that counts, see WebCookies)

@@ -10,6 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 import com.lagradost.desktop.runtime.web.BrowserIdentity
 import com.lagradost.desktop.runtime.web.JcefRuntime
+import com.lagradost.desktop.runtime.web.WebRuntime
 import com.lagradost.desktop.runtime.web.WebViewUrlKey
 import org.cef.CefClient
 import org.cef.CefSettings
@@ -58,12 +59,13 @@ import kotlin.math.roundToInt
  * [MAX_WAIT_MS] starts anyway, so an extension that never destroys its WebView cannot block every later one.
  */
 internal object BrowserGate {
-    private const val LIMIT = 5
     private const val MAX_WAIT_MS = 20_000L
     private val lock = Any()
     private var active = 0
     private val waiting = ArrayDeque<Ticket>()
     private val timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "webview-gate").also { it.isDaemon = true } }
+
+    internal fun limit(): Int = WebRuntime.policy.jcefBrowserGateLimit
 
     private class Ticket(val start: () -> Unit) {
         val started = AtomicBoolean(false)
@@ -72,7 +74,7 @@ internal object BrowserGate {
     fun enter(start: () -> Unit) {
         val ticket = Ticket(start)
         val now = synchronized(lock) {
-            if (active < LIMIT) { active++; true } else { waiting.addLast(ticket); false }
+            if (active < limit()) { active++; true } else { waiting.addLast(ticket); false }
         }
         if (now) {
             ticket.started.set(true)
@@ -92,13 +94,22 @@ internal object BrowserGate {
     fun leave() {
         var next: Ticket? = null
         synchronized(lock) {
-            while (waiting.isNotEmpty()) {
-                val candidate = waiting.removeFirst()
-                if (candidate.started.compareAndSet(false, true)) { next = candidate; break }
+            if (active - 1 < limit()) {
+                while (waiting.isNotEmpty()) {
+                    val candidate = waiting.removeFirst()
+                    if (candidate.started.compareAndSet(false, true)) { next = candidate; break }
+                }
             }
-            if (next == null) active--
+            if (next == null) active = (active - 1).coerceAtLeast(0)
         }
         next?.start?.invoke()
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            active = 0
+            waiting.clear()
+        }
     }
 }
 
@@ -250,10 +261,12 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                         } else {
                             client = c
                             browser = b
+                            JcefRuntime.registerActivePage(this)
                             false
                         }
                     }
                     if (aborted) {
+                        JcefRuntime.unregisterActivePage(this)
                         runCatching { b.close(true) }
                         runCatching { c.dispose() }
                         releasePermit()
@@ -262,6 +275,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                     b.createImmediately()
                 } catch (t: Throwable) {
                     if (!destroyed) Log.e(TAG, "Failed to create browser: ${Log.getStackTraceString(t)}")
+                    JcefRuntime.unregisterActivePage(this)
                     synchronized(browserLock) {
                         if (browser === b) browser = null
                         if (client === c) client = null
@@ -400,6 +414,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
             client = null
             pair
         }
+        JcefRuntime.unregisterActivePage(this)
         pending.clear()
         programmatic.clear()
         pendingHeaders.clear()

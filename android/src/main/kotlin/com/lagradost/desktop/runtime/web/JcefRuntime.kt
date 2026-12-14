@@ -21,6 +21,7 @@ import java.net.URI
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -38,21 +39,21 @@ object JcefRuntime {
     private const val GPU_INIT_MARKER_FILE = "jcef-gpu-init.marker"
     const val BRIDGE_ORIGIN = JsBridge.ORIGIN
 
-    /** Policy mode for Chromium GPU acceleration on Linux (`-Dcloudstream.jcef.gpu=auto|on|off`). */
+    /** Policy mode for Chromium GPU acceleration (`-Dcloudstream.jcef.gpu=auto|on|off`). */
     enum class GpuMode {
         AUTO,
         ON,
         OFF,
     }
 
-    /** Evaluated Linux GPU policy decision for JCEF startup. */
+    /** Evaluated GPU policy decision for JCEF startup. */
     data class GpuDecision(
         val disableGpu: Boolean,
         val reason: String,
     )
 
-    /** Snapshot of Linux host environment signals used to decide whether Chromium GPU acceleration is safe. */
-    internal data class LinuxGpuEnvironment(
+    /** Snapshot of host environment signals used to decide whether Chromium GPU acceleration is safe. */
+    internal data class GpuEnvironment(
         val osName: String,
         val gpuProperty: String?,
         val gpuVideoAllowed: Boolean,
@@ -106,16 +107,16 @@ object JcefRuntime {
         return normalized == "SOFTWARE" || normalized.startsWith("SOFTWARE_")
     }
 
-    internal fun evaluateLinuxGpuPolicy(env: LinuxGpuEnvironment): GpuDecision {
-        if (!env.osName.lowercase(Locale.ROOT).contains("linux")) {
-            return GpuDecision(disableGpu = false, reason = "non-Linux host")
-        }
+    internal fun evaluateGpuPolicy(env: GpuEnvironment): GpuDecision {
+        val isLinux = env.osName.lowercase(Locale.ROOT).contains("linux")
         return when (parseGpuMode(env.gpuProperty)) {
             GpuMode.ON -> GpuDecision(disableGpu = false, reason = "explicit -D$GPU_MODE_PROPERTY=on")
             GpuMode.OFF -> GpuDecision(disableGpu = true, reason = "explicit -D$GPU_MODE_PROPERTY=off")
             GpuMode.AUTO -> when {
                 !env.gpuVideoAllowed || isSoftwareSkikoApi(env.skikoRenderApi) ->
                     GpuDecision(disableGpu = true, reason = "safe graphics / software renderer")
+                !isLinux ->
+                    GpuDecision(disableGpu = false, reason = "hardware GPU allowed")
                 env.priorCrashMarkerPresent ->
                     GpuDecision(disableGpu = true, reason = "prior JCEF GPU startup crash marker present")
                 env.awtHeadless ->
@@ -130,13 +131,34 @@ object JcefRuntime {
         }
     }
 
-    internal fun linuxGpuArgs(decision: GpuDecision): List<String> =
+    internal fun gpuArgs(decision: GpuDecision): List<String> =
         if (decision.disableGpu) listOf("--disable-gpu", "--disable-gpu-compositing") else emptyList()
 
-    private fun currentLinuxGpuEnvironment(dataDir: File): LinuxGpuEnvironment = LinuxGpuEnvironment(
+    internal fun buildJcefArgs(policy: BrowserRuntimePolicy, gpuDecision: GpuDecision): List<String> = buildList {
+        // Headless and background browsers must run at full speed (Cloudflare challenges rely on timers)
+        add("--disable-background-timer-throttling")
+        add("--disable-renderer-backgrounding")
+        add("--disable-backgrounding-occluded-windows")
+        // the on-device AI model service is a helper process that outlives its parent for hours; nothing here needs it
+        add("--disable-features=CalculateNativeWinOcclusion,HardwareMediaKeyHandling,MediaSessionService,OptimizationGuideModelExecution,OptimizationGuideOnDeviceModel,OnDeviceModelService")
+        add("--autoplay-policy=no-user-gesture-required")
+        add("--mute-audio")
+        // no page may ask for the camera, the microphone, the location or notifications
+        add("--deny-permission-prompts")
+        add("--use-fake-device-for-media-stream")
+        add("--disable-blink-features=AutomationControlled")
+        add("--no-first-run")
+        add("--no-default-browser-check")
+        // no Chrome components (Widevine, speech, AI models: 110 MB in the profile), fewer renderer processes
+        add("--disable-component-update")
+        add("--renderer-process-limit=${policy.rendererProcessLimit}")
+        addAll(gpuArgs(gpuDecision))
+    }
+
+    private fun currentGpuEnvironment(dataDir: File, policy: BrowserRuntimePolicy): GpuEnvironment = GpuEnvironment(
         osName = System.getProperty("os.name").orEmpty(),
         gpuProperty = System.getProperty(GPU_MODE_PROPERTY),
-        gpuVideoAllowed = runCatching { gpuAllowedProvider() }.getOrDefault(true),
+        gpuVideoAllowed = policy.gpuAllowed && runCatching { gpuAllowedProvider() }.getOrDefault(true),
         skikoRenderApi = System.getProperty("skiko.renderApi"),
         awtHeadless = runCatching { GraphicsEnvironment.isHeadless() }.getOrDefault(true),
         display = System.getenv("DISPLAY"),
@@ -144,6 +166,30 @@ object JcefRuntime {
         hasReadableDriRenderNode = hasReadableDriRenderNode(),
         priorCrashMarkerPresent = runCatching { startupMarkerFile(dataDir).isFile }.getOrDefault(false),
     )
+
+    private val activePages = ConcurrentHashMap.newKeySet<Any>()
+
+    internal fun registerActivePage(page: Any) {
+        activePages.add(page)
+    }
+
+    internal fun unregisterActivePage(page: Any) {
+        activePages.remove(page)
+    }
+
+    internal val activePageCount: Int get() = activePages.size
+
+    internal fun hasActivePages(): Boolean = activePages.isNotEmpty()
+
+    internal fun clearActivePagesForTest() {
+        activePages.clear()
+    }
+
+    internal fun runPeriodicCookiePull(refresh: (() -> Unit) -> Unit = { then -> refreshCookiesThen(then = then) }): Boolean {
+        if (!hasActivePages()) return false
+        refresh {}
+        return true
+    }
 
     /** Chrome version shipped by the bundled CEF, used for the default user agent */
     const val CHROME_VERSION = "146.0.7680.179"
@@ -288,35 +334,14 @@ object JcefRuntime {
         settings.user_agent = defaultUserAgent
         settings.log_severity = CefSettings.LogSeverity.LOGSEVERITY_DISABLE
         settings.locale = java.util.Locale.getDefault().toLanguageTag()
-        val gpuEnv = currentLinuxGpuEnvironment(AndroidRuntime.dataDir)
+        val runtimePolicy = WebRuntime.policy
+        val gpuEnv = currentGpuEnvironment(AndroidRuntime.dataDir, runtimePolicy)
         val isLinux = gpuEnv.osName.lowercase(Locale.ROOT).contains("linux")
-        val gpuDecision = evaluateLinuxGpuPolicy(gpuEnv)
-        val gpuArgs = linuxGpuArgs(gpuDecision)
-        if (isLinux) {
-            Log.i(TAG, "Linux JCEF GPU policy: disableGpu=${gpuDecision.disableGpu} (${gpuDecision.reason})")
+        val gpuDecision = evaluateGpuPolicy(gpuEnv)
+        if (isLinux || gpuDecision.disableGpu) {
+            Log.i(TAG, "JCEF GPU policy (${gpuEnv.osName}): disableGpu=${gpuDecision.disableGpu} (${gpuDecision.reason}), lowEnd=${runtimePolicy.lowEnd}")
         }
-        // Headless and background browsers must run at full speed (Cloudflare challenges rely on timers)
-        builder.addJcefArgs(
-            "--disable-background-timer-throttling",
-            "--disable-renderer-backgrounding",
-            "--disable-backgrounding-occluded-windows",
-            // the on-device AI model service is a helper process that outlives its parent for hours; nothing here needs it
-            "--disable-features=CalculateNativeWinOcclusion,HardwareMediaKeyHandling,MediaSessionService,OptimizationGuideModelExecution,OptimizationGuideOnDeviceModel,OnDeviceModelService",
-            "--autoplay-policy=no-user-gesture-required",
-            "--mute-audio",
-            // no page may ask for the camera, the microphone, the location or notifications
-            "--deny-permission-prompts",
-            "--use-fake-device-for-media-stream",
-            "--disable-blink-features=AutomationControlled",
-            "--no-first-run",
-            "--no-default-browser-check",
-            // no Chrome components (Widevine, speech, AI models: 110 MB in the profile), fewer renderer processes
-            "--disable-component-update",
-            "--renderer-process-limit=4",
-        )
-        if (gpuArgs.isNotEmpty()) {
-            builder.addJcefArgs(*gpuArgs.toTypedArray())
-        }
+        builder.addJcefArgs(*buildJcefArgs(runtimePolicy, gpuDecision).toTypedArray())
         builder.setAppHandler(object : MavenCefAppHandlerAdapter() {
             override fun stateHasChanged(state: CefApp.CefAppState) {
                 if (state == CefApp.CefAppState.TERMINATED) {
@@ -362,7 +387,7 @@ object JcefRuntime {
                 }
             }.also { cookieBackend = it }
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "jcef-cookie-pull").also { it.isDaemon = true } }
-                .scheduleWithFixedDelay({ refreshCookiesThen {} }, 2, 2, TimeUnit.SECONDS)
+                .scheduleWithFixedDelay({ runPeriodicCookiePull() }, 2, 2, TimeUnit.SECONDS)
         }.onFailure { Log.w(TAG, "cookies not shared with Chromium: ${it.message}") }
         return cefApp
     }

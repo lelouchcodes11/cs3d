@@ -7,13 +7,17 @@ import com.lagradost.cloudstream3.mapper
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.web.WebCookies
+import com.lagradost.desktop.runtime.web.WebRuntime
 import com.lagradost.nicehttp.requestCreator
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
 
@@ -32,9 +36,59 @@ object IsolatedHost {
     /** What an extension in the sandbox is made of: where its file is, and what the repository calls it */
     class Spec(val path: String, val internalName: String, val url: String?, val version: Int = -1)
 
+    internal class DynamicPermitGate(private val limitProvider: () -> Int) {
+        private val lock = Mutex()
+        private var active = 0
+        private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
+
+        suspend fun <T> withPermit(block: suspend () -> T): T {
+            acquire()
+            return try {
+                block()
+            } finally {
+                withContext(NonCancellable) { release() }
+            }
+        }
+
+        private suspend fun acquire() {
+            var deferred: CompletableDeferred<Unit>? = null
+            lock.withLock {
+                val limit = limitProvider().coerceAtLeast(1)
+                if (active < limit) {
+                    active++
+                } else {
+                    deferred = CompletableDeferred<Unit>().also { waiters.addLast(it) }
+                }
+            }
+            val wait = deferred ?: return
+            try {
+                wait.await()
+            } catch (t: Throwable) {
+                val needsRelease = withContext(NonCancellable) {
+                    lock.withLock { !waiters.remove(wait) }
+                }
+                if (needsRelease) withContext(NonCancellable) { release() }
+                throw t
+            }
+        }
+
+        private suspend fun release() {
+            lock.withLock {
+                val limit = limitProvider().coerceAtLeast(1)
+                if (active - 1 < limit) {
+                    while (waiters.isNotEmpty()) {
+                        val next = waiters.removeFirst()
+                        if (next.complete(Unit)) return
+                    }
+                }
+                active = (active - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
     private val startLock = Mutex()
     private val loaded = LinkedHashMap<String, Spec>()
-    private val browsers = Semaphore(2)
+    internal val browserGate = DynamicPermitGate { WebRuntime.policy.headlessConcurrencyLimit }
     private const val MAX_VISITED_HOSTS = 32
 
     init {
@@ -1420,7 +1474,7 @@ object IsolatedHost {
         fun clearanceMap(hosts: Set<String>): Map<String, String> =
             cookiesForVisitedHosts(hosts).filter { it.name == "cf_clearance" }.associate { it.key to it.value }
         try {
-            return browsers.withPermit {
+            return browserGate.withPermit {
                 // re-validate and pre-resolve off the UI thread right before WebView navigation
                 require(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.runtime.web.PrivateNetworkGuard.isAllowed(url) }) { "that address is not allowed" }
                 runCatching { WebCookies.freshHeader(url) }
