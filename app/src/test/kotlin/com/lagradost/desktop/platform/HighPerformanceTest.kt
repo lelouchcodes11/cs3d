@@ -134,4 +134,69 @@ class HighPerformanceTest {
         assertEquals(PerformanceMode.Auto, Appearance.performance)
         assertMatchesCurrentAppearance("after reset from Light")
     }
+
+    @Test
+    fun performanceSettingsTransitionsAndAppearanceResetSyncCoilPipelineImmediately() {
+        val loader = com.lagradost.cloudstream3.utils.ImageLoader.buildImageLoader(
+            context = com.lagradost.desktop.runtime.ContextImpl.create(),
+            lightAtStart = false,
+            highPerformanceAtStart = false,
+            registerActive = true,
+        )
+        try {
+            val cache = kotlin.test.assertNotNull(loader.memoryCache)
+            val dispatcher = kotlin.test.assertNotNull(com.lagradost.cloudstream3.utils.ImageLoader.activeDispatcher)
+
+            fun assertCoilMatchesCurrentAppearance(context: String) {
+                val expectedCacheBytes = com.lagradost.cloudstream3.utils.ImageLoader.memoryCacheMaxBytes(
+                    light = Appearance.light,
+                    highPerformance = Appearance.highPerformance,
+                )
+                assertEquals(expectedCacheBytes, cache.maxSize, "$context: MemoryCache.maxSize mismatch")
+                assertTrue(cache.size <= expectedCacheBytes, "$context: MemoryCache.size exceeded maxSize")
+
+                val expectedMaxRequests = if (Appearance.light) {
+                    com.lagradost.cloudstream3.utils.ImageLoader.LIGHT_MAX_REQUESTS
+                } else {
+                    com.lagradost.cloudstream3.utils.ImageLoader.NORMAL_MAX_REQUESTS
+                }
+                assertEquals(expectedMaxRequests, dispatcher.maxRequests, "$context: Dispatcher.maxRequests mismatch")
+
+                val expectedDecodeLimit = com.lagradost.desktop.ui.components.ImageQuality.decodeConcurrencyLimit(
+                    light = Appearance.light,
+                    highPerformance = Appearance.highPerformance,
+                )
+                assertEquals(
+                    expectedDecodeLimit,
+                    com.lagradost.desktop.ui.components.ImageQuality.currentDecodeConcurrencyLimit,
+                    "$context: CrispDecoder concurrency limit mismatch",
+                )
+            }
+
+            setPerformanceMode(PerformanceMode.Smooth)
+            com.lagradost.cloudstream3.utils.ImageLoader.applyPerformanceMode(Appearance.light, Appearance.highPerformance)
+            assertCoilMatchesCurrentAppearance("baseline Smooth")
+
+            setPerformanceMode(PerformanceMode.Light)
+            assertCoilMatchesCurrentAppearance("Smooth -> Light")
+
+            setPerformanceMode(PerformanceMode.Full)
+            assertCoilMatchesCurrentAppearance("Light -> Full")
+
+            setPerformanceMode(PerformanceMode.Smooth)
+            assertCoilMatchesCurrentAppearance("Full -> Smooth")
+
+            Appearance.reset()
+            assertEquals(PerformanceMode.Auto, Appearance.performance)
+            assertCoilMatchesCurrentAppearance("Appearance.reset from Smooth")
+
+            setPerformanceMode(PerformanceMode.Light)
+            assertCoilMatchesCurrentAppearance("Auto -> Light")
+            Appearance.reset()
+            assertEquals(PerformanceMode.Auto, Appearance.performance)
+            assertCoilMatchesCurrentAppearance("Appearance.reset from Light")
+        } finally {
+            loader.shutdown()
+        }
+    }
 }

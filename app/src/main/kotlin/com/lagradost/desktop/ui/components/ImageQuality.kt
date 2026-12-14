@@ -15,8 +15,9 @@ import coil3.request.maxBitmapSize
 import coil3.size.Dimension
 import coil3.size.Precision
 import com.lagradost.desktop.platform.HighPerformance
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import com.lagradost.desktop.ui.fluent.Appearance
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.Codec
@@ -40,8 +41,40 @@ internal object ImageQuality {
     val upgrade: Interceptor = ImageUpgrade
     val decoder: Decoder.Factory = CrispDecoder.Factory()
 
-    /** The picture at [w] x [h] pixels: halved with a box average while it is more than twice too large, then one bicubic step (also for a larger size) */
-    fun scaled(image: Image, w: Int, h: Int): Bitmap {
+    internal fun decodeConcurrencyLimit(
+        light: Boolean,
+        highPerformance: Boolean,
+        availableProcessors: Int = Runtime.getRuntime().availableProcessors(),
+    ): Int {
+        val tier = when {
+            light -> 2
+            highPerformance -> 8
+            else -> 4
+        }
+        return minOf(tier, availableProcessors.coerceAtLeast(1))
+    }
+
+    internal val currentDecodeConcurrencyLimit: Int
+        get() = CrispDecoder.concurrencyLimit
+
+    internal fun applyPerformanceMode(light: Boolean, highPerformance: Boolean) {
+        CrispDecoder.setConcurrencyLimit(decodeConcurrencyLimit(light = light, highPerformance = highPerformance))
+    }
+
+    internal fun samplingModeFor(
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int,
+        light: Boolean = false,
+    ): SamplingMode = when {
+        srcW == dstW && srcH == dstH -> SamplingMode.DEFAULT
+        light || (dstW <= 64 && dstH <= 64) -> SamplingMode.LINEAR
+        else -> SamplingMode.CATMULL_ROM
+    }
+
+    /** The picture at [w] x [h] pixels: halved with a box average while it is more than twice too large, then one bicubic step (or bilinear in light mode) */
+    fun scaled(image: Image, w: Int, h: Int, light: Boolean = false): Bitmap {
         var current = image
         var owned = false
         try {
@@ -56,11 +89,7 @@ internal object ImageQuality {
                 current = next
                 owned = true
             }
-            val sampling = when {
-                current.width == w && current.height == h -> SamplingMode.DEFAULT
-                w <= 64 && h <= 64 -> SamplingMode.LINEAR
-                else -> SamplingMode.CATMULL_ROM
-            }
+            val sampling = samplingModeFor(current.width, current.height, w, h, light = light)
             return draw(current, w, h, sampling)
         } finally {
             if (owned) current.close()
@@ -104,14 +133,14 @@ internal object ImageQuality {
     /** Reuse an exact-size decoder result directly. Release temporary native buffers before
      * the fallback allocates its own copy of the encoded image.
      */
-    fun decode(bytes: ByteArray, target: (Int, Int) -> Pair<Int, Int>): DecodeResult {
+    fun decode(bytes: ByteArray, light: Boolean = false, target: (Int, Int) -> Pair<Int, Int>): DecodeResult {
         Data.makeFromBytes(bytes).use { data ->
             runCatching { Codec.makeFromData(data) }.getOrNull()?.use { codec ->
                 val (w, h) = target(codec.width, codec.height)
                 val reduced = reducedDecode(codec, codec.width, codec.height, w, h)
                 if (reduced != null) {
                     val output = if (reduced.width == w && reduced.height == h) reduced else reduced.use {
-                        Image.makeFromBitmap(it).use { image -> scaled(image, w, h) }
+                        Image.makeFromBitmap(it).use { image -> scaled(image, w, h, light = light) }
                     }
                     output.setImmutable()
                     return DecodeResult(output.asImage(), isSampled = true)
@@ -120,7 +149,7 @@ internal object ImageQuality {
         }
         return Image.makeFromEncoded(bytes).use { image ->
             val (w, h) = target(image.width, image.height)
-            val output = scaled(image, w, h)
+            val output = scaled(image, w, h, light = light)
             output.setImmutable()
             DecodeResult(output.asImage(), isSampled = w < image.width || h < image.height)
         }
@@ -128,36 +157,44 @@ internal object ImageQuality {
 
     private val tmdb = Regex("""(image\.tmdb\.org/t/p/)(w\d+|original)(/)""")
     private val tmdbSizes = intArrayOf(185, 342, 500, 780, 1280)
+    private val tmdbLightSizes = intArrayOf(185, 342, 500)
     private val metahub = Regex("""((?:images|live)\.metahub\.space/(?:poster|background|logo)/)(small|medium|large)(/)""")
     private val metahubSizes = listOf("small", "medium", "large")
     // the episode stills of the Netflix / Hotstar mirrors (CNCVerse): the extensions ask for 150 px (a 150 x 84 picture blown up on a 430 px card);
     // the same address serves 300, 480, 720 and 1280 px (checked 2026-11-11). A size that is missing falls back to the original (ImageUpgrade).
     private val mirrorStill = Regex("""(imgcdn\.[a-z]+/(?:epimg|hsepimg)/)(\d+)(/)""")
     private val mirrorStillSizes = intArrayOf(300, 480, 720, 1280)
+    private val mirrorStillLightSizes = intArrayOf(300, 480, 720)
 
     /**
      * The address of a larger version of a picture that has several, or null (the address is not one of those, the picture is large enough already, or
      * [need], the pixels the picture must have across to be sharp where it is drawn, is not known)
      */
-    fun betterUrl(url: String, need: Int): String? {
+    fun betterUrl(url: String, need: Int, light: Boolean = false): String? {
         if (need <= 0) return null
         tmdb.find(url)?.let { m ->
             val current = m.groupValues[2]
             if (current == "original") return null
             val have = current.drop(1).toIntOrNull() ?: return null
             if (have * 10 >= need * 9) return null
+            if (light) {
+                val pick = tmdbLightSizes.firstOrNull { it > have && it * 100 >= need * 95 } ?: tmdbLightSizes.last()
+                return if (pick <= have) null else url.replaceRange(m.groups[2]!!.range, "w$pick")
+            }
             val pick = tmdbSizes.firstOrNull { it > have && it * 100 >= need * 95 }
             return url.replaceRange(m.groups[2]!!.range, if (pick != null) "w$pick" else "original")
         }
         mirrorStill.find(url)?.let { m ->
             val have = m.groupValues[2].toIntOrNull() ?: return null
             if (have * 10 >= need * 9) return null
-            val pick = mirrorStillSizes.firstOrNull { it > have && it * 100 >= need * 95 } ?: mirrorStillSizes.last()
+            val sizes = if (light) mirrorStillLightSizes else mirrorStillSizes
+            val pick = sizes.firstOrNull { it > have && it * 100 >= need * 95 } ?: sizes.last()
             return if (pick <= have) null else url.replaceRange(m.groups[2]!!.range, pick.toString())
         }
         metahub.find(url)?.let { m ->
             val rank = metahubSizes.indexOf(m.groupValues[2])
-            val want = if (need > 320) 2 else if (need > 160) 1 else 0
+            val maxRank = if (light) 1 else 2
+            val want = (if (need > 320) 2 else if (need > 160) 1 else 0).coerceAtMost(maxRank)
             if (want <= rank) return null
             return url.replaceRange(m.groups[2]!!.range, metahubSizes[want])
         }
@@ -165,21 +202,134 @@ internal object ImageQuality {
     }
 }
 
-private class CrispDecoder(private val source: ImageSource, private val options: Options) : Decoder {
-    companion object {
-        // Limit simultaneous native pixel buffers separately from network concurrency.
-        private val slots by lazy {
-            val limit = when {
-                HighPerformance.lightAtStart -> 2
-                HighPerformance.atStart -> 8
-                else -> 4
-            }
-            Semaphore(minOf(limit, Runtime.getRuntime().availableProcessors()))
+/**
+ * Dynamically bounded coroutine concurrency limiter.
+ * Lowering [limit] lets already-running permits finish naturally while holding new arrivals until
+ * in-flight count drops below the new limit; raising [limit] immediately wakes waiting coroutines.
+ */
+internal class DynamicConcurrencyLimiter(initialLimit: Int) {
+    private class Waiter(val cont: CancellableContinuation<Unit>) {
+        var granted = false
+        var cancelled = false
+    }
+
+    private val lock = Any()
+    private var _limit = initialLimit.coerceAtLeast(1)
+    private var inFlight = 0
+    private val waiters = ArrayDeque<Waiter>()
+
+    val limit: Int
+        get() = synchronized(lock) { _limit }
+
+    fun setLimit(newLimit: Int) {
+        val toResume = ArrayList<CancellableContinuation<Unit>>()
+        synchronized(lock) {
+            _limit = newLimit.coerceAtLeast(1)
+            drainWaitersLocked(toResume)
+        }
+        resumeWaiters(toResume)
+    }
+
+    suspend fun <T> withPermit(block: suspend () -> T): T {
+        acquire()
+        try {
+            return block()
+        } finally {
+            release()
         }
     }
 
-    override suspend fun decode(): DecodeResult = slots.withPermit {
-        ImageQuality.decode(source.source().use { it.readByteArray() }, ::target)
+    private suspend fun acquire() {
+        val fastAcquired = synchronized(lock) {
+            if (inFlight < _limit && waiters.isEmpty()) {
+                inFlight++
+                true
+            } else {
+                false
+            }
+        }
+        if (fastAcquired) return
+
+        suspendCancellableCoroutine<Unit> { cont ->
+            var acquiredNow = false
+            var waiter: Waiter? = null
+            synchronized(lock) {
+                if (inFlight < _limit && waiters.isEmpty()) {
+                    inFlight++
+                    acquiredNow = true
+                } else {
+                    val w = Waiter(cont)
+                    waiter = w
+                    waiters.addLast(w)
+                }
+            }
+            if (acquiredNow) {
+                cont.resume(Unit) { _, _, _ -> release() }
+            } else {
+                cont.invokeOnCancellation {
+                    synchronized(lock) {
+                        val w = waiter
+                        if (w != null && !w.granted) {
+                            w.cancelled = true
+                            waiters.remove(w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun release() {
+        val toResume = ArrayList<CancellableContinuation<Unit>>()
+        synchronized(lock) {
+            inFlight = (inFlight - 1).coerceAtLeast(0)
+            drainWaitersLocked(toResume)
+        }
+        resumeWaiters(toResume)
+    }
+
+    private fun drainWaitersLocked(toResume: MutableList<CancellableContinuation<Unit>>) {
+        while (inFlight < _limit && waiters.isNotEmpty()) {
+            val w = waiters.removeFirst()
+            if (!w.cancelled && w.cont.isActive) {
+                w.granted = true
+                inFlight++
+                toResume.add(w.cont)
+            }
+        }
+    }
+
+    private fun resumeWaiters(toResume: List<CancellableContinuation<Unit>>) {
+        for (cont in toResume) {
+            cont.resume(Unit) { _, _, _ -> release() }
+        }
+    }
+}
+
+private class CrispDecoder(private val source: ImageSource, private val options: Options) : Decoder {
+    companion object {
+        // Limit simultaneous native pixel buffers separately from network concurrency.
+        private val limiter = DynamicConcurrencyLimiter(
+            ImageQuality.decodeConcurrencyLimit(
+                light = HighPerformance.lightAtStart,
+                highPerformance = HighPerformance.atStart,
+            ),
+        )
+
+        val concurrencyLimit: Int
+            get() = limiter.limit
+
+        fun setConcurrencyLimit(limit: Int) {
+            limiter.setLimit(limit)
+        }
+    }
+
+    override suspend fun decode(): DecodeResult = limiter.withPermit {
+        ImageQuality.decode(
+            bytes = source.source().use { it.readByteArray() },
+            light = Appearance.light,
+            target = ::target,
+        )
     }
 
     /** The size Coil's own decoder would make (same rules, so the memory cache treats the result as before) */
@@ -206,7 +356,7 @@ private object ImageUpgrade : Interceptor {
         val size = chain.size
         val width = (size.width as? Dimension.Pixels)?.px ?: 0
         val height = (size.height as? Dimension.Pixels)?.px ?: 0
-        val better = ImageQuality.betterUrl(url, maxOf(width, height * 2 / 3))
+        val better = ImageQuality.betterUrl(url, maxOf(width, height * 2 / 3), light = Appearance.light)
         if (better == null || better == url) return chain.proceed()
         val result = chain.withRequest(chain.request.newBuilder().data(better).build()).proceed()
         if (result is ErrorResult) {

@@ -35,27 +35,124 @@ import java.nio.ByteBuffer
 
 object ImageLoader {
     private const val TAG = "CoilImgLoader"
+
+    internal const val LIGHT_MEMORY_CACHE_BYTES = 64L * 1024 * 1024
+    internal const val NORMAL_MEMORY_CACHE_BYTES = 160L * 1024 * 1024
+    internal const val HIGH_PERFORMANCE_MEMORY_CACHE_BYTES = 512L * 1024 * 1024
+
+    internal const val LIGHT_DISK_CACHE_BYTES = 150L * 1024 * 1024
+    internal const val NORMAL_DISK_CACHE_BYTES = 400L * 1024 * 1024
+    internal const val HIGH_PERFORMANCE_DISK_CACHE_BYTES = 1536L * 1024 * 1024
+
+    internal const val LIGHT_MAX_REQUESTS = 16
+    internal const val LIGHT_MAX_REQUESTS_PER_HOST = 4
+    internal const val NORMAL_MAX_REQUESTS = 64
+    internal const val NORMAL_MAX_REQUESTS_PER_HOST = 16
+    internal const val HIGH_PERFORMANCE_MAX_REQUESTS = 64
+    internal const val HIGH_PERFORMANCE_MAX_REQUESTS_PER_HOST = 32
+
+    @Volatile
+    private var activeMode: Pair<Boolean, Boolean>? = null
+
+    @Volatile
+    internal var activeMemoryCache: MemoryCache? = null
+        private set
+
+    @Volatile
+    internal var activeDispatcher: okhttp3.Dispatcher? = null
+        private set
+
+    internal fun memoryCacheMaxBytes(light: Boolean, highPerformance: Boolean): Long = when {
+        light -> LIGHT_MEMORY_CACHE_BYTES
+        highPerformance -> HIGH_PERFORMANCE_MEMORY_CACHE_BYTES
+        else -> NORMAL_MEMORY_CACHE_BYTES
+    }
+
+    internal fun diskCacheMaxBytes(light: Boolean, highPerformance: Boolean): Long = when {
+        light -> LIGHT_DISK_CACHE_BYTES
+        highPerformance -> HIGH_PERFORMANCE_DISK_CACHE_BYTES
+        else -> NORMAL_DISK_CACHE_BYTES
+    }
+
+    internal fun configureMemoryCache(
+        memoryCache: MemoryCache,
+        light: Boolean,
+        highPerformance: Boolean,
+    ) {
+        val targetBytes = memoryCacheMaxBytes(light = light, highPerformance = highPerformance)
+        memoryCache.maxSize = targetBytes
+        memoryCache.trimToSize(targetBytes)
+    }
+
+    internal fun configureDispatcher(
+        dispatcher: okhttp3.Dispatcher,
+        light: Boolean,
+        highPerformance: Boolean,
+        perHostOverride: Int? = Integer.getInteger("cloudstream.imagehost"),
+    ) {
+        val maxRequests = when {
+            light -> LIGHT_MAX_REQUESTS
+            highPerformance -> HIGH_PERFORMANCE_MAX_REQUESTS
+            else -> NORMAL_MAX_REQUESTS
+        }
+        val defaultPerHost = when {
+            light -> LIGHT_MAX_REQUESTS_PER_HOST
+            highPerformance -> HIGH_PERFORMANCE_MAX_REQUESTS_PER_HOST
+            else -> NORMAL_MAX_REQUESTS_PER_HOST
+        }
+        dispatcher.maxRequests = maxRequests
+        dispatcher.maxRequestsPerHost = (perHostOverride ?: defaultPerHost).coerceAtLeast(1)
+    }
+
+    /**
+     * Reconfigures the active Coil memory cache, OkHttp dispatcher, and CrispDecoder concurrency
+     * limits in place for the given performance mode without replacing SingletonImageLoader.
+     */
+    fun applyPerformanceMode(light: Boolean, highPerformance: Boolean) {
+        activeMode = light to highPerformance
+        activeMemoryCache?.let { configureMemoryCache(it, light = light, highPerformance = highPerformance) }
+        activeDispatcher?.let { configureDispatcher(it, light = light, highPerformance = highPerformance) }
+        com.lagradost.desktop.ui.components.ImageQuality.applyPerformanceMode(light = light, highPerformance = highPerformance)
+    }
+
     // desktop: coil's PlatformContext is not an android Context on the JVM, so take the Context
-    internal fun buildImageLoader(context: android.content.Context): ImageLoader {
+    internal fun buildImageLoader(
+        context: android.content.Context,
+        lightAtStart: Boolean = com.lagradost.desktop.platform.HighPerformance.lightAtStart,
+        highPerformanceAtStart: Boolean = com.lagradost.desktop.platform.HighPerformance.atStart,
+        registerActive: Boolean = true,
+    ): ImageLoader {
         val isBrokenHardware = hasPotentialBrokenHardware()
+        val initialMode = if (registerActive) activeMode else null
+        val initialLight = initialMode?.first ?: lightAtStart
+        val initialHigh = initialMode?.second ?: highPerformanceAtStart
+        val dispatcher = okhttp3.Dispatcher().also {
+            configureDispatcher(it, light = initialLight, highPerformance = initialHigh)
+        }
+        if (registerActive) {
+            activeDispatcher = dispatcher
+            activeMemoryCache = null
+        }
         return ImageLoader.Builder(PlatformContext.INSTANCE)
             .crossfade(200)
             .allowHardware(SDK_INT >= 28 && !isBrokenHardware)
             .diskCachePolicy(CachePolicy.ENABLED)
             .networkCachePolicy(CachePolicy.ENABLED)
             .memoryCache {
+                val mode = if (registerActive) activeMode else null
                 buildMemoryCache(
-                    lightAtStart = com.lagradost.desktop.platform.HighPerformance.lightAtStart,
-                    highPerformanceAtStart = com.lagradost.desktop.platform.HighPerformance.atStart,
-                )
+                    lightAtStart = mode?.first ?: lightAtStart,
+                    highPerformanceAtStart = mode?.second ?: highPerformanceAtStart,
+                ).also { cache ->
+                    if (registerActive) activeMemoryCache = cache
+                }
             }
             .diskCache {
-                DiskCache.Builder()
-                    .directory(context.cacheDir.resolve("cs3_image_cache").toOkioPath())
-                    // desktop: a fixed size (the percentage of the disk, capped at 250 MB, made it the largest folder of the data). 400 MB keeps the posters of
-                    // many visits: on a slow connection a picture that is on the disk is the difference between a page that is there and one that fills in
-                    .maxSizeBytes((if (com.lagradost.desktop.platform.HighPerformance.atStart) 1536L else 400L) * 1024 * 1024)
-                    .build()
+                buildDiskCache(
+                    context = context,
+                    lightAtStart = lightAtStart,
+                    highPerformanceAtStart = highPerformanceAtStart,
+                )
             }
             /** Pass interceptors with care, unnecessary passing tokens to servers
             or image hosting services causes unauthorized exceptions **/
@@ -63,7 +160,7 @@ object ImageLoader {
                 // desktop: pictures of a site whose Cloudflare check the browser passed carry that pass (see net/CloudflarePass.kt)
                 // desktop: pictures have a request line of their own, wider per site than the usual 5 at a time: nearly every picture of a title page
                 // (cast, posters, gallery, episode stills) comes from image.tmdb.org, so 5 at a time left most of a page grey for seconds
-                add(OkHttpNetworkFetcherFactory(callFactory = { buildCoilOkHttpClient(context) }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { buildCoilOkHttpClient(context, dispatcher = dispatcher) }))
                 // desktop: no BitmapFactoryDecoder/bitmapConfig (Android-only); resource ids need a fetcher on the JVM
                 add(coil3.ResourceIntFetcher.Factory(context))
                 add(WrappedImageFallback)
@@ -85,26 +182,42 @@ object ImageLoader {
     ): MemoryCache {
         // desktop: the decoded pictures are Skia bitmaps in native memory, which the Java heap size says nothing about: 10 % of a 3.5 GB maximum heap
         // let them take 350 MB on a PC that often has less than 2 GB free. 160 MB holds some 150 posters and the banners of the page in view.
-        val maxSizeMb = when {
-            lightAtStart -> 64L
-            highPerformanceAtStart -> 512L
-            else -> 160L
-        }
         return MemoryCache.Builder()
-            .maxSizeBytes(maxSizeMb * 1024 * 1024)
+            .maxSizeBytes(memoryCacheMaxBytes(light = lightAtStart, highPerformance = highPerformanceAtStart))
             .build()
     }
 
-    internal fun buildCoilOkHttpClient(context: android.content.Context): okhttp3.OkHttpClient =
-        buildDefaultClient(context).newBuilder()
+    internal fun buildDiskCache(
+        context: android.content.Context,
+        lightAtStart: Boolean,
+        highPerformanceAtStart: Boolean,
+    ): DiskCache =
+        DiskCache.Builder()
+            .directory(context.cacheDir.resolve("cs3_image_cache").toOkioPath())
+            // desktop: a fixed size (the percentage of the disk, capped at 250 MB, made it the largest folder of the data). 400 MB keeps the posters of
+            // many visits: on a slow connection a picture that is on the disk is the difference between a page that is there and one that fills in
+            .maxSizeBytes(diskCacheMaxBytes(light = lightAtStart, highPerformance = highPerformanceAtStart))
+            .build()
+
+    internal fun buildCoilOkHttpClient(
+        context: android.content.Context,
+        light: Boolean = activeMode?.first ?: com.lagradost.desktop.platform.HighPerformance.lightAtStart,
+        highPerformance: Boolean = activeMode?.second ?: com.lagradost.desktop.platform.HighPerformance.atStart,
+        dispatcher: okhttp3.Dispatcher? = null,
+    ): okhttp3.OkHttpClient {
+        val effectiveDispatcher = dispatcher ?: okhttp3.Dispatcher().also {
+            configureDispatcher(it, light = light, highPerformance = highPerformance)
+        }
+        return buildDefaultClient(context).newBuilder()
             // Coil manages its own disk cache in cs3_image_cache; disable OkHttp's HTTP disk cache so images never write to http_cache.
             .cache(null)
-            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = Integer.getInteger("cloudstream.imagehost", if (com.lagradost.desktop.platform.HighPerformance.atStart) 32 else 16) })
+            .dispatcher(effectiveDispatcher)
             // a picture without a User-Agent went out as OkHttp's "okhttp/x", which image hosts refuse: Wikimedia (where most TV playlist logos
             // live) answered 403/429 (measured 2026-11-18; 200 with a browser's). The extensions' own requests carry the browser's too.
             .addInterceptor { chain -> chain.request().let { r -> chain.proceed(if (r.header("User-Agent") == null) r.newBuilder().header("User-Agent", com.lagradost.cloudstream3.USER_AGENT).build() else r) } }
             .addInterceptor(com.lagradost.desktop.net.CloudflarePass.pictures)
             .build()
+    }
 
     /** DebugLogger on debug builds which won't slow down release builds & use EventListener for
     Errors on release builds. **/

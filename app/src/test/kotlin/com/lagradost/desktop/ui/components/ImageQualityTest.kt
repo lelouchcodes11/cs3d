@@ -1,5 +1,10 @@
 package com.lagradost.desktop.ui.components
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.Image
@@ -104,5 +109,150 @@ class ImageQualityTest {
         for (i in a.indices) sum += kotlin.math.abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
         val mean = sum.toDouble() / a.size
         assertTrue(mean < 3.0, "the reduced decode differs from the scaled whole one by $mean on average")
+    }
+
+    @Test
+    fun lightModeCapsBetterUrlUpgrades() {
+        // TMDB caps at w500 and never returns w1280 or original
+        assertEquals(tmdb.format("w342"), ImageQuality.betterUrl(tmdb.format("w185"), 340, light = true))
+        assertEquals(tmdb.format("w500"), ImageQuality.betterUrl(tmdb.format("w185"), 1920, light = true))
+        assertEquals(tmdb.format("w500"), ImageQuality.betterUrl(tmdb.format("w342"), 1200, light = true))
+        assertNull(ImageQuality.betterUrl(tmdb.format("w500"), 1920, light = true))
+        assertNull(ImageQuality.betterUrl(tmdb.format("w780"), 1920, light = true))
+        assertNull(ImageQuality.betterUrl(tmdb.format("w780"), 1200, light = true))
+
+        // Mirror stills cap at 720 and never return 1280
+        val still = "https://imgcdn.kim/epimg/150/80114856.jpg"
+        assertEquals("https://imgcdn.kim/epimg/300/80114856.jpg", ImageQuality.betterUrl(still, 280, light = true))
+        assertEquals("https://imgcdn.kim/epimg/720/80114856.jpg", ImageQuality.betterUrl(still, 645, light = true))
+        assertEquals("https://imgcdn.kim/hsepimg/720/123.jpg", ImageQuality.betterUrl("https://imgcdn.kim/hsepimg/150/123.jpg", 3000, light = true))
+        assertNull(ImageQuality.betterUrl("https://imgcdn.kim/epimg/720/80114856.jpg", 3000, light = true))
+
+        // Metahub caps at medium and never returns large
+        val small = "https://images.metahub.space/poster/small/tt0111161/img"
+        assertEquals("https://images.metahub.space/poster/medium/tt0111161/img", ImageQuality.betterUrl(small, 340, light = true))
+        assertEquals("https://images.metahub.space/poster/medium/tt0111161/img", ImageQuality.betterUrl(small, 200, light = true))
+        assertNull(ImageQuality.betterUrl("https://images.metahub.space/poster/medium/tt0111161/img", 340, light = true))
+    }
+
+    @Test
+    fun lightModeUsesLinearSamplingAbove64x64() {
+        assertEquals(org.jetbrains.skia.SamplingMode.DEFAULT, ImageQuality.samplingModeFor(200, 200, 200, 200, light = false))
+        assertEquals(org.jetbrains.skia.SamplingMode.DEFAULT, ImageQuality.samplingModeFor(200, 200, 200, 200, light = true))
+        assertEquals(org.jetbrains.skia.SamplingMode.LINEAR, ImageQuality.samplingModeFor(200, 200, 64, 64, light = false))
+        assertEquals(org.jetbrains.skia.SamplingMode.CATMULL_ROM, ImageQuality.samplingModeFor(200, 200, 120, 120, light = false))
+        assertEquals(org.jetbrains.skia.SamplingMode.LINEAR, ImageQuality.samplingModeFor(200, 200, 120, 120, light = true))
+
+        // Verify scaled() actually produces different (non-overshooting) output with light=true vs light=false on a sharp step edge > 64x64
+        val srcW = 160
+        val srcH = 160
+        val pixels = ByteArray(srcW * srcH * 4) { i ->
+            val px = (i / 4) % srcW
+            val channel = i % 4
+            when {
+                channel == 3 -> 0xFF.toByte()
+                px < srcW / 2 -> 40.toByte()
+                else -> 215.toByte()
+            }
+        }
+        val source = Bitmap().apply { installPixels(ImageInfo.makeN32(srcW, srcH, ColorAlphaType.OPAQUE), pixels, srcW * 4) }
+        source.setImmutable()
+        val image = Image.makeFromBitmap(source)
+        val bicubic = ImageQuality.scaled(image, 120, 120, light = false)
+        val linear = ImageQuality.scaled(image, 120, 120, light = true)
+        try {
+            val bicubicBytes = assertNotNull(bicubic.readPixels(ImageInfo.makeN32(120, 120, ColorAlphaType.OPAQUE), 120 * 4, 0, 0))
+            val linearBytes = assertNotNull(linear.readPixels(ImageInfo.makeN32(120, 120, ColorAlphaType.OPAQUE), 120 * 4, 0, 0))
+            // Bilinear stays strictly within [40, 215]; Catmull-Rom overshoots past 215 or undershoots below 40 near the step edge
+            var linearOutOfRange = false
+            var bicubicOutOfRange = false
+            for (x in 0 until 120) {
+                val idx = (60 * 120 + x) * 4
+                val lVal = linearBytes[idx].toInt() and 0xFF
+                val bVal = bicubicBytes[idx].toInt() and 0xFF
+                if (lVal < 40 || lVal > 215) linearOutOfRange = true
+                if (bVal < 40 || bVal > 215) bicubicOutOfRange = true
+            }
+            assertTrue(!linearOutOfRange, "Linear sampling should not ring outside [40, 215]")
+            assertTrue(bicubicOutOfRange, "Catmull-Rom sampling should exhibit expected edge overshoot outside [40, 215]")
+        } finally {
+            bicubic.close()
+            linear.close()
+            image.close()
+            source.close()
+        }
+    }
+
+    @Test
+    fun decodeConcurrencyLimitRespectsTiersPriorityAndCpuCount() {
+        assertEquals(2, ImageQuality.decodeConcurrencyLimit(light = true, highPerformance = false, availableProcessors = 16))
+        assertEquals(2, ImageQuality.decodeConcurrencyLimit(light = true, highPerformance = true, availableProcessors = 16))
+        assertEquals(4, ImageQuality.decodeConcurrencyLimit(light = false, highPerformance = false, availableProcessors = 16))
+        assertEquals(8, ImageQuality.decodeConcurrencyLimit(light = false, highPerformance = true, availableProcessors = 16))
+
+        // Bounded by CPU count
+        assertEquals(1, ImageQuality.decodeConcurrencyLimit(light = true, highPerformance = false, availableProcessors = 1))
+        assertEquals(2, ImageQuality.decodeConcurrencyLimit(light = false, highPerformance = false, availableProcessors = 2))
+        assertEquals(4, ImageQuality.decodeConcurrencyLimit(light = false, highPerformance = true, availableProcessors = 4))
+    }
+
+    @Test
+    fun dynamicConcurrencyLimiterEnforcesRuntimeTransitionsWithoutLeakingPermits() = runBlocking {
+        val limiter = DynamicConcurrencyLimiter(initialLimit = 4)
+        val gates = List(6) { CompletableDeferred<Unit>() }
+        val entered = java.util.concurrent.atomic.AtomicInteger(0)
+
+        // Acquire 4 permits at initial limit=4
+        val initialJobs = List(4) { i ->
+            launch(Dispatchers.Default) {
+                limiter.withPermit {
+                    entered.incrementAndGet()
+                    gates[i].await()
+                }
+            }
+        }
+        while (entered.get() < 4) delay(5)
+
+        // Shrink limit to 2 while 4 are in flight; a 5th arrival must wait until in-flight drops below 2
+        limiter.setLimit(2)
+        assertEquals(2, limiter.limit)
+
+        val waiterJob = launch(Dispatchers.Default) {
+            limiter.withPermit {
+                entered.incrementAndGet()
+                gates[4].await()
+            }
+        }
+        // Release 2 of the 4 -> in-flight is 2 (not < 2), waiter must still be blocked
+        gates[0].complete(Unit)
+        gates[1].complete(Unit)
+        initialJobs[0].join()
+        initialJobs[1].join()
+        delay(30)
+        assertEquals(4, entered.get(), "Waiter should remain blocked while 2 permits are still in flight at limit=2")
+
+        // Release a 3rd -> in-flight drops to 1 (< 2), waiter enters
+        gates[2].complete(Unit)
+        initialJobs[2].join()
+        while (entered.get() < 5) delay(5)
+
+        // Enqueue a 6th arrival while 2 permits (job 3 and waiterJob) are held at limit=2, then raise limit to 4 -> wakes immediately
+        val growthWaiter = launch(Dispatchers.Default) {
+            limiter.withPermit {
+                entered.incrementAndGet()
+                gates[5].await()
+            }
+        }
+        delay(30)
+        assertEquals(5, entered.get(), "6th arrival should block at limit=2")
+        limiter.setLimit(4)
+        while (entered.get() < 6) delay(5)
+
+        gates[3].complete(Unit)
+        gates[4].complete(Unit)
+        gates[5].complete(Unit)
+        initialJobs[3].join()
+        waiterJob.join()
+        growthWaiter.join()
     }
 }

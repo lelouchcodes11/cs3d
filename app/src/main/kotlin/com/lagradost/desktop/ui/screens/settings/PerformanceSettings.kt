@@ -62,6 +62,7 @@ internal fun setPerformanceMode(mode: PerformanceMode) {
     Appearance.save()
     if (wasLight != Appearance.light || wasHigh != Appearance.highPerformance) {
         com.lagradost.desktop.platform.HighPerformance.applyMode(Appearance.light, Appearance.highPerformance)
+        com.lagradost.cloudstream3.utils.ImageLoader.applyPerformanceMode(Appearance.light, Appearance.highPerformance)
     }
     if (wasLight != Appearance.light) {
         com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }

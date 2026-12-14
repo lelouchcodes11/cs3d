@@ -713,6 +713,7 @@ object Appearance {
         save()
         if (wasLight != light || wasHigh != highPerformance) {
             com.lagradost.desktop.platform.HighPerformance.applyMode(light, highPerformance)
+            com.lagradost.cloudstream3.utils.ImageLoader.applyPerformanceMode(light, highPerformance)
         }
     }
 
