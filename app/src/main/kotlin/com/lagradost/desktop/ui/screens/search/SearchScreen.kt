@@ -219,7 +219,7 @@ fun SearchScreen(route: Route.Search) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val cardWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)
         if (query.isEmpty()) {
-            HistoryPage(history.orEmpty(), vm, validTypes, types, cardWidth) { types = it; DataStoreHelper.searchPreferenceTags = it }
+            HistoryPage(history.orEmpty(), vm, validTypes, types, cardWidth, maxWidth) { types = it; DataStoreHelper.searchPreferenceTags = it }
             return@BoxWithConstraints
         }
         LaunchedEffect(query) {
@@ -502,7 +502,7 @@ private fun chooseTypes(validTypes: List<TvType>, current: List<TvType>, onTypes
 /** The Search page before anything is typed: the search box with a filter button, the last searches in one row, and Explore below them */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, validTypes: List<TvType>, types: List<TvType>, cardWidth: androidx.compose.ui.unit.Dp, onTypes: (List<TvType>) -> Unit) {
+private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, validTypes: List<TvType>, types: List<TvType>, cardWidth: androidx.compose.ui.unit.Dp, width: androidx.compose.ui.unit.Dp, onTypes: (List<TvType>) -> Unit) {
     val c = Fluent.colors
     var text by com.lagradost.desktop.core.rememberEntryState("search:draft") { mutableStateOf("") }
     // Ctrl+K reaches this box too: the one in the top bar is not shown on this page
@@ -520,10 +520,11 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
     val rows = remember(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage, com.lagradost.desktop.tmdb.Tmdb.region, com.lagradost.desktop.tmdb.Tmdb.enabled) { com.lagradost.desktop.ui.screens.explore.ExploreClient.rows(filters.kind, filters.genre, filters.service, filters.local, filters.activeLanguage) }
     // the wheel glides here as on every other page (it jumped a step per notch on this one)
     val pageState = rememberLazyListState()
+    val compactPage = if (filters.compact) com.lagradost.desktop.ui.screens.explore.rememberCompactPage(filters, rows, width) else null
     LazyColumn(
         Modifier.fillMaxSize().smoothWheel(pageState),
         state = pageState,
-        contentPadding = PaddingValues(top = TopBarHeight + 28.dp, bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
+        contentPadding = PaddingValues(top = TopBarHeight + 16.dp, bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
     ) {
         item(key = "field") {
             Box(Modifier.fillMaxWidth().padding(horizontal = gutter), contentAlignment = Alignment.TopCenter) {
@@ -546,7 +547,7 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
         // the earlier searches: one row that scrolls sideways
         item(key = "recent") {
             // nothing to say until there is something to show: an empty box only pushed Explore down
-            if (history.isEmpty()) Box(Modifier.height(22.dp)) else Column(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 26.dp, bottom = 10.dp)) {
+            if (history.isEmpty()) Box(Modifier.height(10.dp)) else Column(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 18.dp, bottom = 10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     FText("Recent searches", Modifier.weight(1f), style = Fluent.type.bodyStrong, color = c.textSecondary)
                     if (history.isNotEmpty()) Button("Clear", {
@@ -567,7 +568,7 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
                 }
             }
         }
-        exploreSections(filters, rows, cardWidth)
+        exploreSections(filters, rows, cardWidth, compactPage)
     }
 }
 

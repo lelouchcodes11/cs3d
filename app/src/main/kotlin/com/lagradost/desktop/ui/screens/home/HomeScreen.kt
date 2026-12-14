@@ -259,6 +259,7 @@ fun HomeScreen() {
         HomeScrollTopBarOverlay(listState, hasTopHero)
         val cardWidth = com.lagradost.desktop.ui.fluent.Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)
         val space = com.lagradost.desktop.ui.fluent.Appearance.space(38.dp)
+        val showDiscoveryHero = showBanner && !com.lagradost.desktop.ui.fluent.Appearance.light
 
         FluentScrollbar(listState, com.lagradost.desktop.ui.shell.TopBarHeight)
         // the rows of the next screenful are composed while the page is idle (see composeAhead), not in the frames of the first scroll
@@ -364,7 +365,7 @@ fun HomeScreen() {
                         )
                     }
                     // not an empty page: what is trending meanwhile
-                    discoverSections(cardWidth)
+                    discoverSections(cardWidth, showDiscoveryHero)
                 }
                 is Resource.Success -> {
                     val own = ownRows
@@ -395,7 +396,7 @@ fun HomeScreen() {
                                 action = "Open Extensions", onAction = { Navigator.goTab(com.lagradost.desktop.core.Tab.Extensions) },
                             )
                         }
-                        discoverSections(cardWidth)
+                        discoverSections(cardWidth, showDiscoveryHero)
                     }
                     rows.forEachIndexed { rowIndex, (name, row) ->
                         item(key = "row-$name", contentType = "shelf") {
@@ -609,29 +610,27 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
     val art = rememberHeroArt(items, index, width, height, active)
     com.lagradost.desktop.ui.shell.AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
-        Crossfade(
-            current,
-            animationSpec = if (snapHero) androidx.compose.animation.core.snap() else com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(900),
-            label = "heroBackdrop",
-        ) { item ->
-            HeroBackdrop(item, art[item.url]?.backdrop, scroll, tmdbPending = art.isPending(item.url))
-        }
-        AnimatedContent(
-            current,
-            // the text leaves a little slower than the page and fades as it goes under the bar
-            modifier = Modifier.graphicsLayer { val s = scroll().coerceAtMost(height.toPx()); translationY = s * 0.18f; alpha = (1f - s / (height.toPx() * 0.5f)).coerceIn(0f, 1f) },
-            transitionSpec = {
-                if (snapHero) {
-                    androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
-                } else {
+        if (snapHero) {
+            androidx.compose.runtime.key(current.apiName, current.url) {
+                HeroBackdrop(current, art[current.url]?.backdrop, tmdbPending = art.isPending(current.url))
+                HeroText(current, compact, height, art[current.url]?.logo)
+            }
+        } else {
+            Crossfade(current, animationSpec = com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(900), label = "heroBackdrop") { item ->
+                HeroBackdrop(item, art[item.url]?.backdrop, scroll, tmdbPending = art.isPending(item.url))
+            }
+            AnimatedContent(
+                current,
+                modifier = Modifier.graphicsLayer { val s = scroll().coerceAtMost(height.toPx()); translationY = s * 0.18f; alpha = (1f - s / (height.toPx() * 0.5f)).coerceIn(0f, 1f) },
+                transitionSpec = {
                     (fadeIn(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(420)) + androidx.compose.animation.slideInHorizontally(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(520)) { -it / 14 }) togetherWith
                         fadeOut(com.lagradost.desktop.ui.fluent.FluentMotion.tweenOut(160))
-                }
-            },
-            label = "heroText",
-        ) { item -> HeroText(item, compact, height, art[item.url]?.logo) }
+                },
+                label = "heroText",
+            ) { item -> HeroText(item, compact, height, art[item.url]?.logo) }
+        }
         if (items.size > 1) {
-            if (compact) {
+            if (compact || policy.light || policy.softwareRenderer) {
                 // slim segments at the right: the shown one fills while it is on screen (hovering the banner holds it)
                 Row(Modifier.align(Alignment.BottomEnd).padding(end = gutter, bottom = 22.dp)) {
                     items.forEachIndexed { i, slide ->
@@ -647,7 +646,7 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
                             ) {
                                 HeroProgressSegment(
                                     active = activeSlide || over,
-                                    progress = { if (hovered || over) 1f else progress.floatValue },
+                                    progress = { if (!active || hovered || over) 1f else progress.floatValue },
                                     modifier = Modifier.width(if (activeSlide) 26.dp else 18.dp),
                                     ink = Fluent.colors.text,
                                 )
@@ -761,7 +760,7 @@ internal fun HeroBackdrop(
     fadeStart: Float = if (Fluent.colors.dark) 0.6f else 0.79f,
     tmdbPending: Boolean = false,
 ) {
-    val zoom: androidx.compose.runtime.State<Float>? = null
+    val parallax = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.imageCrossfadeMs > 0
     var place by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     Box(
         Modifier.fillMaxSize().onSizeChanged { place = it }.fadeIntoPage(fadeStart),
@@ -785,7 +784,9 @@ internal fun HeroBackdrop(
         var backdropLoaded by remember(backdrop) { mutableStateOf(false) }
         val sizeSeen: ((Int, Int) -> Unit)? = if (plan.usePosterHeaders) { w, h -> ownSize = androidx.compose.ui.unit.IntSize(w, h) } else null
         // the picture trails the page a little (parallax): it is shifted down by a part of the scroll, under the fade at the bottom
-        Box(Modifier.fillMaxSize().graphicsLayer { val s = zoom?.value ?: 1f; scaleX = s; scaleY = s; transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.7f, 0.4f); translationY = scroll().coerceAtMost(size.height) * 0.3f }) {
+        Box(Modifier.fillMaxSize().then(if (parallax) Modifier.graphicsLayer {
+            translationY = scroll().coerceAtMost(size.height) * 0.3f
+        } else Modifier)) {
             // colour at once, never a black page while the wide picture is on its way: the poster, decoded tiny
             if (item.posterUrl != backdrop && !(backdrop != null && backdropLoaded)) {
                 com.lagradost.desktop.ui.components.SoftImage(
@@ -797,7 +798,7 @@ internal fun HeroBackdrop(
             }
             if (backdrop != null) RemoteImage(
                 backdrop, if (plan.usePosterHeaders) item.posterHeaders else null, null,
-                Modifier.fillMaxSize(), ContentScale.Crop, onSize = sizeSeen, inexact = plan.usePosterHeaders,
+                Modifier.fillMaxSize(), ContentScale.Crop, onSize = sizeSeen, inexact = plan.usePosterHeaders || !parallax,
                 onSuccess = { backdropLoaded = true },
                 onError = {
                     backdropLoaded = false

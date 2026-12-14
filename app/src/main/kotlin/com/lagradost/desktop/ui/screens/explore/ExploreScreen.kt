@@ -4,7 +4,7 @@ import com.lagradost.desktop.ui.fluent.shown
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -64,7 +63,6 @@ import com.lagradost.desktop.ui.fluent.PosterCard
 import com.lagradost.desktop.ui.fluent.PosterSkeleton
 import com.lagradost.desktop.ui.fluent.RankedPoster
 import com.lagradost.desktop.ui.fluent.RichSectionHeader
-import com.lagradost.desktop.ui.fluent.scrollEdgeFade
 import com.lagradost.desktop.ui.fluent.Shelf
 import com.lagradost.desktop.ui.fluent.typeLabel
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +78,18 @@ class ExploreFilters {
     var service by mutableStateOf<String?>(null)
 
     private val prefs get() = runCatching { PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context) }.getOrNull()
+
+    private var compactChoice by mutableStateOf(
+        prefs?.getString("desktop_explore_compact", null)?.toBooleanStrictOrNull(),
+    )
+    val compact: Boolean get() = compactChoice ?: Appearance.light
+    internal var collection by mutableStateOf<String?>(null)
+    internal var sort by mutableStateOf(ExploreSort.Default)
+
+    fun toggleCompact() {
+        compactChoice = !compact
+        prefs?.edit()?.putString("desktop_explore_compact", compactChoice.toString())?.apply()
+    }
 
     /** What the world watches, or what is made in the viewer's country; remembered between runs */
     var scope by mutableStateOf(
@@ -111,24 +121,26 @@ class ExploreFilters {
  * Explore lives under the search box: trending, in cinemas, top rated, by genre and by streaming service, with a rotating banner.
  * The lists are items of the page's own LazyColumn; a poster opens a search for it in the installed extensions.
  */
-fun LazyListScope.exploreSections(f: ExploreFilters, rows: List<ExploreRow>, cardWidth: Dp) {
+internal fun LazyListScope.exploreSections(f: ExploreFilters, rows: List<ExploreRow>, cardWidth: Dp, compactPage: CompactPage?) {
     item(key = "explore-title", contentType = "explore-title") {
         Column(Modifier.padding(horizontal = gutter).padding(top = 6.dp, bottom = 18.dp)) {
-            RichSectionHeader("Explore", subtitle = if (Tmdb.enabled) null else "TMDB is switched off (Settings > Appearance > Title information): most film and series lists are empty")
-            Box(Modifier.height(16.dp))
-            // One row of controls instead of three rows of chips: films, series or anime; what the world watches or what is made in the viewer's own
-            // country; then drop-downs for the genre, the streaming service and (for local titles) the language.
-            val barScroll = rememberScrollState()
+            RichSectionHeader("Explore", subtitle = if (Tmdb.enabled) null else "TMDB is switched off (Settings > Appearance > Title information): most film and series lists are empty") {
+                Button(if (f.compact) "Gallery" else "Compact", f::toggleCompact, kind = ButtonKind.Subtle,
+                    icon = if (f.compact) Icons.Grid else Icons.List)
+            }
+            Box(Modifier.height(10.dp))
+            // Wrap whole controls so narrow windows and translated labels keep all filters reachable.
             val kindLabels = remember { ExploreKind.entries.map { it.label } }
             val scopeLabels = remember(Tmdb.region) { listOf("Global", "Local · " + ExploreClient.countryName(Tmdb.region)) }
             val serviceKeys = remember { Tmdb.services.keys.toList() }
-            Row(Modifier.fillMaxWidth().scrollEdgeFade(barScroll).horizontalScroll(barScroll), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 PillTabs(kindLabels, f.kind.ordinal, { f.kind = ExploreKind.entries[it]; f.genre = null; f.service = null })
                 if (f.kind != ExploreKind.Anime) {
                     PillTabs(scopeLabels, f.scope.ordinal, { f.chooseScope(ExploreScope.entries[it]) })
                 }
-                Box(Modifier.width(1.dp).height(24.dp).background(Fluent.colors.stroke))
-                FilterBox("Genre", "All genres", ExploreClient.genres(f.kind), f.genre, { f.genre = it }, Icons.Filter)
+                val genres = remember(f.kind) { ExploreClient.genres(f.kind) }
+                FilterBox("Genre", "All genres", genres, f.genre, { f.genre = it }, Icons.Filter)
                 if (ExploreClient.hasServices(f.kind)) FilterBox("Streaming on", "Any service", serviceKeys, f.service, { f.service = it }, Icons.Tv)
                 val languages = remember(f.local, Tmdb.region) { if (f.local) ExploreClient.languages(Tmdb.region) else emptyMap() }
                 val languageLabels = remember(languages) { languages.values.toList() }
@@ -139,9 +151,13 @@ fun LazyListScope.exploreSections(f: ExploreFilters, rows: List<ExploreRow>, car
             }
         }
     }
-    if (f.kind != ExploreKind.Anime && f.genre == null && f.service == null) item(key = "hero-${f.kind}/${f.local}/${f.activeLanguage}", contentType = "hero") { ExploreHero(rows.first()) }
-    rows.forEach { row ->
-        item(key = "${f.kind.name}/${f.local}/${f.activeLanguage}/${f.genre}/${f.service}/${row.title}", contentType = if (row.ranked) "ranked-shelf" else "shelf") { ExploreShelf(row, cardWidth) }
+    if (compactPage != null) {
+        compactCollection(f, rows, compactPage)
+    } else {
+        if (f.kind != ExploreKind.Anime && f.genre == null && f.service == null) item(key = "hero-${f.kind}/${f.local}/${f.activeLanguage}", contentType = "hero") { ExploreHero(rows.first()) }
+        rows.forEach { row ->
+            item(key = "${f.kind.name}/${f.local}/${f.activeLanguage}/${f.genre}/${f.service}/${row.title}", contentType = if (row.ranked) "ranked-shelf" else "shelf") { ExploreShelf(row, cardWidth) }
+        }
     }
     item(key = "credit", contentType = "credit") {
         FText(
@@ -158,9 +174,9 @@ fun LazyListScope.exploreSections(f: ExploreFilters, rows: List<ExploreRow>, car
 // made once: new row objects at every rebuild of the list sent every shelf back to grey cards and loaded it again (the rows are the keys of their loads)
 private val discoverRows by lazy { Triple(ExploreClient.rows(ExploreKind.Movies, null, null), ExploreClient.rows(ExploreKind.Series, null, null), ExploreClient.rows(ExploreKind.Anime, null, null)) }
 
-fun LazyListScope.discoverSections(cardWidth: Dp) {
+fun LazyListScope.discoverSections(cardWidth: Dp, showHero: Boolean) {
     val (movies, series, anime) = discoverRows
-    item(key = "discover-hero", contentType = "hero") { ExploreHero(movies.first()) }
+    if (showHero) item(key = "discover-hero", contentType = "hero") { ExploreHero(movies.first()) }
     item(key = "discover-movies", contentType = "shelf") { ExploreShelf(movies.first(), cardWidth) }
     item(key = "discover-anime", contentType = "shelf") { ExploreShelf(anime.first(), cardWidth) }
     item(key = "discover-series", contentType = "shelf") { ExploreShelf(series.first(), cardWidth) }
@@ -252,8 +268,7 @@ private const val ALL = "__all__"
 private fun FilterBox(title: String, all: String, items: List<String>, selected: String?, onSelect: (String?) -> Unit, icon: String) {
     val options = remember(items) { listOf(ALL) + items }
     com.lagradost.desktop.ui.fluent.Tooltip(title) {
-        // the bar scrolls sideways (no width limit): a label longer than the 150 dp minimum ("Todos los géneros", "N'importe quel service") used to be cut, because a
-        // weighted child of a Row without a width limit only gets the minimum; the box takes the width of its current text instead (never less than the minimum)
+        // Let long translations size the control before the row wraps.
         ComboBox(options, selected ?: ALL, { if (it == ALL) all else it }, { onSelect(it.takeIf { v -> v != ALL }) }, Modifier.width(androidx.compose.foundation.layout.IntrinsicSize.Max), icon = icon, minWidth = 150.dp, height = 36.dp)
     }
 }
@@ -269,19 +284,7 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
         value = runCatching { withContext(Dispatchers.IO) { row.load() } }.getOrDefault(emptyList())
     }
     // "See all": the whole list in a grid, its next pages asked for as it is scrolled to the end (a shelf shows the first 20, a top 10 only ten)
-    val seeAll: (() -> Unit)? = cards?.takeIf { it.isNotEmpty() }?.let { first ->
-        {
-            var page = 1
-            val all = first.toMutableList()
-            val seen = first.mapTo(HashSet()) { it.url }
-            val more: suspend () -> Pair<List<com.lagradost.cloudstream3.SearchResponse>, Boolean> = {
-                val next = runCatching { withContext(Dispatchers.IO) { row.loadPage(page + 1) } }.getOrDefault(emptyList())
-                if (next.isNotEmpty()) { page++; all += next.filter { seen.add(it.url) } }
-                all.toList() to (next.isNotEmpty() && page < 25)
-            }
-            Navigator.go(com.lagradost.desktop.core.Route.Section(row.title, first, more))
-        }
-    }
+    val seeAll: (() -> Unit)? = cards?.takeIf { it.isNotEmpty() }?.let { first -> { openCollection(row, first) } }
     Column(Modifier.padding(bottom = Appearance.space(30.dp))) {
         RichSectionHeader(row.title, Modifier.padding(horizontal = gutter), onSeeAll = seeAll)
         Box(Modifier.height(12.dp))
@@ -301,7 +304,7 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
                 )
                 Button("Try again", { attempt++ }, kind = ButtonKind.Standard, icon = Icons.Refresh, height = 32.dp)
             }
-            row.ranked -> {
+            row.ranked && !Appearance.light -> {
                 val shown = remember(list) { list.take(10) }
                 Shelf(shown, cardWidth, gutter = gutter, spacing = 6.dp, key = { it.url }) { card ->
                     RankedPoster(shown.indexOf(card) + 1, cardWidth) { PosterCard(card, { Navigator.search(card.name) }, null) }
@@ -316,4 +319,18 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
             }
         }
     }
+}
+
+internal fun openCollection(row: ExploreRow, first: List<TmdbCard>, sort: ExploreSort = ExploreSort.Default) {
+    var page = 1
+    val all = first.toMutableList()
+    val seen = first.mapTo(HashSet()) { it.url }
+    Navigator.go(com.lagradost.desktop.core.Route.Section(row.title, first) {
+        val next = withContext(Dispatchers.IO) { row.loadPage(page + 1) }
+        if (next.isNotEmpty()) {
+            page++
+            all += next.filter { seen.add(it.url) }
+        }
+        sort.applyTo(all.toList()) to (next.isNotEmpty() && page < 25)
+    })
 }
