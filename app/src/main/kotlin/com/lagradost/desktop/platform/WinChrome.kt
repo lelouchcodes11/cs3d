@@ -462,6 +462,12 @@ object WinChrome {
         fun TrackMouseEvent(event: Pointer): Boolean
         fun PostMessageW(hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Boolean
         fun GetAsyncKeyState(vKey: Int): Short
+        fun FillRect(hdc: Pointer, rect: IntArray, brush: Pointer): Int
+    }
+
+    private interface Gdi32Ex : StdCallLibrary {
+        fun CreateSolidBrush(colorRef: Int): Pointer?
+        fun DeleteObject(obj: Pointer): Boolean
     }
 
     interface WndProc : Callback {
@@ -469,6 +475,35 @@ object WinChrome {
     }
 
     private val user: User32Ex? by lazy { runCatching { Native.load("user32", User32Ex::class.java) }.getOrNull() }
+    private val gdi: Gdi32Ex? by lazy { runCatching { Native.load("gdi32", Gdi32Ex::class.java) }.getOrNull() }
+    private val brushLock = Any()
+    @Volatile private var bgColorArgb: Int = 0xFF141414.toInt()
+    @Volatile private var bgBrush: Pointer? = null
+
+    /** Updates the native brush used to answer WM_ERASEBKGND on the frame and canvas windows so uncovered resize/maximize regions never flash white. */
+    fun setBackgroundColor(argb: Int) {
+        if (portable) return
+        val g = gdi ?: return
+        synchronized(brushLock) {
+            if (bgBrush != null && bgColorArgb == argb) return
+            bgColorArgb = argb
+            val r = (argb shr 16) and 0xFF
+            val gCh = (argb shr 8) and 0xFF
+            val b = argb and 0xFF
+            val next = runCatching { g.CreateSolidBrush((b shl 16) or (gCh shl 8) or r) }.getOrNull() ?: return
+            val prev = bgBrush
+            bgBrush = next
+            prev?.let { runCatching { g.DeleteObject(it) } }
+        }
+    }
+
+    private fun eraseBackground(api: User32Ex, hwnd: WinDef.HWND, wParam: Long): Boolean {
+        if (wParam == 0L) return false
+        val brush = bgBrush ?: run { setBackgroundColor(bgColorArgb); bgBrush } ?: return false
+        val rect = IntArray(4)
+        if (!api.GetClientRect(hwnd, rect)) return false
+        return api.FillRect(Pointer(wParam), rect, brush) != 0
+    }
 
     private const val GWLP_WNDPROC = -4
     private const val GWL_STYLE = -16
@@ -476,6 +511,7 @@ object WinChrome {
     private const val WS_THICKFRAME = 0x40000L
     internal const val WM_MOVE = 0x0003
     internal const val WM_SIZE = 0x0005
+    private const val WM_ERASEBKGND = 0x0014
     internal const val WM_WINDOWPOSCHANGED = 0x0047
     internal const val WM_DISPLAYCHANGE = 0x007E
     internal const val WM_DPICHANGED = 0x02E0
@@ -546,6 +582,14 @@ object WinChrome {
             maximized = api.IsZoomed(hwnd)
             invalidateGeometry()
             enabled = true
+            java.awt.EventQueue.invokeLater {
+                runCatching {
+                    syncChildCanvasBounds(window)
+                    window.invalidate()
+                    window.validate()
+                    window.repaint()
+                }
+            }
             true
         }.getOrDefault(false)
     }
@@ -631,6 +675,9 @@ object WinChrome {
     }
 
     private fun handleChild(api: User32Ex, prev: Pointer, top: WinDef.HWND, hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Long {
+        if (msg == WM_ERASEBKGND) {
+            if (runCatching { eraseBackground(api, hwnd, wParam) }.getOrDefault(false)) return 1L
+        }
         if (msg == WM_NCHITTEST && (!fullscreen || revealed)) {
             try {
                 // the frame window answers for the caption buttons, the drag band and the top resize edge
@@ -660,6 +707,9 @@ object WinChrome {
     private fun handle(api: User32Ex, prev: Pointer, hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Long {
         try {
             when (msg) {
+                WM_ERASEBKGND -> {
+                    if (eraseBackground(api, hwnd, wParam)) return 1L
+                }
                 WM_NCACTIVATE -> {
                     // When using custom non-client frame (WM_NCCALCSIZE / DWM), DefWindowProcW with lParam = -1
                     // tells Windows to update the activation state without repainting the non-client title bar.
@@ -1285,6 +1335,45 @@ object WinChrome {
         val api = user ?: return
         val hwnd = topHwnd ?: return
         api.SetWindowPos(hwnd, null, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_FRAMECHANGED or 0x10)
+    }
+
+    /**
+     * When a window opens maximized at fractional Windows DPI scaling, the child Compose `SunAwtCanvas` can stay stuck
+     * at the smaller pre-maximized size in the top-left corner while the outer frame fills the screen. Resizes any stale
+     * non-video `SunAwtCanvas` child to match the frame's client area so the swapchain catches up without un-maximizing.
+     */
+    fun syncChildCanvasBounds(window: Window): Boolean {
+        if (portable) return false
+        val api = user ?: return false
+        val top = topHwnd ?: runCatching { hwndOf(window) }.getOrNull() ?: return false
+        if (api.IsIconic(top)) return false
+        val client = IntArray(4)
+        if (!api.GetClientRect(top, client)) return false
+        val cw = client[2] - client[0]
+        val ch = client[3] - client[1]
+        if (cw <= 0 || ch <= 0) return false
+        var resized = false
+        runCatching {
+            api.EnumChildWindows(top, WinUser.WNDENUMPROC { h, _ ->
+                val buf = CharArray(128)
+                val n = api.GetClassNameW(h, buf, buf.size)
+                if (n > 0 && String(buf, 0, n) == "SunAwtCanvas" &&
+                    !com.lagradost.desktop.ui.screens.player.NativeVideo.isNativeCanvas(h)
+                ) {
+                    val childRect = IntArray(4)
+                    if (api.GetClientRect(h, childRect)) {
+                        val rw = childRect[2] - childRect[0]
+                        val rh = childRect[3] - childRect[1]
+                        if (kotlin.math.abs(cw - rw) > maxOf(48, cw / 25) || kotlin.math.abs(ch - rh) > maxOf(48, ch / 25)) {
+                            api.SetWindowPos(h, null, 0, 0, cw, ch, SWP_NOZORDER or SWP_NOACTIVATE)
+                            resized = true
+                        }
+                    }
+                }
+                true
+            }, null)
+        }
+        return resized
     }
 
     /** Dev: maximize or restore the window */

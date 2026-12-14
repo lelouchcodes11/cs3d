@@ -141,20 +141,26 @@ fun ApplicationScope.NativeWindow() {
         remember { FluentSettings.load(); com.lagradost.desktop.ui.fluent.Appearance.load() }
         FluentTheme {
             val c = Fluent.colors
-            // what is not painted (yet, or any more) shows the page colour and not the white of an AWT window: a canvas that did not follow a resize, the
-            // first paint of a new window
+            // Paint the AWT/Swing container tree and Win32 erase brush synchronously during composition before the first frame
+            // so uncovered areas during maximize/resize/DPI scaling never flash white.
+            remember(window, c.bg) { runCatching { paintBackground(window, c.bg.toArgb()) } }
             LaunchedEffect(window, c.bg) { runCatching { paintBackground(window, c.bg.toArgb()) } }
-            // the Compose scene must be as big as the window; when it is not for a second (the white area to the right and below the page of a bug report)
-            // the frame messages are sent again and the window is laid out again
+            // the Compose scene must be as big as the window; when it is not (the white/blank area to the right and below the page on maximized startup)
+            // the frame/canvas bounds are synced and laid out again immediately
             val sceneInfo = androidx.compose.ui.platform.LocalWindowInfo.current
-            LaunchedEffect(window) { watchSceneSize(window) { sceneInfo.containerSize } }
+            val currentBgArgb = androidx.compose.runtime.rememberUpdatedState(c.bg.toArgb())
+            LaunchedEffect(window) { watchSceneSize(window, { sceneInfo.containerSize }, { currentBgArgb.value }) }
             val fullscreenNow = com.lagradost.desktop.platform.WinChrome.fullscreen
             SideEffect { WinTheme.styleWindow(window, c.dark, c.bg, c.text, fullscreenNow) }
             // integrated title bar (falls back to the native one if the window procedure can not be hooked)
             LaunchedEffect(window) {
-                repeat(40) {
-                    if (window.isDisplayable && com.lagradost.desktop.platform.WinChrome.install(window)) return@LaunchedEffect
-                    delay(100)
+                com.lagradost.desktop.platform.WinChrome.setBackgroundColor(c.bg.toArgb())
+                repeat(120) {
+                    if (window.isDisplayable && com.lagradost.desktop.platform.WinChrome.install(window)) {
+                        runCatching { paintBackground(window, currentBgArgb.value) }
+                        return@LaunchedEffect
+                    }
+                    delay(25)
                 }
             }
             // Compose can recreate its canvas. Refresh both hooks together, without waiting for the
@@ -471,46 +477,91 @@ object NativeLinks {
     }
 }
 
-private fun paintBackground(window: java.awt.Window, argb: Int) {
+internal fun paintBackground(window: java.awt.Window, argb: Int) {
     val color = java.awt.Color(argb)
-    // the window itself and its content pane only: what shows through where the picture does not reach
+    // Paint the window and its Swing/AWT container tree (rootPane, layeredPane, contentPane, SkiaLayer/Canvas)
+    // so uncovered regions during initial maximize, resize, or DPI transition never show default white.
+    fun applyTree(component: java.awt.Component, depth: Int) {
+        if (depth > 6) return
+        runCatching { component.background = color }
+        if (component is java.awt.Container) {
+            for (child in component.components) {
+                applyTree(child, depth + 1)
+            }
+        }
+    }
     window.background = color
-    (window as? javax.swing.RootPaneContainer)?.contentPane?.background = color
+    (window as? javax.swing.RootPaneContainer)?.let { root ->
+        root.rootPane?.let { applyTree(it, 0) }
+        root.layeredPane?.background = color
+        root.contentPane?.let { applyTree(it, 0) }
+    }
+    com.lagradost.desktop.platform.WinChrome.setBackgroundColor(argb)
     // and the native class brush, which is what Windows erases the window with (white by default) when a child window appears over a part of it
     if (System.getProperty("cloudstream.noclassbrush") == null) com.lagradost.desktop.ui.screens.player.NativeVideo.paintClassBackground(window, argb)
+}
+
+internal fun sceneSizeMismatch(
+    nativeWidth: Int,
+    nativeHeight: Int,
+    sceneWidth: Int,
+    sceneHeight: Int,
+): Boolean =
+    nativeWidth > 0 && nativeHeight > 0 && sceneWidth > 0 && sceneHeight > 0 &&
+        (kotlin.math.abs(nativeWidth - sceneWidth) > maxOf(48, nativeWidth / 25) ||
+            kotlin.math.abs(nativeHeight - sceneHeight) > maxOf(48, nativeHeight / 25))
+
+internal fun sceneSizePollDelayMs(elapsedMs: Long): Long = when {
+    elapsedMs < 10_000L -> 80L
+    elapsedMs < 20_000L -> 150L
+    else -> 500L
+}
+
+/**
+ * Number of consecutive mismatched polls before issuing the next heal step.
+ * Non-flickering heals (re-layout, child canvas sync, WM_NCCALCSIZE/WM_SIZE resend) run quickly even during
+ * splash startup (~160 ms); the heavier Floating↔Maximized placement toggle fallback waits longer to avoid flicker.
+ */
+internal fun sceneSizeRequiredBadPolls(starting: Boolean, completedHeals: Int): Int = when {
+    completedHeals < 2 -> 2
+    starting -> 10
+    else -> 4
 }
 
 /**
  * Looks at the picture of the window against the window. The picture is always a little smaller than the client area of the frame (the invisible
  * resize frame: 21 x 10 px measured at 150 %), so only a clear difference counts: a stale canvas, as in a bug report of the page drawn at the size
  * the window had when it opened, in the top left of a window that was then made bigger (the saved window was small and maximized: the rest of the
- * screen stayed white). In the first 20 s, while the window opens and is made big, it looks every 150 ms and needs 0.6 s of difference; later every
- * half second and 2 s. Then the window is laid out again; if that does not help its frame messages are sent again; then a maximized window is made
- * normal and maximized again (a window that is not maximized is made a pixel wider and back). Never in full screen or the small window.
+ * screen stayed white). Non-flickering layout/frame/canvas sync runs quickly during startup; if the scene still stays wedged, a maximized window is
+ * toggled Floating→Maximized (or a floating window nudged by 1 px). Never in full screen or the small window.
  */
-private suspend fun watchSceneSize(window: java.awt.Window, scene: () -> androidx.compose.ui.unit.IntSize) {
+private suspend fun watchSceneSize(
+    window: java.awt.Window,
+    scene: () -> androidx.compose.ui.unit.IntSize,
+    bgArgb: () -> Int,
+) {
     val chrome = com.lagradost.desktop.platform.WinChrome
     val opened = System.currentTimeMillis()
     var badPolls = 0
     var heals = 0
     while (true) {
-        val early = System.currentTimeMillis() - opened < 20_000
-        delay(if (early) 150 else 500)
+        val elapsed = System.currentTimeMillis() - opened
+        delay(sceneSizePollDelayMs(elapsed))
         val native = chrome.clientSize()
         val size = scene()
-        val off = native != null && size.width > 0 && size.height > 0 && !chrome.fullscreen && !chrome.pip &&
-            (kotlin.math.abs(native[0] - size.width) > maxOf(48, native[0] / 25) || kotlin.math.abs(native[1] - size.height) > maxOf(48, native[1] / 25))
+        val off = native != null && !chrome.fullscreen && !chrome.pip &&
+            sceneSizeMismatch(native[0], native[1], size.width, size.height)
         if (!off) { badPolls = 0; heals = 0; continue }
-        // while the start screen is up (and for 15 s at most) a weak PC is still making its window big and laying it out: the picture is behind the
-        // window for seconds without being stale, and laying out or maximizing the window again then showed as flicker. Wait much longer first.
-        val starting = !com.lagradost.desktop.ui.Startup.revealed.isCompleted && System.currentTimeMillis() - opened < 15_000
-        if (++badPolls < (if (starting) 12 else 4)) continue
+        val starting = !com.lagradost.desktop.ui.Startup.revealed.isCompleted && elapsed < 15_000
+        if (++badPolls < sceneSizeRequiredBadPolls(starting, heals)) continue
         badPolls = 0
         heals++
-        android.util.Log.w("NativeApp", "the picture is ${size.width}x${size.height} but the window is ${native!![0]}x${native[1]}: laying it out again (#$heals, maximized=${chrome.maximized})")
+        android.util.Log.w("NativeApp", "the picture is ${size.width}x${size.height} but the window is ${native[0]}x${native[1]}: laying it out again (#$heals, maximized=${chrome.maximized})")
         java.awt.EventQueue.invokeLater {
             runCatching {
-                if (heals >= 2) chrome.resendFrame()
+                paintBackground(window, bgArgb())
+                chrome.syncChildCanvasBounds(window)
+                chrome.resendFrame()
                 window.invalidate(); window.validate(); window.repaint()
             }
         }
