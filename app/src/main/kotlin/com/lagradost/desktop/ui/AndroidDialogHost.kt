@@ -90,7 +90,20 @@ fun AndroidDialogHost(dialog: Dialog) {
                 val a = dim * appearState.value
                 if (a > 0f) drawRect(Color.Black.copy(alpha = a))
             }
-            .pointerInput(dialog) { detectTapGestures { dialog.onTouchOutside() } },
+            .pointerInput(dialog) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Main)
+                        when (e.type) {
+                            androidx.compose.ui.input.pointer.PointerEventType.Scroll -> e.changes.forEach { it.consume() }
+                            androidx.compose.ui.input.pointer.PointerEventType.Press -> if (e.changes.any { !it.isConsumed }) {
+                                e.changes.forEach { it.consume() }
+                                dialog.onTouchOutside()
+                            }
+                        }
+                    }
+                }
+            },
     ) {
         val alignment = alignmentFor(gravity)
         val maxW = maxWidth
@@ -122,8 +135,20 @@ fun AndroidDialogHost(dialog: Dialog) {
                 if (background == null) { if (!fullScreen) drawRect(defaultBackground) }
                 else drawAndroidDrawable(background, size.width.toInt(), size.height.toInt())
             }
-            // clicks inside the dialog must not reach the dim area
-            .pointerInput(Unit) { detectTapGestures { } }
+            // clicks and wheel scrolls inside the dialog must not reach the dim area or player behind it
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Main)
+                        if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press ||
+                            e.type == androidx.compose.ui.input.pointer.PointerEventType.Release ||
+                            e.type == androidx.compose.ui.input.pointer.PointerEventType.Scroll
+                        ) {
+                            e.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+            }
         // a fixed width window (bottom sheet, alert, MATCH_PARENT) measures its decor EXACTLY like Android
         // a dialog laid out for a phone screen (no scrolling view of its own, such as the donation dialogs of the Phisher and CNCVerse
         // extensions) can be taller than the window: it scrolls inside it, so its lower buttons stay reachable

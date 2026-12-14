@@ -154,8 +154,8 @@ internal fun PlayerMenu(
                 transformOrigin = TransformOrigin(originX, if (fromTop) 0f else 1f)
             }
             .clip(shape).background(MenuColors.card, shape)
-            // clicks on the card stay on the card (the layer behind it closes the menu)
-            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } },
+            // clicks and wheel scrolls on the menu stay on the menu (never close it or adjust volume behind it)
+            .consumeOverlayPointer(),
     ) {
         AnimatedContent(
             page,

@@ -787,7 +787,7 @@ private fun DialogLayerEntry(
                     awaitPointerEventScope {
                         while (true) {
                             val e = awaitPointerEvent()
-                            if (e.type == PointerEventType.Press) e.changes.forEach { it.consume() }
+                            if (e.type == PointerEventType.Press || e.type == PointerEventType.Scroll) e.changes.forEach { it.consume() }
                         }
                     }
                 },

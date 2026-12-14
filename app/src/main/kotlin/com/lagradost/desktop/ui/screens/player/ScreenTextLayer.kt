@@ -99,7 +99,7 @@ private fun Problem(st: ScreenText.State.Problem) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         val shape = RoundedCornerShape(14.dp)
         Column(
-            Modifier.widthIn(max = 460.dp).clip(shape).background(PlayerSurface, shape).padding(20.dp),
+            Modifier.widthIn(max = 460.dp).clip(shape).background(PlayerSurface, shape).consumeOverlayPointer().padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             FText(st.title, style = Fluent.type.bodyStrong, color = Color.White)

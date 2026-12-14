@@ -342,25 +342,26 @@ object NativeKeys {
         }
         val modalOpen = Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty()
         return when {
-            // Esc closes the top dialog first, then search suggestions (handled by GlobalSearchField), then home search, else leaves full screen
+            // Esc closes the top dialog first, then search suggestions (handled by GlobalSearchField), then home search,
+            // then player overlays/menus/panels BEFORE exiting fullscreen
             e.key == Key.Escape -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() ||
                 (!locked && ShellState.homeSearchOpen && !ShellState.hasOpenSearchSuggestions && run { ShellState.homeSearchOpen = false; true }) ||
+                (!locked && playerKey(e)) ||
                 (!locked && run {
                     val host = com.lagradost.desktop.runtime.AndroidRuntime.host
                     if (host.isFullscreen()) { host.setFullscreen(false); true } else false
-                }) || (!locked && playerKey(e))
-            // Enter presses the main button of the top dialog, as in Windows (it did nothing); not while the keyboard moves the focus (Tab):
-            // then the focused button takes it
-            (e.key == Key.Enter || e.key == Key.NumPadEnter) && !InputMode.keyboard && Overlays.onEnter() -> true
+                })
+            // Enter presses the main button of the top dialog, as in Windows (it did nothing); not while typing in a text box or navigating with keyboard
+            (e.key == Key.Enter || e.key == Key.NumPadEnter) && !InputMode.keyboard && !InputMode.textInputFocused && Overlays.onEnter() -> true
             // Alt+Left must not navigate the page behind an open modal dialog or while PIN-locked
-            !locked && !modalOpen && e.isAltPressed && e.key == Key.DirectionLeft -> Navigator.back()
+            !locked && !modalOpen && !InputMode.textInputFocused && e.isAltPressed && e.key == Key.DirectionLeft -> Navigator.back()
             // Ctrl+F on Settings focuses the "Search settings" box instead of global media search
             !locked && !modalOpen && e.isCtrlPressed && e.key == Key.F && Navigator.current.route is com.lagradost.desktop.core.Route.Settings -> {
                 runCatching { ShellState.settingsSearchFocus.requestFocus() }
                 true
             }
-            // Ctrl+F too, as in a browser (not on the video page, where F is full screen, and not while a modal dialog is open or PIN-locked)
-            !locked && !modalOpen && e.isCtrlPressed && (e.key == Key.K || e.key == Key.E || (e.key == Key.F && Navigator.current.route !is com.lagradost.desktop.core.Route.Player)) -> {
+            // Ctrl+F / Ctrl+K / Ctrl+E: not on the video page (where F is fullscreen) and not while typing in a modal/text box
+            !locked && !modalOpen && !InputMode.textInputFocused && e.isCtrlPressed && (e.key == Key.K || ((e.key == Key.E || e.key == Key.F) && Navigator.current.route !is com.lagradost.desktop.core.Route.Player)) -> {
                 when {
                     ShellState.hasMountedSearchFocus -> runCatching { ShellState.searchFocus.requestFocus() }
                     ShellState.hasMountedExtensionSearch -> ShellState.homeSearchOpen = true

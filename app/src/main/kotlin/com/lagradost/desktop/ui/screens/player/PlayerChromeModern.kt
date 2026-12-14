@@ -163,6 +163,10 @@ internal fun ModernChrome(
     loading: Boolean = false,
 ) {
     val revealState = animateFloatAsState(if (visible) 1f else 0f, glide(if (visible) 240 else 280))
+    // clear stale bottom bar bounds whenever loading hides the bottom chrome
+    LaunchedEffect(loading) {
+        if (loading) onBottom(Rect.Zero)
+    }
     // hidden controls are not there at all: a click on an invisible button must not do anything
     val shown by remember { derivedStateOf { revealState.value > 0.02f } }
     if (!shown) return
@@ -178,7 +182,7 @@ internal fun ModernChrome(
                 .background(TopChromeScrim)
                 .padding(start = 28.dp, end = 28.dp + com.lagradost.desktop.ui.shell.captionInset, top = 16.dp, bottom = 40.dp),
         ) {
-            Row(Modifier.fillMaxWidth().onGloballyPositioned { onTop(it.boundsInRoot()) }, verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().consumeOverlayPointer().onGloballyPositioned { onTop(it.boundsInRoot()) }, verticalAlignment = Alignment.CenterVertically) {
                 GlassButton("Back (Esc)", Modifier.noWindowDrag("playerBack"), size = com.lagradost.desktop.ui.fluent.BackMetrics.player, onClick = { Navigator.back() }) { Icon(Icons.Back, size = com.lagradost.desktop.ui.fluent.BackMetrics.icon, tint = Color.White) }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
@@ -218,6 +222,7 @@ internal fun ModernChrome(
                 .graphicsLayer { val r = revealState.value; alpha = r; translationY = (1f - r) * 12.dp.toPx() }
                 .background(BottomChromeScrim)
                 .padding(start = 28.dp, end = 28.dp, top = 84.dp, bottom = 12.dp)
+                .consumeOverlayPointer()
                 .onGloballyPositioned { onBottom(it.boundsInRoot()) },
         ) {
             SeekRow(s)
@@ -718,7 +723,10 @@ internal fun Modifier.seekBarPointerInput(
     dragFraction: () -> Float?,
     onDragFraction: (Float?) -> Unit,
 ): Modifier = pointerInput(s) {
+    var dragging = false
     fun commitDrag() {
+        if (!dragging) return
+        dragging = false
         dragFraction()?.let { f -> s.seekToFraction(f) }
         onDragFraction(null)
     }
@@ -729,18 +737,26 @@ internal fun Modifier.seekBarPointerInput(
             when (e.type) {
                 PointerEventType.Move, PointerEventType.Enter -> {
                     onHoverX(x)
-                    if (e.primaryContactPressed) onDragFraction((x / width()).coerceIn(0f, 1f))
-                    else if (dragFraction() != null) commitDrag()
+                    if (dragging && e.primaryContactPressed) {
+                        onDragFraction((x / width()).coerceIn(0f, 1f))
+                        e.changes.forEach { it.consume() }
+                    } else if (dragging) {
+                        commitDrag()
+                    }
                 }
                 PointerEventType.Exit -> {
                     onHoverX(null)
-                    if (!e.primaryContactPressed && dragFraction() != null) commitDrag()
+                    if (dragging && !e.primaryContactPressed) commitDrag()
                 }
                 PointerEventType.Press -> if (e.primaryContactPressed) {
+                    dragging = true
                     onDragFraction((x / width()).coerceIn(0f, 1f))
                     e.changes.forEach { it.consume() }
                 }
-                PointerEventType.Release -> commitDrag()
+                PointerEventType.Release -> if (dragging) {
+                    commitDrag()
+                    e.changes.forEach { it.consume() }
+                }
             }
         }
     }

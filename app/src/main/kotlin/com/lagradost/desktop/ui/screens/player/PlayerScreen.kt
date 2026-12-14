@@ -143,13 +143,85 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.fluent.iconLabel
+import com.lagradost.desktop.ui.fluent.smoothWheel
+import androidx.compose.ui.input.pointer.isAltPressed as isPointerAltPressed
+import androidx.compose.ui.input.pointer.isCtrlPressed as isPointerCtrlPressed
+import androidx.compose.ui.input.pointer.isShiftPressed as isPointerShiftPressed
 
 private val blankCursor = PointerIcon(
     Toolkit.getDefaultToolkit().createCustomCursor(BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB), Point(0, 0), "blank"),
 )
 
 internal fun hasPlayerModalDialog(): Boolean =
-    com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty()
+    com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() ||
+        com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty() ||
+        com.lagradost.desktop.ui.DesktopUiHost.popups.isNotEmpty() ||
+        com.lagradost.desktop.ActivityStack.activities.isNotEmpty() ||
+        com.lagradost.desktop.ui.DesktopDialogs.requests.isNotEmpty()
+
+/**
+ * Consumes pointer presses/releases and mouse-wheel scroll events in [PointerEventPass.Main]
+ * (after child buttons and scrollables have had their turn), so clicking or scrolling inside an
+ * overlay, panel, menu, loading screen, or control bar never leaks through to the video surface
+ * (volume, 2x hold-boost, play/pause, or double-click fullscreen).
+ */
+internal fun Modifier.consumeOverlayPointer(
+    consumePress: Boolean = true,
+    consumeScroll: Boolean = true,
+): Modifier = pointerInput(consumePress, consumeScroll) {
+    awaitPointerEventScope {
+        while (true) {
+            val e = awaitPointerEvent(PointerEventPass.Main)
+            when (e.type) {
+                PointerEventType.Scroll -> if (consumeScroll) e.changes.forEach { it.consume() }
+                PointerEventType.Press, PointerEventType.Release -> if (consumePress) e.changes.forEach { it.consume() }
+            }
+        }
+    }
+}
+
+/**
+ * Mouse-wheel volume control bound strictly to the video surface (or volume control) in
+ * [PointerEventPass.Main], ignoring consumed events, modifier-key scrolls, horizontal drift,
+ * and accumulating fractional precision-touchpad deltas so small nudges never slam volume.
+ */
+internal fun Modifier.playerWheelVolume(
+    key: Any = Unit,
+    enabled: () -> Boolean,
+    onStep: (Int) -> Unit,
+): Modifier = pointerInput(key) {
+    awaitPointerEventScope {
+        var accum = 0f
+        var lastAt = 0L
+        while (true) {
+            val e = awaitPointerEvent(PointerEventPass.Main)
+            if (e.type != PointerEventType.Scroll) continue
+            val change = e.changes.firstOrNull() ?: continue
+            if (change.isConsumed || !enabled()) {
+                accum = 0f
+                continue
+            }
+            val mods = e.keyboardModifiers
+            if (mods.isPointerCtrlPressed || mods.isPointerShiftPressed || mods.isPointerAltPressed) continue
+            val delta = change.scrollDelta
+            val dy = delta.y
+            val dx = delta.x
+            if (dy == 0f || kotlin.math.abs(dy) < kotlin.math.abs(dx)) continue
+            val now = System.currentTimeMillis()
+            if (now - lastAt > 250L || (accum != 0f && (accum > 0f) != (dy > 0f))) accum = 0f
+            lastAt = now
+            accum += dy
+            var steps = 0
+            while (accum <= -1f) { accum += 1f; steps++ }
+            while (accum >= 1f) { accum -= 1f; steps-- }
+            if (steps != 0) {
+                val dir = if (steps > 0) 1 else -1
+                repeat(kotlin.math.abs(steps).coerceAtMost(4)) { onStep(dir) }
+            }
+            change.consume()
+        }
+    }
+}
 
 internal fun isMainWindowActive(window: java.awt.Window?): Boolean {
     if (window == null || !window.isShowing || !window.isFocused) return false
@@ -241,6 +313,10 @@ object PlayerKeys {
     @Volatile
     var handler: ((KeyEvent) -> Boolean)? = null
 
+    /** Handles mouse back button / hardware back inside the player with the same overlay priority as Esc. */
+    @Volatile
+    var onBack: (() -> Boolean)? = null
+
     // Ctrl, Shift or Alt pressed alone and let go: [observe] sees every key of the window (also the ones the app takes first, as Ctrl + K), so a
     // modifier that was part of a combination, or held for long, is not taken for a tap
     private var lone: KeyCombo? = null
@@ -318,6 +394,18 @@ private fun PlayerContent(s: PlayerSession) {
     // menu text fields that need the native overlay window focusable (Sources search, inline delay editor)
     var sourcesSearchOpen by remember { mutableStateOf(false) }
     var delayEditing by remember { mutableStateOf(false) }
+    // hoisted so both the pre-overlay and overlay-window LoadingOverlay/FailureOverlay share it, and Esc/scroll guards see it
+    var loadingSourcesOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(s.loadingText == null && s.failure == null) {
+        if (s.loadingText == null && s.failure == null) loadingSourcesOpen = false
+    }
+    LaunchedEffect(menuPage == null) {
+        if (menuPage == null) {
+            sourcesSearchOpen = false
+            delayEditing = false
+            s.typing = false
+        }
+    }
     // dev: /player?menu=Sources opens that page of the menu (the dev server's clicks go to the main window, not to the controls window)
     LaunchedEffect(PlayerDev.menu) { PlayerDev.menu?.let { name -> menuPage = MenuPage.entries.firstOrNull { it.name.equals(name, true) }; PlayerDev.menu = null } }
     // the menu comes up from the pills at the top, or from the buttons at the bottom
@@ -380,8 +468,11 @@ private fun PlayerContent(s: PlayerSession) {
     val hideAfter = Appearance.controlsHideSeconds
     // C keeps the controls on the picture (a fail-safe for a PC where they do not show by themselves, see ControlsGuard); C again lets them hide as usual
     var pinned by remember { mutableStateOf(false) }
-    LaunchedEffect(lastActivity, hoveringControls, pointerDown, menuPage, showEpisodes, PlayerDev.hold, hideAfter, pinned) {
-        if (hoveringControls || pointerDown || menuPage != null || showEpisodes || PlayerDev.hold || hideAfter <= 0 || pinned) {
+    val modalOpen = hasPlayerModalDialog()
+    val overlayBlocksHide = s.loadingText != null || s.failure != null || loadingSourcesOpen || modalOpen || com.lagradost.desktop.platform.WinChrome.revealed
+    var hoveringSkipPill by remember { mutableStateOf(false) }
+    LaunchedEffect(lastActivity, hoveringControls, hoveringSkipPill, pointerDown, menuPage, showEpisodes, PlayerDev.hold, hideAfter, pinned, overlayBlocksHide) {
+        if (hoveringControls || hoveringSkipPill || pointerDown || menuPage != null || showEpisodes || PlayerDev.hold || hideAfter <= 0 || pinned || overlayBlocksHide) {
             visible = true
             return@LaunchedEffect
         }
@@ -602,33 +693,59 @@ private fun PlayerContent(s: PlayerSession) {
         return true
     }
 
+    fun handleBackAction(): Boolean {
+        if (loadingSourcesOpen) { loadingSourcesOpen = false; return true }
+        if (menuPage != null) { menuPage = null; return true }
+        if (showEpisodes) { showEpisodes = false; return true }
+        if (com.lagradost.desktop.player.ScreenText.state != com.lagradost.desktop.player.ScreenText.State.Idle) {
+            com.lagradost.desktop.player.ScreenText.clear()
+            return true
+        }
+        if (com.lagradost.desktop.platform.WinChrome.pip) { s.setPip(false); return true }
+        if (AndroidRuntime.host.isFullscreen()) { toggleFullscreen(); return true }
+        Navigator.back()
+        return true
+    }
+
     fun onKey(e: KeyEvent): Boolean {
         // a dialog (subtitle style, search, the shortcuts list, source priority) has the keys while it is open
         if (hasPlayerModalDialog()) return false
-        // a text box of the menu (subtitle delay, source search) has the keys: "150" typed there jumped the video to 10 %, 50 %, 0 % (the window sees keys first);
+        // a text box of the menu (subtitle delay, source search) or any focused text input has the keys;
         // while DelayValue is editing, let Esc reach the editor instead of closing the whole menu
-        if (delayEditing || (s.typing && e.key != Key.Escape)) return false
+        val textFocused = s.typing || InputMode.textInputFocused
+        if (delayEditing || (textFocused && e.key != Key.Escape)) return false
+        val screenUp = s.loadingText != null || s.failure != null || s.closing
         // Ctrl (or Shift, Alt) pressed and let go on its own (PlayerKeys.loneModifier says whether another key came in between)
         if (KeyCombo.isModifier(e.key)) {
-            if (e.type == KeyEventType.KeyUp) PlayerKeys.takeLoneModifier(e)?.let { lone -> PlayerKeymap.actionFor(lone)?.let { return runAction(it) } }
+            if (!screenUp && menuPage == null && !showEpisodes && e.type == KeyEventType.KeyUp) {
+                PlayerKeys.takeLoneModifier(e)?.let { lone -> PlayerKeymap.actionFor(lone)?.let { return runAction(it) } }
+            }
             return false
         }
         if (e.type == KeyEventType.KeyUp) return if (spaceDown[0] && tapKey[0] == e.key.keyCode) onSpace(e) else false
         if (e.type != KeyEventType.KeyDown) return false
         val bare = !e.isCtrlPressed && !e.isShiftPressed && !e.isAltPressed
-        // the menu: Esc closes it (the other shortcuts keep working while it is open)
-        if (menuPage != null && e.key == Key.Escape) { menuPage = null; return true }
-        if (e.key == Key.Escape) {
-            if (pip) s.setPip(false) else if (fullscreen) toggleFullscreen() else if (showEpisodes) showEpisodes = false else Navigator.back()
-            return true
-        }
+        if (e.key == Key.Escape) return handleBackAction()
+        if (e.key == Key.F11 && bare) { toggleFullscreen(); return true }
         val combo = KeyCombo.of(e) ?: return false
         val action = PlayerKeymap.actionFor(combo)
+        // While loading / failed / closing, block playback, seek, volume, speed, track, episode, and translate shortcuts
+        if (screenUp) {
+            if (action == PlayerAction.ShowShortcuts) return runAction(action)
+            return false
+        }
+        // When a menu or episode panel is open, don't hijack arrow keys or Space from focused controls/sliders inside it
+        if ((menuPage != null || showEpisodes) && (e.key == Key.DirectionUp || e.key == Key.DirectionDown || e.key == Key.DirectionLeft || e.key == Key.DirectionRight || (e.key == Key.Spacebar && InputMode.keyboard))) {
+            return false
+        }
+        // When navigating buttons/sliders with keyboard focus, let focused controls take Space/arrows
+        if (InputMode.keyboard && !rootFocused && (e.key == Key.Spacebar || e.key == Key.DirectionLeft || e.key == Key.DirectionRight || e.key == Key.DirectionUp || e.key == Key.DirectionDown)) {
+            return false
+        }
         if (action == PlayerAction.PlayPause && bare) return onSpace(e)
         if (action != null) return runAction(action)
         if (!bare) return false
         when (e.key) {
-            Key.F11 -> toggleFullscreen()
             Key.One, Key.Two, Key.Three, Key.Four, Key.Five, Key.Six, Key.Seven, Key.Eight, Key.Nine, Key.Zero -> {
                 val digit = when (e.key) {
                     Key.Zero -> 0; Key.One -> 1; Key.Two -> 2; Key.Three -> 3; Key.Four -> 4
@@ -647,12 +764,17 @@ private fun PlayerContent(s: PlayerSession) {
 
     // the window hands the keys to the newest version of this function
     val latestKey = rememberUpdatedState<(KeyEvent) -> Boolean> { onKey(it) }
+    val latestBack = rememberUpdatedState<() -> Boolean> { handleBackAction() }
+    fun canInteractWithVideo(): Boolean =
+        !s.closing && s.loadingText == null && s.failure == null && !loadingSourcesOpen &&
+            menuPage == null && !showEpisodes && !hasPlayerModalDialog() &&
+            com.lagradost.desktop.player.ScreenText.state !is com.lagradost.desktop.player.ScreenText.State.Problem
     // A finger held still on the picture plays it at 2x for as long as it stays (Windows gives no mouse press for a still finger, see WindowsTouch.holdListener;
     // the left mouse button is held in tapGestures). Not on the controls, in the small window, with a menu open or while paused or live.
     DisposableEffect(Unit) {
         com.lagradost.desktop.platform.WindowsTouch.holdListener = { start, sx, sy ->
             if (!start) s.endBoost()
-            else if (s.showsPause && !s.live && !pip && menuPage == null && !showEpisodes && !hasPlayerModalDialog()) {
+            else if (s.showsPause && !s.live && !com.lagradost.desktop.platform.WinChrome.pip && canInteractWithVideo()) {
                 val window = NativeVideo.overlayWindow ?: com.lagradost.desktop.ui.DesktopUiHost.window
                 val local = resolveTouchClientPoint(window, sx, sy)
                 val onControls = isTouchPointOnControls(local, topBounds, bottomBounds)
@@ -663,31 +785,26 @@ private fun PlayerContent(s: PlayerSession) {
     }
     DisposableEffect(Unit) {
         PlayerKeys.handler = { e -> latestKey.value(e) }
-        onDispose { PlayerKeys.handler = null }
+        PlayerKeys.onBack = { latestBack.value() }
+        onDispose { PlayerKeys.handler = null; PlayerKeys.onBack = null }
     }
 
-    // the native video player (beta): mpv's GPU window below, the controls in a transparent window above it
-    // A mouse click pauses / plays at once (detectTapGestures held every single click ~300 ms to rule out a double click, which felt like a lag);
-    // the second click of a double click puts the play state back and switches fullscreen, as in a browser's video player.
-    // A finger is different: a single tap waits for the double-tap interval, and a double tap seeks 10 s left / right of the middle without pausing or leaving fullscreen.
-    // Held down on the picture (a finger, or the left mouse button) for 0.35 s: the picture plays at 2x for as long as it is held, and letting go is not a click.
-    // Not while paused (a press that long on a paused picture is a click that plays), not in the small window (a press there drags it), not on a button
-    // (a button takes the press), and not when the pointer moves (a swipe).
     val holdSuppressesClick = remember { BooleanArray(1) }
-    val holdBoost = Modifier.pointerInput(Unit) {
+    val holdBoost = Modifier.pointerInput(s) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = true)
-            if (!currentEvent.primaryContactPressed || com.lagradost.desktop.platform.WinChrome.pip) return@awaitEachGesture
+            holdSuppressesClick[0] = false
+            if (!currentEvent.primaryContactPressed || com.lagradost.desktop.platform.WinChrome.pip || !canInteractWithVideo()) return@awaitEachGesture
             val ended = withTimeoutOrNull(HOLD_BOOST_MS) {
                 while (true) {
                     val ev = awaitPointerEvent()
                     val ch = ev.changes.firstOrNull { it.id == down.id } ?: continue
-                    if (!ch.pressed || (ch.position - down.position).getDistance() > viewConfiguration.touchSlop) return@withTimeoutOrNull true
+                    if (!ch.pressed || ch.isConsumed || (ch.position - down.position).getDistance() > viewConfiguration.touchSlop || !canInteractWithVideo()) return@withTimeoutOrNull true
                 }
                 @Suppress("UNREACHABLE_CODE") false
             }
             // timed out with the pointer still down and in place
-            if (ended == null && s.showsPause && !s.live) {
+            if (ended == null && s.showsPause && !s.live && canInteractWithVideo()) {
                 s.beginBoost()
                 holdSuppressesClick[0] = true
                 try {
@@ -704,35 +821,52 @@ private fun PlayerContent(s: PlayerSession) {
         }
     }
     val touchTaps = Modifier.playerTouchTaps(
-        enabled = {
-            !com.lagradost.desktop.platform.WinChrome.pip && !s.closing && s.loadingText == null && s.failure == null &&
-                menuPage == null && !showEpisodes && !hasPlayerModalDialog()
-        },
+        enabled = { !com.lagradost.desktop.platform.WinChrome.pip && canInteractWithVideo() },
         suppressTap = { holdSuppressesClick[0].also { holdSuppressesClick[0] = false } },
         onSingleTap = { s.togglePlay() },
         onSeek = { if (!s.live || s.liveWindowKnown) s.seekBy(it) },
     )
-    val tapGestures = touchTaps.then(holdBoost).pointerInput(Unit) {
+    val wheelVolume = Modifier.playerWheelVolume(
+        key = s,
+        enabled = { canInteractWithVideo() },
+        onStep = { dir -> s.stepVolume(dir) },
+    )
+    val tapGestures = wheelVolume.then(touchTaps).then(holdBoost).pointerInput(s) {
         awaitPointerEventScope {
             var lastClick = 0L
             var playingBefore = false
             var downAt: androidx.compose.ui.geometry.Offset? = null
+            var downId: androidx.compose.ui.input.pointer.PointerId? = null
             while (true) {
                 val e = awaitPointerEvent()
-                val change = e.changes.firstOrNull() ?: continue
-                when {
-                    e.type == PointerEventType.Press -> {
+                when (e.type) {
+                    PointerEventType.Press -> {
+                        val change = e.changes.firstOrNull() ?: continue
+                        if (change.isConsumed || !canInteractWithVideo()) {
+                            downAt = null; downId = null
+                            continue
+                        }
                         val touch = !com.lagradost.desktop.platform.WinChrome.pip &&
                             isPlayerTouch(change.type, com.lagradost.desktop.platform.WindowsTouch.lastPrimaryWasTouch)
                         if (touch) lastClick = 0L // a mouse click and a finger tap are never one double click
-                        downAt = if (e.primaryContactPressed && !touch) change.position else null
+                        if (e.primaryContactPressed && !touch) {
+                            downAt = change.position
+                            downId = change.id
+                        } else {
+                            downAt = null
+                            downId = null
+                        }
                     }
-                    e.type == PointerEventType.Release -> {
+                    PointerEventType.Release -> {
                         val start = downAt ?: continue
+                        val trackedId = downId
+                        val change = e.changes.firstOrNull { it.id == trackedId } ?: continue
+                        if (e.buttons.isPrimaryPressed) continue
                         downAt = null
+                        downId = null
                         // the end of a hold (2x) is not a click
                         if (holdSuppressesClick[0]) { holdSuppressesClick[0] = false; continue }
-                        if (change.isConsumed || (change.position - start).getDistance() > viewConfiguration.touchSlop) continue
+                        if (!canInteractWithVideo() || change.isConsumed || (change.position - start).getDistance() > viewConfiguration.touchSlop) continue
                         // the small window was dragged: the pointer is where it was pressed in the window's own terms, which looks like a click
                         if (com.lagradost.desktop.platform.WinChrome.pip && com.lagradost.desktop.platform.WinChrome.pipMoved) continue
                         val now = System.currentTimeMillis()
@@ -756,14 +890,22 @@ private fun PlayerContent(s: PlayerSession) {
     // only the controls window decides, else the answer flipped between the two (the controls hid under a pointer that rested on them and came
     // back at the next twitch).
     fun pointerWatch(ownsHover: Boolean): Modifier = Modifier
-            .pointerInput(ownsHover) {
+            .pointerInput(s, ownsHover, native) {
                 awaitPointerEventScope {
                     // where the pointer last made the controls show: Compose repeats the last position as a Move when something under a resting pointer
                     // changes (the cursor going blank, controls sliding away), and that used to show the controls again and again
                     var shownAt: Offset? = null
                     while (true) {
                         val e = awaitPointerEvent(PointerEventPass.Initial)
-                        val position = e.changes.firstOrNull()?.position
+                        val firstChange = e.changes.firstOrNull()
+                        val position = firstChange?.position
+                        if (e.type == PointerEventType.Press || e.type == PointerEventType.Scroll || e.type == PointerEventType.Move) {
+                            InputMode.lastInputAt = System.currentTimeMillis()
+                            if (e.type == PointerEventType.Press) {
+                                InputMode.keyboard = false
+                                if (firstChange?.type == androidx.compose.ui.input.pointer.PointerType.Touch) InputMode.touchscreen = true
+                            }
+                        }
                         when (e.type) {
                             PointerEventType.Move -> {
                                 // the release was missed (the window lost the pointer while a button was down): the controls are not held for ever
@@ -779,8 +921,9 @@ private fun PlayerContent(s: PlayerSession) {
                             PointerEventType.Press -> {
                                 shownAt = position
                                 if (ownsHover) pointerDown = true
-                                if (ownsHover && com.lagradost.desktop.platform.WinChrome.pip) com.lagradost.desktop.platform.WinChrome.pipDragBegin()
-                                val holdOverlayFocus = native && (hasPlayerModalDialog() || s.typing || (menuPage != null && !pip && (sourcesSearchOpen || delayEditing)))
+                                val isPip = com.lagradost.desktop.platform.WinChrome.pip
+                                if (ownsHover && isPip) com.lagradost.desktop.platform.WinChrome.pipDragBegin()
+                                val holdOverlayFocus = native && (hasPlayerModalDialog() || s.typing || InputMode.textInputFocused || (menuPage != null && !isPip && (sourcesSearchOpen || delayEditing)))
                                 // the controls window over the picture does not activate by itself: the keys must come to this app
                                 // (except while the overlay window needs focus for a dialog or a menu text field)
                                 if (ownsHover && native && !holdOverlayFocus) com.lagradost.desktop.platform.WinChrome.activateMainWindow()
@@ -789,12 +932,6 @@ private fun PlayerContent(s: PlayerSession) {
                             }
                             // the pointer left the window: nothing is hovered any more
                             PointerEventType.Exit -> if (ownsHover) { hoveringControls = false; shownAt = null; if (!e.buttons.isPrimaryPressed) pointerDown = false }
-                            PointerEventType.Scroll -> {
-                                val dy = e.changes.firstOrNull()?.scrollDelta?.y ?: 0f
-                                // the wheel scrolls an open menu, the episode list, a dialog or the source list of the loading / failure screen, never the volume under it
-                                val screenUp = s.loadingText != null || s.failure != null || s.closing
-                                if (dy != 0f && !showEpisodes && menuPage == null && !screenUp && !hasPlayerModalDialog()) s.stepVolume(if (dy < 0) 1 else -1)
-                            }
                         }
                     }
                 }
@@ -803,15 +940,34 @@ private fun PlayerContent(s: PlayerSession) {
     val overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = overlay@{
         // the page is going: a dark screen with a ring, nothing else touches the released player
         if (s.closing) {
-            Box(Modifier.fillMaxSize().background(Color.Black).pointerInput(Unit) { detectTapGestures { } }, contentAlignment = Alignment.Center) { ProgressRing(size = 40.dp, color = Color.White) }
+            Box(Modifier.fillMaxSize().background(Color.Black).consumeOverlayPointer(), contentAlignment = Alignment.Center) { ProgressRing(size = 40.dp, color = Color.White) }
             return@overlay
         }
         // the episode list is open: a click on the picture closes it and does not pause the video (below the controls, which keep working)
-        if (showEpisodes && !pip) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { showEpisodes = false } })
+        if (showEpisodes && !pip) Box(
+            Modifier.fillMaxSize().pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val e = awaitPointerEvent(PointerEventPass.Main)
+                        when (e.type) {
+                            PointerEventType.Press -> {
+                                if (e.changes.any { !it.isConsumed }) {
+                                    e.changes.forEach { it.consume() }
+                                    showEpisodes = false
+                                }
+                            }
+                            PointerEventType.Release, PointerEventType.Scroll -> e.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+            },
+        )
         // the loading screen fades out over the first picture (it used to cut away)
-        AnimatedVisibility(s.loadingText != null && s.failure == null, enter = androidx.compose.animation.EnterTransition.None, exit = fadeOut(tween(com.lagradost.desktop.ui.fluent.FluentMotion.ms(280)))) { LoadingOverlay(s) }
+        AnimatedVisibility(s.loadingText != null && s.failure == null, enter = androidx.compose.animation.EnterTransition.None, exit = fadeOut(tween(com.lagradost.desktop.ui.fluent.FluentMotion.ms(280)))) {
+            LoadingOverlay(s, listOpen = loadingSourcesOpen, onListOpenChange = { loadingSourcesOpen = it })
+        }
         LaunchedEffect(s.loadingText == null) { if (s.loadingText == null) { delay(400); if (s.loadingText == null) s.loadingAppearAt = 0L } }
-        if (s.failure != null) FailureOverlay(s)
+        if (s.failure != null) FailureOverlay(s, listOpen = loadingSourcesOpen, onListOpenChange = { loadingSourcesOpen = it })
         // playing, but no picture moves: waiting for data (shown after 0.3 s so that short stalls do not flicker)
         BufferingRing(s.loadingText == null && s.failure == null && s.status == CSPlayerLoading.IsBuffering, Modifier.align(Alignment.Center))
         // a paused video says so, also when the controls are hidden
@@ -829,7 +985,7 @@ private fun PlayerContent(s: PlayerSession) {
         if (!pip) ScreenTextLayer(s)
 
         // skip intro / recap / credits, next episode
-        SkipLayer(s, visible, pip)
+        SkipLayer(s, visible, pip, onHoverChange = { hoveringSkipPill = it })
 
         val modernChrome = Appearance.playerStyle == com.lagradost.desktop.ui.fluent.PlayerStyle.Modern
         if (pip) {
@@ -846,7 +1002,24 @@ private fun PlayerContent(s: PlayerSession) {
         // the menu, above the buttons at the bottom right (or below the pills at the top); a click anywhere else closes it (and does not pause the video)
         val page = menuPage
         if (page != null && !pip) androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { menuPage = null } })
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val e = awaitPointerEvent(PointerEventPass.Main)
+                            when (e.type) {
+                                PointerEventType.Press -> {
+                                    if (e.changes.any { !it.isConsumed }) {
+                                        e.changes.forEach { it.consume() }
+                                        menuPage = null
+                                    }
+                                }
+                                PointerEventType.Release, PointerEventType.Scroll -> e.changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                },
+            )
             // it opens above the button that was clicked (the settings gear, Sources ...), not in a corner
             val density = androidx.compose.ui.platform.LocalDensity.current
             val anchor = menuAnchor
@@ -888,6 +1061,7 @@ private fun PlayerContent(s: PlayerSession) {
         }
     }
 
+    val hideCursor = !visible && !paused && !overlayBlocksHide
     Box(
         Modifier
             .fillMaxSize()
@@ -896,13 +1070,14 @@ private fun PlayerContent(s: PlayerSession) {
             .focusRequester(focus)
             .onFocusChanged { rootFocused = it.hasFocus }
             .focusable()
-            .onPreviewKeyEvent(::onKey)
             // always there, only its icon changes: adding and removing the modifier changed the root's pointer chain at the moment of a press, which cancelled the press (no click, no drag)
-            .pointerHoverIcon(if (!visible && !paused) blankCursor else PointerIcon.Default)
+            .pointerHoverIcon(if (hideCursor) blankCursor else PointerIcon.Default)
             .then(pointerWatch(!native)),
     ) {
         // until the controls window lies over the video the main window draws the loading screen itself (the video's window is hidden till then)
-        if (native && !NativeVideo.overlayPainted && s.loadingText != null && s.failure == null && !s.closing) LoadingOverlay(s)
+        if (native && !NativeVideo.overlayPainted && s.loadingText != null && s.failure == null && !s.closing) {
+            LoadingOverlay(s, listOpen = loadingSourcesOpen, onListOpenChange = { loadingSourcesOpen = it })
+        }
         if (native) NativeVideoHost(Modifier.fillMaxSize()) else VideoSurface(s, Modifier.fillMaxSize().then(tapGestures))
         if (native) {
             val menuTextInUse = menuPage != null && !pip && (sourcesSearchOpen || delayEditing)
@@ -923,7 +1098,7 @@ private fun PlayerContent(s: PlayerSession) {
                     // a fully transparent pixel of a window lets the pointer through to the video below
                     Box(
                         Modifier.fillMaxSize().background(Color(0x01000000))
-                            .pointerHoverIcon(if (!visible && !paused) blankCursor else PointerIcon.Default)
+                            .pointerHoverIcon(if (hideCursor) blankCursor else PointerIcon.Default)
                             .then(tapGestures),
                     )
                     overlay()
@@ -963,7 +1138,12 @@ private fun PlayerContent(s: PlayerSession) {
  * button before the end. Automatic skipping counts down on the button itself. They ride above the controls while these are shown.
  */
 @Composable
-private fun androidx.compose.foundation.layout.BoxScope.SkipLayer(s: PlayerSession, visible: Boolean, pip: Boolean) {
+private fun androidx.compose.foundation.layout.BoxScope.SkipLayer(
+    s: PlayerSession,
+    visible: Boolean,
+    pip: Boolean,
+    onHoverChange: (Boolean) -> Unit = {},
+) {
     val stamp = s.activeStamp
     var countdown by remember(stamp) { mutableStateOf(5) }
     LaunchedEffect(stamp, Appearance.autoSkipStamps, Appearance.autoSkipDelay5s) {
@@ -1005,6 +1185,7 @@ private fun androidx.compose.foundation.layout.BoxScope.SkipLayer(s: PlayerSessi
         durationMs = s.durationMs,
         positionMs = { s.positionMs },
         onNextEpisode = { s.nextEpisode() },
+        onHoverChange = onHoverChange,
     )
 }
 
@@ -1023,8 +1204,15 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipLayerContent(
     positionMs: () -> Long,
     onNextEpisode: () -> Unit,
     onCompose: (() -> Unit)? = null,
+    onHoverChange: (Boolean) -> Unit = {},
 ) {
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
+    val skipHover = rememberInteraction()
+    val nextHover = rememberInteraction()
+    val skipHovered by skipHover.collectIsHoveredAsState()
+    val nextHovered by nextHover.collectIsHoveredAsState()
+    LaunchedEffect(skipHovered, nextHovered) { onHoverChange(skipHovered || nextHovered) }
+    DisposableEffect(Unit) { onDispose { onHoverChange(false) } }
     val above = androidx.compose.animation.core.animateDpAsState(if (visible) 128.dp else 44.dp, glide(420))
     val enter = fadeIn(glide(300)) + androidx.compose.animation.slideInVertically(glide(460)) { it / 2 }
     val exit = fadeOut(tween(140)) + androidx.compose.animation.slideOutVertically(tween(160)) { it / 3 }
@@ -1032,7 +1220,9 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipLayerContent(
         hasStamp && !pip,
         Modifier.align(if (isOpening) Alignment.BottomStart else Alignment.BottomEnd)
             .padding(horizontal = 28.dp)
-            .offset { androidx.compose.ui.unit.IntOffset(0, -above.value.roundToPx()) },
+            .offset { androidx.compose.ui.unit.IntOffset(0, -above.value.roundToPx()) }
+            .hoverable(skipHover)
+            .consumeOverlayPointer(consumePress = false, consumeScroll = true),
         enter = enter, exit = exit,
     ) {
         if (skipLabel != null) {
@@ -1051,7 +1241,9 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipLayerContent(
         exit = exit,
         modifier = Modifier.align(Alignment.BottomEnd)
             .padding(end = 28.dp)
-            .offset { androidx.compose.ui.unit.IntOffset(0, -above.value.roundToPx()) },
+            .offset { androidx.compose.ui.unit.IntOffset(0, -above.value.roundToPx()) }
+            .hoverable(nextHover)
+            .consumeOverlayPointer(consumePress = false, consumeScroll = true),
     )
 }
 
@@ -1134,7 +1326,9 @@ private fun PipControls(s: PlayerSession, visible: Boolean, taps: Modifier) {
             com.lagradost.desktop.platform.WinChrome.pipDragMove()
         }
     }
-    Box(Modifier.fillMaxSize().then(taps).then(drag)) {
+    Box(Modifier.fillMaxSize()) {
+        // Background layer handles PiP clicks/drag behind buttons and resize grips so clicking a grip or bar never toggles play/pause
+        Box(Modifier.fillMaxSize().then(taps).then(drag))
         PipControlsOverlay(
             stateKey = s,
             visible = visible,
@@ -1300,6 +1494,7 @@ private fun BoxScope.PipGrip(edge: Int, at: Alignment, size: Modifier, cursor: I
     Box(
         Modifier.align(at).then(size)
             .pointerHoverIcon(PointerIcon(java.awt.Cursor.getPredefinedCursor(cursor)))
+            .consumeOverlayPointer()
             .pointerInput(edge) {
                 detectDragGestures(
                     onDragStart = { chrome.pipResizeBegin(edge) },
@@ -1641,9 +1836,15 @@ internal fun LoadingOverlay(
     s: PlayerSession,
     onCompose: (() -> Unit)? = null,
     onArtCompose: (() -> Unit)? = null,
+    listOpen: Boolean? = null,
+    onListOpenChange: ((Boolean) -> Unit)? = null,
 ) {
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
-    var listOpen by remember { mutableStateOf(false) }
+    var localListOpen by remember { mutableStateOf(false) }
+    val showList = listOpen ?: localListOpen
+    fun setShowList(v: Boolean) {
+        if (onListOpenChange != null) onListOpenChange(v) else localListOpen = v
+    }
     // what the title looks like: the extension's own artwork, TMDB's logo when it sent none (the same lookup the pause screen does)
     val response = remember(s.title, s.episodeVersion) { s.titleResponse }
     val headers = response?.posterHeaders
@@ -1672,7 +1873,7 @@ internal fun LoadingOverlay(
     s.loadingText?.let { lastText[0] = it }
     Box(
         // the page colour of the theme, as every other page (a blue-grey gradient used to show here)
-        Modifier.fillMaxSize().background(playerPageColor()).pointerInput(Unit) { detectTapGestures { } },
+        Modifier.fillMaxSize().background(playerPageColor()).consumeOverlayPointer(),
     ) {
         ScreenArt(s, response, { appear.value }, onCompose = onArtCompose)
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
@@ -1723,13 +1924,13 @@ internal fun LoadingOverlay(
                     s.canSkipLoading -> Button("Play now", { s.skipLoading() }, kind = ButtonKind.Accent, icon = Icons.Play)
                 }
                 // the sources found so far, to pick one by hand without waiting (opening the list stops the countdown: the user is choosing)
-                if (s.linksFound > 0) Button(if (listOpen) "Hide sources" else "Show sources", { listOpen = !listOpen; if (listOpen) s.holdAutoPlay() }, icon = Icons.Link)
+                if (s.linksFound > 0) Button(if (showList) "Hide sources" else "Show sources", { val next = !showList; setShowList(next); if (next) s.holdAutoPlay() }, icon = Icons.Link)
                 Button("Cancel", { Navigator.back() })
             }
         }
         }
         }
-        if (listOpen) SourcesPanel(s, { listOpen = false }, Modifier.padding(end = 28.dp))
+        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp))
         }
     }
 }
@@ -1797,14 +1998,20 @@ internal fun FailureOverlay(
     s: PlayerSession,
     onCompose: (() -> Unit)? = null,
     onArtCompose: (() -> Unit)? = null,
+    listOpen: Boolean? = null,
+    onListOpenChange: ((Boolean) -> Unit)? = null,
 ) {
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
-    var listOpen by remember { mutableStateOf(false) }
+    var localListOpen by remember { mutableStateOf(false) }
+    val showList = listOpen ?: localListOpen
+    fun setShowList(v: Boolean) {
+        if (onListOpenChange != null) onListOpenChange(v) else localListOpen = v
+    }
     // the same picture as the loading screen, so a failure is not a different, bare page
     val response = remember(s.title, s.episodeVersion) { s.titleResponse }
     val appear = remember { androidx.compose.animation.core.Animatable(0f) }
     LaunchedEffect(Unit) { appear.animateTo(1f, tween(com.lagradost.desktop.ui.fluent.FluentMotion.ms(300), easing = androidx.compose.animation.core.FastOutSlowInEasing)) }
-    Box(Modifier.fillMaxSize().background(playerPageColor()).pointerInput(Unit) { detectTapGestures { } }) {
+    Box(Modifier.fillMaxSize().background(playerPageColor()).consumeOverlayPointer()) {
         ScreenArt(s, response, { appear.value }, onCompose = onArtCompose)
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
@@ -1822,12 +2029,12 @@ internal fun FailureOverlay(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                 if (s.hasNextMirror) Button("Try next source", { s.nextMirror() }, kind = ButtonKind.Accent, icon = Icons.Next)
                 Button("Reload sources", { s.reloadSources() }, icon = Icons.Refresh)
-                if (s.linksFound > 0) Button(if (listOpen) "Hide sources" else "Show sources (${s.linksFound})", { listOpen = !listOpen; if (listOpen) s.holdAutoPlay() }, icon = Icons.Link)
+                if (s.linksFound > 0) Button(if (showList) "Hide sources" else "Show sources (${s.linksFound})", { val next = !showList; setShowList(next); if (next) s.holdAutoPlay() }, icon = Icons.Link)
                 Button("Back", { Navigator.back() })
             }
         }
         }
-        if (listOpen) SourcesPanel(s, { listOpen = false }, Modifier.padding(end = 28.dp))
+        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp))
         }
     }
 }
@@ -1841,10 +2048,11 @@ internal fun SourcesPanel(s: PlayerSession, onClose: () -> Unit, modifier: Modif
             "${src.link.first?.url ?: src.link.second?.uri ?: ""}|${src.link.first?.source ?: ""}|${src.name}|${src.quality}"
         }
     }
+    val listState = rememberLazyListState()
     val shape = RoundedCornerShape(18.dp)
     Column(
         modifier.width(420.dp).heightIn(max = 460.dp).clip(shape).background(Color(0xF0101114), shape)
-            .pointerInput(Unit) { detectTapGestures { } },
+            .consumeOverlayPointer(),
     ) {
         Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 10.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -1854,7 +2062,7 @@ internal fun SourcesPanel(s: PlayerSession, onClose: () -> Unit, modifier: Modif
             IconButton(Icons.Refresh, { onClose(); s.reloadSources() }, tooltip = "Reload sources: look for them again", tint = Color.White)
             IconButton(Icons.Close, onClose, tooltip = "Close", tint = Color.White)
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 8.dp)) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f, fill = false).smoothWheel(listState).padding(bottom = 8.dp)) {
             if (items.isEmpty()) item { FText("Nothing yet…", Modifier.padding(horizontal = 18.dp, vertical = 12.dp), style = Fluent.type.caption, color = Color(0x99FFFFFF)) }
             itemsIndexed(keyedItems, key = { _, (k, _) -> k }) { _, (_, src) ->
                 val source = rememberInteraction()
@@ -1913,7 +2121,7 @@ private fun PlayerChrome(
                 .background(Brush.verticalGradient(0f to Color(if (modern) 0xB8000000 else 0xE6000000), 0.3f to Color(if (modern) 0x85000000 else 0xC0000000), 0.62f to Color(if (modern) 0x33000000 else 0x66000000), 0.85f to Color(if (modern) 0x0F000000 else 0x1A000000), 1f to Color.Transparent))
                 .padding(start = 20.dp, end = 20.dp + com.lagradost.desktop.ui.shell.captionInset, top = 16.dp, bottom = 64.dp),
         ) {
-            Row(Modifier.fillMaxWidth().onGloballyPositioned { onTop(it.boundsInRoot()) }, verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().consumeOverlayPointer().onGloballyPositioned { onTop(it.boundsInRoot()) }, verticalAlignment = Alignment.CenterVertically) {
                 GlassIconButton(Icons.Back, "Back (Esc)", Modifier.noWindowDrag("playerBack"), size = com.lagradost.desktop.ui.fluent.BackMetrics.player) { Navigator.back() }
                 Box(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
@@ -1944,6 +2152,7 @@ private fun PlayerChrome(
         ) {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(top = if (modern) 0.dp else 10.dp, bottom = if (modern) 14.dp else 10.dp)
+                    .consumeOverlayPointer()
                     .onGloballyPositioned { onBottom(it.boundsInRoot()) },
             ) {
                 SeekRow(s)
@@ -2372,7 +2581,13 @@ internal fun VolumeControl(s: PlayerSession) {
     var focused by remember { mutableStateOf(false) }
     val open = hovered || dragging || (focused && InputMode.keyboard)
     val w by androidx.compose.animation.core.animateDpAsState(if (open) 104.dp else 0.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(180))
-    Row(Modifier.hoverable(source).onFocusChanged { focused = it.hasFocus }.focusGroup(), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.hoverable(source)
+            .onFocusChanged { focused = it.hasFocus }
+            .focusGroup()
+            .playerWheelVolume(key = s, enabled = { true }, onStep = { dir -> s.stepVolume(dir) }),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         IconButton(if (s.muted || s.volume == 0) Icons.Mute else Icons.Volume, { s.toggleMute() }, tooltip = "Mute (M) · wheel: volume", size = 40.dp, iconSize = 18.dp, tint = Color.White)
         Box(Modifier.width(w).clipToBounds()) {
             Row(Modifier.width(104.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -2484,7 +2699,7 @@ private fun EpisodesPanel(s: PlayerSession, onClose: () -> Unit) {
     Column(
         Modifier.padding(top = if (com.lagradost.desktop.platform.WinChrome.windowedBar) 46.dp else 12.dp, end = 12.dp, bottom = 12.dp)
             .fillMaxHeight().width(392.dp).clip(panelShape).background(Color(0xFF161719), panelShape)
-            .pointerInput(Unit) { detectTapGestures { } },
+            .consumeOverlayPointer(),
     ) {
         Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
             FText("Episodes", Modifier.weight(1f), style = Fluent.type.subtitle, color = Color.White)
@@ -2511,7 +2726,7 @@ private fun EpisodesPanel(s: PlayerSession, onClose: () -> Unit) {
         val currentIdx = remember(items) { items.indexOfFirst { it.current } }
         val firstUnwatched = remember(items) { items.indexOfFirst { it.fraction <= 0f && it.episode.videoWatchState != com.lagradost.cloudstream3.ui.result.VideoWatchState.Watched } }
         val uncoveredIds = remember { mutableStateListOf<Int>() }
-        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f)) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f).smoothWheel(listState)) {
             itemsIndexed(shown, key = { _, item -> "ep:${item.episode.id}:${item.index}" }) { _, item ->
                 // the place in the whole list (the episodes ahead of the one that plays are the ones covered, whatever season is shown)
                 val index = item.index
