@@ -551,6 +551,8 @@ object WinChrome {
     private const val SWP_SHOWWINDOW = 0x40
     private const val SW_MAXIMIZE = 3
     private const val SW_RESTORE = 9
+    internal val HWND_TOPMOST = Pointer(-1)
+    internal val HWND_NOTOPMOST = Pointer(-2)
     private const val MONITOR_DEFAULTTONEAREST = 2
     private const val TME_LEAVE = 0x2
     private const val TME_NONCLIENT = 0x10
@@ -810,6 +812,12 @@ object WinChrome {
     private var savedZoomed = false
     private var savedStyle = 0L
 
+    /** Z-order anchor for fullscreen: normal non-topmost so Alt+Tab puts other apps above it while keeping fullscreen active. */
+    internal fun fullscreenInsertAfter(): Pointer = HWND_NOTOPMOST
+
+    /** Z-order anchor for picture-in-picture: always-on-top above other windows. */
+    internal fun pipInsertAfter(): Pointer = HWND_TOPMOST
+
     /**
      * Full screen as a borderless window over the monitor the window is on, above the taskbar; leaving it puts
      * the window back (maximized again if it was). Returns false when the integrated window is not installed
@@ -842,14 +850,14 @@ object WinChrome {
                 fullscreen = true
                 hover = 0
                 revealed = false
-                api.SetWindowPos(hwnd, Pointer(-1), left, top, width, height, SWP_FRAMECHANGED or SWP_SHOWWINDOW)
+                api.SetWindowPos(hwnd, fullscreenInsertAfter(), left, top, width, height, SWP_FRAMECHANGED or SWP_SHOWWINDOW)
             } else {
                 fullscreen = false
                 revealed = false
                 if (savedStyle != 0L) api.SetWindowLongPtrW(hwnd, GWL_STYLE, savedStyle)
                 val r = savedRect
-                if (r != null) api.SetWindowPos(hwnd, Pointer(-2), r[0], r[1], r[2] - r[0], r[3] - r[1], SWP_FRAMECHANGED or SWP_SHOWWINDOW)
-                else api.SetWindowPos(hwnd, Pointer(-2), 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_FRAMECHANGED)
+                if (r != null) api.SetWindowPos(hwnd, HWND_NOTOPMOST, r[0], r[1], r[2] - r[0], r[3] - r[1], SWP_FRAMECHANGED or SWP_SHOWWINDOW)
+                else api.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_FRAMECHANGED)
                 if (savedZoomed) api.ShowWindow(hwnd, SW_MAXIMIZE)
                 maximized = api.IsZoomed(hwnd)
             }
@@ -920,7 +928,7 @@ object WinChrome {
                 window.minimumSize = java.awt.Dimension(0, 0)
                 pip = true
                 hover = 0
-                api.SetWindowPos(hwnd, Pointer(-1), x, y, width, height, SWP_FRAMECHANGED or SWP_SHOWWINDOW)
+                api.SetWindowPos(hwnd, pipInsertAfter(), x, y, width, height, SWP_FRAMECHANGED or SWP_SHOWWINDOW)
             } else {
                 pip = false
                 pipAspect = 0f
@@ -932,8 +940,8 @@ object WinChrome {
                 }
                 pipSavedMinimum?.let { window.minimumSize = it }
                 val r = pipSavedRect
-                if (r != null) api.SetWindowPos(hwnd, Pointer(-2), r[0], r[1], r[2] - r[0], r[3] - r[1], SWP_FRAMECHANGED or SWP_SHOWWINDOW)
-                else api.SetWindowPos(hwnd, Pointer(-2), 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_FRAMECHANGED)
+                if (r != null) api.SetWindowPos(hwnd, HWND_NOTOPMOST, r[0], r[1], r[2] - r[0], r[3] - r[1], SWP_FRAMECHANGED or SWP_SHOWWINDOW)
+                else api.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_FRAMECHANGED)
                 if (pipSavedZoomed) api.ShowWindow(hwnd, SW_MAXIMIZE)
                 maximized = api.IsZoomed(hwnd)
             }

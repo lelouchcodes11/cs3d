@@ -13,6 +13,12 @@ import kotlin.test.assertTrue
 class WinChromeRevealTest {
 
     @Test
+    fun fullscreenUsesNonTopmostZOrderWhilePipRemainsTopmost() {
+        assertEquals(WinChrome.HWND_NOTOPMOST, WinChrome.fullscreenInsertAfter())
+        assertEquals(WinChrome.HWND_TOPMOST, WinChrome.pipInsertAfter())
+    }
+
+    @Test
     fun recreatedCanvasCanReuseHandleAndMessagesUseTheReplacedProcedure() {
         val handle = 0xFEDCBA98L
         val hwnd = WinDef.HWND(Pointer(handle))
