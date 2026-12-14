@@ -426,6 +426,8 @@ object Appearance {
     /** The light look is in force: shorter animations, no hover zoom or moving profile pictures, no seek preview, no frame blending in the video, smaller caches */
     val light: Boolean get() = com.lagradost.desktop.platform.Graphics.policy.forceLightUi || com.lagradost.desktop.platform.LowEnd.active(performance)
 
+    internal val limitPreloading: Boolean get() = com.lagradost.desktop.platform.LowEnd.limitPreloading(performance)
+
     /** Effective light mode: reads live [light] once UI preferences are loaded or [performance] was set, falling back to [fallback] or [lightFromPrefs] before UI load. */
     fun effectiveLight(fallback: Boolean? = null): Boolean =
         if (loaded || performanceAssigned) light else (fallback ?: lightFromPrefs())

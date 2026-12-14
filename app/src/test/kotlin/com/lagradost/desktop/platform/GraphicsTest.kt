@@ -60,6 +60,19 @@ class GraphicsTest {
     }
 
     @Test
+    fun automaticLimitsPreloadsWithoutForcingLightVisuals() {
+        val fourThreads = LowEnd.Facts(16.0, 4)
+        val eightGiB = LowEnd.Facts(8.59, 8)
+        for (pc in listOf(fourThreads, eightGiB)) {
+            assertFalse(LowEnd.isLowEnd(pc))
+            assertTrue(LowEnd.limitPreloading(PerformanceMode.Auto, pc))
+            assertFalse(LowEnd.limitPreloading(PerformanceMode.Full, pc))
+            assertFalse(LowEnd.limitPreloading(PerformanceMode.Smooth, pc))
+        }
+        assertFalse(LowEnd.limitPreloading(PerformanceMode.Auto, LowEnd.Facts(16.0, 8)))
+    }
+
+    @Test
     fun theModeDecidesWhenTheLightLookIsOn() {
         val prevApi = Graphics.api
         val prevFellBack = Graphics.fellBack

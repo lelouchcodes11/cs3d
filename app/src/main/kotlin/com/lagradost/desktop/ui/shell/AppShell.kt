@@ -503,7 +503,11 @@ internal object PageHostCache {
         else -> null
     }
 
-    internal fun maxSlots(): Int = if (Appearance.light || lowOnMemory()) 0 else MAX_WARM_TABS
+    internal fun maxSlots(): Int = when {
+        Appearance.light || lowOnMemory() -> 0
+        Appearance.limitPreloading -> 2 // Home and the foreground tab
+        else -> MAX_WARM_TABS
+    }
 }
 
 /**
@@ -644,11 +648,6 @@ private val dockScroll = object : androidx.compose.ui.input.nestedscroll.NestedS
     }
 }
 
-/**
- * The first visit of a page cost 100 to 350 ms in which the window did not move (class loading, text layout and the JIT of that page's code;
- * measured with /framestats). A few seconds after the start, once, each of those pages is composed and laid out off screen (never drawn, not
- * reachable by the pointer), one every 1.4 s, so the first real visit finds it warm. Stops when a video starts. -Dcloudstream.warmup=false turns it off.
- */
 /** Less than 1.5 GB of the PC's memory is free: the app should not take more for work nobody asked for */
 private fun lowOnMemory(): Boolean = runCatching {
     (java.lang.management.ManagementFactory.getOperatingSystemMXBean() as com.sun.management.OperatingSystemMXBean).freeMemorySize < 1_500L * 1024 * 1024
@@ -657,6 +656,8 @@ private fun lowOnMemory(): Boolean = runCatching {
 @Composable
 private fun ScreenWarmup() {
     if (System.getProperty("cloudstream.warmup") == "false") return
+    // On smaller machines wait for real playback before starting proxy servers, mpv and the overlay.
+    if (Appearance.light || Appearance.limitPreloading) return
     LaunchedEffect(Unit) {
         val startup = com.lagradost.desktop.ui.Startup
         val pm = com.lagradost.cloudstream3.plugins.PluginManager

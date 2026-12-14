@@ -199,11 +199,13 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.StartupProfile.mark("engine start launched")
     System.getProperty("cloudstream.devport")?.toIntOrNull()?.let { DevServer.start(it) }
 
-    // Register URL protocol associations (WP11) off the pre-window critical path
-    com.lagradost.desktop.platform.StartupScheduler.submit(
-        com.lagradost.desktop.platform.StartupTaskExecutor.Priority.NON_CRITICAL,
-        "windows-protocols",
-    ) { WindowsProtocols.registerCurrentExecutable() }
+    // A diagnostic copy or archive training run must never claim the installed app's links.
+    if (System.getProperty("cloudstream.devport") == null) {
+        com.lagradost.desktop.platform.StartupScheduler.submit(
+            com.lagradost.desktop.platform.StartupTaskExecutor.Priority.NON_CRITICAL,
+            "windows-protocols",
+        ) { WindowsProtocols.registerCurrentExecutable() }
+    }
 
     // Initialize desktop tray notifications (WP10.1)
     // (the first window owns the tray icon and the new-episode checks)

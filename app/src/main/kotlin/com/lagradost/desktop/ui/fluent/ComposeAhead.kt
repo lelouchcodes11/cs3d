@@ -55,9 +55,10 @@ fun rememberComposeAhead(step: Dp = 450.dp): State<Dp>? {
     // High performance: on whatever the PC, sooner, and a screenful further (the rows are ready before the wheel gets there)
     val smooth = Appearance.highPerformance
     if (!shouldComposeAhead()) return null
-    val ahead = remember { mutableStateOf(0.dp) }
+    val limited = Appearance.limitPreloading
+    val ahead = remember(step, smooth, limited) { mutableStateOf(0.dp) }
     val policy = LocalUiMotionPolicy.current
-    LaunchedEffect(smooth, policy.windowActive) {
+    LaunchedEffect(ahead, policy.windowActive) {
         if (!policy.windowActive) return@LaunchedEffect
         suspend fun waitQuiet(baseMs: Long) {
             delay(baseMs)
@@ -67,10 +68,10 @@ fun rememberComposeAhead(step: Dp = 450.dp): State<Dp>? {
         }
         // Step in half-step increments while the user is not actively scrolling so look-ahead never hitches a scroll frame
         val half = step * 0.5f
-        val targets = if (smooth) {
-            listOf(half, step, step * 1.5f, step * 2f, step * 3f, step * 4f)
-        } else {
-            listOf(half, step, step * 1.5f, step * 2f)
+        val targets = when {
+            limited -> listOf(half, step)
+            smooth -> listOf(half, step, step * 1.5f, step * 2f, step * 3f, step * 4f)
+            else -> listOf(half, step, step * 1.5f, step * 2f)
         }
         var first = true
         for (target in targets) {

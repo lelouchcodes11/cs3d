@@ -46,6 +46,11 @@ object LowEnd {
 
     private val measured: Facts by lazy { facts() }
 
+    /** Keep the full look on midrange PCs, with less speculative work in Automatic mode.
+     * Memory is reported in decimal GB, so 8 GiB is about 8.59 GB. */
+    internal fun limitPreloading(mode: PerformanceMode, hardware: Facts = measured): Boolean =
+        mode == PerformanceMode.Auto && (hardware.memoryGb <= 8.6 || hardware.cores <= 4)
+
     /** This PC is weak (Automatic mode switches to the light look); `-Dcloudstream.lowend=true|false` decides it for a test */
     val detected: Boolean by lazy { System.getProperty("cloudstream.lowend")?.toBooleanStrictOrNull() ?: isLowEnd(measured) }
 

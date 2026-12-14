@@ -1366,6 +1366,11 @@ compose.desktop {
             "-Xss1m",
             // Java2D's own Direct3D 9 pipeline is not needed (Skia draws the window) and starting it can make the whole screen flicker on an old graphics driver
             "-Dsun.java2d.d3d=false",
+            // Most window code runs in short bursts. Keep one quick compiler for the UI JVM
+            // so optimizing cold screens doesn't compete with input. Workers launch separately.
+            "-XX:TieredStopAtLevel=1",
+            "-XX:CICompilerCount=1",
+            "-XX:ReservedCodeCacheSize=128m",
             // Shenandoah: the heap is collected while the app runs, the UI thread is stopped for well under a millisecond. G1 with the tight heap it
             // had (Min/MaxHeapFreeRatio 10/30, a collection every 30 s) ran a marking cycle every few seconds while browsing, each ending in a
             // 5-21 ms stop: a dropped frame on a 144 Hz screen (6.9 ms a frame). Same browsing tour, two runs each (2026-11-11): G1 81-104 stops,
@@ -1385,6 +1390,10 @@ compose.desktop {
             "-XX:SoftMaxHeapSize=512m",
             // Return unused heap pages to Windows within 10 s of becoming idle (collection at least every 45 s).
             "-XX:+UnlockExperimentalVMOptions",
+            // The initial 512 MiB target includes ~154 MiB of evacuation reserve. At 70%
+            // the learning cycles fire on an almost empty heap, before any useful samples.
+            "-XX:ShenandoahInitFreeThreshold=50",
+            "-XX:ShenandoahLearningSteps=3",
             "-XX:ShenandoahUncommitDelay=10000",
             "-XX:ShenandoahGuaranteedGCInterval=45000",
             // a library that asks for a full collection (System.gc()) gets a concurrent one instead of a pause with every thread stopped
