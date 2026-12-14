@@ -63,18 +63,33 @@ fun Modifier.smoothWheel(state: ScrollableState, step: Dp = 72.dp): Modifier {
 
 /** The last wheel steps (time since the one before, size), for Settings > About > Copy diagnostics: shows what a mouse or touchpad really sends */
 object WheelLog {
-    private val steps = ArrayDeque<String>()
+    // Touchpads send many samples per frame. Only format them when diagnostics are requested.
+    private const val CAPACITY = 60
+    private val deltas = FloatArray(CAPACITY)
+    private val gaps = LongArray(CAPACITY)
+    private var next = 0
+    private var count = 0
     private var last = 0L
 
     @Synchronized fun add(delta: Float) {
         val now = System.currentTimeMillis()
-        val gap = if (last == 0L) 0 else (now - last).coerceAtMost(9999)
+        deltas[next] = delta
+        gaps[next] = if (last == 0L) 0 else (now - last).coerceAtMost(9999)
         last = now
-        steps.addLast(String.format(java.util.Locale.ROOT, "%+.2f@%d", delta, gap))
-        while (steps.size > 60) steps.removeFirst()
+        next = (next + 1) % CAPACITY
+        if (count < CAPACITY) count++
     }
 
-    @Synchronized fun text(): String = if (steps.isEmpty()) "none yet" else steps.joinToString(" ")
+    @Synchronized fun text(): String {
+        if (count == 0) return "none yet"
+        return java.util.Formatter(java.util.Locale.ROOT).use { output ->
+            for (i in 0 until count) {
+                val slot = (next + CAPACITY - count + i) % CAPACITY
+                output.format(if (i == 0) "%+.2f@%d" else " %+.2f@%d", deltas[slot], gaps[slot])
+            }
+            output.toString()
+        }
+    }
 }
 
 /**

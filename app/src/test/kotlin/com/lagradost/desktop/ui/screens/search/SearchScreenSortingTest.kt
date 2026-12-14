@@ -51,6 +51,26 @@ class SearchScreenSortingTest {
     }
 
     @Test
+    fun titleNormalizationPreservesUnicodeNumbersAndSupplementaryLetters() {
+        val query = "cafe \u2173 \u00bd \uD801\uDC28 \u0661"
+        val words = query.split(' ')
+        assertEquals(0, titleTier("  Cafe-\u2163! \u00bd \uD801\uDC00 \u0661  ", words, query))
+        assertEquals(1, titleTier("Extra $query", words, query))
+        assertEquals(2, titleTier("Cafe \u2163 \u00bd \u0661", words, query))
+    }
+
+    @Test
+    fun orderedResultsReuseTheSourceListAndRetainCorrectMergeTiers() {
+        val page = listOfItems(item("Test", "a"), item("Test (2026)", "b"), item("Other", "c"))
+        val second = listOfItems(item("Unrelated", "d"), item("Test", "e"))
+        val cache = SearchRankCache("test")
+        val ranked = rankSearchResults(linkedMapOf("A" to page, "B" to second), cache.query, null, null, emptyList(), cache)
+        assertTrue(page.list === ranked.getValue("A").list)
+        assertEquals(listOf("d", "e"), second.list.map { it.url })
+        assertEquals(listOf("a", "e", "b", "d", "c"), buildMergedSearchResults(ranked, cache.query, cache).map { it.url })
+    }
+
+    @Test
     fun rankSearchResultsOrdersProvidersByBestTierAndFirstMatchIndexAndSortsItemsStably() {
         val input = linkedMapOf(
             "Unrelated" to listOfItems(

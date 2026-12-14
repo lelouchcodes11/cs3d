@@ -135,6 +135,51 @@ class SharedTransitionRecompositionTest {
     }
 
     @Test
+    fun posterShelvesShareOnePulsePerRowAndDetachWithMotionOff() {
+        compose.mainClock.autoAdvance = false
+        var transition: androidx.compose.animation.core.InfiniteTransition? = null
+        var compositions = 0
+        compose.setContent {
+            FluentTheme {
+                transition = LocalSharedInfiniteTransition.current
+                Column {
+                    repeat(3) { PosterSkeletonRow(80.dp, Modifier.trackCompositions { compositions++ }) }
+                }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals(3, assertNotNull(transition).animations.size)
+        compose.mainClock.advanceTimeBy(160)
+        assertEquals(3, compositions)
+        compose.runOnIdle { Appearance.motionChoice = Motion.Off }
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals(0, assertNotNull(transition).animations.size)
+    }
+
+    @Test
+    fun updatingProgressDrawsWithoutRecomposingTheBar() {
+        compose.mainClock.autoAdvance = false
+        var fraction by mutableStateOf(0f)
+        var compositions = 0
+        var lastDrawn = -1f
+        compose.setContent {
+            FluentTheme {
+                ProgressBar(
+                    progress = { fraction.also { lastDrawn = it } },
+                    modifier = Modifier.trackCompositions { compositions++ },
+                )
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        for (step in 1..5) {
+            compose.runOnIdle { fraction = step / 5f }
+            compose.mainClock.advanceTimeByFrame()
+            compose.runOnIdle { assertEquals(fraction, lastDrawn) }
+        }
+        assertEquals(1, compositions)
+    }
+
+    @Test
     fun indeterminateProgressBarUsesSharedTransitionAndDoesNotRecompose() {
         compose.mainClock.autoAdvance = false
         var compositions = 0

@@ -60,7 +60,7 @@ import com.lagradost.desktop.ui.fluent.MenuItem
 import com.lagradost.desktop.ui.fluent.PillButton
 import com.lagradost.desktop.ui.fluent.PillTabs
 import com.lagradost.desktop.ui.fluent.PosterCard
-import com.lagradost.desktop.ui.fluent.PosterSkeleton
+import com.lagradost.desktop.ui.fluent.PosterSkeletonRow
 import com.lagradost.desktop.ui.fluent.RankedPoster
 import com.lagradost.desktop.ui.fluent.RichSectionHeader
 import com.lagradost.desktop.ui.fluent.Shelf
@@ -310,9 +310,7 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
         Box(Modifier.height(12.dp))
         val list = cards
         when {
-            list == null -> Row(Modifier.padding(horizontal = gutter), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                repeat(8) { PosterSkeleton(cardWidth) }
-            }
+            list == null -> PosterSkeletonRow(cardWidth, Modifier.padding(horizontal = gutter))
             list.isEmpty() -> Row(Modifier.padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 // with no internet every row said "Nothing to show here, or the list could not be loaded": it says what it is, and the row
                 // loads again by itself when the connection is back (the check is shared and reused for a few seconds, not one per row)

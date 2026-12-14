@@ -3,9 +3,7 @@ package com.lagradost.desktop.ui.fluent
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.animation.core.animateDecay
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.draggable
@@ -27,7 +25,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -42,10 +39,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -53,6 +52,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.isMovieType
@@ -60,23 +60,21 @@ import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.utils.DataStoreHelper
-import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import com.lagradost.desktop.ui.components.RemoteImage
 import kotlinx.coroutines.launch
 
 /** Shimmering placeholder while content loads */
 @Composable
 fun Modifier.shimmer(): Modifier {
-    val c = Fluent.colors
-    val phaseState = shimmerPhase()
-    return this.drawBehind {
-        val phase = phaseState.value
-        // Light mode: a grey block with a white glint (a white card on the pale page left the skeleton of a loading banner invisible)
-        // dark: a lit block you can see on the black page (the card tint, 4 % white, was close to invisible on it)
-        // a flat block that breathes (no band of light sweeping over it)
-        val breath = 0.5f + 0.5f * kotlin.math.sin(phase * 2f * Math.PI.toFloat())
-        drawRect(if (c.dark) Color.White.copy(alpha = 0.07f + 0.05f * breath) else Color(0xFFE6E6EC).copy(alpha = 0.7f + 0.3f * breath))
-    }
+    val dark = Fluent.colors.dark
+    val phase = shimmerPhase()
+    return drawBehind { drawRect(shimmerColor(dark, phase.value)) }
+}
+
+private fun shimmerColor(dark: Boolean, phase: Float): Color {
+    val breath = 0.5f + 0.5f * kotlin.math.sin(phase * 2f * Math.PI.toFloat())
+    return if (dark) Color.White.copy(alpha = 0.07f + 0.05f * breath)
+    else Color(0xFFE6E6EC).copy(alpha = 0.7f + 0.3f * breath)
 }
 
 @Composable
@@ -389,15 +387,34 @@ private fun CardInfoPanel(item: SearchResponse, width: Dp?, subtitle: String?, o
     }
 }
 
+/** One draw node and one animation per loading shelf, including both text lines on every card. */
 @Composable
-fun PosterSkeleton(width: Dp, landscape: Boolean = false) {
-    Column(Modifier.width(width)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(if (landscape) 16f / 9f else 2f / 3f).clip(RoundedCornerShape(FluentShapes.card)).shimmer())
-        Box(Modifier.height(8.dp))
-        Box(Modifier.fillMaxWidth(0.8f).height(14.dp).clip(RoundedCornerShape(FluentShapes.control)).shimmer())
-        Box(Modifier.height(4.dp))
-        Box(Modifier.fillMaxWidth(0.4f).height(10.dp).clip(RoundedCornerShape(FluentShapes.control)).shimmer())
-    }
+internal fun PosterSkeletonRow(cardWidth: Dp, modifier: Modifier = Modifier, count: Int = 8) {
+    val dark = Fluent.colors.dark
+    val phase = shimmerPhase()
+    val card = FluentShapes.card
+    val control = FluentShapes.control
+    Box(modifier.fillMaxWidth().height(cardWidth * 1.5f + 36.dp).drawBehind {
+        val color = shimmerColor(dark, phase.value)
+        val width = cardWidth.toPx()
+        val stride = width + 14.dp.toPx()
+        val rtl = layoutDirection == LayoutDirection.Rtl
+        val poster = Size(width, width * 1.5f)
+        val title = Size(width * 0.8f, 14.dp.toPx())
+        val detail = Size(width * 0.4f, 10.dp.toPx())
+        val cardRadius = CornerRadius(card.toPx())
+        val lineRadius = CornerRadius(control.toPx())
+        clipRect {
+            for (index in 0 until count) {
+                val start = index * stride
+                if (start >= size.width) break
+                val x = if (rtl) size.width - start else start
+                drawRoundRect(color, Offset(if (rtl) x - width else x, 0f), poster, cardRadius)
+                drawRoundRect(color, Offset(if (rtl) x - title.width else x, poster.height + 8.dp.toPx()), title, lineRadius)
+                drawRoundRect(color, Offset(if (rtl) x - detail.width else x, poster.height + 26.dp.toPx()), detail, lineRadius)
+            }
+        }
+    })
 }
 
 /** Section header with optional "See all" */

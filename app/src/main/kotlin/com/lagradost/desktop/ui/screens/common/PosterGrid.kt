@@ -56,6 +56,8 @@ fun PosterGrid(
     onOpen: ((SearchResponse) -> Unit)? = null,
     /** After the last card (a "loading more" line) */
     footer: (LazyGridScope.() -> Unit)? = null,
+    /** The merged search grid already rejected repeated URLs while interleaving providers. */
+    uniqueByUrl: Boolean = false,
     /** The line under a card's title (History: the episode and how much is left) */
     subtitle: ((SearchResponse) -> String?)? = null,
 ) {
@@ -72,7 +74,7 @@ fun PosterGrid(
         }
     }
     // a repeated key throws while measuring and blanks the window: show each card once
-    val unique = androidx.compose.runtime.remember(items) { distinctForDisplay(items) { it.posterKey() } }
+    val unique = if (uniqueByUrl) items else androidx.compose.runtime.remember(items) { distinctForDisplay(items) { it.posterKey() } }
     androidx.compose.foundation.layout.Box(modifier.fillMaxSize()) {
     FluentScrollbar(state, TopBarHeight)
     LazyVerticalGrid(

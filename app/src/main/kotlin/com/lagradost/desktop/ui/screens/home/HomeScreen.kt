@@ -100,7 +100,7 @@ import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.MenuItem
 import com.lagradost.desktop.ui.fluent.PosterCard
-import com.lagradost.desktop.ui.fluent.PosterSkeleton
+import com.lagradost.desktop.ui.fluent.PosterSkeletonRow
 import com.lagradost.desktop.ui.fluent.ProgressRing
 import com.lagradost.desktop.ui.fluent.SectionHeader
 import com.lagradost.desktop.ui.fluent.Shelf
@@ -534,7 +534,7 @@ private fun SkeletonRow(cardWidth: Dp) {
     Column(Modifier.padding(bottom = 30.dp, start = gutter)) {
         Box(Modifier.size(220.dp, 24.dp).clip(RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.control)).shimmer())
         Box(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { repeat(8) { PosterSkeleton(cardWidth) } }
+        PosterSkeletonRow(cardWidth)
     }
 }
 

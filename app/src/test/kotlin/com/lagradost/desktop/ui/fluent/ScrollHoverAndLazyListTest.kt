@@ -51,6 +51,16 @@ class ScrollHoverAndLazyListTest {
         }
 
     @Test
+    fun wheelDiagnosticsKeepTheNewestSixtySamplesInOrder() {
+        val deltas = List(72) { it - 20.25f }
+        deltas.forEach(WheelLog::add)
+        val samples = WheelLog.text().split(' ')
+        val expected = deltas.takeLast(60).map { String.format(java.util.Locale.ROOT, "%+.2f", it) }
+        assertEquals(expected, samples.map { it.substringBefore('@') })
+        assertTrue(samples.all { it.substringAfter('@').toLongOrNull() != null })
+    }
+
+    @Test
     fun posterTracksOverlappingEventsAndStopsHoverDuringWheelGlides() = kotlinx.coroutines.runBlocking {
         val previous = ScrollActivity.active
         val source = PosterInteractions()

@@ -259,7 +259,7 @@ internal object ImageQuality {
      */
     fun betterUrl(url: String, need: Int, light: Boolean = false): String? {
         if (need <= 0) return null
-        tmdb.find(url)?.let { m ->
+        if ("image.tmdb.org/t/p/" in url) tmdb.find(url)?.let { m ->
             val current = m.groupValues[2]
             if (current == "original") return null
             val have = current.drop(1).toIntOrNull() ?: return null
@@ -271,14 +271,14 @@ internal object ImageQuality {
             val pick = tmdbSizes.firstOrNull { it > have && it * 100 >= need * 95 }
             return url.replaceRange(m.groups[2]!!.range, if (pick != null) "w$pick" else "original")
         }
-        mirrorStill.find(url)?.let { m ->
+        if ("imgcdn." in url) mirrorStill.find(url)?.let { m ->
             val have = m.groupValues[2].toIntOrNull() ?: return null
             if (have * 10 >= need * 9) return null
             val sizes = if (light) mirrorStillLightSizes else mirrorStillSizes
             val pick = sizes.firstOrNull { it > have && it * 100 >= need * 95 } ?: sizes.last()
             return if (pick <= have) null else url.replaceRange(m.groups[2]!!.range, pick.toString())
         }
-        metahub.find(url)?.let { m ->
+        if (".metahub.space/" in url) metahub.find(url)?.let { m ->
             val rank = metahubSizes.indexOf(m.groupValues[2])
             val maxRank = if (light) 1 else 2
             val want = (if (need > 320) 2 else if (need > 160) 1 else 0).coerceAtMost(maxRank)

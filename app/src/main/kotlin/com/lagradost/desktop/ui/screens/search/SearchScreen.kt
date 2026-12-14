@@ -26,7 +26,6 @@ import com.lagradost.desktop.ui.fluent.TouchLazyColumn as LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,7 +47,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.draw.shadow
 import com.lagradost.desktop.ui.fluent.hairBorder
-import com.lagradost.desktop.ui.fluent.shimmer
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -77,14 +75,16 @@ import com.lagradost.desktop.ui.fluent.CheckBox
 import com.lagradost.desktop.ui.fluent.Chip
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.FluentMotion
-import com.lagradost.desktop.ui.fluent.FluentShapes
+import com.lagradost.desktop.ui.fluent.Motion
+import com.lagradost.desktop.ui.fluent.ScrollActivity
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.fluent.PosterCard
-import com.lagradost.desktop.ui.fluent.PosterSkeleton
+import com.lagradost.desktop.ui.fluent.PosterSkeletonRow
 import com.lagradost.desktop.ui.fluent.ProgressBar
 import com.lagradost.desktop.ui.fluent.SectionHeader
 import com.lagradost.desktop.ui.fluent.Shelf
@@ -242,7 +242,7 @@ fun SearchScreen(route: Route.Search) {
         }
         if (merged && mergedList.isNotEmpty()) {
             // all extensions in one grid: each card says which extension it is from (the same title came five times, "ONE PIECE · Anime", with no way to tell them apart)
-            PosterGrid(mergedList, showType = true, subtitle = { card ->
+            PosterGrid(mergedList, uniqueByUrl = true, showType = true, subtitle = { card ->
                 listOfNotNull(com.lagradost.desktop.ui.fluent.typeLabel(card.type), card.apiName.takeIf { it.isNotBlank() }).joinToString("  ·  ").ifEmpty { null }
             }, header = {
                 // the grid starts 12 dp lower than the list (TopBarHeight + 20 against + 8): lifted by that, the header and its "By extension / All results"
@@ -271,15 +271,7 @@ fun SearchScreen(route: Route.Search) {
                         SmallResults(run.map { it.key to it.value }, query, cardWidth, gutter, seen) { name -> { val expanded = vm.expandAndReturn(name, query); (expanded?.list?.list ?: results[name]?.list.orEmpty()).toList() to (expanded?.hasNext ?: (vm.lastQuery == query)) } }
                     } else run.first().let { (name, list) ->
                     item(key = "p-$name", contentType = "provider") {
-                        val fresh = remember { name !in seen }
-                        val appear = remember { androidx.compose.animation.core.Animatable(if (fresh) 0f else 1f) }
-                        if (fresh) {
-                            LaunchedEffect(Unit) {
-                                seen += name
-                                appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
-                            }
-                        }
-                        Column(Modifier.padding(bottom = 30.dp).graphicsLayer { alpha = appear.value }) {
+                        Column(Modifier.padding(bottom = 30.dp).providerEntrance(name, seen)) {
                             val isStremio = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(name) is com.lagradost.desktop.stremio.StremioApi
                             com.lagradost.desktop.ui.fluent.RichSectionHeader(
                                 name, Modifier.padding(horizontal = gutter),
@@ -373,8 +365,8 @@ private fun ResultsHeader(
         // a slot of fixed height, so nothing below moves when the search ends
         Box(Modifier.fillMaxWidth().height(3.dp)) {
             if (loading) {
-                val shown by androidx.compose.animation.core.animateFloatAsState(if (total > 0) (searched.toFloat() / total).coerceIn(0.04f, 1f) else 0.04f, FluentMotion.tweenStd(FluentMotion.BASE))
-                ProgressBar(shown, Modifier.fillMaxWidth())
+                val shown = androidx.compose.animation.core.animateFloatAsState(if (total > 0) (searched.toFloat() / total).coerceIn(0.04f, 1f) else 0.04f, FluentMotion.tweenStd(FluentMotion.BASE))
+                ProgressBar({ shown.value })
             }
         }
         if (only != null) return
@@ -444,13 +436,21 @@ private fun chooseProviders(selected: Set<String>, onDone: (Set<String>) -> Unit
     )
 }
 
+/** Fade a provider in once, then release its shelf-sized layer and animation state. */
 @Composable
-private fun SkeletonRow(cardWidth: androidx.compose.ui.unit.Dp) {
-    Column(Modifier.padding(bottom = 30.dp, start = gutter)) {
-        Box(Modifier.size(220.dp, 24.dp).clip(RoundedCornerShape(FluentShapes.control)).shimmer())
-        Box(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { repeat(8) { PosterSkeleton(cardWidth) } }
+private fun Modifier.providerEntrance(name: String, seen: MutableSet<String>): Modifier {
+    val animate = !Appearance.light && Appearance.motion != Motion.Off
+    var pending by remember(name, seen, animate) {
+        mutableStateOf(animate && name !in seen && !androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { ScrollActivity.active })
     }
+    if (name !in seen) androidx.compose.runtime.SideEffect { seen += name }
+    if (!pending || !animate) return this
+    val opacity = remember(name) { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(name) {
+        opacity.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
+        pending = false
+    }
+    return graphicsLayer { alpha = opacity.value }
 }
 
 /** The placeholder of an extension that is still searching */
@@ -464,7 +464,7 @@ private fun SkeletonRow(name: String, cardWidth: androidx.compose.ui.unit.Dp) {
             FText("searching…", style = Fluent.type.caption, color = Fluent.colors.textTertiary)
         }
         Box(Modifier.height(12.dp))
-        Row(Modifier.padding(start = gutter), horizontalArrangement = Arrangement.spacedBy(14.dp)) { repeat(8) { PosterSkeleton(cardWidth) } }
+        PosterSkeletonRow(cardWidth, Modifier.padding(start = gutter))
     }
 }
 
@@ -652,10 +652,33 @@ private val SEARCH_WORD_SPLIT_REGEX = Regex("""[^\p{L}\p{N}]+""")
 private fun searchWords(text: String): List<String> =
     text.lowercase().split(SEARCH_WORD_SPLIT_REGEX).filter { it.isNotBlank() }
 
+// Same Unicode letter and number groups as searchWords, without splitting every result
+// into substrings and lists just to join them again. Preserve supplementary characters.
+private fun normalizeTitle(name: String): String {
+    val text = name.lowercase()
+    return buildString(text.length) {
+        var space = false
+        var index = 0
+        while (index < text.length) {
+            val cp = text.codePointAt(index)
+            index += Character.charCount(cp)
+            when (Character.getType(cp)) {
+                in Character.UPPERCASE_LETTER.toInt()..Character.OTHER_LETTER.toInt(),
+                in Character.DECIMAL_DIGIT_NUMBER.toInt()..Character.OTHER_NUMBER.toInt() -> {
+                    if (space) append(' ')
+                    appendCodePoint(cp)
+                    space = false
+                }
+                else -> space = isNotEmpty()
+            }
+        }
+    }
+}
+
 /** Match tier for a title against normalized search terms: 0 = exact, 1 = contains all words, 2 = other */
 internal fun titleTier(name: String?, words: List<String>, typed: String): Int {
     if (name.isNullOrBlank()) return 2
-    val normalized = searchWords(name).joinToString(" ")
+    val normalized = normalizeTitle(name)
     return when {
         normalized == typed -> 0
         words.all { it in normalized } -> 1
@@ -666,6 +689,8 @@ internal fun titleTier(name: String?, words: List<String>, typed: String): Int {
 // ViewModel snapshots copy page metadata but keep each unchanged list by identity.
 // Limit reuse to the current query and the providers still in its latest snapshot.
 internal class SearchRankCache(val query: String) {
+    val words = searchWords(query)
+    val typed = words.joinToString(" ")
     val rows = HashMap<String, RankedProvider>()
 }
 
@@ -693,11 +718,12 @@ internal fun rankSearchResults(
     cache: SearchRankCache? = null,
     tierEvaluator: (name: String?, words: List<String>, typed: String) -> Int = ::titleTier,
 ): Map<String, ExpandableSearchList> {
-    val previous = cache?.takeIf { it.query == query }?.rows
+    val matchingCache = cache?.takeIf { it.query == query }
+    val previous = matchingCache?.rows
     previous?.keys?.retainAll(current.keys)
     if (current.isEmpty()) return emptyMap()
-    val words = searchWords(query)
-    val typed = words.joinToString(" ")
+    val words = matchingCache?.words ?: searchWords(query)
+    val typed = matchingCache?.typed ?: words.joinToString(" ")
 
     val ranked = ArrayList<RankedProvider>(current.size)
     var boostedHome: String? = null
@@ -717,29 +743,32 @@ internal fun rankSearchResults(
             ranked.add(RankedProvider(providerName, expandable, bestTier = 0, firstMatchIndex = 0))
             if (only == null && providerName == homeProvider) boostedHome = providerName
         } else {
-            val tier0 = ArrayList<SearchResponse>()
-            val tier1 = ArrayList<SearchResponse>()
-            val tier2 = ArrayList<SearchResponse>()
-            var bestTier = 2
+            // A provider often returns exact matches first already. Keep that list by
+            // identity, and only allocate a reordered list when a tier is out of place.
+            val tiers = ByteArray(items.size)
+            var ordered = true
+            var exact = 0
+            var matches = 0
             var firstMatchIndex = Int.MAX_VALUE
             items.forEachIndexed { index, item ->
                 val tier = tierEvaluator(item.name, words, typed)
-                if (tier < bestTier) bestTier = tier
-                if (tier < 2 && firstMatchIndex == Int.MAX_VALUE) firstMatchIndex = index
-                when (tier) {
-                    0 -> tier0.add(item)
-                    1 -> tier1.add(item)
-                    else -> tier2.add(item)
+                tiers[index] = tier.toByte()
+                if (index > 0 && tier < tiers[index - 1]) ordered = false
+                if (tier == 0) exact++
+                if (tier < 2) {
+                    matches++
+                    if (firstMatchIndex == Int.MAX_VALUE) firstMatchIndex = index
                 }
             }
-            val sortedItems = ArrayList<SearchResponse>(items.size).apply {
-                addAll(tier0)
-                addAll(tier1)
-                addAll(tier2)
+            val bestTier = if (exact > 0) 0 else if (matches > 0) 1 else 2
+            val sortedItems = if (ordered) items else buildList(items.size) {
+                for (tier in 0..2) {
+                    items.forEachIndexed { index, item -> if (tiers[index].toInt() == tier) add(item) }
+                }
             }
             val row = RankedProvider(
                 providerName, expandable.copy(list = sortedItems), bestTier, firstMatchIndex,
-                items, tier0.size, tier0.size + tier1.size,
+                items, exact, matches,
             )
             ranked.add(row)
             previous?.put(providerName, row)
@@ -752,10 +781,8 @@ internal fun rankSearchResults(
         pinnedNames.forEachIndexed { index, name -> putIfAbsent(name, index) }
     }
 
-    val sorted = if (words.isEmpty() && boostedHome == null && pinnedRank.isEmpty()) {
-        ranked
-    } else {
-        ranked.sortedWith(
+    if (words.isNotEmpty() || boostedHome != null || pinnedRank.isNotEmpty()) {
+        ranked.sortWith(
             compareBy<RankedProvider>(
                 { pinnedRank[it.name] ?: Int.MAX_VALUE },
                 { if (it.name == boostedHome) 0 else 1 },
@@ -765,8 +792,8 @@ internal fun rankSearchResults(
         )
     }
 
-    return LinkedHashMap<String, ExpandableSearchList>(sorted.size).apply {
-        for (provider in sorted) put(provider.name, provider.list)
+    return LinkedHashMap<String, ExpandableSearchList>(ranked.size).apply {
+        for (provider in ranked) put(provider.name, provider.list)
     }
 }
 
@@ -781,9 +808,10 @@ internal fun buildMergedSearchResults(
     tierEvaluator: (name: String?, words: List<String>, typed: String) -> Int = ::titleTier,
 ): List<SearchResponse> {
     if (results.isEmpty()) return emptyList()
-    val words = searchWords(query)
-    val typed = words.joinToString(" ")
-    val ranked = cache?.takeIf { it.query == query }?.rows
+    val matchingCache = cache?.takeIf { it.query == query }
+    val ranked = matchingCache?.rows
+    val words = matchingCache?.words ?: searchWords(query)
+    val typed = matchingCache?.typed ?: words.joinToString(" ")
     val active = results.entries.filterTo(ArrayList()) { it.value.list.isNotEmpty() }
     val seen = HashSet<String>()
     val exact = ArrayList<SearchResponse>()
@@ -844,14 +872,8 @@ private fun SmallResults(
     ) {
         run.forEach { (name, list) ->
             androidx.compose.runtime.key(name) {
-                val fresh = remember { name !in seen }
-                val appear = remember { androidx.compose.animation.core.Animatable(if (fresh) 0f else 1f) }
-                LaunchedEffect(Unit) {
-                    seen += name
-                    if (fresh) appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
-                }
                 val n = list.list.size
-                Column(Modifier.width(cardWidth * n + 14.dp * (n - 1)).graphicsLayer { alpha = appear.value }) {
+                Column(Modifier.width(cardWidth * n + 14.dp * (n - 1)).providerEntrance(name, seen)) {
                     com.lagradost.desktop.ui.fluent.RichSectionHeader(
                         name, subtitle = "$n${if (list.hasNext) "+" else ""} result${if (n == 1) "" else "s"}",
                         onSeeAll = { Navigator.go(Route.Section("$query · $name", list.list.toList(), if (list.hasNext) more(name) else null)) },

@@ -63,7 +63,7 @@ import com.lagradost.desktop.ui.fluent.MenuItem
 import com.lagradost.desktop.ui.fluent.PillButton
 import com.lagradost.desktop.ui.fluent.PillTabs
 import com.lagradost.desktop.ui.fluent.PosterCard
-import com.lagradost.desktop.ui.fluent.PosterSkeleton
+import com.lagradost.desktop.ui.fluent.PosterSkeletonRow
 import com.lagradost.desktop.ui.fluent.RichSectionHeader
 import com.lagradost.desktop.ui.fluent.Shelf
 import com.lagradost.desktop.ui.fluent.rememberInteraction
@@ -134,7 +134,7 @@ private fun ComingSoonBody(width: Dp) {
     when {
         result == null -> Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
             Box(Modifier.fillMaxWidth().height(340.dp).clip(RoundedCornerShape(FluentShapes.card)).shimmer())
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { repeat(6) { PosterSkeleton(168.dp) } }
+            PosterSkeletonRow(168.dp, count = 6)
         }
         result.isFailure -> EmptyState(Icons.Warning, "The releases could not be loaded", result.exceptionOrNull()?.message ?: "Check the connection and try again.") {
             Button("Try again", { refresh++ }, kind = ButtonKind.Accent, icon = Icons.Refresh, height = 36.dp)

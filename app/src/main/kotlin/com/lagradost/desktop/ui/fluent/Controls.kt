@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -665,15 +664,26 @@ fun TextBox(
 // Progress
 // ---------------------------------------------------------------------------------------------
 
+/** Sample changing progress during drawing so ticks require no measurement or composition. */
+@Composable
+internal fun ProgressBar(progress: () -> Float, modifier: Modifier = Modifier, height: Dp = 3.dp, color: Color = Fluent.colors.accent) {
+    val track = Fluent.colors.strokeStrong.copy(alpha = 0.25f)
+    Box(modifier.fillMaxWidth().height(height).drawBehind {
+        val radius = androidx.compose.ui.geometry.CornerRadius(size.height / 2)
+        drawRoundRect(track, cornerRadius = radius)
+        val width = size.width * progress().coerceIn(0f, 1f)
+        val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
+        if (width > 0f) drawRoundRect(color, Offset(x, 0f), Size(width, size.height), radius)
+    })
+}
+
 @Composable
 fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.dp, color: Color = Fluent.colors.accent) {
-    val c = Fluent.colors
-    val shape = RoundedCornerShape(height)
     if (progress != null) {
-        Box(modifier.fillMaxWidth().height(height).clip(shape).background(c.strokeStrong.copy(alpha = 0.25f))) {
-            Box(Modifier.fillMaxHeight().fillMaxWidth(progress.coerceIn(0f, 1f)).background(color, shape))
-        }
+        ProgressBar({ progress }, modifier, height, color)
     } else {
+        val c = Fluent.colors
+        val shape = RoundedCornerShape(height)
         val tState = rememberPolicyInfiniteFloat(
             initialValue = 0f,
             targetValue = 1f,
