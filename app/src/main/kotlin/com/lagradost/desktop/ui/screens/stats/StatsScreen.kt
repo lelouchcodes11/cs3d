@@ -289,19 +289,36 @@ private fun Heatmap(perDay: Map<LocalDate, Long>, weekdays: LongArray) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
     // as many weeks as fit (a year at most)
     val weeks = ((maxWidth + 3.dp) / (15.dp + 3.dp)).toInt().coerceIn(12, 53)
-    val start = today.minusDays((today.dayOfWeek.value - 1).toLong()).minusWeeks((weeks - 1).toLong())
+    // Precompute cell alpha intensities once outside Canvas draw so scrolling never allocates 371 LocalDate objects per frame.
+    val alphas = remember(perDay, weeks, today, max) {
+        val start = today.minusDays((today.dayOfWeek.value - 1).toLong()).minusWeeks((weeks - 1).toLong())
+        FloatArray(weeks * 7) { idx ->
+            val w = idx / 7
+            val d = idx % 7
+            val day = start.plusWeeks(w.toLong()).plusDays(d.toLong())
+            if (day.isAfter(today)) -1f
+            else {
+                val ms = perDay[day] ?: 0L
+                if (ms <= 0L) 0f else 0.25f + 0.75f * (ms.toFloat() / max).coerceIn(0f, 1f)
+            }
+        }
+    }
     // a wide window holds more than a year: the cells grow to fill the card (up to 22 dp) instead of stopping short of its right edge
     val cellDp = ((maxWidth + 3.dp) / weeks - 3.dp).coerceIn(15.dp, 22.dp)
     Canvas(Modifier.fillMaxWidth().height((cellDp + 3.dp) * 7)) {
         val gap = 3.dp.toPx()
         val cell = cellDp.toPx()
-        for (w in 0 until weeks) for (d in 0 until 7) {
-            val day = start.plusWeeks(w.toLong()).plusDays(d.toLong())
-            if (day.isAfter(today)) continue
-            val ms = perDay[day] ?: 0L
-            val k = if (ms <= 0) 0f else 0.25f + 0.75f * (ms.toFloat() / max).coerceIn(0f, 1f)
-            val color = if (ms <= 0) empty else accent.copy(alpha = k)
-            drawRoundRect(color, Offset(w * (cell + gap), d * (cell + gap)), Size(cell, cell), CornerRadius(3.dp.toPx()))
+        val corner = CornerRadius(gap)
+        val stride = cell + gap
+        for (w in 0 until weeks) {
+            val base = w * 7
+            val x = w * stride
+            for (d in 0 until 7) {
+                val k = alphas[base + d]
+                if (k < 0f) continue
+                val color = if (k == 0f) empty else accent.copy(alpha = k)
+                drawRoundRect(color, Offset(x, d * stride), Size(cell, cell), corner)
+            }
         }
     }
     }

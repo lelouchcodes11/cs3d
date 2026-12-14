@@ -141,18 +141,22 @@ private fun ComingSoonBody(width: Dp) {
         }
         else -> {
             val all = result.getOrDefault(emptyList())
-            val today = LocalDate.now()
-            val shown = all.filter { i ->
-                (kind == 0 || i.kind.ordinal == kind - 1) &&
-                    (where == 0 || i.channel == (if (where == 1) ComingSoon.Channel.Cinema else ComingSoon.Channel.Streaming))
+            val today = remember { LocalDate.now() }
+            val shown = remember(all, kind, where) {
+                all.filter { i ->
+                    (kind == 0 || i.kind.ordinal == kind - 1) &&
+                        (where == 0 || i.channel == (if (where == 1) ComingSoon.Channel.Cinema else ComingSoon.Channel.Streaming))
+                }
             }
+            val kindLabels = remember { listOf("All") + ComingSoon.Kind.entries.map { it.label } }
+            val whereLabels = remember { listOf("Everywhere") + ComingSoon.Channel.entries.map { it.label } }
             val scroll = rememberScrollState()
             Row(
                 Modifier.fillMaxWidth().padding(bottom = 16.dp).scrollEdgeFade(scroll).horizontalScroll(scroll),
                 horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
-                PillTabs(listOf("All") + ComingSoon.Kind.values().map { it.label }, kind, { kind = it })
-                PillTabs(listOf("Everywhere") + ComingSoon.Channel.values().map { it.label }, where, { where = it })
+                PillTabs(kindLabels, kind, { kind = it })
+                PillTabs(whereLabels, where, { where = it })
                 IconButton(Icons.Refresh, { refresh++ }, tooltip = "Reload", size = 32.dp, iconSize = 14.dp)
             }
             if (!Tmdb.enabled) {
@@ -181,23 +185,31 @@ private fun ComingSoonBody(width: Dp) {
 
 @Composable
 private fun Shelves(shown: List<ComingSoon.Item>, today: LocalDate, cardWidth: Dp) {
-    val groups = remember(shown) {
+    val groups = remember(shown, today) {
         listOf(
             Triple("Films in cinemas", "Opening in your country", shown.filter { it.kind == ComingSoon.Kind.Movie && it.channel == ComingSoon.Channel.Cinema }),
             Triple("Films coming to streaming", "Digital release", shown.filter { it.kind == ComingSoon.Kind.Movie && it.channel == ComingSoon.Channel.Streaming }),
             Triple("New series", "First episodes in the coming weeks", shown.filter { it.kind == ComingSoon.Kind.Series }),
             Triple("Anime", "Seasons and films that start soon", shown.filter { it.kind == ComingSoon.Kind.Anime }),
-        )
+        ).map { (title, sub, list) ->
+            Triple(title, sub, list.map { item ->
+                Triple(
+                    item,
+                    item.toCard(),
+                    dateLine(item, today) + (item.by?.takeIf { item.kind == ComingSoon.Kind.Series }?.let { "  ·  $it" } ?: ""),
+                )
+            })
+        }
     }
     groups.forEach { (title, _, list) ->
         if (list.isEmpty()) return@forEach
         Column {
             RichSectionHeader(title, subtitle = com.lagradost.desktop.ui.counted(list.size, "title"))
             Box(Modifier.height(12.dp))
-            Shelf(list, cardWidth, gutter = 0.dp, spacing = 14.dp, key = { it.key }) { item ->
+            Shelf(list, cardWidth, gutter = 0.dp, spacing = 14.dp, key = { it.first.key }) { (item, card, sub) ->
                 PosterCard(
-                    item.toCard(), { Navigator.search(item.title) }, cardWidth,
-                    subtitle = dateLine(item, today) + (item.by?.takeIf { item.kind == ComingSoon.Kind.Series }?.let { "  ·  $it" } ?: ""),
+                    card, { Navigator.search(item.title) }, cardWidth,
+                    subtitle = sub,
                     menu = { listOf(MenuItem("Search extensions", Icons.Search) { Navigator.search(item.title) }) },
                 )
             }
@@ -232,14 +244,16 @@ private fun SoonHero(items: List<ComingSoon.Item>, today: LocalDate) {
     val shape = RoundedCornerShape(FluentShapes.card)
     // the text on this hero is white, so the shade over the picture is dark in the light theme too (the page colour made it a pale wash with white text on it)
     val bg = if (Fluent.colors.dark) Fluent.colors.bg else Color(0xFF0B0B0F)
+    val heroHScrim = remember(bg) { Brush.horizontalGradient(0f to bg.copy(alpha = 0.95f), 0.55f to bg.copy(alpha = 0.6f), 1f to bg.copy(alpha = 0.15f)) }
+    val heroVScrim = remember(bg) { Brush.verticalGradient(0.6f to Color.Transparent, 1f to bg.copy(alpha = 0.6f)) }
     BoxWithConstraints(Modifier.fillMaxWidth().height(340.dp).clip(shape).hoverable(source)) {
         val roomy = maxWidth >= 820.dp
         Crossfade(items[current], animationSpec = if (snapHero) androidx.compose.animation.core.snap() else FluentMotion.tweenStd(600), label = "soonHero") { item ->
             Box(Modifier.fillMaxSize()) {
                 if (item.backdrop != null) RemoteImage(item.backdrop, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
                 else SoftImage(item.poster, null, Modifier.fillMaxSize(), alpha = 0.9f)
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to bg.copy(alpha = 0.95f), 0.55f to bg.copy(alpha = 0.6f), 1f to bg.copy(alpha = 0.15f))))
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.6f to Color.Transparent, 1f to bg.copy(alpha = 0.6f))))
+                Box(Modifier.fillMaxSize().background(heroHScrim))
+                Box(Modifier.fillMaxSize().background(heroVScrim))
                 Row(Modifier.fillMaxSize().padding(horizontal = 56.dp, vertical = 28.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(28.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

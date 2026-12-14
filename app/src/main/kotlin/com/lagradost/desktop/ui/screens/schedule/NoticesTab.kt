@@ -39,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -151,23 +152,12 @@ private fun UpcomingCard() {
     }
     if (list.isEmpty()) return
     var index by remember { mutableStateOf(0) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
-    LaunchedEffect(timersActive) {
-        now = System.currentTimeMillis()
-        if (!timersActive) return@LaunchedEffect
-        while (true) {
-            delay(1000)
-            now = System.currentTimeMillis()
-        }
-    }
     val i = index.coerceIn(0, list.lastIndex)
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.card)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel("Up next", "${i + 1} / ${list.size}")
         AnimatedContent(list[i], transitionSpec = { fadeIn(FluentMotion.tweenStd(220)) togetherWith fadeOut(FluentMotion.tweenStd(160)) }, label = "upcoming") { a ->
-            val left = a.airingAt * 1000L - now
             val progress = AniListProgress.known[a.mediaId]
             val source = rememberInteraction()
             val hovered by source.collectIsHoveredWhenStillAsState()
@@ -175,8 +165,11 @@ private fun UpcomingCard() {
             Box(Modifier.fillMaxWidth().height(170.dp).clip(shape).background(c.card, shape)
                 .fluentClickable(source, true, shape, Role.Button) { Navigator.go(Route.Search(a.title)) }) {
                 val scrim = if (c.dark) Color.Black else Color.White
+                val scrimBrush = remember(scrim, hovered) {
+                    Brush.horizontalGradient(listOf(scrim.copy(alpha = 0.92f), scrim.copy(alpha = 0.7f), scrim.copy(alpha = if (hovered) 0.15f else 0.35f)))
+                }
                 SoftImage(a.cover, null, Modifier.fillMaxSize().graphicsLayer { val s = zoomState.value; scaleX = s; scaleY = s }, alpha = if (hovered) 1f else 0.85f)
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(scrim.copy(alpha = 0.92f), scrim.copy(alpha = 0.7f), scrim.copy(alpha = if (hovered) 0.15f else 0.35f)))))
+                Box(Modifier.fillMaxSize().background(scrimBrush))
                 Row(Modifier.fillMaxSize().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.height(138.dp).width(96.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control)) {
                         RemoteImage(a.cover, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
@@ -195,7 +188,7 @@ private fun UpcomingCard() {
                         Box(Modifier.height(2.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FText("Airing in", color = c.textSecondary, maxLines = 1)
-                            FText(countdown(left), style = Fluent.type.bodyLarge.copy(fontWeight = FontWeight.Bold), color = c.accentText, maxLines = 1)
+                            UpcomingCountdownText(a.airingAt)
                         }
                     }
                     if (list.size > 1) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -207,9 +200,40 @@ private fun UpcomingCard() {
             }
         }
         // the "symbolic line": how close the airing is, over the week it can be away
-        val week = 7L * 86400_000L
-        Meter(1f - ((list[i].airingAt * 1000L - now).toFloat() / week), c.accent, Modifier.fillMaxWidth(), 3.dp)
+        UpcomingCountdownMeter(list[i].airingAt, c.accent)
     }
+}
+
+@Composable
+private fun UpcomingCountdownText(airingAtSec: Long) {
+    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    var now by remember(airingAtSec) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(airingAtSec, timersActive) {
+        now = System.currentTimeMillis()
+        if (!timersActive) return@LaunchedEffect
+        while (true) {
+            val left = airingAtSec * 1000L - now
+            delay(if (left >= 86400_000L) 30_000L else 1000L)
+            now = System.currentTimeMillis()
+        }
+    }
+    FText(countdown(airingAtSec * 1000L - now), style = Fluent.type.bodyLarge.copy(fontWeight = FontWeight.Bold), color = Fluent.colors.accentText, maxLines = 1, translate = false)
+}
+
+@Composable
+private fun UpcomingCountdownMeter(airingAtSec: Long, accent: Color) {
+    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    var now by remember(airingAtSec) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(airingAtSec, timersActive) {
+        now = System.currentTimeMillis()
+        if (!timersActive) return@LaunchedEffect
+        while (true) {
+            delay(30_000L)
+            now = System.currentTimeMillis()
+        }
+    }
+    val week = 7L * 86400_000L
+    Meter(1f - ((airingAtSec * 1000L - now).toFloat() / week), accent, Modifier.fillMaxWidth(), 3.dp)
 }
 
 private val UpcomingWhenFormatter: java.time.format.DateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d · hh:mm a")
@@ -228,7 +252,7 @@ private fun NoticeCard(n: UpdateNotices.Notice) {
     val zoomState = animateFloatAsState(if (hovered) 1.08f else 1f, FluentMotion.tweenStd(500), label = "noticeZoom")
     val revealState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenStd(260), label = "noticeReveal")
     val shape = RoundedCornerShape(FluentShapes.card)
-    val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(160), label = "noticeEdge")
+    val edgeState = animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(160), label = "noticeEdge")
     val p = remember(n.key, AniListProgress.known.size) { UpdateNotices.progress(n) }
     Box(
         Modifier.fillMaxWidth().height(128.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
@@ -242,11 +266,14 @@ private fun NoticeCard(n: UpdateNotices.Notice) {
         val scrim = if (c.dark) Color.Black else Color.White
         val base = if (n.read) 0.45f else 0.8f
         SoftImage(n.poster, n.posterHeaders, Modifier.fillMaxSize().graphicsLayer { val z = zoomState.value; scaleX = z; scaleY = z; alpha = base + (1f - base) * revealState.value })
-        Box(Modifier.fillMaxSize().drawBehind {
-            val r = revealState.value
-            drawRect(Brush.horizontalGradient(listOf(
-                scrim.copy(alpha = (if (n.read) 0.92f else 0.85f) - 0.08f * r), scrim.copy(alpha = 0.62f - 0.2f * r), scrim.copy(alpha = 0.3f - 0.25f * r),
-            )))
+        Box(Modifier.fillMaxSize().drawWithCache {
+            val restBrush = Brush.horizontalGradient(listOf(scrim.copy(alpha = if (n.read) 0.92f else 0.85f), scrim.copy(alpha = 0.62f), scrim.copy(alpha = 0.30f)))
+            val hoverBrush = Brush.horizontalGradient(listOf(scrim.copy(alpha = if (n.read) 0.84f else 0.77f), scrim.copy(alpha = 0.42f), scrim.copy(alpha = 0.05f)))
+            onDrawBehind {
+                val r = revealState.value
+                if (r < 0.99f) drawRect(restBrush, alpha = 1f - r)
+                if (r > 0.01f) drawRect(hoverBrush, alpha = r)
+            }
         })
         Row(Modifier.fillMaxSize().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.height(104.dp).width(70.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control)) {
@@ -278,6 +305,6 @@ private fun NoticeCard(n: UpdateNotices.Notice) {
                 )
             }
         }
-        Box(Modifier.fillMaxSize().hairBorder(edge, shape))
+        Box(Modifier.fillMaxSize().hairBorder(shape) { edgeState.value })
     }
 }

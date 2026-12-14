@@ -31,6 +31,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -191,9 +192,9 @@ private fun SkinProfileMenu() {
     Box {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AccountAvatar(shape = shape, onClick = { open = !open })
-            val caret by animateFloatAsState(if (open) 180f else 0f, FluentMotion.tweenStd(200), label = "caret")
+            val caretState = animateFloatAsState(if (open) 180f else 0f, FluentMotion.tweenStd(200), label = "caret")
             Box(Modifier.size(20.dp, 32.dp).noWindowDrag("skinCaret").fluentClickable(rememberInteraction(), true, RoundedCornerShape(4.dp), Role.Button) { open = !open }, contentAlignment = Alignment.Center) {
-                Icon(Icons.ChevronDown, Modifier.rotate(caret), size = 12.dp, tint = Color.White)
+                Icon(Icons.ChevronDown, Modifier.graphicsLayer { rotationZ = caretState.value }, size = 12.dp, tint = Color.White)
             }
         }
         if (open) {

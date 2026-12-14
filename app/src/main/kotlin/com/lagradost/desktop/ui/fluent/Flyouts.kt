@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -620,7 +621,8 @@ fun DialogLayer() {
         }
     }
 
-    if (entries.isEmpty() && scrimAlpha.value <= 0f) return
+    val scrimVisible by remember { androidx.compose.runtime.derivedStateOf { scrimAlpha.value > 0f } }
+    if (entries.isEmpty() && !scrimVisible) return
 
     val topActiveEntry = topActive?.let { active -> entries.firstOrNull { it.dialog === active } }
     val scrimZ = topActiveEntry?.let { it.order * 2f - 1f } ?: 0f
@@ -635,11 +637,16 @@ fun DialogLayer() {
         // Single shared backdrop scrim positioned directly beneath the top active dialog so
         // covered dialogs never stack dark scrims and cannot receive pointer input.
         var dismissedOutside by remember(topActive) { mutableStateOf(false) }
+        val scrimColor = c.scrim
+        val maxScrimAlpha = (scrimColor.alpha * 1.4f).coerceAtMost(0.75f)
         Box(
             Modifier
                 .fillMaxSize()
                 .zIndex(scrimZ)
-                .background(c.scrim.copy(alpha = (c.scrim.alpha * 1.4f).coerceAtMost(0.75f) * scrimAlpha.value))
+                .drawBehind {
+                    val a = maxScrimAlpha * scrimAlpha.value
+                    if (a > 0f) drawRect(scrimColor.copy(alpha = a))
+                }
                 .pointerInput(topActive) {
                     awaitPointerEventScope {
                         while (true) {

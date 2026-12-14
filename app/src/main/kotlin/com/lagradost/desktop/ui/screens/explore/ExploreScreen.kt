@@ -112,34 +112,38 @@ class ExploreFilters {
  * The lists are items of the page's own LazyColumn; a poster opens a search for it in the installed extensions.
  */
 fun LazyListScope.exploreSections(f: ExploreFilters, rows: List<ExploreRow>, cardWidth: Dp) {
-    item(key = "explore-title") {
+    item(key = "explore-title", contentType = "explore-title") {
         Column(Modifier.padding(horizontal = gutter).padding(top = 6.dp, bottom = 18.dp)) {
             RichSectionHeader("Explore", subtitle = if (Tmdb.enabled) null else "TMDB is switched off (Settings > Appearance > Title information): most film and series lists are empty")
             Box(Modifier.height(16.dp))
             // One row of controls instead of three rows of chips: films, series or anime; what the world watches or what is made in the viewer's own
             // country; then drop-downs for the genre, the streaming service and (for local titles) the language.
             val barScroll = rememberScrollState()
+            val kindLabels = remember { ExploreKind.entries.map { it.label } }
+            val scopeLabels = remember(Tmdb.region) { listOf("Global", "Local · " + ExploreClient.countryName(Tmdb.region)) }
+            val serviceKeys = remember { Tmdb.services.keys.toList() }
             Row(Modifier.fillMaxWidth().scrollEdgeFade(barScroll).horizontalScroll(barScroll), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                PillTabs(ExploreKind.values().map { it.label }, f.kind.ordinal, { f.kind = ExploreKind.values()[it]; f.genre = null; f.service = null })
+                PillTabs(kindLabels, f.kind.ordinal, { f.kind = ExploreKind.entries[it]; f.genre = null; f.service = null })
                 if (f.kind != ExploreKind.Anime) {
-                    PillTabs(listOf("Global", "Local · " + ExploreClient.countryName(Tmdb.region)), f.scope.ordinal, { f.chooseScope(ExploreScope.values()[it]) })
+                    PillTabs(scopeLabels, f.scope.ordinal, { f.chooseScope(ExploreScope.entries[it]) })
                 }
                 Box(Modifier.width(1.dp).height(24.dp).background(Fluent.colors.stroke))
                 FilterBox("Genre", "All genres", ExploreClient.genres(f.kind), f.genre, { f.genre = it }, Icons.Filter)
-                if (ExploreClient.hasServices(f.kind)) FilterBox("Streaming on", "Any service", Tmdb.services.keys.toList(), f.service, { f.service = it }, Icons.Tv)
-                val languages = if (f.local) ExploreClient.languages(Tmdb.region) else emptyMap()
-                if (languages.isNotEmpty()) FilterBox("Language", "Any language", languages.values.toList(), f.activeLanguage?.let { languages[it] }, { name -> f.chooseLanguage(languages.entries.firstOrNull { it.value == name }?.key) }, Icons.Language)
+                if (ExploreClient.hasServices(f.kind)) FilterBox("Streaming on", "Any service", serviceKeys, f.service, { f.service = it }, Icons.Tv)
+                val languages = remember(f.local, Tmdb.region) { if (f.local) ExploreClient.languages(Tmdb.region) else emptyMap() }
+                val languageLabels = remember(languages) { languages.values.toList() }
+                if (languages.isNotEmpty()) FilterBox("Language", "Any language", languageLabels, f.activeLanguage?.let { languages[it] }, { name -> f.chooseLanguage(languages.entries.firstOrNull { it.value == name }?.key) }, Icons.Language)
                 if (f.genre != null || f.service != null) {
                     Button("Clear filters", { f.genre = null; f.service = null }, kind = ButtonKind.Subtle, icon = Icons.Close, height = 32.dp)
                 }
             }
         }
     }
-    if (f.kind != ExploreKind.Anime && f.genre == null && f.service == null) item(key = "hero-${f.kind}/${f.local}/${f.activeLanguage}") { ExploreHero(rows.first()) }
+    if (f.kind != ExploreKind.Anime && f.genre == null && f.service == null) item(key = "hero-${f.kind}/${f.local}/${f.activeLanguage}", contentType = "hero") { ExploreHero(rows.first()) }
     rows.forEach { row ->
-        item(key = "${f.kind.name}/${f.local}/${f.activeLanguage}/${f.genre}/${f.service}/${row.title}") { ExploreShelf(row, cardWidth) }
+        item(key = "${f.kind.name}/${f.local}/${f.activeLanguage}/${f.genre}/${f.service}/${row.title}", contentType = if (row.ranked) "ranked-shelf" else "shelf") { ExploreShelf(row, cardWidth) }
     }
-    item(key = "credit") {
+    item(key = "credit", contentType = "credit") {
         FText(
             "Catalogs from TMDB, AniList and Cinemeta. This product uses the TMDB API but is not endorsed or certified by TMDB.",
             color = Fluent.colors.textSecondary, style = Fluent.type.caption, modifier = Modifier.padding(horizontal = gutter, vertical = 8.dp),
@@ -156,11 +160,11 @@ private val discoverRows by lazy { Triple(ExploreClient.rows(ExploreKind.Movies,
 
 fun LazyListScope.discoverSections(cardWidth: Dp) {
     val (movies, series, anime) = discoverRows
-    item(key = "discover-hero") { ExploreHero(movies.first()) }
-    item(key = "discover-movies") { ExploreShelf(movies.first(), cardWidth) }
-    item(key = "discover-anime") { ExploreShelf(anime.first(), cardWidth) }
-    item(key = "discover-series") { ExploreShelf(series.first(), cardWidth) }
-    item(key = "discover-popular") { ExploreShelf(movies[1], cardWidth) }
+    item(key = "discover-hero", contentType = "hero") { ExploreHero(movies.first()) }
+    item(key = "discover-movies", contentType = "shelf") { ExploreShelf(movies.first(), cardWidth) }
+    item(key = "discover-anime", contentType = "shelf") { ExploreShelf(anime.first(), cardWidth) }
+    item(key = "discover-series", contentType = "shelf") { ExploreShelf(series.first(), cardWidth) }
+    item(key = "discover-popular", contentType = "shelf") { ExploreShelf(movies[1], cardWidth) }
 }
 
 internal var EXPLORE_HERO_MS = 8_000L
@@ -194,6 +198,9 @@ internal fun ExploreHero(first: ExploreRow) {
         }
     }
     val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
+    val artScrim = Fluent.colors.artScrim
+    val hScrim = remember(artScrim) { Brush.horizontalGradient(0f to artScrim.copy(alpha = 0.95f), 0.5f to artScrim.copy(alpha = 0.6f), 1f to artScrim.copy(alpha = 0.1f)) }
+    val vScrim = remember(artScrim) { Brush.verticalGradient(0.6f to Color.Transparent, 1f to artScrim.copy(alpha = 0.6f)) }
     Box(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 30.dp).height(340.dp).clip(shape).hoverable(source)) {
         Crossfade(
             items[index],
@@ -202,8 +209,8 @@ internal fun ExploreHero(first: ExploreRow) {
         ) { item ->
             Box(Modifier.fillMaxSize()) {
                 RemoteImage(item.backdrop, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Fluent.colors.artScrim.copy(alpha = 0.95f), 0.5f to Fluent.colors.artScrim.copy(alpha = 0.6f), 1f to Fluent.colors.artScrim.copy(alpha = 0.1f))))
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.6f to Color.Transparent, 1f to Fluent.colors.artScrim.copy(alpha = 0.6f))))
+                Box(Modifier.fillMaxSize().background(hScrim))
+                Box(Modifier.fillMaxSize().background(vScrim))
                 Column(Modifier.align(Alignment.BottomStart).padding(28.dp).widthIn(max = 620.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         typeLabel(item.type)?.let { ArtChip(it, accent = true) }
@@ -224,11 +231,16 @@ internal fun ExploreHero(first: ExploreRow) {
                 ChevronButton(Icons.ChevronRight, Modifier) { index = (index + 1) % items.size }
             }
         }
-        Row(Modifier.align(Alignment.BottomEnd).padding(24.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items.forEachIndexed { i, _ ->
-                val dotWidth by androidx.compose.animation.core.animateDpAsState(if (i == index) 22.dp else 8.dp, androidx.compose.animation.core.spring(0.8f, 420f), label = "heroDot")
-                Box(Modifier.size(dotWidth, 4.dp).clip(RoundedCornerShape(2.dp)).background(if (i == index) Color.White else Color(0x55FFFFFF)).clickable(remember { MutableInteractionSource() }, null) { index = i })
-            }
+        ExploreHeroDots(items.size, index, Modifier.align(Alignment.BottomEnd).padding(24.dp)) { index = it }
+    }
+}
+
+@Composable
+private fun ExploreHeroDots(count: Int, index: Int, modifier: Modifier, onSelect: (Int) -> Unit) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (i in 0 until count) {
+            val dotWidth by androidx.compose.animation.core.animateDpAsState(if (i == index) 22.dp else 8.dp, androidx.compose.animation.core.spring(0.8f, 420f), label = "heroDot")
+            Box(Modifier.size(dotWidth, 4.dp).clip(RoundedCornerShape(2.dp)).background(if (i == index) Color.White else Color(0x55FFFFFF)).clickable(remember { MutableInteractionSource() }, null) { onSelect(i) })
         }
     }
 }
@@ -238,10 +250,11 @@ private const val ALL = "__all__"
 /** A drop-down filter of the Explore bar: the first entry clears it */
 @Composable
 private fun FilterBox(title: String, all: String, items: List<String>, selected: String?, onSelect: (String?) -> Unit, icon: String) {
+    val options = remember(items) { listOf(ALL) + items }
     com.lagradost.desktop.ui.fluent.Tooltip(title) {
         // the bar scrolls sideways (no width limit): a label longer than the 150 dp minimum ("Todos los géneros", "N'importe quel service") used to be cut, because a
         // weighted child of a Row without a width limit only gets the minimum; the box takes the width of its current text instead (never less than the minimum)
-        ComboBox(listOf(ALL) + items, selected ?: ALL, { if (it == ALL) all else it }, { onSelect(it.takeIf { v -> v != ALL }) }, Modifier.width(androidx.compose.foundation.layout.IntrinsicSize.Max), icon = icon, minWidth = 150.dp, height = 36.dp)
+        ComboBox(options, selected ?: ALL, { if (it == ALL) all else it }, { onSelect(it.takeIf { v -> v != ALL }) }, Modifier.width(androidx.compose.foundation.layout.IntrinsicSize.Max), icon = icon, minWidth = 150.dp, height = 36.dp)
     }
 }
 
@@ -289,7 +302,7 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
                 Button("Try again", { attempt++ }, kind = ButtonKind.Standard, icon = Icons.Refresh, height = 32.dp)
             }
             row.ranked -> {
-                val shown = list.take(10)
+                val shown = remember(list) { list.take(10) }
                 Shelf(shown, cardWidth, gutter = gutter, spacing = 6.dp, key = { it.url }) { card ->
                     RankedPoster(shown.indexOf(card) + 1, cardWidth) { PosterCard(card, { Navigator.search(card.name) }, null) }
                 }

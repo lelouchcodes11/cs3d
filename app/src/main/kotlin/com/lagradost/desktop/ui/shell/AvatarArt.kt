@@ -25,6 +25,7 @@ import kotlin.math.sin
 const val ART_LOOP = 4f
 
 private const val TAU = (2 * PI).toFloat()
+private val AVATAR_BLINK_CENTERS = floatArrayOf(1.1f, 2.9f)
 internal val Ink = Color(0xFF1B1626)
 
 internal fun Color.light(f: Float) = lerp(this, Color.White, f)
@@ -47,12 +48,14 @@ internal class Rig(val s: DrawScope, val t: Float) {
     /** 1 open to 0 shut: two quick blinks in the loop */
     fun lid(shift: Float = 0f): Float {
         var o = 1f
-        for (c in floatArrayOf(1.1f, 2.9f)) o = min(o, (abs(t - c - shift) / 0.1f).coerceIn(0f, 1f))
+        for (c in AVATAR_BLINK_CENTERS) o = min(o, (abs(t - c - shift) / 0.1f).coerceIn(0f, 1f))
         return o
     }
 
     /** 0 to 1 to 0 around the moment [c] (a short event: an ear twitch, a wink) */
     fun bump(c: Float, w: Float) = max(0f, 1f - abs(t - c) / w)
+
+    private val scratchPath = Path()
 
     // ---- shapes
     fun oval(cx: Float, cy: Float, rx: Float, ry: Float, c: Color, a: Float = 1f) = s.drawOval(c, Offset(cx - rx, cy - ry), Size(rx * 2, ry * 2), alpha = a)
@@ -60,10 +63,18 @@ internal class Rig(val s: DrawScope, val t: Float) {
     fun circle(cx: Float, cy: Float, r: Float, c: Color, a: Float = 1f) = s.drawCircle(c, r, Offset(cx, cy), alpha = a)
     fun rrect(x: Float, y: Float, w: Float, h: Float, r: Float, c: Color, a: Float = 1f) = s.drawRoundRect(c, Offset(x, y), Size(w, h), CornerRadius(r, r), alpha = a)
     fun rrect(x: Float, y: Float, w: Float, h: Float, r: Float, b: Brush) = s.drawRoundRect(b, Offset(x, y), Size(w, h), CornerRadius(r, r))
-    fun path(c: Color, a: Float = 1f, build: Path.() -> Unit) = s.drawPath(Path().apply(build), c, alpha = a)
-    fun path(b: Brush, build: Path.() -> Unit) = s.drawPath(Path().apply(build), b)
-    fun stroke(w: Float, c: Color, a: Float = 1f, build: Path.() -> Unit) =
-        s.drawPath(Path().apply(build), c, alpha = a, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    fun path(c: Color, a: Float = 1f, build: Path.() -> Unit) {
+        scratchPath.reset(); scratchPath.build()
+        s.drawPath(scratchPath, c, alpha = a)
+    }
+    fun path(b: Brush, build: Path.() -> Unit) {
+        scratchPath.reset(); scratchPath.build()
+        s.drawPath(scratchPath, b)
+    }
+    fun stroke(w: Float, c: Color, a: Float = 1f, build: Path.() -> Unit) {
+        scratchPath.reset(); scratchPath.build()
+        s.drawPath(scratchPath, c, alpha = a, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
     fun line(x1: Float, y1: Float, x2: Float, y2: Float, w: Float, c: Color, a: Float = 1f) = s.drawLine(c, Offset(x1, y1), Offset(x2, y2), w, StrokeCap.Round, alpha = a)
     fun move(dx: Float, dy: Float, block: () -> Unit) = s.translate(dx, dy) { block() }
     fun turn(deg: Float, px: Float, py: Float, block: () -> Unit) = s.rotate(deg, Offset(px, py)) { block() }

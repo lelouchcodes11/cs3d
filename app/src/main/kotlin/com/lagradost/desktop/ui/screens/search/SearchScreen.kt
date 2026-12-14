@@ -47,6 +47,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.draw.shadow
+import com.lagradost.desktop.ui.fluent.hairBorder
 import com.lagradost.desktop.ui.fluent.shimmer
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.draw.clip
@@ -252,27 +253,32 @@ fun SearchScreen(route: Route.Search) {
                 }
             })
         } else {
+            val runs = remember(results) {
+                ArrayList<MutableList<Map.Entry<String, ExpandableSearchList>>>().apply {
+                    results.entries.forEach { e ->
+                        val small = e.value.list.size <= 2
+                        val last = lastOrNull()
+                        val lastSmall = last?.first()?.value?.let { it.list.size <= 2 } == true
+                        if (small && lastSmall) last.add(e) else add(mutableListOf(e))
+                    }
+                }
+            }
             LazyColumn(Modifier.fillMaxSize().smoothWheel(listState), state = listState, contentPadding = PaddingValues(top = TopBarHeight + 8.dp, bottom = 32.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current)) {
-                item(key = "header") { header(gutter) }
+                item(key = "header", contentType = "header") { header(gutter) }
                 // extensions that found only one or two titles (a search for one film: most of them) sit side by side, a run of them in one area;
                 // each had a full-width row with one poster in it, and the page was mostly empty space to scroll through
-                val runs = ArrayList<MutableList<Map.Entry<String, ExpandableSearchList>>>()
-                results.entries.forEach { e ->
-                    val small = e.value.list.size <= 2
-                    val last = runs.lastOrNull()
-                    val lastSmall = last?.first()?.value?.let { it.list.size <= 2 } == true
-                    if (small && lastSmall) last.add(e) else runs.add(mutableListOf(e))
-                }
                 runs.forEach { run ->
-                    if (run.size >= 2) item(key = "pack-${run.first().key}") {
+                    if (run.size >= 2) item(key = "pack-${run.first().key}", contentType = "pack") {
                         SmallResults(run.map { it.key to it.value }, query, cardWidth, gutter, seen) { name -> { val expanded = vm.expandAndReturn(name, query); (expanded?.list?.list ?: results[name]?.list.orEmpty()).toList() to (expanded?.hasNext ?: (vm.lastQuery == query)) } }
                     } else run.first().let { (name, list) ->
-                    item(key = "p-$name") {
+                    item(key = "p-$name", contentType = "provider") {
                         val fresh = remember { name !in seen }
                         val appear = remember { androidx.compose.animation.core.Animatable(if (fresh) 0f else 1f) }
-                        LaunchedEffect(Unit) {
-                            seen += name
-                            if (fresh) appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
+                        if (fresh) {
+                            LaunchedEffect(Unit) {
+                                seen += name
+                                appear.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
+                            }
                         }
                         Column(Modifier.padding(bottom = 30.dp).graphicsLayer { alpha = appear.value }) {
                             val isStremio = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(name) is com.lagradost.desktop.stremio.StremioApi
@@ -313,12 +319,12 @@ fun SearchScreen(route: Route.Search) {
                 }
                 // a placeholder for the extensions that are still searching (a few of them, the rest is counted)
                 if (pending.isNotEmpty()) {
-                    items(pending.take(3), key = { "sk-$it" }) { name -> SkeletonRow(name, cardWidth) }
-                    if (pending.size > 3) item(key = "more") {
+                    items(pending.take(3), key = { "sk-$it" }, contentType = { "skeleton" }) { name -> SkeletonRow(name, cardWidth) }
+                    if (pending.size > 3) item(key = "more", contentType = "more") {
                         FText("${pending.size - 3} more extension${if (pending.size - 3 == 1) "" else "s"} still searching…", Modifier.padding(horizontal = gutter), color = Fluent.colors.textTertiary)
                     }
                 } else if (!loading && results.isEmpty()) {
-                    item(key = "none") { NoResults(query) { run() } }
+                    item(key = "none", contentType = "none") { NoResults(query) { run() } }
                 }
             }
         }
@@ -569,10 +575,11 @@ internal fun SearchField(text: String, onText: (String) -> Unit, focus: androidx
     val c = Fluent.colors
     var focused by remember { mutableStateOf(false) }
     val shape = com.lagradost.desktop.ui.fluent.FluentShapes.pill
-    val border by androidx.compose.animation.animateColorAsState(if (focused) c.text.copy(alpha = 0.72f) else c.stroke, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(com.lagradost.desktop.ui.fluent.FluentMotion.FAST))
+    val borderState = androidx.compose.animation.animateColorAsState(if (focused) c.text.copy(alpha = 0.72f) else c.stroke, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(com.lagradost.desktop.ui.fluent.FluentMotion.FAST))
     Row(
         Modifier.fillMaxWidth().height(52.dp)
-            .clip(shape).background(c.card, shape).border(if (focused) 1.5.dp else androidx.compose.ui.unit.Dp.Hairline, border, shape)
+            .clip(shape).background(c.card, shape)
+            .hairBorder(shape) { borderState.value }
             .padding(start = 20.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

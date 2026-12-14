@@ -87,6 +87,7 @@ fun PersonScreen(route: Route.Person) {
         FluentScrollbar(listState, TopBarHeight)
         val cardWidth = Appearance.posterSize.width * (if (maxWidth >= 1008.dp) 1.05f else 0.92f)
         val perRow = ((maxWidth - gutter * 2 + 16.dp) / (cardWidth + 16.dp)).toInt().coerceAtLeast(2)
+        val creditRows = remember(info?.credits, perRow) { info?.credits?.chunked(perRow).orEmpty() }
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize().smoothWheel(listState), contentPadding = PaddingValues(top = TopBarHeight + 20.dp, bottom = 40.dp + LocalDockInset.current)) {
             item(key = "header") { Header(route, info) }
             when {
@@ -103,7 +104,7 @@ fun PersonScreen(route: Route.Person) {
                     }
                 }
                 else -> {
-                    if (info.known.isNotEmpty()) item(key = "known") {
+                    if (info.known.isNotEmpty()) item(key = "known", contentType = "known") {
                         Column(Modifier.padding(bottom = 30.dp, top = 8.dp)) {
                             RichSectionHeader("Known for", Modifier.padding(horizontal = gutter))
                             Box(Modifier.height(12.dp))
@@ -112,12 +113,11 @@ fun PersonScreen(route: Route.Person) {
                             }
                         }
                     }
-                    if (info.credits.isNotEmpty()) {
-                        item(key = "credits-title") { RichSectionHeader("Filmography", Modifier.padding(horizontal = gutter), subtitle = com.lagradost.desktop.ui.counted(info.credits.size, "title") + ", newest first") }
-                        val rows = info.credits.chunked(perRow)
-                        items(rows.size, key = { "credits-$it" }) { i ->
+                    if (creditRows.isNotEmpty()) {
+                        item(key = "credits-title", contentType = "credits-title") { RichSectionHeader("Filmography", Modifier.padding(horizontal = gutter), subtitle = com.lagradost.desktop.ui.counted(info.credits.size, "title") + ", newest first") }
+                        items(creditRows.size, key = { "credits-$it" }, contentType = { "credits-row" }) { i ->
                             Row(Modifier.padding(horizontal = gutter).padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                                rows[i].forEach { card -> PosterCard(card, { openCard(card) }, cardWidth, subtitle = listOfNotNull(card.year?.toString(), card.genres.firstOrNull()).joinToString(" · ").ifBlank { null }) }
+                                creditRows[i].forEach { card -> PosterCard(card, { openCard(card) }, cardWidth, subtitle = listOfNotNull(card.year?.toString(), card.genres.firstOrNull()).joinToString(" · ").ifBlank { null }) }
                             }
                         }
                     }

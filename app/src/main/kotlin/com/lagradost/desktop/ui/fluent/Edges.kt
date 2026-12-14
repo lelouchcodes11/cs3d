@@ -57,29 +57,53 @@ private fun ring(size: Size, shape: Shape, layoutDirection: androidx.compose.ui.
     return path
 }
 
-/** The stroked edge: the outline pulled in by half the line width so that the whole line is inside the box */
-private fun DrawScope.strokeEdge(outline: Outline, color: Color?, brush: Brush?, w: Float) {
+/** Precomputed stroke geometry cached inside [drawWithCache] so `onDrawWithContent` allocates nothing per frame. */
+private sealed class CachedEdge {
+    abstract fun draw(scope: DrawScope, color: Color)
+    abstract fun draw(scope: DrawScope, brush: Brush)
+
+    class RectEdge(private val at: Offset, private val sz: Size, private val style: Stroke) : CachedEdge() {
+        override fun draw(scope: DrawScope, color: Color) {
+            if (color.alpha > 0f) scope.drawRect(color, at, sz, style = style)
+        }
+        override fun draw(scope: DrawScope, brush: Brush) {
+            scope.drawRect(brush, at, sz, style = style)
+        }
+    }
+
+    class RoundedEdge(private val at: Offset, private val sz: Size, private val corner: CornerRadius, private val style: Stroke) : CachedEdge() {
+        override fun draw(scope: DrawScope, color: Color) {
+            if (color.alpha > 0f) scope.drawRoundRect(color, at, sz, corner, style)
+        }
+        override fun draw(scope: DrawScope, brush: Brush) {
+            scope.drawRoundRect(brush, at, sz, corner, style = style)
+        }
+    }
+
+    class PathEdge(private val path: Path, private val style: Stroke) : CachedEdge() {
+        override fun draw(scope: DrawScope, color: Color) {
+            if (color.alpha > 0f) scope.drawPath(path, color, style = style)
+        }
+        override fun draw(scope: DrawScope, brush: Brush) {
+            scope.drawPath(path, brush, style = style)
+        }
+    }
+}
+
+private fun cacheEdge(outline: Outline, w: Float): CachedEdge {
     val style = Stroke(width = w)
     val half = w / 2f
-    fun paint(draw: (Color) -> Unit, drawBrush: (Brush) -> Unit) {
-        if (brush != null) drawBrush(brush) else if (color != null && color.alpha > 0f) draw(color)
-    }
-    when (outline) {
+    return when (outline) {
         is Outline.Rectangle -> {
             val r = outline.rect
-            paint(
-                { drawRect(it, Offset(r.left + half, r.top + half), Size(r.width - w, r.height - w), style = style) },
-                { drawRect(it, Offset(r.left + half, r.top + half), Size(r.width - w, r.height - w), style = style) },
-            )
+            CachedEdge.RectEdge(Offset(r.left + half, r.top + half), Size(r.width - w, r.height - w), style)
         }
         is Outline.Rounded -> {
             val r = outline.roundRect
             val corner = CornerRadius((r.topLeftCornerRadius.x - half).coerceAtLeast(0f), (r.topLeftCornerRadius.y - half).coerceAtLeast(0f))
-            val at = Offset(r.left + half, r.top + half)
-            val sz = Size(r.width - w, r.height - w)
-            paint({ drawRoundRect(it, at, sz, corner, style) }, { drawRoundRect(it, at, sz, corner, style = style) })
+            CachedEdge.RoundedEdge(Offset(r.left + half, r.top + half), Size(r.width - w, r.height - w), corner, style)
         }
-        is Outline.Generic -> paint({ drawPath(outline.path, it, style = style) }, { drawPath(outline.path, it, style = style) })
+        is Outline.Generic -> CachedEdge.PathEdge(outline.path, style)
     }
 }
 
@@ -94,10 +118,29 @@ fun Modifier.hairBorder(color: Color, shape: Shape): Modifier = this.drawWithCac
             if (path != null && color.alpha > 0f) drawPath(path, color)
         }
     } else {
-        val outline = if (size.width < 4f || size.height < 4f) null else shape.createOutline(size, layoutDirection, this)
+        val edge = if (size.width < 4f || size.height < 4f) null else cacheEdge(shape.createOutline(size, layoutDirection, this), w)
         onDrawWithContent {
             drawContent()
-            if (outline != null) strokeEdge(outline, color, null, w)
+            edge?.draw(this, color)
+        }
+    }
+}
+
+/** Draw-phase color variant of [hairBorder] so hover/focus color animations never trigger recomposition. */
+fun Modifier.hairBorder(shape: Shape, color: () -> Color): Modifier = this.drawWithCache {
+    val w = maxOf(1f, EdgeStyle.width * 1.dp.toPx())
+    if (EdgeStyle.mode == "ring") {
+        val path = ring(size, shape, layoutDirection, this, w)
+        onDrawWithContent {
+            drawContent()
+            val c = color()
+            if (path != null && c.alpha > 0f) drawPath(path, c)
+        }
+    } else {
+        val edge = if (size.width < 4f || size.height < 4f) null else cacheEdge(shape.createOutline(size, layoutDirection, this), w)
+        onDrawWithContent {
+            drawContent()
+            if (edge != null) edge.draw(this, color())
         }
     }
 }
@@ -113,10 +156,10 @@ fun Modifier.hairBorder(brush: Brush, shape: Shape): Modifier = this.drawWithCac
             if (path != null) drawPath(path, brush)
         }
     } else {
-        val outline = if (size.width < 4f || size.height < 4f) null else shape.createOutline(size, layoutDirection, this)
+        val edge = if (size.width < 4f || size.height < 4f) null else cacheEdge(shape.createOutline(size, layoutDirection, this), w)
         onDrawWithContent {
             drawContent()
-            if (outline != null) strokeEdge(outline, null, brush, w)
+            edge?.draw(this, brush)
         }
     }
 }

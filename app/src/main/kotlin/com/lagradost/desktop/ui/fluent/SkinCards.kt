@@ -87,8 +87,8 @@ fun SkinPosterCard(
     val showInfo by remember { derivedStateOf { infoState.value > 0.01f } }
     val owned = item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard
     var status by remember(item.url) { mutableStateOf(WatchType.NONE) }
-    LaunchedEffect(item.url, hovered) {
-        if (hovered && owned) {
+    if (hovered && owned) {
+        LaunchedEffect(item.url) {
             status = withContext(Dispatchers.IO) {
                 runCatching { CardLibrary.status(item) }.getOrDefault(WatchType.NONE)
             }
@@ -190,7 +190,7 @@ private fun toggleList(item: SearchResponse, saved: Boolean, onResult: ((Boolean
 fun SkinCircleButton(glyph: String, tooltip: String, onClick: () -> Unit, modifier: Modifier = Modifier, size: Dp = 40.dp, filled: Boolean = false) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val fill by animateColorAsState(
+    val fillState = animateColorAsState(
         when {
             filled -> if (hovered) Color.White.copy(alpha = 0.85f) else Color.White
             hovered -> Color(0x99000000)
@@ -200,7 +200,7 @@ fun SkinCircleButton(glyph: String, tooltip: String, onClick: () -> Unit, modifi
     )
     Tooltip(tooltip) {
         Box(
-            modifier.size(size).background(fill, CircleShape)
+            modifier.size(size).clip(CircleShape).drawBehind { drawCircle(fillState.value) }
                 .let { if (filled) it else it.border(1.5.dp, if (hovered) Color.White else Color(0x99FFFFFF), CircleShape) }
                 .fluentClickable(source, true, CircleShape, Role.Button, onClick),
             contentAlignment = Alignment.Center,

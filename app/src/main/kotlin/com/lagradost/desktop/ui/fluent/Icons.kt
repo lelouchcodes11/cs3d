@@ -131,6 +131,13 @@ object Icons {
     const val Thumbnail = ""
 }
 
+private val iconStyleCache = java.util.concurrent.ConcurrentHashMap<Pair<Float, androidx.compose.ui.text.font.FontFamily>, TextStyle>()
+
+private fun iconTextStyle(size: Dp, family: androidx.compose.ui.text.font.FontFamily): TextStyle =
+    iconStyleCache.computeIfAbsent(size.value to family) { (sz, fam) ->
+        TextStyle(fontFamily = fam, fontSize = sz.sp, lineHeight = sz.sp)
+    }
+
 /** One glyph of [FluentFonts.icons] centred in a square of [size] */
 @Composable
 fun Icon(
@@ -141,15 +148,12 @@ fun Icon(
 ) {
     // an arrow that points the way of reading (back, forward, the chevrons of a list row) points the other way in a right-to-left language
     val mirror = glyph in Icons.pointing && androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val style = iconTextStyle(size, FluentFonts.icons)
     Box(if (mirror) modifier.size(size).graphicsLayer { scaleX = -1f } else modifier.size(size), contentAlignment = Alignment.Center) {
         BasicText(
             if (FluentFonts.segoeIcons) glyph else Icons.portable(glyph),
-            style = TextStyle(
-                fontFamily = FluentFonts.icons,
-                fontSize = size.value.sp,
-                lineHeight = size.value.sp,
-                color = tint,
-            ),
+            style = style,
+            color = { tint },
             softWrap = false,
         )
     }

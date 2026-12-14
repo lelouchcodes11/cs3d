@@ -28,7 +28,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -58,8 +58,6 @@ fun barHasSearchBox(): Boolean =
 @Composable
 fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur: () -> Unit = {}, onDone: () -> Unit = {}) {
     val vm = appVm<SearchViewModel>()
-    val suggestions by vm.searchSuggestions.observeAsState()
-    val history by vm.currentHistory.observeAsState()
     var focused by remember { mutableStateOf(false) }
     val hadFocus = remember { booleanArrayOf(false) }
     val text = ShellState.searchText
@@ -72,14 +70,23 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
         }
     }
 
-    // Navigation also changes the title bar text. Only an active input needs
-    // suggestions, and only an empty input displays recent searches.
-    if (focused && !warming) {
+    // Navigation also changes the title bar text. Only an active input observes
+    // suggestions and recent searches, so unfocused search updates never recompose the TopBar.
+    val rows: List<Pair<String, Boolean>> = if (focused && !warming) {
+        val suggestions by vm.searchSuggestions.observeAsState()
+        val history by vm.currentHistory.observeAsState()
         LaunchedEffect(text) {
             vm.fetchSuggestions(text)
             if (text.isEmpty()) vm.updateHistory()
         }
         DisposableEffect(vm) { onDispose { vm.clearSuggestions() } }
+        when {
+            text.length >= 2 -> suggestions.orEmpty().take(8).map { it to false }
+            text.isEmpty() -> history.orEmpty().take(6).map { it.searchText to true }
+            else -> emptyList()
+        }
+    } else {
+        emptyList()
     }
 
     fun submit(q: String) {
@@ -89,13 +96,6 @@ fun GlobalSearchBox(modifier: Modifier = Modifier, only: String? = null, onBlur:
         vm.clearSuggestions()
         Navigator.search(query, only)
         onDone()
-    }
-
-    val rows: List<Pair<String, Boolean>> = when {
-        !focused || warming -> emptyList()
-        text.length >= 2 -> suggestions.orEmpty().take(8).map { it to false }
-        text.isEmpty() -> history.orEmpty().take(6).map { it.searchText to true }
-        else -> emptyList()
     }
 
     GlobalSearchField(
@@ -138,7 +138,7 @@ internal fun GlobalSearchField(
         }
     }
 
-    Box(modifier.onGloballyPositioned { anchorWidthPx = it.size.width }) {
+    Box(modifier.onSizeChanged { anchorWidthPx = it.width }) {
         TextBox(
             value = text,
             onValueChange = onTextChange,

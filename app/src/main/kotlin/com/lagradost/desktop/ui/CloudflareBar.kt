@@ -47,23 +47,36 @@ import kotlinx.coroutines.delay
  *   an actionable recovery pill with Retry now, Open Settings / Settings, and Dismiss controls.
  * Never shows over the player or the setup wizard.
  */
+private val SUPPRESSED_CF_PHASES = setOf(CloudflareGate.Phase.WINDOW_OPEN, CloudflareGate.Phase.COMPLETING)
+
 @Composable
 fun CloudflareSolveBar() {
     val c = Fluent.colors
     val solves = CloudflareGate.solves
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(solves.size) {
-        while (solves.isNotEmpty()) {
-            now = System.currentTimeMillis()
-            delay(400)
+    // One-shot wakeup at the earliest pending solve's 10s show threshold instead of polling every 400 ms forever.
+    val solveSnapshot = solves.toList()
+    LaunchedEffect(solveSnapshot) {
+        while (true) {
+            val t = System.currentTimeMillis()
+            now = t
+            val nextRemaining = solveSnapshot
+                .map { (it.startedAt + 10_001L) - t }
+                .filter { it > 0L }
+                .minOrNull() ?: break
+            delay(nextRemaining)
         }
     }
-    val route = com.lagradost.desktop.core.Navigator.current.route
-    val quietHere = route is com.lagradost.desktop.core.Route.Player || route is com.lagradost.desktop.core.Route.Setup
+    val quietHere by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val r = com.lagradost.desktop.core.Navigator.current.route
+            r is com.lagradost.desktop.core.Route.Player || r is com.lagradost.desktop.core.Route.Setup
+        }
+    }
     val suppressed = quietHere || CloudflareGate.suppressesProgressChip || com.lagradost.desktop.net.CheckWindow.showing
-    val waiting = if (suppressed) emptyList() else solves.toList().filter { solve ->
+    val waiting = if (suppressed) emptyList() else solveSnapshot.filter { solve ->
         now - solve.startedAt > 10_000 &&
-            CloudflareGate.phaseOf(solve.host) !in setOf(CloudflareGate.Phase.WINDOW_OPEN, CloudflareGate.Phase.COMPLETING)
+            CloudflareGate.phaseOf(solve.host) !in SUPPRESSED_CF_PHASES
     }
     val activeNotice = if (suppressed) null else CloudflareGate.activeNotice
     // keep the last text / notice while the chip fades away

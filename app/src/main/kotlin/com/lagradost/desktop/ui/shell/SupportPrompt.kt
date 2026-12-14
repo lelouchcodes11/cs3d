@@ -97,10 +97,12 @@ object SupportPrompt {
     /** Called from the shell: waits for a quiet moment and shows the window when it is due */
     @Composable
     fun Effect() {
-        val route = Navigator.current.route
-        LaunchedEffect(route) {
-            if (route is Route.Player || route is Route.Setup) {
-                dismiss()
+        LaunchedEffect(Unit) {
+            androidx.compose.runtime.snapshotFlow {
+                val r = Navigator.current.route
+                r is Route.Player || r is Route.Setup
+            }.collect { quiet ->
+                if (quiet) dismiss()
             }
         }
 

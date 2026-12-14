@@ -343,18 +343,20 @@ fun ExtensionsScreen() {
                                     val cards = snapshot.cards
                                     val columns = ((this@BoxWithConstraints.maxWidth - (if (compact) 250.dp else 320.dp) - 44.dp) / 410.dp).toInt().coerceIn(1, 3)
                                     val rows = remember(cards, columns) { cards.chunked(columns) }
+                                    val rowKeys = remember(rows) { rows.map { r -> r.joinToString("|") { it.key } } }
+                                    val selectedRepoList = remember(repo) { repo?.let(::listOf) ?: emptyList() }
                                     key(sel) {
                                         val listState = remember(sel) { listStates.getOrPut(sel) { LazyListState() } }
                                         Box(Modifier.fillMaxSize()) {
                                             FluentScrollbar(listState)
                                             LazyColumn(Modifier.fillMaxSize().smoothWheel(listState), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 32.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current, end = 12.dp)) {
-                                                items(rows.size, key = { i -> rows[i].joinToString("|") { it.key } }) { i ->
+                                                items(rows.size, key = { i -> rowKeys[i] }, contentType = { "plugin-row" }) { i ->
                                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                                         rows[i].forEach { card ->
                                                             Box(Modifier.weight(1f)) {
                                                                 PluginCard(
                                                                     card = card,
-                                                                    repos = repo?.let { listOf(it) } ?: emptyList(),
+                                                                    repos = selectedRepoList,
                                                                     local = sel == INSTALLED,
                                                                     actionController = actionController,
                                                                     actionScope = actionScope,
@@ -515,9 +517,12 @@ private fun PluginCard(
     val item = card.item
     val p = item.pluginWrapper.plugin
     val shape = RoundedCornerShape(FluentShapes.card)
-    val settingsScope = rememberCoroutineScope()
-    val repoList = if (repos.isEmpty()) listOf(item.pluginWrapper.repositoryData) else repos
-    val cardBusy = actionController.isCardBusy(card.key)
+    val repoList = remember(repos, item.pluginWrapper.repositoryData) {
+        if (repos.isEmpty()) listOf(item.pluginWrapper.repositoryData) else repos
+    }
+    val cardBusy by remember(card.key, actionController) {
+        androidx.compose.runtime.derivedStateOf { actionController.isCardBusy(card.key) }
+    }
     val syncData = card.syncData
     val runs = when {
         !item.isDownloaded -> ""
@@ -603,7 +608,7 @@ private fun PluginCard(
             val instance = (PluginManager.urlPlugins[p.url] ?: PluginManager.plugins[p.url]) as? Plugin
             if (instance?.openSettings != null) {
                 try { instance.openSettings?.invoke(ctx) } catch (t: Throwable) { logError(t); Toasts.show("Could not open settings: ${t.message}", true) }
-            } else if (card.sandboxedPath != null) settingsScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            } else if (card.sandboxedPath != null) actionScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 if (!com.lagradost.desktop.isolate.Isolation.openSettings(ctx, card.sandboxedPath)) Toasts.show("Could not open the settings of ${p.name}", true)
             }
         }, tooltip = "Extension settings", kind = ButtonKind.Standard, size = 34.dp)

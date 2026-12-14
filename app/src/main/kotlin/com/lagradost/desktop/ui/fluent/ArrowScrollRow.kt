@@ -22,7 +22,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -41,14 +42,14 @@ fun ArrowScrollRow(
 ) {
     val state = rememberScrollState()
     val scope = rememberCoroutineScope()
-    var width by remember { mutableIntStateOf(1) }
+    val widthRef = remember { IntArray(1) { 1 } }
     val dragState = rememberDraggableState { delta -> state.dispatchRawDelta(-delta) }
     val back = state.canScrollBackward
     val forward = state.canScrollForward
     Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.alpha(if (back) 1f else 0.3f)) { ChevronButton(Icons.ChevronLeft) { if (back) scope.launch { state.animateScrollBy(-width * 0.7f) } } }
+        Box(Modifier.graphicsLayer { alpha = if (back) 1f else 0.3f; compositingStrategy = CompositingStrategy.ModulateAlpha }) { ChevronButton(Icons.ChevronLeft) { if (back) scope.launch { state.animateScrollBy(-widthRef[0] * 0.7f) } } }
         Row(
-            Modifier.weight(1f).onSizeChanged { width = it.width }
+            Modifier.weight(1f).onSizeChanged { widthRef[0] = it.width.coerceAtLeast(1) }
                 .draggable(
                     dragState, Orientation.Horizontal,
                     onDragStopped = { velocity ->
@@ -67,6 +68,6 @@ fun ArrowScrollRow(
             verticalAlignment = Alignment.CenterVertically,
             content = content,
         )
-        Box(Modifier.alpha(if (forward) 1f else 0.3f)) { ChevronButton(Icons.ChevronRight) { if (forward) scope.launch { state.animateScrollBy(width * 0.7f) } } }
+        Box(Modifier.graphicsLayer { alpha = if (forward) 1f else 0.3f; compositingStrategy = CompositingStrategy.ModulateAlpha }) { ChevronButton(Icons.ChevronRight) { if (forward) scope.launch { state.animateScrollBy(widthRef[0] * 0.7f) } } }
     }
 }

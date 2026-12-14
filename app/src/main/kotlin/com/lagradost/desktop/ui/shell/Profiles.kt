@@ -72,11 +72,23 @@ object ProfileLooks {
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
     private fun key(keyIndex: Int) = "desktop_profile_look/$keyIndex"
     private const val LEGACY_DEFAULT = "Character|0|smile"
+    private val cache = java.util.concurrent.ConcurrentHashMap<Pair<Int, Boolean>, Pair<String?, ProfileLook>>()
 
     /** What is saved for the profile; a profile with no choice yet gets a cool show icon by default */
     fun get(account: DataStoreHelper.Account): ProfileLook {
         version
         val raw = runCatching { prefs().getString(key(account.keyIndex), null) }.getOrNull()
+        val hasCustom = account.customImage != null
+        val cacheKey = account.keyIndex to hasCustom
+        cache[cacheKey]?.let { (cachedRaw, cachedLook) ->
+            if (cachedRaw == raw) return cachedLook
+        }
+        val parsed = parse(account.keyIndex, hasCustom, raw)
+        cache[cacheKey] = raw to parsed
+        return parsed
+    }
+
+    private fun parse(keyIndex: Int, hasCustom: Boolean, raw: String?): ProfileLook {
         if (raw != null && raw != LEGACY_DEFAULT) {
             val p = raw.split('|')
             val style = AvatarStyle.entries.firstOrNull { it.name == p.getOrNull(0) }
@@ -85,19 +97,19 @@ object ProfileLooks {
                 return ProfileLook(style, p.getOrNull(1)?.toIntOrNull() ?: 0, charId)
             }
             if (style == AvatarStyle.Icon || ProfileIconCatalog.find(charId) != null) {
-                val icon = ProfileIconCatalog.find(charId) ?: ProfileIconCatalog.defaultFor(account.keyIndex)
+                val icon = ProfileIconCatalog.find(charId) ?: ProfileIconCatalog.defaultFor(keyIndex)
                 return ProfileLook(AvatarStyle.Icon, 0, icon.id)
             }
             val av = animatedAvatar(charId)
             if (av != null) {
                 return ProfileLook(AvatarStyle.Animated, p.getOrNull(1)?.toIntOrNull() ?: av.bg, av.id)
             }
-            val cool = ProfileIconCatalog.defaultFor(account.keyIndex)
+            val cool = ProfileIconCatalog.defaultFor(keyIndex)
             return ProfileLook(AvatarStyle.Icon, 0, cool.id)
         }
         // no choice yet: a picture of its own stays; otherwise the profile gets one of The Classics by default (Scarlet Chilleez for keyIndex 0)
-        if (account.customImage == null) {
-            val cool = ProfileIconCatalog.defaultFor(account.keyIndex)
+        if (!hasCustom) {
+            val cool = ProfileIconCatalog.defaultFor(keyIndex)
             return ProfileLook(AvatarStyle.Icon, 0, cool.id)
         }
         return ProfileLook(AvatarStyle.Picture, 0, "")
@@ -106,12 +118,14 @@ object ProfileLooks {
     fun set(keyIndex: Int, look: ProfileLook) {
         val raw = "${look.style.name}|${look.palette}|${look.character}"
         runCatching { prefs().edit().putString(key(keyIndex), if (raw == LEGACY_DEFAULT) "$raw|chosen" else raw).apply() }
+        cache.keys.removeIf { it.first == keyIndex }
         version++
     }
 
     /** Forgets the look of a deleted profile (a new profile that gets the same number must not inherit it) */
     fun remove(keyIndex: Int) {
         runCatching { prefs().edit().remove(key(keyIndex)).apply() }
+        cache.keys.removeIf { it.first == keyIndex }
         version++
     }
 }
@@ -426,7 +440,10 @@ internal fun avatarGridColumns(availableWidth: Dp, itemSize: Dp, spacing: Dp): I
 @Composable
 private fun ProfileIconTile(icon: ProfileIcon, tileSize: Dp, draft: ProfileDraft) {
     val c = Fluent.colors
-    val on = draft.style == AvatarStyle.Icon && draft.custom == null && draft.character == icon.id
+    val on by remember(icon.id, draft) {
+        androidx.compose.runtime.derivedStateOf { draft.style == AvatarStyle.Icon && draft.custom == null && draft.character == icon.id }
+    }
+    val look = remember(icon.id) { ProfileLook(AvatarStyle.Icon, 0, icon.id) }
     Tooltip("${icon.name} (${icon.category})") {
         Box(
             Modifier.size(tileSize).clip(CircleShape)
@@ -437,7 +454,7 @@ private fun ProfileIconTile(icon: ProfileIcon, tileSize: Dp, draft: ProfileDraft
                     draft.custom = null
                 },
         ) {
-            ProfileAvatar(null, tileSize, look = ProfileLook(AvatarStyle.Icon, 0, icon.id))
+            ProfileAvatar(null, tileSize, look = look)
         }
     }
 }
@@ -445,9 +462,13 @@ private fun ProfileIconTile(icon: ProfileIcon, tileSize: Dp, draft: ProfileDraft
 @Composable
 private fun AnimatedAvatarTile(av: AnimatedAvatar, tooltip: String, draft: ProfileDraft) {
     val c = Fluent.colors
-    val on = draft.style == AvatarStyle.Animated && draft.custom == null && draft.character == av.id
+    val on by remember(av.id, draft) {
+        androidx.compose.runtime.derivedStateOf { draft.style == AvatarStyle.Animated && draft.custom == null && draft.character == av.id }
+    }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
+    val palette = if (on) draft.palette else av.bg
+    val look = remember(av.id, palette) { ProfileLook(AvatarStyle.Animated, palette, av.id) }
     Tooltip(tooltip) {
         Box(
             Modifier.size(58.dp).clip(CircleShape)
@@ -459,7 +480,7 @@ private fun AnimatedAvatarTile(av: AnimatedAvatar, tooltip: String, draft: Profi
                     draft.custom = null
                 },
         ) {
-            ProfileAvatar(null, 58.dp, look = ProfileLook(AvatarStyle.Animated, if (on) draft.palette else av.bg, av.id), animated = false, playing = hovered)
+            ProfileAvatar(null, 58.dp, look = look, animated = false, playing = hovered)
         }
     }
 }

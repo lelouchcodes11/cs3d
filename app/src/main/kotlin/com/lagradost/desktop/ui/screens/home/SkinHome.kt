@@ -113,9 +113,11 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
             HeroBackdrop(item, art[item.url]?.backdrop, scroll, scrims = false, fadeStart = 0.5f, tmdbPending = art.isPending(item.url))
         }
         // the shade that keeps the white text readable: dark at the left, clear at the right
-        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.66f), 0.5f to Color.Black.copy(alpha = 0.2f), 0.85f to Color.Transparent)))
+        val hScrim = remember { Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.66f), 0.5f to Color.Black.copy(alpha = 0.2f), 0.85f to Color.Transparent) }
+        val vScrim = remember(c.bg) { Brush.verticalGradient(0.62f to Color.Transparent, 1f to c.bg) }
+        Box(Modifier.fillMaxSize().background(hScrim))
         // ... which does not stop at the billboard's foot with a visible edge: the page colour takes over there
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.62f to Color.Transparent, 1f to c.bg)))
+        Box(Modifier.fillMaxSize().background(vScrim))
         AnimatedContent(
             current,
             modifier = Modifier.fillMaxSize().graphicsLayer { val s = scroll().coerceAtMost(height.toPx()); translationY = s * 0.18f; alpha = (1f - s / (height.toPx() * 0.5f)).coerceIn(0f, 1f) },

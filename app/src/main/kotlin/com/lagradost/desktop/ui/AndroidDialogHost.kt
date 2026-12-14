@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
@@ -71,8 +72,8 @@ fun AndroidDialogHost(dialog: Dialog) {
 
     var shown by remember(dialog) { mutableStateOf(false) }
     LaunchedEffect(dialog) { shown = true }
-    val appear by animateFloatAsState(if (shown) 1f else 0f)
-    if (dialog is com.lagradost.desktop.isolate.CheckDialog) { CheckFrame(dialog, appear); return }
+    val appearState = animateFloatAsState(if (shown) 1f else 0f)
+    if (dialog is com.lagradost.desktop.isolate.CheckDialog) { CheckFrame(dialog, appearState); return }
 
     // Decor size follows the window layout (MATCH_PARENT fills the available width)
     val fillWidth = layoutWidth == ViewGroup.LayoutParams.MATCH_PARENT || isSheet || isAlert
@@ -85,7 +86,10 @@ fun AndroidDialogHost(dialog: Dialog) {
 
     BoxWithConstraints(
         Modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = dim * appear))
+            .drawBehind {
+                val a = dim * appearState.value
+                if (a > 0f) drawRect(Color.Black.copy(alpha = a))
+            }
             .pointerInput(dialog) { detectTapGestures { dialog.onTouchOutside() } },
     ) {
         val alignment = alignmentFor(gravity)
@@ -105,12 +109,12 @@ fun AndroidDialogHost(dialog: Dialog) {
         // CNCVerse) is the whole app window: shrunk into a clipped, padded box its shade showed as a black rectangle around the card
         val fullScreen = layoutWidth == ViewGroup.LayoutParams.MATCH_PARENT && layoutHeight == ViewGroup.LayoutParams.MATCH_PARENT && !isSheet && !isAlert
         var box: Modifier = Modifier.align(alignment)
-        if (fullScreen) box = box.fillMaxSize().alpha(appear)
+        if (fullScreen) box = box.fillMaxSize().graphicsLayer { alpha = appearState.value }
         else {
         if (!isSheet) box = box.padding(16.dp)
         box = if (width != null) box.width(width) else box.widthIn(min = min(maxW - 32.dp, 280.dp), max = min(maxW - 32.dp, 640.dp))
         box = box.heightIn(max = if (layoutHeight == ViewGroup.LayoutParams.MATCH_PARENT) maxHeight else maxHeight - (if (isSheet) 48.dp else 32.dp))
-            .alpha(appear)
+            .graphicsLayer { alpha = appearState.value }
             .clip(shape)
         }
         box = box
@@ -124,7 +128,7 @@ fun AndroidDialogHost(dialog: Dialog) {
         // a dialog laid out for a phone screen (no scrolling view of its own, such as the donation dialogs of the Phisher and CNCVerse
         // extensions) can be taller than the window: it scrolls inside it, so its lower buttons stay reachable
         // (bottom sheets too: StreamHubOne's "Scraping & Video" sheet is a phone-tall column, its lower half was cut off by the window)
-        val scrolls = wantH != ViewGroup.LayoutParams.MATCH_PARENT && !hasScrollingView(decor)
+        val scrolls = remember(dialog, wantH) { wantH != ViewGroup.LayoutParams.MATCH_PARENT && !hasScrollingView(decor) }
         // a page in a dialog (an extension's Cloudflare check) that has no Cancel of its own gets a row with one under it: the user can always close
         // it while it works (not on top of the page: the web view is a layer of its own that Compose cannot draw over)
         val needsCancel = remember(dialog) { CloudflareGate.hasWebView(decor) && CloudflareGate.findCancel(decor) == null }
@@ -174,7 +178,7 @@ private fun hasScrollingView(view: android.view.View): Boolean {
  * and under it the site with a working ring and Cancel. Escape and a click on Cancel end it (the extension is told it was cancelled).
  */
 @Composable
-private fun CheckFrame(dialog: com.lagradost.desktop.isolate.CheckDialog, appear: Float) {
+private fun CheckFrame(dialog: com.lagradost.desktop.isolate.CheckDialog, appearState: androidx.compose.runtime.State<Float>) {
     val c = com.lagradost.desktop.ui.fluent.Fluent.colors
     val type = com.lagradost.desktop.ui.fluent.Fluent.type
     val decor = dialog.getWindow().getDecorView()
@@ -185,20 +189,25 @@ private fun CheckFrame(dialog: com.lagradost.desktop.isolate.CheckDialog, appear
     // the site of the page, read again now and then (the check moves from the challenge address to the site)
     var site by remember(dialog) { mutableStateOf("") }
     LaunchedEffect(dialog) {
-        while (true) {
+        while (!dialog.passed) {
             site = runCatching { java.net.URI(dialog.url() ?: "").host?.removePrefix("www.") }.getOrNull().orEmpty()
             kotlinx.coroutines.delay(1000)
         }
     }
     BoxWithConstraints(
-        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.6f * appear)).pointerInput(dialog) { detectTapGestures { } },
+        Modifier.fillMaxSize()
+            .drawBehind {
+                val a = 0.6f * appearState.value
+                if (a > 0f) drawRect(Color.Black.copy(alpha = a))
+            }
+            .pointerInput(dialog) { detectTapGestures { } },
         contentAlignment = Alignment.Center,
     ) {
         val cardW = min(maxWidth - 48.dp, 760.dp)
         val pageH = min(maxHeight - 190.dp, 640.dp).coerceAtLeast(220.dp)
         val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.overlay)
         androidx.compose.foundation.layout.Column(
-            Modifier.width(cardW).alpha(appear).clip(shape).background(c.flyout, shape).padding(20.dp),
+            Modifier.width(cardW).graphicsLayer { alpha = appearState.value }.clip(shape).background(c.flyout, shape).padding(20.dp),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp),
         ) {
             androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(14.dp)) {

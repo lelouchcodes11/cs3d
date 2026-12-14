@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -355,9 +356,9 @@ private fun CategoryTile(title: String, about: String, glyph: String, tint: Colo
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(FluentShapes.card)
-    val fill by androidx.compose.animation.animateColorAsState(if (hovered) c.cardHover else c.card, FluentMotion.tweenStd(FluentMotion.FAST), label = "tileFill")
+    val fillState = androidx.compose.animation.animateColorAsState(if (hovered) c.cardHover else c.card, FluentMotion.tweenStd(FluentMotion.FAST), label = "tileFill")
     Row(
-        modifier.heightIn(min = 84.dp).clip(shape).background(fill, shape).hairBorder(if (hovered) c.hoverEdge else c.stroke, shape)
+        modifier.heightIn(min = 84.dp).clip(shape).drawBehind { drawRect(fillState.value) }.hairBorder(if (hovered) c.hoverEdge else c.stroke, shape)
             .fluentClickable(source, true, shape, Role.Button, onClick).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -479,10 +480,10 @@ private fun CategoryRow(title: String, glyph: String, tint: Color, selected: Boo
     val hovered by source.collectIsHoveredAsState()
     // the selected page is a lit pill like the one in the top bar (no blue edge mark)
     val shape = FluentShapes.pill
-    val fill by androidx.compose.animation.animateColorAsState(if (selected) c.controlHover else if (hovered) c.subtleHover else Color.Transparent, FluentMotion.tweenStd(FluentMotion.FAST), label = "settingsNavFill")
+    val fillState = androidx.compose.animation.animateColorAsState(if (selected) c.controlHover else if (hovered) c.subtleHover else Color.Transparent, FluentMotion.tweenStd(FluentMotion.FAST), label = "settingsNavFill")
     Row(
         Modifier.padding(vertical = 1.dp).fillMaxWidth().heightIn(min = 40.dp).clip(shape)
-            .background(fill, shape)
+            .drawBehind { val col = fillState.value; if (col.alpha > 0f) drawRect(col) }
             .fluentClickable(source, true, shape, Role.Tab, onClick).padding(end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

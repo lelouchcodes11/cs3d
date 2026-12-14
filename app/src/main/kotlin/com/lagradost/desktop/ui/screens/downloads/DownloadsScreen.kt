@@ -233,7 +233,7 @@ fun DownloadsScreen() {
                         com.lagradost.desktop.ui.fluent.Button("Browse titles", { com.lagradost.desktop.core.Navigator.goTab(com.lagradost.desktop.core.Tab.Home) }, kind = com.lagradost.desktop.ui.fluent.ButtonKind.Accent, icon = Icons.Home, height = 36.dp)
                     }
                 } else LazyColumn(Modifier.fillMaxSize().smoothWheel(listState), state = listState, contentPadding = PaddingValues(start = 36.dp, end = 36.dp, top = 8.dp, bottom = 8.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(items, key = { it.data.id }) { item -> DownloadRow(item, onOpenFolder = { if (it is VisualDownloadCached.Header) folder = it }) }
+                    items(items, key = { it.data.id }, contentType = { it::class }) { item -> DownloadRow(item, onOpenFolder = { if (it is VisualDownloadCached.Header) folder = it }) }
                 }
             }
         }
@@ -374,7 +374,8 @@ private fun rememberEpisodes(item: VisualDownloadCached): List<DownloadObjects.D
         is VisualDownloadCached.Child -> listOf(item.data)
         is VisualDownloadCached.Header -> listOfNotNull(item.child)
     }
-    val list = produceState(start, item.data.id, item.currentBytes) {
+    val totalDownloads = (item as? VisualDownloadCached.Header)?.totalDownloads ?: -1
+    val list = produceState(start, item.data.id, totalDownloads) {
         if (item is VisualDownloadCached.Header && item.data.type.isEpisodeBased()) {
             value = withContext(Dispatchers.IO) {
                 runCatching {

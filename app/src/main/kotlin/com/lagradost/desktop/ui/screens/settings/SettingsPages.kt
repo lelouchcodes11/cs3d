@@ -278,15 +278,22 @@ internal fun aboutGroups(): List<SettingGroup> {
     )
 }
 
+@Volatile
+private var cachedMpvLookup: Triple<Int, String, java.io.File?>? = null
+
 /** Settings > Player > External mpv: the mpv.exe that "Play in mpv" (Preferred video player, episode menu) and "Open in mpv" (player menu) start */
 @Composable
 private fun GroupBuilder.mpvItem() {
     val version = com.lagradost.desktop.player.ExternalPlayers.mpvVersion.intValue // read: the row follows the choice
-    // mpvPath() queries the Windows Registry and stats every PATH folder; resolve it off the UI thread instead of during composition
-    val lookup by androidx.compose.runtime.produceState<Pair<String, java.io.File?>?>(null, version) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    val initial = cachedMpvLookup?.takeIf { it.first == version }?.let { it.second to it.third }
+    // mpvPath() queries the Windows Registry and stats every PATH folder; cache per version and resolve off-EDT
+    val lookup by androidx.compose.runtime.produceState(initial, version) {
+        if (value != null) return@produceState
+        val resolved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             com.lagradost.desktop.player.ExternalPlayers.chosenMpv() to com.lagradost.desktop.player.ExternalPlayers.mpvPath()
         }
+        cachedMpvLookup = Triple(version, resolved.first, resolved.second)
+        value = resolved
     }
     val chosen = lookup?.first.orEmpty()
     val found = lookup?.second

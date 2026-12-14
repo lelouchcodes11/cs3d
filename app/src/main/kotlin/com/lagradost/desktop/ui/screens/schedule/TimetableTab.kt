@@ -42,9 +42,11 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -144,9 +146,10 @@ internal fun rememberTimetable(active: Boolean = true): TimetableState {
         state.loaded = result
         state.loadedRefresh = state.refresh
     }
-    // the clock moves: "in 12 min" and the now line stay right while the page is open (paused when unfocused/minimized)
+    // the clock moves: "in 12 min" and the now line stay right while the page is open (paused when inactive/unfocused/minimized)
     val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
-    LaunchedEffect(state, timersActive) {
+    LaunchedEffect(state, active, timersActive) {
+        if (!active) return@LaunchedEffect
         state.nowMs = System.currentTimeMillis()
         LocalDate.now(zone).takeIf { it != state.first }?.let { newDay ->
             today = newDay
@@ -177,32 +180,32 @@ internal fun LazyListScope.timetable(t: TimetableState, width: Dp, list: LazyLis
     val show = t.activeShow()
     val byDay = t.byDay
 
-    stickyHeader(key = "days") { StickyDays(t, list) { d -> if (result == null) null else byDay[d]?.size ?: 0 } }
+    stickyHeader(key = "days", contentType = "days") { StickyDays(t, list) { d -> if (result == null) null else byDay[d]?.size ?: 0 } }
 
     val day = t.first.plusDays(t.selected.toLong())
     val list = byDay[day].orEmpty()
     when {
         result == null -> {
-            item(key = "loading") {
+            item(key = "loading", contentType = "loading") {
                 Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     repeat(4) { Box(Modifier.fillMaxWidth().height(92.dp).clip(RoundedCornerShape(FluentShapes.card)).shimmer()) }
                 }
             }
         }
-        result.isFailure -> item(key = "failed") {
+        result.isFailure -> item(key = "failed", contentType = "failed") {
             EmptyState(Icons.Warning, "The timetable could not be loaded", result.exceptionOrNull()?.message ?: "Check the connection and try again.") {
                 Button("Try again", { t.refresh++ }, kind = ButtonKind.Accent, icon = Icons.Refresh, height = 36.dp)
             }
         }
         else -> {
-            item(key = "dayhead") { DayHeader(t, day, list.size, show) }
+            item(key = "dayhead", contentType = "dayhead") { DayHeader(t, day, list.size, show) }
             if (show == Show.Mine && result.getOrNull().orEmpty().none { it.inList }) {
-                item(key = "nolist") {
+                item(key = "nolist", contentType = "nolist") {
                     FText("Nothing in your library airs this week. \"My list\" needs titles you saved, subscribed to or favourited.", color = Fluent.colors.textSecondary)
                 }
             }
             if (list.isEmpty()) {
-                item(key = "empty") {
+                item(key = "empty", contentType = "empty") {
                     EmptyState(
                         Icons.Calendar, if (show == Show.Mine) "Nothing from your list airs ${dayWord(day, t.first)}" else "Nothing is scheduled ${dayWord(day, t.first)}",
                         if (show != Show.All) "Switch to \"Everything\" to see every show." else "Try another day.",
@@ -237,7 +240,7 @@ private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate
     val bg = Fluent.colors.bg
     // the header is item 2 (title, tabs, days): scrolled past its own place = stuck
     val stuck by remember { derivedStateOf { list.firstVisibleItemIndex > 2 || (list.firstVisibleItemIndex == 2 && list.firstVisibleItemScrollOffset > 0) } }
-    val top by animateDpAsState(if (stuck) TopBarHeight + 6.dp else 0.dp, FluentMotion.tweenStd(160), label = "daysTop")
+    val topState = animateDpAsState(if (stuck) TopBarHeight + 6.dp else 0.dp, FluentMotion.tweenStd(160), label = "daysTop")
     // the page colour behind the days only while they hold the top of the window over the list that scrolls under them (in their own place the page, and its glow, shows through)
     val coverState = androidx.compose.animation.core.animateFloatAsState(if (stuck) 1f else 0f, FluentMotion.tweenStd(160), label = "daysCover")
     Box(
@@ -247,7 +250,14 @@ private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate
                 val cover = coverState.value
                 if (cover > 0.01f) drawRect(coverBrush, alpha = cover)
             }
-        }.padding(top = top, bottom = 18.dp),
+        }.layout { measurable, constraints ->
+            val topPx = topState.value.roundToPx()
+            val bottomPx = 18.dp.roundToPx()
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height + topPx + bottomPx) {
+                placeable.placeRelative(0, topPx)
+            }
+        },
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for (i in 0 until 7) {
@@ -313,17 +323,17 @@ private fun LazyListScope.timeline(t: TimetableState, list: List<AiringSchedule.
     val perRow = ((width - TimeColumn - RailColumn + 12.dp) / (CardMin + 12.dp)).toInt().coerceAtLeast(1)
     if (aired.isNotEmpty()) {
         val open = t.showAired ?: (today && coming.isEmpty())
-        item(key = "fold") { AiredFold(aired.size, open) { t.showAired = !open } }
-        if (open) slots(aired).forEach { (time, items) -> item(key = "aired-$time") { Slot(time, items, true, nowSec, perRow, last = false) } }
+        item(key = "fold", contentType = "fold") { AiredFold(aired.size, open) { t.showAired = !open } }
+        if (open) slots(aired).forEach { (time, items) -> item(key = "aired-$time", contentType = "slot") { Slot(time, items, true, nowSec, perRow, last = false) } }
     }
-    if (today) item(key = "now") { NowLine(t.nowMs) }
+    if (today) item(key = "now", contentType = "now") { NowLine(t.nowMs) }
     val rest = slots(coming)
     if (coming.isEmpty() && today) {
-        item(key = "done") {
+        item(key = "done", contentType = "done") {
             FText("That was the last episode of today.", color = Fluent.colors.textSecondary, modifier = Modifier.padding(start = TimeColumn + RailColumn, top = 6.dp, bottom = 10.dp))
         }
     }
-    rest.forEachIndexed { i, (time, items) -> item(key = "slot-$time") { Slot(time, items, false, nowSec, perRow, last = i == rest.lastIndex) } }
+    rest.forEachIndexed { i, (time, items) -> item(key = "slot-$time", contentType = "slot") { Slot(time, items, false, nowSec, perRow, last = i == rest.lastIndex) } }
 }
 
 /** The episodes of one moment (the same minute) together, in time order */
@@ -364,10 +374,11 @@ private fun NowLine(nowMs: Long) {
 @Composable
 private fun Slot(time: Long, items: List<AiringSchedule.Airing>, aired: Boolean, nowSec: Long, perRow: Int, last: Boolean) {
     val c = Fluent.colors
-    val label = Instant.ofEpochSecond(time).atZone(ZoneId.systemDefault()).format(timeFormat)
+    val label = remember(time) { Instant.ofEpochSecond(time).atZone(ZoneId.systemDefault()).format(timeFormat) }
+    val rows = remember(items, perRow) { items.chunked(perRow) }
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
         Column(Modifier.width(TimeColumn).padding(top = 2.dp)) {
-            FText(label, style = Fluent.type.bodyStrong, color = if (aired) c.textSecondary else c.text, maxLines = 1, softWrap = false)
+            FText(label, style = Fluent.type.bodyStrong, color = if (aired) c.textSecondary else c.text, maxLines = 1, softWrap = false, translate = false)
             if (!aired) FText(countdown(time - nowSec), style = Fluent.type.caption, color = c.accentText, maxLines = 2)
         }
         // the rail: a dot at the time, a line down to the next one
@@ -381,7 +392,7 @@ private fun Slot(time: Long, items: List<AiringSchedule.Airing>, aired: Boolean,
             },
         )
         Column(Modifier.weight(1f).padding(bottom = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items.chunked(perRow).forEach { row ->
+            rows.forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     row.forEach { a -> Box(Modifier.weight(1f)) { EpisodeCard(a, aired) } }
                     repeat(perRow - row.size) { Box(Modifier.weight(1f)) }
@@ -417,17 +428,20 @@ private fun EpisodeCard(a: AiringSchedule.Airing, aired: Boolean) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredWhenStillAsState()
     val shape = RoundedCornerShape(FluentShapes.card)
-    val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(140), label = "epEdge")
+    val edgeState = animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(140), label = "epEdge")
     val liftState = animateFloatAsState(if (hovered) 1.012f else 1f, FluentMotion.tweenStd(140), label = "epLift")
     Row(
         Modifier.fillMaxWidth().height(92.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
             .lightShadow(shape).clip(shape).background(if (hovered) c.cardHover else c.card, shape)
-            .hairBorder(edge, shape)
+            .hairBorder(shape) { edgeState.value }
             .fluentClickable(source, true, shape, Role.Button) { Navigator.search(a.title) }
             .padding(10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.height(72.dp).width(50.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control).alpha(if (aired) 0.6f else 1f)) {
+        Box(
+            Modifier.height(72.dp).width(50.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control)
+                .graphicsLayer { alpha = if (aired) 0.6f else 1f; compositingStrategy = CompositingStrategy.ModulateAlpha },
+        ) {
             RemoteImage(a.cover, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {

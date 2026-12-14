@@ -507,11 +507,18 @@ private const val USER_AWAY_MS = 60_000L
  * 3 seconds every 8 to 15, at 30 frames a second.
  */
 @Composable
-private fun rememberClipTime(seconds: Float?, animated: Boolean, playing: Boolean, seed: Int): State<Float> {
+private fun rememberClipTime(
+    seconds: Float?,
+    animated: Boolean,
+    playing: Boolean,
+    seed: Int,
+    frameDurationsMs: List<Int>? = null,
+): State<Float> {
     val time = remember { mutableFloatStateOf(0f) }
-    val focused = LocalWindowInfo.current.isWindowFocused
-    val allowed = seconds != null && focused && Appearance.motion != Motion.Off && Appearance.profilesMove && (animated || playing)
-    LaunchedEffect(allowed, playing, seconds) {
+    val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+    val active = if (playing) policy.timersActive else policy.continuousAnimationsActive
+    val allowed = seconds != null && active && Appearance.motion != Motion.Off && Appearance.profilesMove && (animated || playing)
+    LaunchedEffect(allowed, playing, seconds, frameDurationsMs) {
         time.floatValue = 0f
         val len = seconds ?: return@LaunchedEffect
         if (!allowed) return@LaunchedEffect
@@ -519,21 +526,30 @@ private fun rememberClipTime(seconds: Float?, animated: Boolean, playing: Boolea
         if (!playing) delay(1200L + rnd.nextInt(4000))
         val since = System.currentTimeMillis()
         while (true) {
-            // at rest while nobody uses the app (no press, wheel or key for a minute): each play draws the whole window about 90 times, and an
-            // app left open on Home spent about a second of processor time a minute on a picture nobody looked at. A delay asks for no frame
-            if (!playing) while (System.currentTimeMillis() - maxOf(com.lagradost.desktop.ui.fluent.InputMode.lastInputAt, since) > USER_AWAY_MS) delay(2_000)
-            // 30 pictures a second, each one frame of the window. It used to wait for every frame of the screen (withFrameNanos) and only change
-            // the picture every 30th of a second: the whole window was drawn at the full refresh rate (144 times a second on a 144 Hz screen) for
-            // the 3-4 s of each play, for a 40 dp picture. A delay asks for no frame; only the new picture does.
-            val start = System.nanoTime()
-            while (true) {
-                val k = (System.nanoTime() - start) / 1e9f
-                if (!playing && k >= len) break
-                time.floatValue = if (len > 0f) k % len else 0f
-                delay(33)
+            // Pause while idle so unattended windows (including an open ProfileEditor) do zero background redraws.
+            while (System.currentTimeMillis() - maxOf(com.lagradost.desktop.ui.fluent.InputMode.lastInputAt, since) > USER_AWAY_MS) delay(2_000)
+            if (frameDurationsMs != null && frameDurationsMs.size > 1) {
+                // Step strictly at the WebP/GIF frame cadence instead of redrawing the window at 30 Hz for unchanged 70-100 ms frames.
+                var elapsedMs = 0
+                for (i in frameDurationsMs.indices) {
+                    time.floatValue = elapsedMs / 1000f
+                    val dur = frameDurationsMs[i].toLong().coerceAtLeast(33L)
+                    delay(dur)
+                    elapsedMs += frameDurationsMs[i]
+                }
+            } else {
+                val start = System.nanoTime()
+                while (true) {
+                    val k = (System.nanoTime() - start) / 1e9f
+                    if (!playing && k >= len) break
+                    time.floatValue = if (len > 0f) k % len else 0f
+                    delay(33)
+                }
             }
-            time.floatValue = 0f
-            if (!playing) delay(8_000L + rnd.nextInt(8_000))
+            if (!playing) {
+                time.floatValue = 0f
+                delay(8_000L + rnd.nextInt(8_000))
+            }
         }
     }
     return time
@@ -568,7 +584,8 @@ fun AnimatedAvatarView(id: String, size: Dp, background: Color, modifier: Modifi
             }
         }
     }
-    val time = rememberClipTime(if (art != null) ART_LOOP else clip?.seconds, animated, playing, seed)
+    val frameDurations = (clip as? CodecClip)?.durationsMs
+    val time = rememberClipTime(if (art != null) ART_LOOP else clip?.seconds, animated, playing, seed, frameDurations)
     Canvas(modifier.size(size)) {
         drawRect(background)
         if (art != null) { drawAvatarArt(art, time.value); return@Canvas }

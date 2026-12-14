@@ -51,19 +51,23 @@ fun FluentMaterialTheme(content: @Composable () -> Unit) {
             labelLarge = b.labelLarge.copy(fontFamily = family), labelMedium = b.labelMedium.copy(fontFamily = family), labelSmall = b.labelSmall.copy(fontFamily = family),
         )
     }
-    val shapes = Shapes(
-        extraSmall = RoundedCornerShape(4.dp), small = RoundedCornerShape(4.dp), medium = RoundedCornerShape(8.dp),
-        large = RoundedCornerShape(8.dp), extraLarge = RoundedCornerShape(8.dp),
-    )
     if (LocalHasSharedInfiniteTransition.current) {
-        MaterialTheme(colorScheme = scheme, typography = typography, shapes = shapes, content = content)
+        MaterialTheme(colorScheme = scheme, typography = typography, shapes = FluentMaterialShapes, content = content)
     } else {
         val transition = rememberInfiniteTransition(label = "GlobalSharedTransition")
         CompositionLocalProvider(
             LocalSharedInfiniteTransition provides transition,
             LocalHasSharedInfiniteTransition provides true,
         ) {
-            MaterialTheme(colorScheme = scheme, typography = typography, shapes = shapes, content = content)
+            MaterialTheme(colorScheme = scheme, typography = typography, shapes = FluentMaterialShapes, content = content)
         }
     }
 }
+
+private val FluentMaterialShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(4.dp),
+    medium = RoundedCornerShape(8.dp),
+    large = RoundedCornerShape(8.dp),
+    extraLarge = RoundedCornerShape(8.dp),
+)

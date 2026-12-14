@@ -21,6 +21,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -59,8 +61,18 @@ fun NavigationPane(
     header: @Composable () -> Unit = {},
     showBack: Boolean = true,
 ) {
-    val width by animateDpAsState(if (expanded) NavPaneOpen.dp else NavPaneCompact.dp, FluentMotion.tweenIn(220))
-    Column(modifier.width(width).fillMaxHeight().padding(vertical = 4.dp).noWindowDrag("pane")) {
+    val widthState = animateDpAsState(if (expanded) NavPaneOpen.dp else NavPaneCompact.dp, FluentMotion.tweenIn(220))
+    Column(
+        modifier
+            .layout { measurable, constraints ->
+                val w = widthState.value.roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
+                val placeable = measurable.measure(constraints.copy(minWidth = w, maxWidth = w))
+                layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
+            }
+            .fillMaxHeight()
+            .padding(vertical = 4.dp)
+            .noWindowDrag("pane"),
+    ) {
         header()
         if (showBack) NavButton(Icons.Back, "", expanded, false, canGoBack, onBack, tooltip = "Back (Alt+Left)")
         if (showMenuButton) NavButton(Icons.Menu, "", expanded, false, true, onToggle, tooltip = if (expanded) "Close navigation" else "Open navigation")
@@ -110,14 +122,23 @@ private fun NavButton(
                     FText(label, Modifier.padding(end = 12.dp), style = if (selected) Fluent.type.bodyStrong else Fluent.type.body, color = if (enabled) c.text else c.textDisabled, maxLines = 1, softWrap = false)
                 }
             }
-            // the indicator grows in when the page is chosen
-            val bar by animateDpAsState(if (selected) 16.dp else 0.dp, FluentMotion.tweenIn(250))
-            if (bar > 0.dp) {
-                Box(
-                    Modifier.align(Alignment.CenterStart).padding(start = 0.dp).size(3.dp, bar)
-                        .background(c.accent, RoundedCornerShape(2.dp)),
-                )
-            }
+            // the indicator grows in when the page is chosen (drawn in draw phase so no recomposition per frame)
+            val barState = animateDpAsState(if (selected) 16.dp else 0.dp, FluentMotion.tweenIn(250))
+            val accent = c.accent
+            Box(
+                Modifier.align(Alignment.CenterStart).size(3.dp, 16.dp).drawBehind {
+                    val h = barState.value.toPx()
+                    if (h > 0.5f) {
+                        val r = 2.dp.toPx()
+                        drawRoundRect(
+                            color = accent,
+                            topLeft = androidx.compose.ui.geometry.Offset(0f, (size.height - h) / 2f),
+                            size = androidx.compose.ui.geometry.Size(size.width, h),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                        )
+                    }
+                },
+            )
         }
     }
     if (tooltip != null) Tooltip(tooltip) { body() } else body()
