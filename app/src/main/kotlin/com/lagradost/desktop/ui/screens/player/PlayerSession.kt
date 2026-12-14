@@ -1123,6 +1123,7 @@ class PlayerSession(
                 lowEndActive = com.lagradost.desktop.ui.fluent.Appearance.light,
                 governorLevel = com.lagradost.desktop.player.PlaybackGovernor.level,
                 released = released,
+                graphicsRestricted = com.lagradost.desktop.platform.Graphics.policy.restricted,
             )
         ) return
         val source = player.thumbSource ?: return
@@ -2798,7 +2799,8 @@ class PlayerSession(
             lowEndActive: Boolean,
             governorLevel: Int,
             released: Boolean,
-        ): Boolean = seekPreviewsOn && !lowEndActive && governorLevel <= 0 && !released
+            graphicsRestricted: Boolean = com.lagradost.desktop.platform.Graphics.policy.restricted,
+        ): Boolean = seekPreviewsOn && !lowEndActive && !graphicsRestricted && governorLevel <= 0 && !released
 
         internal fun shouldPauseSeekThumbs(
             isPlaying: Boolean,

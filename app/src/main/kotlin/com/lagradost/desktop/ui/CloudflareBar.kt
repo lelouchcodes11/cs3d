@@ -35,6 +35,7 @@ import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.ProgressRing
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.hairBorder
 import kotlinx.coroutines.delay
 
@@ -96,7 +97,7 @@ fun CloudflareSolveBar() {
             Row(
                 Modifier
                     .widthIn(max = 460.dp)
-                    .shadow(12.dp, shape, clip = false)
+                    .fluentShadow(12.dp, shape, clip = false)
                     .background(c.flyout, shape)
                     .hairBorder(c.stroke, shape)
                     .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
@@ -162,7 +163,7 @@ internal fun CloudflareRecoveryChip(
     Row(
         Modifier
             .widthIn(max = 680.dp)
-            .shadow(12.dp, shape, clip = false)
+            .fluentShadow(12.dp, shape, clip = false)
             .background(c.flyout, shape)
             .hairBorder(c.stroke, shape)
             .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),

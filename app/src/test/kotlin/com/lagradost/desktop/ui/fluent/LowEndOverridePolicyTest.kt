@@ -259,4 +259,58 @@ class LowEndOverridePolicyTest {
         assertEquals(Upscaler.Anime4kA, currentFull.effectiveUpscaler)
         assertFalse(currentFull.upscalerOverridden)
     }
+
+    @Test
+    fun safeGraphicsForcesLightOverridesAcrossAutoFullAndSmoothWithoutMutatingSavedPrefs() {
+        val prevApi = com.lagradost.desktop.platform.Graphics.api
+        val prevFellBack = com.lagradost.desktop.platform.Graphics.fellBack
+        val prevNote = com.lagradost.desktop.platform.Graphics.note
+        try {
+            Appearance.motionChoice = Motion.Full
+            Appearance.hoverZoom = true
+            Appearance.smoothMotion = true
+            Appearance.seekPreviews = true
+            Appearance.upscaler = Upscaler.Anime4kA
+
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+            for (mode in listOf(PerformanceMode.Auto, PerformanceMode.Full, PerformanceMode.Smooth)) {
+                Appearance.performance = mode
+                assertTrue(com.lagradost.desktop.platform.LowEnd.active(mode), "LowEnd.active must be true for $mode under safe graphics")
+                assertTrue(Appearance.light, "Appearance.light must be true for $mode under safe graphics")
+                assertEquals(mode, Appearance.performance, "Saved Appearance.performance must not be mutated")
+
+                val policy = LowEndOverridePolicy.current(composeAheadDisabledByProperty = false)
+                assertTrue(policy.lowEndActive)
+                assertTrue(policy.forcedBySafeGraphics)
+                assertTrue(policy.shadowsDisabled)
+                assertTrue(policy.offscreenCompositingDisabled)
+                assertTrue(policy.animationsOverridden)
+                assertTrue(policy.hoverZoomOverridden)
+                assertTrue(policy.smoothMotionOverridden)
+                assertTrue(policy.seekPreviewsOverridden)
+                assertTrue(policy.upscalerOverridden)
+                assertEquals(Motion.Reduced, Appearance.motion)
+                assertFalse(Appearance.hoverZoomOn)
+                assertFalse(Appearance.smoothMotionOn)
+                assertFalse(Appearance.seekPreviewsOn)
+            }
+
+            // Saved preferences must remain intact after recovering to Direct3D
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
+            Appearance.performance = PerformanceMode.Full
+            val recovered = LowEndOverridePolicy.current(composeAheadDisabledByProperty = false)
+            assertFalse(recovered.lowEndActive)
+            assertFalse(recovered.forcedBySafeGraphics)
+            assertFalse(recovered.shadowsDisabled)
+            assertFalse(recovered.offscreenCompositingDisabled)
+            assertFalse(recovered.anyOverridden)
+            assertEquals(Motion.Full, Appearance.motionChoice)
+            assertTrue(Appearance.hoverZoom)
+            assertTrue(Appearance.smoothMotion)
+            assertTrue(Appearance.seekPreviews)
+            assertEquals(Upscaler.Anime4kA, Appearance.upscaler)
+        } finally {
+            com.lagradost.desktop.platform.Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
+    }
 }

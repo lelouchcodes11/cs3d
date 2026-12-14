@@ -43,6 +43,7 @@ import com.lagradost.desktop.ui.fluent.ButtonKind
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentShapes
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Icons
@@ -111,7 +112,7 @@ object UpdateUi {
         Row(
             Modifier
                 .widthIn(max = 760.dp).fillMaxWidth()
-                .shadow(18.dp, shape, clip = false)
+                .fluentShadow(18.dp, shape, clip = false)
                 .clip(shape)
                 .background(c.flyout, shape)
                 // the download fills the banner from the left

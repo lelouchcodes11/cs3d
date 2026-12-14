@@ -271,6 +271,28 @@ fun Modifier.cardSurface(shape: androidx.compose.ui.graphics.Shape, hovered: Boo
     return this.background(if (hovered) c.cardHover else c.card, shape)
 }
 
+/** Whether drop shadows are allowed under the active graphics capability policy and Low-end PC mode */
+fun fluentShadowsAllowed(): Boolean =
+    com.lagradost.desktop.platform.Graphics.policy.shadowsAllowed && !Appearance.light
+
+/**
+ * Drop shadow gated by [fluentShadowsAllowed]. Returns [this] unchanged when shadows are disabled
+ * (safe graphics, automatic fallback, or Low-end PC mode) or when [elevation] is non-positive.
+ */
+@Composable
+fun Modifier.fluentShadow(
+    elevation: Dp,
+    shape: androidx.compose.ui.graphics.Shape = androidx.compose.ui.graphics.RectangleShape,
+    clip: Boolean = elevation > 0.dp,
+    ambientColor: Color = androidx.compose.ui.graphics.DefaultShadowColor,
+    spotColor: Color = androidx.compose.ui.graphics.DefaultShadowColor,
+): Modifier =
+    if (elevation > 0.dp && fluentShadowsAllowed()) {
+        this.shadow(elevation, shape, clip = clip, ambientColor = ambientColor, spotColor = spotColor)
+    } else {
+        this
+    }
+
 /** A raised glass surface: translucent layer, hairline edge, soft shadow */
 @Composable
 fun Modifier.glass(radius: Dp = FluentShapes.card, elevation: Dp = 0.dp, strong: Boolean = false): Modifier {
@@ -278,7 +300,7 @@ fun Modifier.glass(radius: Dp = FluentShapes.card, elevation: Dp = 0.dp, strong:
     val shape = RoundedCornerShape(radius)
     val raised = strong || elevation > 0.dp
     return this
-        .then(if (elevation > 0.dp) Modifier.shadow(elevation, shape, clip = false) else Modifier)
+        .fluentShadow(elevation, shape, clip = false)
         .clip(shape)
         .then(if (raised) Modifier.background(c.flyout, shape).hairBorder(c.stroke, shape) else Modifier.cardSurface(shape))
 }
@@ -421,7 +443,7 @@ val FluentColors.artScrim: Color get() = if (dark) bg else Color.Black
  */
 @Composable
 fun Modifier.lightShadow(shape: androidx.compose.ui.graphics.Shape, elevation: Dp = 2.dp): Modifier =
-    if (Fluent.colors.dark || Appearance.light) this
+    if (Fluent.colors.dark || !fluentShadowsAllowed()) this
     else this.shadow(elevation, shape, clip = false, ambientColor = Color(0x12000000), spotColor = Color(0x26000000))
 
 /**

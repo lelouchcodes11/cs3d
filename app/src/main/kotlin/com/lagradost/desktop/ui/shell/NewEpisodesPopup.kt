@@ -43,6 +43,7 @@ import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentMotion
 import com.lagradost.desktop.ui.fluent.IconButton
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.NavPosition
 import com.lagradost.desktop.ui.fluent.fluentClickable
@@ -83,7 +84,7 @@ internal fun NewEpisodesPopup() {
         ) {
             val shape = RoundedCornerShape(16.dp)
             Box(
-                Modifier.width(340.dp).height(96.dp).shadow(22.dp, shape, clip = false).clip(shape).background(c.flyout, shape)
+                Modifier.width(340.dp).height(96.dp).fluentShadow(22.dp, shape, clip = false).clip(shape).background(c.flyout, shape)
                     .hoverable(source)
                     .fluentClickable(source, true, shape, Role.Button) {
                         UpdateNotices.popup = emptyList()

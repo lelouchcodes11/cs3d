@@ -61,8 +61,17 @@ class GraphicsTest {
 
     @Test
     fun theModeDecidesWhenTheLightLookIsOn() {
-        assertTrue(LowEnd.active(PerformanceMode.Light))
-        assertFalse(LowEnd.active(PerformanceMode.Full))
+        val prevApi = Graphics.api
+        val prevFellBack = Graphics.fellBack
+        val prevNote = Graphics.note
+        try {
+            Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
+            assertTrue(LowEnd.active(PerformanceMode.Light))
+            assertFalse(LowEnd.active(PerformanceMode.Full))
+            assertFalse(LowEnd.active(PerformanceMode.Smooth))
+        } finally {
+            Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
+        }
     }
 
     @Test
@@ -70,16 +79,32 @@ class GraphicsTest {
         val normalD3d = Graphics.evaluatePolicy("DIRECT3D", didFallBack = false)
         assertTrue(normalD3d.gpuVideoAllowed)
         assertTrue(normalD3d.hwdecAllowed)
+        assertFalse(normalD3d.softwareRenderer)
+        assertFalse(normalD3d.forceLightUi)
+        assertEquals(0, normalD3d.minGovernorLevel)
+        assertTrue(normalD3d.shadowsAllowed)
+        assertTrue(normalD3d.offscreenCompositingAllowed)
         assertFalse(normalD3d.restricted)
         assertEquals("gpuVideo=allowed, hwdec=allowed", normalD3d.summary())
 
         val manualOpenGl = Graphics.evaluatePolicy("OPENGL", didFallBack = false)
         assertTrue(manualOpenGl.gpuVideoAllowed)
         assertTrue(manualOpenGl.hwdecAllowed)
+        assertFalse(manualOpenGl.softwareRenderer)
+        assertFalse(manualOpenGl.forceLightUi)
+        assertEquals(0, manualOpenGl.minGovernorLevel)
+        assertTrue(manualOpenGl.shadowsAllowed)
+        assertTrue(manualOpenGl.offscreenCompositingAllowed)
+        assertFalse(manualOpenGl.restricted)
 
         val safeGraphics = Graphics.evaluatePolicy("SOFTWARE_FAST", didFallBack = false)
         assertFalse(safeGraphics.gpuVideoAllowed)
         assertFalse(safeGraphics.hwdecAllowed)
+        assertTrue(safeGraphics.softwareRenderer)
+        assertTrue(safeGraphics.forceLightUi)
+        assertTrue(safeGraphics.minGovernorLevel >= 1)
+        assertFalse(safeGraphics.shadowsAllowed)
+        assertFalse(safeGraphics.offscreenCompositingAllowed)
         assertTrue(safeGraphics.restricted)
         assertTrue(safeGraphics.summary().contains("gpuVideo=blocked"))
         assertTrue(safeGraphics.summary().contains("hwdec=blocked"))
@@ -87,29 +112,53 @@ class GraphicsTest {
         val safeGraphicsLower = Graphics.evaluatePolicy("software_fast", didFallBack = false)
         assertFalse(safeGraphicsLower.gpuVideoAllowed)
         assertFalse(safeGraphicsLower.hwdecAllowed)
+        assertTrue(safeGraphicsLower.softwareRenderer)
+        assertTrue(safeGraphicsLower.forceLightUi)
+        assertFalse(safeGraphicsLower.shadowsAllowed)
+        assertFalse(safeGraphicsLower.offscreenCompositingAllowed)
 
         for (api in listOf("SOFTWARE", "software", "SOFTWARE_COMPAT", "software_compat", " SOFTWARE_FAST ")) {
             val policy = Graphics.evaluatePolicy(api, didFallBack = false)
             assertFalse(policy.gpuVideoAllowed, "Expected gpuVideo blocked for $api")
             assertFalse(policy.hwdecAllowed, "Expected hwdec blocked for $api")
+            assertTrue(policy.softwareRenderer, "Expected softwareRenderer=true for $api")
+            assertTrue(policy.forceLightUi, "Expected forceLightUi=true for $api")
+            assertTrue(policy.minGovernorLevel >= 1, "Expected minGovernorLevel>=1 for $api")
+            assertFalse(policy.shadowsAllowed, "Expected shadowsAllowed=false for $api")
+            assertFalse(policy.offscreenCompositingAllowed, "Expected offscreenCompositingAllowed=false for $api")
             assertTrue(policy.restricted, "Expected restricted policy for $api")
             assertTrue(policy.summary().contains("safe graphics / software renderer"), "Unexpected summary for $api: ${policy.summary()}")
 
             val fallbackPolicy = Graphics.evaluatePolicy(api, didFallBack = true)
             assertFalse(fallbackPolicy.gpuVideoAllowed, "Expected gpuVideo blocked on fallback for $api")
             assertFalse(fallbackPolicy.hwdecAllowed, "Expected hwdec blocked on fallback for $api")
+            assertTrue(fallbackPolicy.softwareRenderer, "Expected softwareRenderer=true on fallback for $api")
+            assertTrue(fallbackPolicy.forceLightUi, "Expected forceLightUi=true on fallback for $api")
+            assertTrue(fallbackPolicy.minGovernorLevel >= 1, "Expected minGovernorLevel>=1 on fallback for $api")
+            assertFalse(fallbackPolicy.shadowsAllowed, "Expected shadowsAllowed=false on fallback for $api")
+            assertFalse(fallbackPolicy.offscreenCompositingAllowed, "Expected offscreenCompositingAllowed=false on fallback for $api")
             assertTrue(fallbackPolicy.summary().contains("automatic fallback to software renderer"))
         }
 
         val fallbackOpenGl = Graphics.evaluatePolicy("OPENGL", didFallBack = true)
         assertFalse(fallbackOpenGl.gpuVideoAllowed)
         assertFalse(fallbackOpenGl.hwdecAllowed)
+        assertFalse(fallbackOpenGl.softwareRenderer)
+        assertTrue(fallbackOpenGl.forceLightUi)
+        assertTrue(fallbackOpenGl.minGovernorLevel >= 1)
+        assertFalse(fallbackOpenGl.shadowsAllowed)
+        assertFalse(fallbackOpenGl.offscreenCompositingAllowed)
         assertTrue(fallbackOpenGl.restricted)
         assertTrue(fallbackOpenGl.summary().contains("automatic fallback"))
 
         val fallbackSoftware = Graphics.evaluatePolicy("SOFTWARE_FAST", didFallBack = true)
         assertFalse(fallbackSoftware.gpuVideoAllowed)
         assertFalse(fallbackSoftware.hwdecAllowed)
+        assertTrue(fallbackSoftware.softwareRenderer)
+        assertTrue(fallbackSoftware.forceLightUi)
+        assertTrue(fallbackSoftware.minGovernorLevel >= 1)
+        assertFalse(fallbackSoftware.shadowsAllowed)
+        assertFalse(fallbackSoftware.offscreenCompositingAllowed)
         assertTrue(fallbackSoftware.summary().contains("automatic fallback"))
     }
 
@@ -229,21 +278,34 @@ class GraphicsTest {
     }
 
     @Test
-    fun lowEndPcModeStaysIndependentOfSafeGraphicsPolicy() {
+    fun safeGraphicsForcesLightModeAcrossAllPerformanceModesWithoutMutatingSavedPreference() {
         val prevApi = Graphics.api
         val prevFellBack = Graphics.fellBack
         val prevNote = Graphics.note
         val prevPerf = com.lagradost.desktop.ui.fluent.Appearance.performance
         try {
-            Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
-            com.lagradost.desktop.ui.fluent.Appearance.performance = PerformanceMode.Light
-            assertTrue(com.lagradost.desktop.ui.fluent.Appearance.light)
-            assertTrue(com.lagradost.desktop.player.PlaybackGovernor.level >= 1)
+            for ((api, fellBack) in listOf("SOFTWARE_FAST" to false, "OPENGL" to true)) {
+                Graphics.setRuntimeStateForTest(api, didFallBack = fellBack)
+                for (mode in listOf(PerformanceMode.Auto, PerformanceMode.Full, PerformanceMode.Smooth, PerformanceMode.Light)) {
+                    com.lagradost.desktop.ui.fluent.Appearance.performance = mode
+                    assertTrue(LowEnd.active(mode), "Expected LowEnd.active=true for $mode under $api (fellBack=$fellBack)")
+                    assertTrue(com.lagradost.desktop.ui.fluent.Appearance.light, "Expected Appearance.light=true for $mode under $api")
+                    assertTrue(com.lagradost.desktop.ui.fluent.Appearance.lightFromPrefs(), "Expected lightFromPrefs=true under $api")
+                    assertTrue(com.lagradost.desktop.player.PlaybackGovernor.level >= 1)
+                    assertEquals(mode, com.lagradost.desktop.ui.fluent.Appearance.performance, "Saved performance mode must remain intact")
+                    assertFalse(Graphics.gpuVideoAllowed)
+                    assertFalse(Graphics.hwdecAllowed)
+                }
+            }
 
+            // Recovering to Direct3D restores normal behavior for Full and Smooth without changing saved preference
+            Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
             com.lagradost.desktop.ui.fluent.Appearance.performance = PerformanceMode.Full
+            assertFalse(LowEnd.active(PerformanceMode.Full))
             assertFalse(com.lagradost.desktop.ui.fluent.Appearance.light)
-            assertFalse(Graphics.gpuVideoAllowed)
-            assertFalse(Graphics.hwdecAllowed)
+            com.lagradost.desktop.ui.fluent.Appearance.performance = PerformanceMode.Smooth
+            assertFalse(LowEnd.active(PerformanceMode.Smooth))
+            assertFalse(com.lagradost.desktop.ui.fluent.Appearance.light)
         } finally {
             Graphics.setRuntimeStateForTest(prevApi, prevFellBack, prevNote)
             com.lagradost.desktop.ui.fluent.Appearance.performance = prevPerf

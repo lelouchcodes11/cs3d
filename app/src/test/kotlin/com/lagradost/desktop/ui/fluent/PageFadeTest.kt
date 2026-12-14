@@ -10,6 +10,8 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.platform.AccentPalette
+import com.lagradost.desktop.platform.Graphics
+import com.lagradost.desktop.platform.PerformanceMode
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -36,6 +38,10 @@ class PageFadeTest {
     private var savedNavPosition = NavPosition.Floating
     private var savedTheme = "classic"
     private var savedSkinLayout = true
+    private var savedPerformance = PerformanceMode.Auto
+    private var savedApi = "DIRECT3D"
+    private var savedFellBack = false
+    private var savedNote = ""
 
     @Before
     fun saveState() {
@@ -44,6 +50,12 @@ class PageFadeTest {
         savedNavPosition = Appearance.navPosition
         savedTheme = Appearance.theme
         savedSkinLayout = Appearance.skinLayout
+        savedPerformance = Appearance.performance
+        savedApi = Graphics.api
+        savedFellBack = Graphics.fellBack
+        savedNote = Graphics.note
+        Appearance.performance = PerformanceMode.Full
+        Graphics.setRuntimeStateForTest("DIRECT3D", didFallBack = false)
     }
 
     @After
@@ -53,6 +65,8 @@ class PageFadeTest {
         Appearance.navPosition = savedNavPosition
         Appearance.theme = savedTheme
         Appearance.skinLayout = savedSkinLayout
+        Appearance.performance = savedPerformance
+        Graphics.setRuntimeStateForTest(savedApi, savedFellBack, savedNote)
     }
 
     @Test
@@ -178,6 +192,68 @@ class PageFadeTest {
         assertTrue(
             wallpaperModifiers.any { it.modifier.toString().contains("BlockGraphicsLayerElement") },
             "Non-blank wallpaper must attach Offscreen graphicsLayer for DstIn mask",
+        )
+    }
+
+    @Test
+    fun lightModeAndRestrictedGraphicsForceSolidOverlayEvenWithAmbientOrWallpaper() {
+        val colors = testDarkColors()
+
+        // Pure spec checks
+        for ((backdrop, wallpaper) in listOf(Backdrop.Ambient to "", Backdrop.Solid to "/tmp/wallpaper.png")) {
+            val lightSpec = resolvePageFadeSpec(
+                colors = colors,
+                backdrop = backdrop,
+                wallpaper = wallpaper,
+                lightMode = true,
+                offscreenAllowed = true,
+            )
+            assertTrue(lightSpec.useSolidOverlay, "lightMode=true must force solid overlay for $backdrop / '$wallpaper'")
+
+            val restrictedSpec = resolvePageFadeSpec(
+                colors = colors,
+                backdrop = backdrop,
+                wallpaper = wallpaper,
+                lightMode = false,
+                offscreenAllowed = false,
+            )
+            assertTrue(restrictedSpec.useSolidOverlay, "offscreenAllowed=false must force solid overlay for $backdrop / '$wallpaper'")
+        }
+
+        // Compose modifier check: Appearance.light = true omits BlockGraphicsLayerElement even with Ambient & wallpaper
+        Appearance.performance = PerformanceMode.Light
+        Appearance.backdrop = Backdrop.Ambient
+        Appearance.wallpaper = "/tmp/wallpaper.png"
+        compose.setContent {
+            FluentTheme {
+                Box(Modifier.size(200.dp).testTag("hero-light").fadeIntoPage())
+            }
+        }
+        compose.waitForIdle()
+        val lightModifiers = compose.onNodeWithTag("hero-light").fetchSemanticsNode().layoutInfo.getModifierInfo()
+        assertFalse(
+            lightModifiers.any { it.modifier.toString().contains("BlockGraphicsLayerElement") },
+            "Appearance.light must omit offscreen BlockGraphicsLayerElement even with Ambient and wallpaper",
+        )
+    }
+
+    @Test
+    fun restrictedGraphicsPolicyOmitsOffscreenLayerEvenInFullModeWithAmbientAndWallpaper() {
+        Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
+        Appearance.performance = PerformanceMode.Full
+        Appearance.backdrop = Backdrop.Ambient
+        Appearance.wallpaper = "/tmp/wallpaper.png"
+
+        compose.setContent {
+            FluentTheme {
+                Box(Modifier.size(200.dp).testTag("hero-safe").fadeIntoPage())
+            }
+        }
+        compose.waitForIdle()
+        val modifiers = compose.onNodeWithTag("hero-safe").fetchSemanticsNode().layoutInfo.getModifierInfo()
+        assertFalse(
+            modifiers.any { it.modifier.toString().contains("BlockGraphicsLayerElement") },
+            "Graphics.policy.restricted must omit offscreen BlockGraphicsLayerElement even with Ambient and wallpaper",
         )
     }
 }

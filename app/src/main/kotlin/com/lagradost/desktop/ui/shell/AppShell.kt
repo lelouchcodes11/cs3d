@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.shell
 
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.animation.AnimatedContent
@@ -395,7 +396,7 @@ internal fun SideRail(modifier: Modifier, end: Boolean) {
                     }
                 }
             }
-            .let { if (floating && !Appearance.light) it.shadow(24.dp, shape, clip = false) else it }
+            .let { if (floating) it.fluentShadow(24.dp, shape, clip = false) else it }
             .background(if (floating) c.flyout else Color.Transparent, shape)
             .then(if (floating) Modifier.hairBorder(c.stroke, shape) else Modifier),
     )
@@ -772,10 +773,13 @@ internal fun FloatingDock(modifier: Modifier) {
     Column(
         modifier
             .width(56.dp)
-            .let {
-                if (Appearance.light) it
-                else it.shadow(if (light) 12.dp else 18.dp, shape, clip = false, ambientColor = if (light) Color(0x40000000) else Color.Black, spotColor = if (light) Color(0x40000000) else Color.Black)
-            }
+            .fluentShadow(
+                if (light) 12.dp else 18.dp,
+                shape,
+                clip = false,
+                ambientColor = if (light) Color(0x40000000) else Color.Black,
+                spotColor = if (light) Color(0x40000000) else Color.Black,
+            )
             .clip(shape)
             .background(if (isClassic) Color(0xD90B0B10) else if (Appearance.glass) c.flyout.copy(alpha = 0.90f) else c.flyout, shape)
             .hairBorder(if (isClassic) Color(0x2BFFFFFF) else if (light) c.stroke else c.strokeStrong.copy(alpha = 0.5f), shape)
@@ -952,7 +956,7 @@ internal fun ToastLayer() {
                         Row(
                             Modifier
                                 .widthIn(max = 420.dp)
-                                .let { if (Appearance.light) it else it.shadow(18.dp, shape, clip = false) }
+                                .fluentShadow(18.dp, shape, clip = false)
                                 .background(c.flyout, shape)
                                 .hairBorder(c.strokeStrong.copy(alpha = 0.4f), shape)
                                 .padding(horizontal = 16.dp, vertical = 12.dp),

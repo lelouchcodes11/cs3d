@@ -3,6 +3,7 @@ package com.lagradost.desktop.ui.screens.settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -27,6 +28,7 @@ import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.Icons
+import com.lagradost.desktop.ui.fluent.LowEndOverridePolicy
 import com.lagradost.desktop.ui.fluent.UpscalerStatus
 import com.lagradost.desktop.ui.fluent.hairBorder
 
@@ -69,21 +71,37 @@ internal fun setPerformanceMode(mode: PerformanceMode) {
 /** Settings > General > Performance: the low-end PC mode and the renderer that draws the window. The lines of a description are translated one by one. */
 @Composable
 fun GroupBuilder.performanceItems() {
-    val state = if (Appearance.light) "The light look is in use now." else "The full look is in use now."
+    val policy = Graphics.policy
+    val overridePolicy = LowEndOverridePolicy.current()
+    val state = when {
+        overridePolicy.forcedBySafeGraphics -> "The light look is forced while safe graphics is active."
+        Appearance.light -> "The light look is in use now."
+        else -> "The full look is in use now."
+    }
     card(
         "Low-end PC mode",
         "For an old or small PC: shorter animations, no hover zoom or moving profile pictures, no seek preview, no frame blending in the video, smaller picture and texture caches.\n" +
             "High performance does the opposite for a strong PC: more memory and processor for the smoothest window. Its bigger caches apply after a restart.\n${LowEnd.describe()}\n$state",
         "slow lag laggy old weak low end potato ram memory cpu animations reduce light performance high performance super smooth smoothness fast speed high end gaming fps stutter",
-        below = if (Appearance.light) {
-            { CautionNote("Heavy Anime4K upscalers warn while Low-end PC mode is active.") }
+        below = if (overridePolicy.forcedBySafeGraphics || Appearance.light) {
+            {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (overridePolicy.forcedBySafeGraphics) {
+                        CautionNote(
+                            "Safe graphics is active: Light mode is forced and drop shadows and offscreen effects are disabled while your saved performance setting stays unchanged.",
+                        )
+                    }
+                    if (Appearance.light) {
+                        CautionNote("Heavy Anime4K upscalers warn while Low-end PC mode is active.")
+                    }
+                }
+            }
         } else null,
     ) {
         ComboBox(PerformanceMode.entries.toList(), Appearance.performance, { it.label }, {
             setPerformanceMode(it)
         }, minWidth = 230.dp)
     }
-    val policy = Graphics.policy
     val fellBack = Graphics.fellBack
     card(
         "Graphics renderer",
@@ -91,6 +109,13 @@ fun GroupBuilder.performanceItems() {
         "flicker flickering flash black white blank patches glitch gpu driver direct3d d3d opengl software graphics card rendering retry fallback safe",
         titleBadge = if (policy.restricted) {
             { CautionBadge(if (fellBack) "Safe graphics fallback" else "Safe graphics") }
+        } else null,
+        below = if (policy.restricted) {
+            {
+                CautionNote(
+                    "Safe graphics disables GPU video, hardware decoding, drop shadows, offscreen fades, and seek previews to keep the window responsive.",
+                )
+            }
         } else null,
     ) {
         var chosen by remember { mutableStateOf(Graphics.choice()) }
