@@ -85,6 +85,13 @@ object Graphics {
     var api: String = chain[0]
         private set
 
+    private var apiState by mutableStateOf(chain[0])
+
+    private fun updateApi(value: String) {
+        api = value
+        apiState = value
+    }
+
     /** The automatic choice stepped down from Direct3D (the app did not start properly with the faster renderers) */
     @Volatile
     var fellBack = false
@@ -117,10 +124,13 @@ object Graphics {
     /** Whether a renderer change or Direct3D retry requires restarting the app to take effect */
     var restartRequired by mutableStateOf(false)
 
-    private fun isSoftwareRenderApi(renderApi: String): Boolean {
+    internal fun isSoftwareRenderApi(renderApi: String): Boolean {
         val normalized = renderApi.trim().uppercase(Locale.ROOT)
         return normalized == "SOFTWARE" || normalized.startsWith("SOFTWARE_")
     }
+
+    /** Whether the active Skiko window renderer is software-based (`SOFTWARE` / `SOFTWARE_FAST`). */
+    val isSoftwareRenderer: Boolean get() = isSoftwareRenderApi(apiState)
 
     internal fun evaluatePolicy(renderApi: String, didFallBack: Boolean): CapabilityPolicy = when {
         isSoftwareRenderApi(renderApi) -> CapabilityPolicy(
@@ -170,7 +180,7 @@ object Graphics {
         needsRestart: Boolean = restartRequired,
         safeGraphicsArg: Boolean = false,
     ) {
-        api = renderApi
+        updateApi(renderApi)
         fellBack = didFallBack
         note = runtimeNote
         restartRequired = needsRestart
@@ -249,14 +259,14 @@ object Graphics {
                 }
             }
             if (explicitProperty) {
-                api = System.getProperty("skiko.renderApi")
+                updateApi(System.getProperty("skiko.renderApi"))
                 fellBack = false
                 note = "$api (set on the command line)"
                 return
             }
             val choice = choice()
             if (choice != RenderChoice.Auto && (windows || choice != RenderChoice.Direct3D)) {
-                api = choice.api!!
+                updateApi(choice.api!!)
                 fellBack = false
                 System.setProperty("skiko.renderApi", api)
                 note = "$api (your choice)"
@@ -265,7 +275,7 @@ object Graphics {
             val before = readState()
             // another window of a running app: it uses the level reached and leaves the count of the first window alone
             if (MultiInstance.number > 1) {
-                api = chain[before.level]
+                updateApi(chain[before.level])
                 System.setProperty("skiko.renderApi", api)
                 fellBack = before.level > 0
                 note = "$api (automatic)"
@@ -273,7 +283,7 @@ object Graphics {
             }
             val now = next(before)
             writeState(now)
-            api = chain[now.level]
+            updateApi(chain[now.level])
             System.setProperty("skiko.renderApi", api)
             fellBack = now.level > 0
             note = if (now.level == 0) "$api (automatic)" else "$api (automatic: the app did not start properly with the faster renderers)"

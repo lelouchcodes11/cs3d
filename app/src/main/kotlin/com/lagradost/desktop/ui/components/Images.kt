@@ -32,12 +32,13 @@ private fun imageHeadersFor(headers: Map<String, String>?): NetworkHeaders {
 @Composable
 fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: Boolean = false): ImageRequest? {
     val context = coil3.compose.LocalPlatformContext.current
-    return remember(url, headers, inexact) {
+    val crossfadeMs = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.imageCrossfadeMs
+    return remember(url, headers, inexact, crossfadeMs) {
         if (url.isNullOrBlank()) return@remember null
         ImageRequest.Builder(context)
             .data(url)
             .also { if (inexact) it.precision(coil3.size.Precision.INEXACT) }
-            .crossfade(160)
+            .also { if (crossfadeMs > 0) it.crossfade(crossfadeMs) }
             .httpHeaders(imageHeadersFor(headers))
             .build()
     }
@@ -60,11 +61,22 @@ fun RemoteImage(
     inexact: Boolean = false,
     /** told when the picture could not be had (an error answer, not an image) */
     onError: (() -> Unit)? = null,
+    /** told once the picture has loaded successfully */
+    onSuccess: (() -> Unit)? = null,
 ) {
     val request = rememberImageRequest(url, headers, inexact) ?: return
+    val handleSuccess: ((coil3.compose.AsyncImagePainter.State.Success) -> Unit)? =
+        if (onSize != null || onSuccess != null) {
+            { state ->
+                onSize?.invoke(state.result.image.width, state.result.image.height)
+                onSuccess?.invoke()
+            }
+        } else {
+            null
+        }
     AsyncImage(
         model = request,
-        onSuccess = onSize?.let { cb -> { state -> cb(state.result.image.width, state.result.image.height) } },
+        onSuccess = handleSuccess,
         onError = onError?.let { cb -> { _ -> cb() } },
         alignment = alignment,
         contentDescription = contentDescription,
@@ -78,6 +90,24 @@ fun RemoteImage(
     )
 }
 
+internal fun buildSoftImageRequest(
+    context: coil3.PlatformContext,
+    url: String?,
+    headers: Map<String, String>?,
+    tiny: Boolean,
+    crossfadeMs: Int,
+): ImageRequest? {
+    if (url.isNullOrBlank()) return null
+    return ImageRequest.Builder(context)
+        .data(url)
+        .memoryCacheKey(if (tiny) "tiny:$url" else null)
+        .size(if (tiny) coil3.size.Size(10, 14) else coil3.size.Size(40, 60))
+        .precision(coil3.size.Precision.INEXACT)
+        .also { if (crossfadeMs > 0) it.crossfade(crossfadeMs) }
+        .httpHeaders(imageHeadersFor(headers))
+        .build()
+}
+
 /**
  * A poster as a soft backdrop. It is decoded at a tiny size and stretched with a smooth filter, which looks like a blur
  * but costs nothing per frame (a real blur of a window-sized image made every redraw of those screens slow).
@@ -85,18 +115,19 @@ fun RemoteImage(
 @Composable
 fun SoftImage(url: String?, headers: Map<String, String>? = null, modifier: Modifier = Modifier, alpha: Float = 1f, tiny: Boolean = false) {
     val context = coil3.compose.LocalPlatformContext.current
-    val request = remember(url, headers, tiny) {
-        if (url.isNullOrBlank()) return@remember null
-        ImageRequest.Builder(context)
-            .data(url)
-            .memoryCacheKey(if (tiny) "tiny:$url" else null)
-            .size(if (tiny) coil3.size.Size(10, 14) else coil3.size.Size(40, 60))
-            .precision(coil3.size.Precision.INEXACT)
-            .crossfade(160)
-            .httpHeaders(imageHeadersFor(headers))
-            .build()
+    val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+    val crossfadeMs = policy.imageCrossfadeMs
+    val request = remember(url, headers, tiny, crossfadeMs) {
+        buildSoftImageRequest(context, url, headers, tiny, crossfadeMs)
     } ?: return
-    AsyncImage(model = request, contentDescription = null, modifier = modifier, contentScale = ContentScale.Crop, alpha = alpha, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
+    AsyncImage(
+        model = request,
+        contentDescription = null,
+        modifier = modifier,
+        contentScale = ContentScale.Crop,
+        alpha = alpha,
+        filterQuality = policy.softImageFilterQuality,
+    )
 }
 
 /** Any [UiImage] (url, drawable resource or bitmap) */

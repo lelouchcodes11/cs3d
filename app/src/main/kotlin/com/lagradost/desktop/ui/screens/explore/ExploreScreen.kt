@@ -180,8 +180,9 @@ internal fun ExploreHero(first: ExploreRow) {
     val source = rememberInteraction()
     val hovering by source.collectIsHoveredAsState()
     val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
-    val autoRotate = policy.timersActive && policy.continuousAnimationsActive
-    // it turns by itself, and waits while the pointer is on it, the window is inactive, reduced-motion/low-end is active, or the user is idle
+    val autoRotate = policy.heroAutoRotateActive
+    val snapHero = policy.imageCrossfadeMs == 0
+    // it turns by itself, and waits while the pointer is on it, the window is inactive, reduced-motion/low-end/software-renderer is active, or the user is idle
     LaunchedEffect(items, hovering, autoRotate) {
         if (items.size <= 1 || hovering || !autoRotate) return@LaunchedEffect
         while (true) {
@@ -194,7 +195,11 @@ internal fun ExploreHero(first: ExploreRow) {
     }
     val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
     Box(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 30.dp).height(340.dp).clip(shape).hoverable(source)) {
-        Crossfade(items[index], animationSpec = androidx.compose.animation.core.tween(FluentMotion.ms(800), easing = MotionCurves.easing), label = "exploreHero") { item ->
+        Crossfade(
+            items[index],
+            animationSpec = if (snapHero) androidx.compose.animation.core.snap() else androidx.compose.animation.core.tween(FluentMotion.ms(800), easing = MotionCurves.easing),
+            label = "exploreHero",
+        ) { item ->
             Box(Modifier.fillMaxSize()) {
                 RemoteImage(item.backdrop, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
                 Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Fluent.colors.artScrim.copy(alpha = 0.95f), 0.5f to Fluent.colors.artScrim.copy(alpha = 0.6f), 1f to Fluent.colors.artScrim.copy(alpha = 0.1f))))

@@ -6,6 +6,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.desktop.DesktopLifecycle
+import com.lagradost.desktop.platform.Graphics
 import com.lagradost.desktop.platform.PerformanceMode
 import com.lagradost.desktop.tmdb.TmdbCard
 import com.lagradost.desktop.ui.fluent.Appearance
@@ -27,6 +28,9 @@ class ExploreHeroPolicyTest {
     private var savedLastInputAt: Long = 0L
     private var savedMotionChoice: Motion = Motion.Full
     private var savedPerformance: PerformanceMode = PerformanceMode.Auto
+    private var savedGraphicsApi: String = "OPENGL"
+    private var savedGraphicsFellBack: Boolean = false
+    private var savedGraphicsNote: String = ""
 
     @Before
     fun saveState() {
@@ -35,10 +39,14 @@ class ExploreHeroPolicyTest {
         savedLastInputAt = InputMode.lastInputAt
         savedMotionChoice = Appearance.motionChoice
         savedPerformance = Appearance.performance
+        savedGraphicsApi = Graphics.api
+        savedGraphicsFellBack = Graphics.fellBack
+        savedGraphicsNote = Graphics.note
 
         EXPLORE_HERO_MS = 400L
         Appearance.performance = PerformanceMode.Full
         Appearance.motionChoice = Motion.Full
+        Graphics.setRuntimeStateForTest("OPENGL", didFallBack = false)
         DesktopLifecycle.windowFocus(true)
         DesktopLifecycle.windowMinimized(false)
         exploreHeroShownSince = System.currentTimeMillis()
@@ -52,6 +60,7 @@ class ExploreHeroPolicyTest {
         InputMode.lastInputAt = savedLastInputAt
         Appearance.motionChoice = savedMotionChoice
         Appearance.performance = savedPerformance
+        Graphics.setRuntimeStateForTest(savedGraphicsApi, savedGraphicsFellBack, savedGraphicsNote)
         DesktopLifecycle.windowFocus(true)
         DesktopLifecycle.windowMinimized(false)
     }
@@ -162,6 +171,14 @@ class ExploreHeroPolicyTest {
         // Motion.Full but Low-end PC mode (light=true) also stays paused
         Appearance.motionChoice = Motion.Full
         Appearance.performance = PerformanceMode.Light
+        compose.mainClock.advanceTimeBy(EXPLORE_HERO_MS * 3, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Explore First Title").assertIsDisplayed()
+        compose.onNodeWithText("Explore Second Title").assertDoesNotExist()
+
+        // Full performance but SOFTWARE_FAST renderer also stays paused
+        Appearance.performance = PerformanceMode.Full
+        Graphics.setRuntimeStateForTest("SOFTWARE_FAST", didFallBack = false)
         compose.mainClock.advanceTimeBy(EXPLORE_HERO_MS * 3, ignoreFrameDuration = true)
         compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithText("Explore First Title").assertIsDisplayed()

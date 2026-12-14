@@ -18,6 +18,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.platform.Font
@@ -31,6 +32,7 @@ import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import com.lagradost.desktop.DesktopLifecycle
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.platform.AccentPalette
+import com.lagradost.desktop.platform.Graphics
 import com.lagradost.desktop.platform.WinTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -348,11 +350,13 @@ fun FluentTheme(content: @Composable () -> Unit) {
     val windowActive = DesktopLifecycle.windowActive
     val motion = Appearance.motion
     val light = Appearance.light
-    val motionPolicy = remember(windowActive, motion, light) {
+    val softwareRenderer = Graphics.isSoftwareRenderer
+    val motionPolicy = remember(windowActive, motion, light, softwareRenderer) {
         UiMotionPolicy(
             windowActive = windowActive,
             motion = motion,
             light = light,
+            softwareRenderer = softwareRenderer,
         )
     }
     CompositionLocalProvider(
@@ -367,14 +371,15 @@ fun FluentTheme(content: @Composable () -> Unit) {
 }
 
 /**
- * Centralized desktop motion and window-lifecycle policy derived from [DesktopLifecycle],
- * [Appearance.motion], [Appearance.light], and [InputMode.lastInputAt].
+ * Centralized desktop motion, rendering, and window-lifecycle policy derived from [DesktopLifecycle],
+ * [Appearance.motion], [Appearance.light], [Graphics.isSoftwareRenderer], and [InputMode.lastInputAt].
  */
 @Immutable
 data class UiMotionPolicy(
     val windowActive: Boolean,
     val motion: Motion,
     val light: Boolean,
+    val softwareRenderer: Boolean = false,
     val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
     val lastInputAtProvider: () -> Long = { InputMode.lastInputAt },
 ) {
@@ -385,6 +390,18 @@ data class UiMotionPolicy(
     /** Whether periodic UI timers and background-driven UI progress updates should run. */
     val timersActive: Boolean
         get() = windowActive
+
+    /** Whether decorative hero carousels should auto-rotate, tick their progress bar, and prefetch the next slide. */
+    val heroAutoRotateActive: Boolean
+        get() = windowActive && motion != Motion.Off && !light && !softwareRenderer
+
+    /** Crossfade duration in milliseconds for loaded images (0 disables crossfade transitions). */
+    val imageCrossfadeMs: Int
+        get() = if (motion == Motion.Off || light || softwareRenderer) 0 else DEFAULT_IMAGE_CROSSFADE_MS
+
+    /** Filter quality for stretched [com.lagradost.desktop.ui.components.SoftImage] layers. */
+    val softImageFilterQuality: FilterQuality
+        get() = if (light || softwareRenderer) FilterQuality.Low else FilterQuality.High
 
     /** Whether continuous-motion controls should render their static fallback instead of attaching infinite animations. */
     val staticFallback: Boolean
@@ -398,11 +415,13 @@ data class UiMotionPolicy(
 
     companion object {
         const val DEFAULT_IDLE_TIMEOUT_MS = 60_000L
+        const val DEFAULT_IMAGE_CROSSFADE_MS = 160
 
         val Default = UiMotionPolicy(
             windowActive = true,
             motion = Motion.Full,
             light = false,
+            softwareRenderer = false,
         )
     }
 }
