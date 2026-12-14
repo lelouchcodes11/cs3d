@@ -118,6 +118,9 @@ open class Activity : ActivityBase(), Window.Callback {
 
     fun performStart() {
         mStopped = false
+        if (!getWindow().getDecorView().isAttachedToWindow()) {
+            getWindow().attachToWindow()
+        }
         onStart()
     }
 
@@ -152,6 +155,7 @@ open class Activity : ActivityBase(), Window.Callback {
     fun resultDataForHost(): Intent? = mResultData
     fun performDestroy() {
         mDestroyed = true
+        mWindow?.detachFromWindow()
         onDestroy()
     }
 

@@ -226,6 +226,7 @@ object DesktopBootstrap {
 
         val act = MainActivity()
         act.attach(AndroidRuntime.context, application)
+        act.getWindow().attachToWindow()
         activity = act
         CommonActivity.setActivityInstance(act)
         return act
@@ -244,6 +245,7 @@ object DesktopBootstrap {
             if (::activity.isInitialized) return@synchronized activity
             val act = MainActivity()
             act.attach(AndroidRuntime.context, AndroidRuntime.applicationContext as? android.app.Application)
+            act.getWindow().attachToWindow()
             activity = act
             CommonActivity.setActivityInstance(act)
             act
@@ -323,6 +325,7 @@ object DesktopBootstrap {
 
         val act = MainActivity()
         act.attach(AndroidRuntime.context, application)
+        act.getWindow().attachToWindow()
         activity = act
         CommonActivity.setActivityInstance(act)
         return act
@@ -335,6 +338,19 @@ object DesktopBootstrap {
      */
     fun onCreateWorker(act: MainActivity) {
         CommonActivity.setActivityInstance(act)
+        act.desktopSetResumed(true)
+        if (!act.getWindow().getDecorView().isAttachedToWindow()) {
+            act.getWindow().attachToWindow()
+        }
+        (AndroidRuntime.applicationContext as? android.app.Application)?.onLifecycleCallbackRegistered = { callback ->
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                runCatching {
+                    callback.onActivityCreated(act, null)
+                    callback.onActivityStarted(act)
+                    callback.onActivityResumed(act)
+                }.onFailure { Log.w(TAG, "worker lifecycle callback failed: ${it.message}", it) }
+            }
+        }
         com.lagradost.desktop.net.ActiveProviders.install()
         com.lagradost.cloudstream3.syncproviders.AccountManager.initMainAPI()
         org.schabi.newpipe.extractor.NewPipe.init(com.lagradost.cloudstream3.DownloaderTestImpl.getInstance())

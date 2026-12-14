@@ -357,6 +357,7 @@ open class View : Drawable.Callback {
     private var mMeasuredWidth = 0
     private var mMeasuredHeight = 0
     private var mAttached = false
+    private var mWindowToken: android.os.IBinder? = null
 
     /** The Compose node rendering this view (renderer), told about frame changes */
     @JvmField
@@ -1305,8 +1306,8 @@ open class View : Drawable.Callback {
     open fun isHardwareAccelerated(): Boolean = true
     open fun isAttachedToWindow(): Boolean = mAttached
     open fun isLaidOut(): Boolean = mIsLaidOut
-    open fun getWindowToken(): android.os.IBinder? = null
-    open fun getApplicationWindowToken(): android.os.IBinder? = null
+    open fun getWindowToken(): android.os.IBinder? = if (mAttached) getRootView().mWindowToken else null
+    open fun getApplicationWindowToken(): android.os.IBinder? = getWindowToken()
     open fun getDisplay(): Display? = null
     open fun getWindowVisibility(): Int = if (mAttached) VISIBLE else GONE
     open fun hasWindowFocus(): Boolean = mAttached
@@ -1364,6 +1365,7 @@ open class View : Drawable.Callback {
     open fun dispatchAttachedToWindow() {
         if (mAttached) return
         mAttached = true
+        if (mParent == null && mWindowToken == null) mWindowToken = android.os.Binder()
         // merge a floating tree observer into the window's one
         val floating = mViewTreeObserver
         if (floating != null && mParent != null) {
@@ -1385,6 +1387,7 @@ open class View : Drawable.Callback {
         onDetachedFromWindow()
         for (l in mAttachStateListeners.toList()) l.onViewDetachedFromWindow(this)
         mAttached = false
+        if (mParent == null) mWindowToken = null
     }
 
     protected open fun onAttachedToWindow() {}

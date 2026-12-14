@@ -45,8 +45,48 @@ open class Window(private val context: Context) {
     var flagsState by mutableIntStateOf(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
     private var callback: Callback? = null
 
+    private var decorCreated = false
     private val decorView: FrameLayout by lazy {
-        FrameLayout(context).also { it.setId(ID_ANDROID_CONTENT) }
+        decorCreated = true
+        DecorFrameLayout(context).also { it.setId(ID_ANDROID_CONTENT) }
+    }
+
+    private class DecorFrameLayout(context: Context) : FrameLayout(context) {
+        private var autoLayoutInProgress = false
+
+        fun ensureHeadlessLayout() {
+            if (!isAttachedToWindow() || hostLayoutRequest != null || autoLayoutInProgress) return
+            val metrics = com.lagradost.desktop.runtime.AndroidRuntime.displayMetrics
+            val w = getWidth().takeIf { it > 0 } ?: metrics.widthPixels.takeIf { it > 0 } ?: 1280
+            val h = getHeight().takeIf { it > 0 } ?: metrics.heightPixels.takeIf { it > 0 } ?: 720
+            autoLayoutInProgress = true
+            try {
+                measure(
+                    MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY),
+                )
+                layout(0, 0, w, h)
+            } finally {
+                autoLayoutInProgress = false
+            }
+        }
+
+        override fun onViewAdded(child: View) {
+            super.onViewAdded(child)
+            ensureHeadlessLayout()
+        }
+    }
+
+    /** Desktop: attaches the window's decor/content hierarchy so `android.R.id.content` reports attached with a valid viewport. */
+    fun attachToWindow() {
+        val decor = decorView as DecorFrameLayout
+        decor.dispatchAttachedToWindow()
+        decor.ensureHeadlessLayout()
+    }
+
+    /** Desktop: detaches the window's decor/content hierarchy when the owning Activity/Dialog is destroyed. */
+    fun detachFromWindow() {
+        if (decorCreated) decorView.dispatchDetachedFromWindow()
     }
 
     fun getContext(): Context = context

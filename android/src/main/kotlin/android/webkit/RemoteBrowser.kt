@@ -77,6 +77,8 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
     @Volatile private var canForward = false
     @Volatile private var destroyed = false
     private val interfaces = ConcurrentHashMap<String, Any>()
+    private val docScriptSerial = AtomicInteger()
+    @Volatile private var audioMuted = true
 
     private fun sendOp(op: String, args: JSONObject) {
         if (!destroyed) remote.op(op, args)
@@ -223,6 +225,20 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
         interfaces.remove(name)
         sendOp("unbridge", JSONObject().put("name", name))
     }
+
+    override fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit {
+        if (destroyed) return {}
+        val key = "ds" + docScriptSerial.incrementAndGet()
+        val wrapped = WebViewBackend.wrapDocumentStartScript(script, allowedOriginRules)
+        sendOp("addDocScript", JSONObject().put("key", key).put("script", wrapped))
+        return { sendOp("removeDocScript", JSONObject().put("key", key)) }
+    }
+
+    override fun setAudioMuted(muted: Boolean) {
+        audioMuted = muted
+    }
+
+    override fun isAudioMuted(): Boolean = audioMuted
 
     override fun dispatchMouse(event: MotionEvent) {
         sendOp(

@@ -39,7 +39,27 @@ internal interface WebViewBackend {
     /** The colour shown where the page draws nothing (WebView.setBackgroundColor; opaque colours only) */
     fun pageBackground(argb: Int) {}
 
+    /** Registers a script to run at document start (matching `WebViewCompat.addDocumentStartJavaScript`). Returns a removal handle. */
+    fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit = {}
+
+    /** Sets per-view audio mute state (WebView2 launches muted globally via `--mute-audio`). */
+    fun setAudioMuted(muted: Boolean) {}
+
+    /** Returns whether this WebView's audio is muted. */
+    fun isAudioMuted(): Boolean = true
+
     companion object {
+        internal fun wrapDocumentStartScript(script: String, allowedOriginRules: Set<String>): String {
+            if (allowedOriginRules.isEmpty() || "*" in allowedOriginRules) return script
+            val rulesJson = org.json.JSONArray(allowedOriginRules.toList()).toString()
+            return buildString {
+                append("(function(){try{var o=(window.location&&window.location.origin)||'';var rs=")
+                append(rulesJson)
+                append(";var ok=false;for(var i=0;i<rs.length;i++){var r=String(rs[i]||'');if(r==='*'||r===o){ok=true;break;}if(r.indexOf('://*.')!==-1){var p=r.split('://*.');var pre=p[0]+'://';var suf='.'+p[1];if(o.indexOf(pre)===0&&o.length>pre.length+suf.length&&o.lastIndexOf(suf)===o.length-suf.length){ok=true;break;}}}if(!ok)return;}catch(_e){return;}\n")
+                append(script)
+                append("\n})();")
+            }
+        }
         fun create(view: WebView): WebViewBackend {
             // the extension sandbox: the page lives in the app
             RemoteBrowsers.factory?.let { factory ->

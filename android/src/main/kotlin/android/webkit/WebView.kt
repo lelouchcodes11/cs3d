@@ -224,6 +224,16 @@ open class WebView : AbsoluteLayout {
         engine.removeJavascriptInterface(name)
     }
 
+    /** Desktop/compat: registers a document-start JavaScript snippet (`WebViewCompat.addDocumentStartJavaScript`). */
+    fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit =
+        engine.addDocumentStartScript(script, allowedOriginRules)
+
+    /** Desktop/compat: sets per-view audio mute state (`WebViewCompat.setAudioMuted`). */
+    fun setAudioMuted(muted: Boolean) = engine.setAudioMuted(muted)
+
+    /** Desktop/compat: returns whether this WebView's audio is muted (`WebViewCompat.isAudioMuted`). */
+    fun isAudioMuted(): Boolean = engine.isAudioMuted()
+
     open fun reload() = engine.reload()
     open fun stopLoading() = engine.stopLoading()
     open fun canGoBack(): Boolean = engine.canGoBack()

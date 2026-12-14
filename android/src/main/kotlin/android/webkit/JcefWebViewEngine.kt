@@ -164,6 +164,10 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     @Volatile private var inlinePage: InlineHtmlPage? = null
     private val jsInterfaces = ConcurrentHashMap<String, Any>()
     private var bridgeScriptId: String? = null
+    private val docScriptSerial = java.util.concurrent.atomic.AtomicInteger()
+    private val docScripts = ConcurrentHashMap<Int, String>()
+    private val docScriptNativeIds = ConcurrentHashMap<Int, String>()
+    @Volatile private var audioMuted = true
 
     @Volatile private var overridesIntercept = false
     @Volatile private var overridesLoadResource = false
@@ -311,6 +315,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 applyUserAgentInternal(b, view.jcefSettings().getUserAgentString())
                 if (destroyed || browser !== b) return@runSerialized
                 installBridgeScript(b)
+                installDocumentStartScripts(b)
             } catch (t: Throwable) {
                 if (!destroyed && browser === b) Log.w(TAG, "Browser setup failed: ${t.message}")
             }
@@ -379,8 +384,8 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         val mobile = BrowserIdentity.isMobileUserAgent(ua)
         devTools(b, "Emulation.setDeviceMetricsOverride", JSONObject().put("width", w).put("height", h).put("deviceScaleFactor", scale).put("mobile", mobile))
         devTools(b, "Emulation.setFocusEmulationEnabled", JSONObject().put("enabled", true))
-        // A detached WebView still behaves like a laid out view for extensions
-        if (!attached && view.getWidth() == 0) main.post { view.layout(0, 0, pxW, pxH) }
+        // A headless WebView with zero bounds still behaves like a laid out view for extensions
+        if (view.getWidth() == 0) main.post { view.layout(0, 0, pxW, pxH) }
     }
 
     override fun applyUserAgent(ua: String) {
@@ -548,6 +553,59 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     override fun removeJavascriptInterface(name: String) {
         jsInterfaces.remove(name)
         withBrowser { b -> runSerialized { installBridgeScript(b) } }
+    }
+
+    override fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit {
+        val key = docScriptSerial.incrementAndGet()
+        val wrapped = WebViewBackend.wrapDocumentStartScript(script, allowedOriginRules)
+        docScripts[key] = wrapped
+        withBrowser { b -> runSerialized { registerDocumentStartScript(b, key, wrapped) } }
+        return {
+            docScripts.remove(key)
+            val nativeId = docScriptNativeIds.remove(key)
+            if (nativeId != null) {
+                withBrowser { b ->
+                    runSerialized {
+                        if (!destroyed && browser === b) {
+                            devTools(b, "Page.removeScriptToEvaluateOnNewDocument", JSONObject().put("identifier", nativeId))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun setAudioMuted(muted: Boolean) {
+        audioMuted = muted
+    }
+
+    override fun isAudioMuted(): Boolean = audioMuted
+
+    @Synchronized
+    private fun installDocumentStartScripts(b: CefBrowser) {
+        docScriptNativeIds.clear()
+        for ((key, wrapped) in docScripts) {
+            registerDocumentStartScript(b, key, wrapped)
+        }
+    }
+
+    @Synchronized
+    private fun registerDocumentStartScript(b: CefBrowser, key: Int, wrapped: String) {
+        if (destroyed || browser !== b || !docScripts.containsKey(key)) return
+        devTools(b, "Page.enable")
+        val resp = devTools(b, "Page.addScriptToEvaluateOnNewDocument", JSONObject().put("source", wrapped))
+        val nativeId = try {
+            JSONObject(resp ?: "{}").optString("identifier").ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        if (nativeId != null) {
+            if (docScripts.containsKey(key)) {
+                docScriptNativeIds[key] = nativeId
+            } else {
+                devTools(b, "Page.removeScriptToEvaluateOnNewDocument", JSONObject().put("identifier", nativeId))
+            }
+        }
     }
 
     @Synchronized

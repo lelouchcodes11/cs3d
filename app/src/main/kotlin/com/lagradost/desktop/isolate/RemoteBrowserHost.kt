@@ -50,6 +50,7 @@ import java.util.concurrent.Executors
 object RemoteBrowserHost {
     private const val TAG = "RemoteBrowserHost"
     private const val MAX_SCRIPT = 2_000_000
+    private const val MAX_DOC_SCRIPTS = 32
     private const val MAX_DATA = 4_000_000
     internal const val MAX_FIND_QUERY = 1_000
 
@@ -77,6 +78,7 @@ object RemoteBrowserHost {
         lateinit var view: WebView
         val flags = Flags()
         val workerCookies = WorkerCookies()
+        val docScripts = ConcurrentHashMap<String, () -> Unit>()
         @Volatile var dialog: CheckDialog? = null
         @Volatile var handoffHost: String? = null
         @Volatile var completing = false
@@ -189,6 +191,23 @@ object RemoteBrowserHost {
             }
             "bridge" -> { onMain { bridge(page, b) }; null }
             "unbridge" -> { onMain { page.view.removeJavascriptInterface(b.get("name")?.asText().orEmpty()) }; null }
+            "addDocScript" -> {
+                val key = b.get("key")?.asText().orEmpty()
+                val script = b.get("script")?.asText().orEmpty()
+                require(key.isNotBlank() && key.length <= 32) { "invalid script key" }
+                require(script.length <= MAX_SCRIPT) { "script too long" }
+                require(page.docScripts.size < MAX_DOC_SCRIPTS || page.docScripts.containsKey(key)) { "too many document-start scripts" }
+                onMain {
+                    page.docScripts.remove(key)?.invoke()
+                    page.docScripts[key] = page.view.addDocumentStartScript(script, setOf("*"))
+                }
+                null
+            }
+            "removeDocScript" -> {
+                val key = b.get("key")?.asText().orEmpty()
+                onMain { page.docScripts.remove(key)?.invoke() }
+                null
+            }
             "mouse" -> { onMain { mouse(page, b) }; null }
             "find" -> {
                 val text = b.get("text")?.asText().orEmpty()
@@ -687,6 +706,7 @@ object RemoteBrowserHost {
             page.later { page.ask("closed", mapper.createObjectNode(), 2_000) }
         }
         page.closed = true
+        page.docScripts.clear()
         main.post {
             runCatching { page.view.destroy() }
             hideWindow(page)

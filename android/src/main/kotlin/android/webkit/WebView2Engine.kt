@@ -74,6 +74,10 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     @Volatile private var inlinePage: InlineHtmlPage? = null
     private val jsInterfaces = ConcurrentHashMap<String, Any>()
     private var bridgeScriptId: String? = null
+    private val docScriptSerial = java.util.concurrent.atomic.AtomicInteger()
+    private val docScripts = ConcurrentHashMap<Int, String>()
+    private val docScriptNativeIds = ConcurrentHashMap<Int, String>()
+    @Volatile private var audioMuted = true
     private var mobileMetricsApplied = false
     @Volatile private var consoleListeningCore: Pointer? = null
     internal var consoleListenerInstallerForTest: ((Pointer) -> Unit)? = null
@@ -228,6 +232,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         }
         ensureConsoleListener(core)
         installBridgeScript(core)
+        installDocumentStartScripts(core)
         devTools(core, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
         if (customUa == null) {
             syncDeviceMetrics(core, view.jcefSettings().getUserAgentString())
@@ -664,6 +669,49 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     override fun removeJavascriptInterface(name: String) {
         jsInterfaces.remove(name)
         if (state != State.NONE) withCore { installBridgeScript(it) }
+    }
+
+    override fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit {
+        val key = docScriptSerial.incrementAndGet()
+        val wrapped = WebViewBackend.wrapDocumentStartScript(script, allowedOriginRules)
+        docScripts[key] = wrapped
+        if (state != State.NONE) withCore { registerDocumentStartScript(it, key, wrapped) }
+        return {
+            docScripts.remove(key)
+            val nativeId = docScriptNativeIds.remove(key)
+            if (nativeId != null && state != State.NONE) {
+                withCore { core -> Com.call(core, 28, WString(nativeId)) }
+            }
+        }
+    }
+
+    override fun setAudioMuted(muted: Boolean) {
+        audioMuted = muted
+    }
+
+    override fun isAudioMuted(): Boolean = audioMuted
+
+    private fun installDocumentStartScripts(core: Pointer) {
+        docScriptNativeIds.clear()
+        for ((key, wrapped) in docScripts) {
+            registerDocumentStartScript(core, key, wrapped)
+        }
+    }
+
+    private fun registerDocumentStartScript(core: Pointer, key: Int, wrapped: String) {
+        if (!docScripts.containsKey(key)) return
+        val handler = com.lagradost.desktop.runtime.web.wv2.ComObject.completed(IID_ADD_SCRIPT_DONE) { hr, result ->
+            if (Com.ok(hr)) {
+                val nativeId = result?.getWideString(0) ?: return@completed
+                if (docScripts.containsKey(key)) {
+                    docScriptNativeIds[key] = nativeId
+                } else {
+                    Com.call(core, 28, WString(nativeId))
+                }
+            }
+        }
+        Com.call(core, 27, WString(wrapped), handler.pointer)
+        handler.releaseOwn()
     }
 
     private fun installBridgeScript(core: Pointer) {
