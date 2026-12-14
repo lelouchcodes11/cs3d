@@ -7,10 +7,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.Codec
+import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -112,6 +115,49 @@ class ImageQualityTest {
     }
 
     @Test
+    fun nativeDecodeCoversOddPosterDimensionsWithoutFullSizeIntermediate() {
+        Bitmap().use { source ->
+            source.allocN32Pixels(342, 513, true)
+            source.erase(0xff2288aa.toInt())
+            source.setImmutable()
+            Image.makeFromBitmap(source).use { image ->
+                for (format in listOf(EncodedImageFormat.JPEG, EncodedImageFormat.WEBP)) {
+                    assertNotNull(image.encodeToData(format, 95)).use { data ->
+                        Codec.makeFromData(data).use { codec ->
+                            assertNotNull(ImageQuality.reducedDecode(codec, 342, 513, 183, 274)).use { bitmap ->
+                                val expected = if (format == EncodedImageFormat.JPEG) 214 to 321 else 183 to 274
+                                assertEquals(expected, bitmap.width to bitmap.height)
+                                assertTrue((bitmap.getColor(90, 130) and 255) in 160..180)
+                            }
+                        }
+                        val result = ImageQuality.decode(data.bytes) { _, _ -> 183 to 274 }
+                        assertEquals(183 to 274, result.image.width to result.image.height)
+                        assertTrue(result.isSampled)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun cancelledPostersDoNotStartNativeWorkOrScaling() {
+        val job = kotlinx.coroutines.Job().also { it.cancel() }
+        assertFailsWith<kotlinx.coroutines.CancellationException> {
+            ImageQuality.decode(byteArrayOf(), job = job) { _, _ -> error("Unexpected decode") }
+        }
+        Bitmap().use { source ->
+            source.allocN32Pixels(128, 128)
+            source.setImmutable()
+            Image.makeFromBitmap(source).use { image ->
+                assertFailsWith<kotlinx.coroutines.CancellationException> {
+                    ImageQuality.scaled(image, 8, 8, job = job)
+                }
+                assertTrue(!image.isClosed)
+            }
+        }
+    }
+
+    @Test
     fun lightModeCapsBetterUrlUpgrades() {
         // TMDB caps at w500 and never returns w1280 or original
         assertEquals(tmdb.format("w342"), ImageQuality.betterUrl(tmdb.format("w185"), 340, light = true))
@@ -192,6 +238,7 @@ class ImageQualityTest {
 
         // Bounded by CPU count
         assertEquals(1, ImageQuality.decodeConcurrencyLimit(light = true, highPerformance = false, availableProcessors = 1))
+        assertEquals(1, ImageQuality.decodeConcurrencyLimit(light = true, highPerformance = false, availableProcessors = 2))
         assertEquals(2, ImageQuality.decodeConcurrencyLimit(light = false, highPerformance = false, availableProcessors = 2))
         assertEquals(4, ImageQuality.decodeConcurrencyLimit(light = false, highPerformance = true, availableProcessors = 4))
     }

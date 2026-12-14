@@ -229,7 +229,7 @@ fun rememberInteraction(): MutableInteractionSource = remember { MutableInteract
 /** The Fluent focus visual: a 2 dp ring that is only drawn when the keyboard moved the focus (read in draw phase to avoid app-wide recomposition on mouse/keyboard switch). */
 @Composable
 fun Modifier.focusRing(source: MutableInteractionSource, shape: Shape = RoundedCornerShape(FluentShapes.control)): Modifier {
-    val focusedState = source.collectIsFocusedAsState()
+    val focusedState = if (source is PosterInteractions) source.focused else source.collectIsFocusedAsState()
     val ringColor = Fluent.colors.text
     val inner = Fluent.colors.bg
     return this.drawWithContent {

@@ -24,7 +24,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,13 +77,14 @@ fun SkinPosterCard(
     menu: (() -> List<MenuEntry>)? = null,
 ) {
     val c = Fluent.colors
-    val source = rememberInteraction()
-    val hovered by source.collectIsHoveredWhenStillAsState()
-    val pressed by source.collectIsPressedAsState()
+    val source = remember { PosterInteractions() }
+    val hovered = source.hovered
+    val flat = Appearance.light || Appearance.motion == Motion.Off
+    val motion = rememberPosterMotion(hovered, !flat && source.pressed, skin = true)
     val shape = RoundedCornerShape(FluentShapes.card)
-    val liftState = animateFloatAsState(if (pressed) 0.98f else if (hovered && Appearance.hoverZoomOn) 1.1f else 1f, FluentMotion.springSoft(), label = "skinLift")
-    val infoState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(200), label = "skinInfo")
-    val showInfo by remember { derivedStateOf { infoState.value > 0.01f } }
+    val showInfo = motion?.showing ?: (flat && hovered)
+    val fadeTitle = if (motion != null) Modifier.graphicsLayer { alpha = 1f - motion.info.value }
+        else if (showInfo) Modifier.graphicsLayer { alpha = 0f } else Modifier
     val owned = item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard
     var status by remember(item.url) { mutableStateOf(WatchType.NONE) }
     if (hovered && owned) {
@@ -109,11 +109,11 @@ fun SkinPosterCard(
                 Modifier
                     .fillMaxWidth()
                     .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
-                    .graphicsLayer {
-                        val s = liftState.value
+                    .then(if (motion == null) Modifier else Modifier.graphicsLayer {
+                        val s = motion.lift.value
                         scaleX = s
                         scaleY = s
-                        val i = infoState.value
+                        val i = motion.info.value
                         if (shadowsAllowed && i > 0.05f) {
                             shadowElevation = (14f * i).dp.toPx()
                             this.shape = shape
@@ -123,12 +123,12 @@ fun SkinPosterCard(
                         } else {
                             shadowElevation = 0f
                         }
-                    }
+                    })
                     .clip(shape),
             ) {
                 PosterImage(item, Modifier.fillMaxSize())
                 if (showInfo) {
-                    Box(Modifier.fillMaxSize().graphicsLayer { alpha = infoState.value }) {
+                    Box(Modifier.fillMaxSize().then(if (motion == null) Modifier else Modifier.graphicsLayer { alpha = motion.info.value })) {
                         Box(Modifier.fillMaxSize().background(SkinCardScrim))
                         InfoPanel(item, width, owned, saved, onPlay ?: onClick, onClick) {
                             val target = !saved
@@ -141,7 +141,7 @@ fun SkinPosterCard(
                     }
                 }
                 qualityLabel(item.quality)?.let { q ->
-                    Box(Modifier.align(Alignment.TopStart).padding(6.dp).graphicsLayer { alpha = 1f - infoState.value }.background(Color(0xB3000000), SkinQualityShape).padding(horizontal = 5.dp, vertical = 1.dp)) {
+                    Box(Modifier.align(Alignment.TopStart).padding(6.dp).then(fadeTitle).background(Color(0xB3000000), SkinQualityShape).padding(horizontal = 5.dp, vertical = 1.dp)) {
                         FText(q, style = Fluent.type.caption.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = Color.White, maxLines = 1, softWrap = false)
                     }
                 }
@@ -149,7 +149,7 @@ fun SkinPosterCard(
             }
             Box(Modifier.height(8.dp))
             // under the pointer the title is on the card itself (which has grown over this line)
-            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.caption.copy(fontSize = 12.5.sp), color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 1.dp).graphicsLayer { alpha = 1f - infoState.value })
+            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.caption.copy(fontSize = 12.5.sp), color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 1.dp).then(fadeTitle))
             val sub = subtitle ?: if (showType) typeLabel(item.type) else null
             if (sub != null) FText(sub, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1, modifier = Modifier.padding(horizontal = 1.dp))
         }

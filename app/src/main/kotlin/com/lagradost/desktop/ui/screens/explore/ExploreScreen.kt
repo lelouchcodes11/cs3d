@@ -198,14 +198,29 @@ internal var EXPLORE_HERO_MS = 8_000L
 internal const val EXPLORE_HERO_IDLE_POLL_MS = 1_000L
 internal var exploreHeroShownSince = System.currentTimeMillis()
 
+/** Cached rows render immediately without launching a coroutine. A new row gets its own loading state. */
+@Composable
+internal fun rememberExploreCards(row: ExploreRow, attempt: Int = 0): List<TmdbCard>? {
+    val cached = remember(row, attempt) { if (attempt == 0) row.peekCached() else null }
+    if (cached != null) return cached
+    return androidx.compose.runtime.key(row, attempt) {
+        produceState<List<TmdbCard>?>(null) {
+            value = try {
+                withContext(Dispatchers.IO) { row.load() }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }.value
+    }
+}
+
 /** The first five of the first list, large, rotating: backdrop, title, score and a button to look for it */
 @Composable
 internal fun ExploreHero(first: ExploreRow) {
-    val initial = remember(first) { first.peekCached()?.filter { it.backdrop != null }?.take(5).orEmpty() }
-    val items by produceState<List<TmdbCard>>(initial, first) {
-        if (value.isNotEmpty()) return@produceState
-        value = runCatching { withContext(Dispatchers.IO) { first.load() } }.getOrDefault(emptyList()).filter { it.backdrop != null }.take(5)
-    }
+    val cards = rememberExploreCards(first) ?: return
+    val items = remember(cards) { cards.asSequence().filter { it.backdrop != null }.take(5).toList() }
     if (items.isEmpty()) return
     var index by remember(items) { mutableStateOf(0) }
     val source = rememberInteraction()
@@ -286,14 +301,8 @@ private fun FilterBox(title: String, all: String, items: List<String>, selected:
 
 @Composable
 internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
-    var attempt by remember { mutableStateOf(0) }
-    val initial = remember(row, attempt) { if (attempt == 0) row.peekCached() else null }
-    // null while loading, an empty list when it failed
-    val cards by produceState<List<TmdbCard>?>(initial, row, attempt) {
-        if (attempt == 0 && value != null) return@produceState
-        value = null
-        value = runCatching { withContext(Dispatchers.IO) { row.load() } }.getOrDefault(emptyList())
-    }
+    var attempt by remember(row) { mutableStateOf(0) }
+    val cards = rememberExploreCards(row, attempt)
     // "See all": the whole list in a grid, its next pages asked for as it is scrolled to the end (a shelf shows the first 20, a top 10 only ten)
     val seeAll: (() -> Unit)? = cards?.takeIf { it.isNotEmpty() }?.let { first -> { openCollection(row, first) } }
     Column(Modifier.padding(bottom = Appearance.space(30.dp))) {

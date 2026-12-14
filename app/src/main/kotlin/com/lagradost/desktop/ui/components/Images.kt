@@ -3,6 +3,7 @@ package com.lagradost.desktop.ui.components
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.asComposeImageBitmap
@@ -15,6 +16,11 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.utils.UiImage
+import com.lagradost.desktop.ui.fluent.ScrollActivity
+
+// Sample at request creation. An existing image must not restart each time a glide starts or stops.
+internal fun requestCrossfade(duration: Int): Int =
+    if (duration > 0 && Snapshot.withoutReadObservation { ScrollActivity.active }) 0 else duration
 
 private val defaultImageHeaders: NetworkHeaders = NetworkHeaders.Builder().apply {
     this["User-Agent"] = USER_AGENT
@@ -40,7 +46,7 @@ fun rememberImageRequest(url: String?, headers: Map<String, String>?, inexact: B
             .data(url)
             .also { if (inexact) it.precision(coil3.size.Precision.INEXACT) }
             // Zero explicitly overrides the loader's 200 ms default in Light and Motion Off.
-            .crossfade(crossfadeMs)
+            .crossfade(requestCrossfade(crossfadeMs))
             .httpHeaders(imageHeadersFor(headers))
             .build()
     }
@@ -128,7 +134,7 @@ fun SoftImage(url: String?, headers: Map<String, String>? = null, modifier: Modi
         renderPolicy?.softImageFilterQuality ?: com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.softImageFilterQuality
     }
     val request = remember(url, headers, tiny, crossfadeMs) {
-        buildSoftImageRequest(context, url, headers, tiny, crossfadeMs)
+        buildSoftImageRequest(context, url, headers, tiny, requestCrossfade(crossfadeMs))
     } ?: return
     AsyncImage(
         model = request,

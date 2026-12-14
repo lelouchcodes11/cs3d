@@ -31,6 +31,34 @@ class ExploreOffMainDispatchTest {
     )
 
     @Test
+    fun switchingRowsReusesCacheAndDiscardsPreviousResults() {
+        val cached = listOf(sampleCard("Cached"))
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val selected = androidx.compose.runtime.mutableStateOf(ExploreRow("A", null, peek = { cached }) {
+            calls.incrementAndGet()
+            emptyList()
+        })
+        val displayed = AtomicReference<List<TmdbCard>?>()
+        compose.setContent {
+            val cards = rememberExploreCards(selected.value)
+            androidx.compose.runtime.SideEffect { displayed.set(cards) }
+        }
+        compose.runOnIdle {
+            kotlin.test.assertSame(cached, displayed.get())
+            kotlin.test.assertEquals(0, calls.get())
+            selected.value = ExploreRow("B", null) { listOf(sampleCard("B")) }
+        }
+        compose.waitUntil(5_000) { displayed.get()?.firstOrNull()?.name == "B" }
+        val pending = kotlinx.coroutines.CompletableDeferred<List<TmdbCard>>()
+        compose.runOnIdle { selected.value = ExploreRow("C", null) { pending.await() } }
+        compose.runOnIdle {
+            kotlin.test.assertNull(displayed.get())
+            pending.complete(listOf(sampleCard("C")))
+        }
+        compose.waitUntil(5_000) { displayed.get()?.firstOrNull()?.name == "C" }
+    }
+
+    @Test
     fun exploreHeroAndShelfLoadOffCompositionThread() {
         val compositionThread = AtomicReference<String>()
         val heroThread = AtomicReference<String>()

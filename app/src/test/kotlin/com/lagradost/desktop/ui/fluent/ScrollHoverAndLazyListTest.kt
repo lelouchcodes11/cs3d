@@ -1,6 +1,8 @@
 package com.lagradost.desktop.ui.fluent
 
 import androidx.compose.foundation.interaction.HoverInteraction
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -46,6 +49,73 @@ class ScrollHoverAndLazyListTest {
             override var quality: SearchQuality? = null
             override var score: Score? = null
         }
+
+    @Test
+    fun posterTracksOverlappingEventsAndStopsHoverDuringWheelGlides() = kotlinx.coroutines.runBlocking {
+        val previous = ScrollActivity.active
+        val source = PosterInteractions()
+        try {
+            ScrollActivity.active = false
+            val first = HoverInteraction.Enter()
+            val second = HoverInteraction.Enter()
+            val focus = FocusInteraction.Focus()
+            val press = PressInteraction.Press(Offset.Zero)
+            source.emit(first)
+            assertTrue(source.tryEmit(second))
+            source.emit(HoverInteraction.Exit(first))
+            source.emit(focus)
+            source.emit(press)
+            assertTrue(source.hovered && source.pressed && source.focused.value)
+            ScrollActivity.active = true
+            assertFalse(source.hovered)
+            assertEquals(0, com.lagradost.desktop.ui.components.requestCrossfade(160))
+            assertTrue(source.tryEmit(PressInteraction.Cancel(press)))
+            assertFalse(source.pressed)
+            assertTrue(source.focused.value)
+            ScrollActivity.active = false
+            assertTrue(source.hovered)
+            assertEquals(160, com.lagradost.desktop.ui.components.requestCrossfade(160))
+            source.emit(HoverInteraction.Exit(second))
+            source.emit(FocusInteraction.Unfocus(focus))
+            assertFalse(source.hovered || source.focused.value)
+        } finally {
+            ScrollActivity.active = previous
+        }
+    }
+
+    @Test
+    fun posterMotionIsAllocatedOnDemandAndReleasedAfterExit() {
+        val previous = Appearance.performance
+        val previousMotion = Appearance.motionChoice
+        try {
+            Appearance.performance = PerformanceMode.Smooth
+            Appearance.motionChoice = Motion.Full
+            val hover = mutableStateOf(false)
+            var normal: PosterMotion? = null
+            var skin: PosterMotion? = null
+            compose.setContent {
+                normal = rememberPosterMotion(hover.value, false, skin = false)
+                skin = rememberPosterMotion(hover.value, false, skin = true)
+            }
+            compose.runOnIdle {
+                assertTrue(normal == null && skin == null)
+                hover.value = true
+            }
+            compose.runOnIdle {
+                assertTrue(normal?.showing == true && skin?.showing == true)
+                hover.value = false
+            }
+            compose.runOnIdle {
+                assertTrue(normal == null && skin == null)
+                Appearance.performance = PerformanceMode.Light
+                hover.value = true
+            }
+            compose.runOnIdle { assertTrue(normal == null && skin == null) }
+        } finally {
+            Appearance.performance = previous
+            Appearance.motionChoice = previousMotion
+        }
+    }
 
     @Test
     fun collectIsHoveredWhenStillAsStateSuppressesHoverDuringScrollAndSkipsUnrelatedCards() {

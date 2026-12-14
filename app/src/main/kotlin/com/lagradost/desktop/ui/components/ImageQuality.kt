@@ -17,6 +17,10 @@ import coil3.size.Precision
 import com.lagradost.desktop.platform.HighPerformance
 import com.lagradost.desktop.ui.fluent.Appearance
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
@@ -47,7 +51,7 @@ internal object ImageQuality {
         availableProcessors: Int = Runtime.getRuntime().availableProcessors(),
     ): Int {
         val tier = when {
-            light -> 2
+            light -> if (availableProcessors <= 2) 1 else 2
             highPerformance -> 8
             else -> 4
         }
@@ -74,11 +78,12 @@ internal object ImageQuality {
     }
 
     /** The picture at [w] x [h] pixels: halved with a box average while it is more than twice too large, then one bicubic step (or bilinear in light mode) */
-    fun scaled(image: Image, w: Int, h: Int, light: Boolean = false): Bitmap {
+    fun scaled(image: Image, w: Int, h: Int, light: Boolean = false, job: Job? = null): Bitmap {
         var current = image
         var owned = false
         try {
             while (current.width >= w * 2 && current.height >= h * 2) {
+                job?.ensureActive()
                 val half = draw(current, current.width / 2, current.height / 2, SamplingMode.LINEAR)
                 if (half.width == w && half.height == h) return half
                 val next = half.use {
@@ -89,6 +94,7 @@ internal object ImageQuality {
                 current = next
                 owned = true
             }
+            job?.ensureActive()
             val sampling = samplingModeFor(current.width, current.height, w, h, light = light)
             return draw(current, w, h, sampling)
         } finally {
@@ -97,20 +103,31 @@ internal object ImageQuality {
     }
 
     /**
-     * The picture of [codec] decoded at 1/2, 1/4 or 1/8 of its size (the codec scales while it decodes) as long as that is still at least [w] x [h];
-     * null when it is not worth it or the format cannot (the caller then decodes it whole). Same look as the halving loop: a box average, made by the decoder.
+     * Decode JPEGs in eighths, choosing the smallest native size covering both target dimensions.
+     * WebP can scale to the target directly. Unsupported sizes fall back to the full decode.
      */
     fun reducedDecode(codec: Codec, srcW: Int, srcH: Int, w: Int, h: Int): Bitmap? {
-        val fmt = runCatching { codec.encodedImageFormat }.getOrNull()
-        if (fmt != null && fmt != org.jetbrains.skia.EncodedImageFormat.JPEG && fmt != org.jetbrains.skia.EncodedImageFormat.WEBP) {
-            return null
+        if (w >= srcW || h >= srcH) return null
+        val width: Int
+        val height: Int
+        when (codec.encodedImageFormat) {
+            org.jetbrains.skia.EncodedImageFormat.JPEG -> {
+                // Skip 7/8. At that size keep the original detail for the final filter.
+                val eighths = (1..6).firstOrNull {
+                    (srcW * it + 7) / 8 >= w && (srcH * it + 7) / 8 >= h
+                } ?: return null
+                width = (srcW * eighths + 7) / 8
+                height = (srcH * eighths + 7) / 8
+            }
+            org.jetbrains.skia.EncodedImageFormat.WEBP -> {
+                width = w
+                height = h
+            }
+            else -> return null
         }
-        var denom = 1
-        while (denom < 8 && srcW / (denom * 2) >= w && srcH / (denom * 2) >= h) denom *= 2
-        if (denom == 1) return null
         val bitmap = Bitmap()
         return try {
-            bitmap.allocN32Pixels((srcW + denom - 1) / denom, (srcH + denom - 1) / denom, false)
+            bitmap.allocN32Pixels(width, height, false)
             codec.readPixels(bitmap)
             bitmap.setImmutable()
             bitmap
@@ -139,7 +156,8 @@ internal object ImageQuality {
      * or full direct decode), closing the encoded native buffer before any Canvas rescaling so two copies
      * of the encoded bytes are never held in off-heap memory simultaneously.
      */
-    fun decode(bytes: ByteArray, light: Boolean = false, target: (Int, Int) -> Pair<Int, Int>): DecodeResult {
+    fun decode(bytes: ByteArray, light: Boolean = false, job: Job? = null, target: (Int, Int) -> Pair<Int, Int>): DecodeResult {
+        job?.ensureActive()
         var decodedBitmap: Bitmap? = null
         var targetW = 0
         var targetH = 0
@@ -151,6 +169,7 @@ internal object ImageQuality {
                 val srcW = codec.width
                 val srcH = codec.height
                 val (w, h) = target(srcW, srcH)
+                job?.ensureActive()
                 targetW = w
                 targetH = h
                 sampled = w < srcW || h < srcH
@@ -178,7 +197,8 @@ internal object ImageQuality {
                     directReady = reduced.width == w && reduced.height == h
                     return@use
                 }
-                // Dominant path (w < srcW < 2*w): decode directly from the already-open codec so we don't
+                job?.ensureActive()
+                // Decode directly from the already-open codec so we don't
                 // copy bytes a second time into native memory or re-parse image headers via makeFromEncoded.
                 val full = Bitmap()
                 val ok = try {
@@ -198,17 +218,25 @@ internal object ImageQuality {
 
         val bmp = decodedBitmap
         if (bmp != null) {
-            if (directReady) return DecodeResult(bmp.asImage(), isSampled = sampled)
+            if (directReady) {
+                if (job != null && !job.isActive) {
+                    bmp.close()
+                    job.ensureActive()
+                }
+                return DecodeResult(bmp.asImage(), isSampled = sampled)
+            }
             val output = bmp.use {
-                Image.makeFromBitmap(it).use { image -> scaled(image, targetW, targetH, light = light) }
+                job?.ensureActive()
+                Image.makeFromBitmap(it).use { image -> scaled(image, targetW, targetH, light = light, job = job) }
             }
             output.setImmutable()
             return DecodeResult(output.asImage(), isSampled = sampled)
         }
 
+        job?.ensureActive()
         return Image.makeFromEncoded(bytes).use { image ->
             val (w, h) = target(image.width, image.height)
-            val output = scaled(image, w, h, light = light)
+            val output = scaled(image, w, h, light = light, job = job)
             output.setImmutable()
             DecodeResult(output.asImage(), isSampled = w < image.width || h < image.height)
         }
@@ -384,9 +412,12 @@ private class CrispDecoder(private val source: ImageSource, private val options:
     }
 
     override suspend fun decode(): DecodeResult = limiter.withPermit {
+        val job = currentCoroutineContext().job
+        job.ensureActive()
         ImageQuality.decode(
             bytes = source.source().use { it.readByteArray() },
             light = Appearance.light,
+            job = job,
             target = ::target,
         )
     }
@@ -419,6 +450,7 @@ private object ImageUpgrade : Interceptor {
         if (better == null || better == url) return chain.proceed()
         val result = chain.withRequest(chain.request.newBuilder().data(better).build()).proceed()
         if (result is ErrorResult) {
+            currentCoroutineContext().ensureActive()
             if (missing.size >= MAX_MISSING) missing.clear()
             missing += url
             return chain.proceed()

@@ -4,7 +4,11 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
@@ -40,13 +44,16 @@ fun Modifier.reveal(key: Any, delayMs: Int = 0, rise: Dp = 10.dp): Modifier {
     if (Appearance.motion == Motion.Off || Appearance.light) return this
     // a card or a row that comes into view while the page is being scrolled is shown at once: its fade is a render target per card (measured: a shelf
     // of 12 cards cost 300 ms of graphics work in its first draw with the fade and 25 ms without), and nobody waits for what they are scrolling to
-    val first = remember(key) { val fresh = markShown(key); fresh && !(ScrollActivity.active && SKIP_WHILE_SCROLLING) }
-    if (!first) return this
+    var pending by remember(key) {
+        mutableStateOf(markShown(key) && !(SKIP_WHILE_SCROLLING && Snapshot.withoutReadObservation { ScrollActivity.active }))
+    }
+    if (!pending) return this
     val progress = remember(key) { Animatable(0f) }
     LaunchedEffect(key) {
         // Scale the stagger with the same motion preference as the fade.
         delay(FluentMotion.ms(delayMs.coerceIn(0, 80)).toLong())
         progress.animateTo(1f, FluentMotion.tweenIn(FluentMotion.BASE))
+        pending = false
     }
     return this.graphicsLayer {
         alpha = progress.value

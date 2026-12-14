@@ -92,9 +92,14 @@ fun RichSectionHeader(title: String, modifier: Modifier = Modifier, subtitle: St
                 val hovered by source.collectIsHoveredAsState()
                 val shiftState = animateDpAsState(if (hovered) 3.dp else 0.dp, FluentMotion.tweenIn(160))
                 val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
-                val shape = FluentShapes.pill
-                Row(Modifier.clip(shape).fluentClickable(source, true, shape, Role.Button, onSeeAll), verticalAlignment = Alignment.CenterVertically) {
-                    FText(title, style = Fluent.type.subtitle.copy(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), maxLines = 1)
+                // Give the keyboard outline space on both sides without shifting the title off the shelf gutter.
+                Row(
+                    Modifier.offset(x = (-6).dp)
+                        .fluentClickable(source, true, FluentShapes.rowShape, Role.Button, onSeeAll)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FText(title, Modifier.weight(1f, fill = false), style = Fluent.type.subtitle.copy(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), maxLines = 1)
                     Box(Modifier.width(7.dp))
                     Icon(
                         Icons.ChevronRight,
@@ -107,7 +112,7 @@ fun RichSectionHeader(title: String, modifier: Modifier = Modifier, subtitle: St
                     )
                 }
             } else {
-                FText(title, style = Fluent.type.subtitle.copy(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), maxLines = 1)
+                FText(title, Modifier.padding(vertical = 4.dp), style = Fluent.type.subtitle.copy(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), maxLines = 1)
             }
             if (subtitle != null) FText(subtitle, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
         }

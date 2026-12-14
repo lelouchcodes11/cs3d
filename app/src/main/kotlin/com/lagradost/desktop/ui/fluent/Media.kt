@@ -1,8 +1,6 @@
 package com.lagradost.desktop.ui.fluent
 
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloat
@@ -210,28 +208,14 @@ fun PosterCard(
         return
     }
     val c = Fluent.colors
-    val source = rememberInteraction()
-    // not while the page is moving under the pointer (see ScrollActivity); only the card under the pointer re-composes when that changes
-    val hovered by source.collectIsHoveredWhenStillAsState()
-    val zoomOn = Appearance.hoverZoomOn
+    val source = remember { PosterInteractions() }
+    val hovered = source.hovered
     val flat = Appearance.light || Appearance.motion == Motion.Off
-    val pressed = !flat && source.collectIsPressedAsState().value
-    // In Light mode, show the same controls immediately without retaining layers after hover.
-    var animating by remember(flat) { mutableStateOf(false) }
-    if (!flat && (hovered || pressed) && !animating) animating = true
-    val liftState = if (animating) {
-        animateFloatAsState(if (pressed) 0.985f else if (hovered && zoomOn) 1.035f else 1f, FluentMotion.tweenStd<Float>(FluentMotion.BASE), label = "lift")
-    } else {
-        StaticOneFloat
-    }
-    val infoState = when {
-        animating -> animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(FluentMotion.BASE), label = "cardInfo")
-        hovered -> StaticOneFloat
-        else -> StaticZeroFloat
-    }
-    val showInfo = if (animating) remember(infoState) {
-        androidx.compose.runtime.derivedStateOf { infoState.value > 0.01f }
-    }.value else hovered
+    val motion = rememberPosterMotion(hovered, !flat && source.pressed, skin = false)
+    val animating = motion != null
+    val liftState = motion?.lift?.asState() ?: StaticOneFloat
+    val infoState = motion?.info?.asState() ?: if (flat && hovered) StaticOneFloat else StaticZeroFloat
+    val showInfo = motion?.showing ?: (flat && hovered)
     val shape = FluentShapes.cardShape
     val shadowsAllowed = !Appearance.light && fluentShadowsAllowed()
     val hasLightShadow = !c.dark && shadowsAllowed
