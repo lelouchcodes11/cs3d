@@ -925,6 +925,7 @@ object PluginManager {
 
             val pluginClassName = manifest.pluginClassName
                 ?: throw IllegalStateException("Missing pluginClassName in manifest.json of $filePath")
+            com.lagradost.desktop.DesktopBootstrap.ensurePluginCryptoProvider()
             val createdLoader = pathClassLoaderFactory(filePath, context.classLoader)
             loader = createdLoader
 
@@ -1012,6 +1013,7 @@ object PluginManager {
                 ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing manifest.json in $path"))
             val className = manifest.pluginClassName
                 ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing pluginClassName in manifest.json of $path"))
+            com.lagradost.desktop.DesktopBootstrap.ensurePluginCryptoProvider()
             val createdLoader = pathClassLoaderFactory(path, context.classLoader)
             loader = createdLoader
             val raw = createdLoader.loadClass(className).getDeclaredConstructor().newInstance()

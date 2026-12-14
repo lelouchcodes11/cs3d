@@ -55,6 +55,7 @@ object LinkLab {
         DesktopBootstrap.onCreate(activity, loadPlugins = false, activityLifecycle = false)
         // crypto the extensions look up by name (tools/StringScan.java lists them): -Dlinklab.crypto=true
         if (System.getProperty("linklab.crypto") != null) {
+            DesktopBootstrap.ensurePluginCryptoProvider()
             for (t in listOf("AES/CBC/NoPadding", "AES/CBC/PKCS5Padding", "AES/CBC/PKCS5PADDING", "AES/CBC/PKCS7Padding", "AES/CBC/PKCS7PADDING", "AES/ECB/PKCS7Padding", "AES/CFB/NoPadding", "AES/CTR/NoPadding", "AES/GCM/NoPadding", "DESede/CBC/PKCS5Padding", "RSA/ECB/PKCS1Padding", "RSA/ECB/OAEPWithSHA-256AndMGF1Padding", "AES", "DESede", "RSA", "ChaCha20-Poly1305")) {
                 val r = runCatching { val c = javax.crypto.Cipher.getInstance(t); "OK ${c.provider.name}" }.getOrElse { "MISSING ${it.javaClass.simpleName}" }
                 println("cipher $t: $r")
