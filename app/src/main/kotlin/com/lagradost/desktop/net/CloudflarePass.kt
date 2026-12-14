@@ -66,6 +66,7 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
 
     /** [request] with the browser's Cloudflare cookies and User-Agent, or null when the browser holds no pass for its site */
     internal fun withPass(request: Request): Request? {
+        if (!WebCookies.hasClearanceForHost(request.url.host)) return null
         val jar = runCatching { WebCookies.header(request.url.toString()) }.getOrNull() ?: return null
         val cf = jar.split("; ").filter { isCloudflareCookie(it) }
         if (cf.none { it.startsWith("cf_clearance=") }) return null

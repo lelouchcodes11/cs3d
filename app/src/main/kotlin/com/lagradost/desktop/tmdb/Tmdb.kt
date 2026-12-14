@@ -104,9 +104,13 @@ object Tmdb {
         "AE" to "United Arab Emirates", "SA" to "Saudi Arabia", "SG" to "Singapore", "ZA" to "South Africa", "TR" to "Turkey", "PH" to "Philippines",
     )
 
-    // the answers of the last 80 requests (a title's page is ~100 KB of JSON: the cache must not grow for as long as the app runs)
-    private val cache = object : java.util.LinkedHashMap<String, Pair<Long, JSONObject>>(96, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, JSONObject>>?) = size > 80
+    // Keep at most 24 raw JSONObject trees in memory (large append_to_response trees are ~5-8x JSON text size in heap)
+    // and cache parsed compact TmdbInfo DTOs separately (max 64) for fast zero-reparse hits.
+    private val cache = object : java.util.LinkedHashMap<String, Pair<Long, JSONObject>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, JSONObject>>?) = size > 24
+    }
+    private val infoCache = object : java.util.LinkedHashMap<String, Pair<Long, TmdbInfo>>(72, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, TmdbInfo>>?) = size > 64
     }
 
     // a logo kept as SVG (networks, studios) is asked for as PNG: TMDB converts it, and the image decoder cannot read SVG (the logo stayed empty)
@@ -148,9 +152,14 @@ object Tmdb {
             runCatching {
                 val f = file(url)
                 f.parentFile?.mkdirs()
-                val tmp = java.io.File(f.parentFile, f.name + ".tmp")
+                val tmp = java.io.File(f.parentFile, "${f.name}.${Thread.currentThread().threadId()}.${System.nanoTime()}.tmp")
                 tmp.writeText(text)
-                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: Exception) {
+                    runCatching { java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+                        .onFailure { tmp.delete() }
+                }
                 // now and then: no more than ~600 answers (a title's page is ~100 KB), the oldest go first
                 if (writes.incrementAndGet() % 40 == 0) {
                     val all = f.parentFile?.listFiles { x -> x.name.endsWith(".json") }.orEmpty()
@@ -192,24 +201,36 @@ object Tmdb {
 
     internal const val STALE_REVALIDATE_COOLDOWN_MS = 60_000L
 
-    /** Evicts oldest in-memory TMDB JSON trees down to [keep] entries to reclaim heap when minimized or playing video. */
+    /** Evicts oldest in-memory TMDB JSON trees and parsed DTOs down to [keep] entries to reclaim heap when minimized or playing video. */
     fun trimCache(keep: Int = 16) {
         val target = keep.coerceAtLeast(0)
         synchronized(cache) {
             if (target == 0) {
                 cache.clear()
-                return
+            } else {
+                val it = cache.entries.iterator()
+                while (cache.size > target && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
             }
-            val it = cache.entries.iterator()
-            while (cache.size > target && it.hasNext()) {
-                it.next()
-                it.remove()
+        }
+        synchronized(infoCache) {
+            if (target == 0) {
+                infoCache.clear()
+            } else {
+                val it = infoCache.entries.iterator()
+                while (infoCache.size > target && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
             }
         }
     }
 
     internal fun clearCacheForTest() {
         synchronized(cache) { cache.clear() }
+        synchronized(infoCache) { infoCache.clear() }
         inFlight.clear()
     }
 
@@ -427,16 +448,23 @@ object Tmdb {
     suspend fun byMaker(id: Int, company: Boolean, movie: Boolean): List<TmdbCard> =
         list("/discover/${if (movie) "movie" else "tv"}", movie, (if (company) "with_companies" else "with_networks") to id.toString(), "sort_by" to "popularity.desc")
 
+    private val CREATOR_JOBS = setOf("Creator", "Series Composition")
+    private val WRITER_JOBS = setOf("Writer", "Screenplay", "Story", "Novel", "Author", "Teleplay", "Original Story", "Characters", "Script", "Original Concept")
+    private val MUSIC_JOBS = setOf("Original Music Composer", "Music", "Composer", "Theme Song Performance", "Songs", "Music Supervisor")
+    private val CINEMA_JOBS = setOf("Director of Photography", "Cinematography")
+    private val EDIT_JOBS = setOf("Editor", "Film Editor")
+    private val DESIGN_JOBS = setOf("Production Design", "Art Direction", "Character Designer", "Character Design", "Animation Director", "Chief Animation Director", "Original Character Design", "Key Animation")
+
     /** The crew by what they did: one heading per kind of work, the people of a heading in the order TMDB lists them (most important first) */
     private fun crewGroup(job: String): String? = when {
         job == "Director" || job == "Co-Director" || job == "Series Director" -> "Directors"
-        job in setOf("Creator", "Series Composition") -> "Creators"
-        job in setOf("Writer", "Screenplay", "Story", "Novel", "Author", "Teleplay", "Original Story", "Characters", "Script", "Original Concept") -> "Writers"
+        job in CREATOR_JOBS -> "Creators"
+        job in WRITER_JOBS -> "Writers"
         job.contains("Producer", true) && !job.contains("Associate", true) && !job.contains("Co-", true) && !job.contains("Line", true) -> "Producers"
-        job in setOf("Original Music Composer", "Music", "Composer", "Theme Song Performance", "Songs", "Music Supervisor") -> "Music"
-        job in setOf("Director of Photography", "Cinematography") -> "Cinematography"
-        job in setOf("Editor", "Film Editor") -> "Editing"
-        job in setOf("Production Design", "Art Direction", "Character Designer", "Character Design", "Animation Director", "Chief Animation Director", "Original Character Design", "Key Animation") -> "Design and animation"
+        job in MUSIC_JOBS -> "Music"
+        job in CINEMA_JOBS -> "Cinematography"
+        job in EDIT_JOBS -> "Editing"
+        job in DESIGN_JOBS -> "Design and animation"
         else -> null
     }
 
@@ -451,8 +479,13 @@ object Tmdb {
         .groupBy { it.group to it.id }.values.map { same -> TmdbCrew(same[0].id, same[0].name, same.map { it.job }.distinct().take(2).joinToString(", "), same[0].group, same.firstNotNullOfOrNull { it.image }) }
         .groupBy { it.group }.flatMap { (_, people) -> people.take(12) }
 
-    private fun parseCast(arr: JSONArray?, limit: Int): List<TmdbPerson> = if (arr == null) emptyList() else (0 until arr.length()).map { arr.getJSONObject(it) }.take(limit).map {
-        TmdbPerson(it.optInt("id"), it.optString("name"), (it.optString("character").ifBlank { it.optJSONArray("roles")?.optJSONObject(0)?.optString("character").orEmpty() }).takeIf { s -> s.isNotBlank() }, poster(it.optString("profile_path"), "w185"))
+    private fun parseCast(arr: JSONArray?, limit: Int): List<TmdbPerson> {
+        if (arr == null) return emptyList()
+        val n = minOf(arr.length(), limit)
+        return List(n) { i ->
+            val it = arr.getJSONObject(i)
+            TmdbPerson(it.optInt("id"), it.optString("name"), (it.optString("character").ifBlank { it.optJSONArray("roles")?.optJSONObject(0)?.optString("character").orEmpty() }).takeIf { s -> s.isNotBlank() }, poster(it.optString("profile_path"), "w185"))
+        }
     }
 
     /** A title by its TMDB id (the full cast page opens with the id of the title page it came from) */
@@ -465,6 +498,10 @@ object Tmdb {
     }
 
     private suspend fun load(id: Int, movie: Boolean): TmdbInfo? {
+        val infoKey = "${if (movie) "m" else "t"}:$id:$region"
+        synchronized(infoCache) { infoCache[infoKey] }?.let { (at, cached) ->
+            if (System.currentTimeMillis() - at < TTL_MS) return cached
+        }
         val kind = if (movie) "movie" else "tv"
         val append = (if (movie) "credits" else "aggregate_credits") + ",images,videos,reviews,recommendations,external_ids,watch/providers," + if (movie) "release_dates" else "content_ratings"
         val j = json("/$kind/$id", "append_to_response" to append, "include_image_language" to "en,null", "include_video_language" to "en,null") ?: return null
@@ -473,9 +510,7 @@ object Tmdb {
         val crew = credits?.optJSONArray("crew")
         fun crewBy(vararg jobs: String): List<Pair<Int, String>> = if (crew == null) emptyList() else
             (0 until crew.length()).map { crew.getJSONObject(it) }.filter { it.optString("job") in jobs }.map { it.optInt("id") to it.optString("name") }.distinctBy { it.first }.take(4)
-        val cast = credits?.optJSONArray("cast")?.let { a ->
-            (0 until a.length()).map { a.getJSONObject(it) }.take(40).map { TmdbPerson(it.optInt("id"), it.optString("name"), (it.optString("character").ifBlank { it.optJSONArray("roles")?.optJSONObject(0)?.optString("character").orEmpty() }).takeIf { s -> s.isNotBlank() }, poster(it.optString("profile_path"), "w185")) }
-        }.orEmpty()
+        val cast = parseCast(credits?.optJSONArray("cast"), 40)
         val crewList = parseCrew(crew)
         val images = j.optJSONObject("images")
         val logo = images?.optJSONArray("logos")?.let { a ->
@@ -483,14 +518,24 @@ object Tmdb {
             (all.filter { it.optString("iso_639_1") == "en" }.ifEmpty { all }).maxByOrNull { it.optDouble("vote_average", 0.0) }
         }?.let { poster(it.optString("file_path"), "w500") }
         val backdrops = images?.optJSONArray("backdrops")?.let { a ->
-            (0 until a.length()).mapNotNull { poster(a.getJSONObject(it).optString("file_path"), "w780") }.take(18)
+            val out = ArrayList<String>(minOf(a.length(), 18))
+            for (i in 0 until a.length()) {
+                val p = poster(a.getJSONObject(i).optString("file_path"), "w780")
+                if (p != null) {
+                    out.add(p)
+                    if (out.size >= 18) break
+                }
+            }
+            out
         }.orEmpty()
         val trailer = j.optJSONObject("videos")?.optJSONArray("results")?.let { a ->
             val all = (0 until a.length()).map { a.getJSONObject(it) }.filter { it.optString("site") == "YouTube" }
             (all.firstOrNull { it.optString("type") == "Trailer" && it.optBoolean("official") } ?: all.firstOrNull { it.optString("type") == "Trailer" } ?: all.firstOrNull())?.optString("key")
         }
         val reviews = j.optJSONObject("reviews")?.optJSONArray("results")?.let { a ->
-            (0 until a.length()).map { a.getJSONObject(it) }.take(8).mapNotNull {
+            val n = minOf(a.length(), 8)
+            (0 until n).mapNotNull { i ->
+                val it = a.getJSONObject(i)
                 val text = it.optString("content").takeIf { s -> s.isNotBlank() } ?: return@mapNotNull null
                 TmdbReview(it.optString("author").ifBlank { it.optJSONObject("author_details")?.optString("username").orEmpty() }.ifBlank { "Anonymous" },
                     it.optJSONObject("author_details")?.optDouble("rating")?.takeIf { r -> !r.isNaN() && r > 0 }, text.replace("\r\n", "\n"), it.optString("created_at").take(10).takeIf { s -> s.isNotBlank() })
@@ -538,7 +583,9 @@ object Tmdb {
                     for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> poster(o.optString("logo_path"), "w185")?.let { m[o.optInt("id")] = it } }
                 }
             },
-        )
+        ).also { info ->
+            synchronized(infoCache) { infoCache[infoKey] = System.currentTimeMillis() to info }
+        }
     }
 
     // ------------------------------------------------------------------ episodes

@@ -3,6 +3,7 @@ package com.lagradost.desktop.stremio
 import android.util.Log
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
@@ -47,6 +48,12 @@ object StremioClient {
      * Address safe to write to logs: drops credentials, query parameters and any configuration segment that Stremio add-ons put in the path
      * (debrid API keys, auth tokens, base64/JSON configs before `/manifest.json`, `/catalog/`, `/meta/`, `/stream/` or `/subtitles/`).
      */
+    private val SAFE_URL_RESOURCE = Regex("""/(manifest\.json|(?:catalog|meta|stream|subtitles)/.*)$""", RegexOption.IGNORE_CASE)
+    private val HOURS_RE = Regex("""([0-9]+)\s*h""")
+    private val MINS_RE = Regex("""([0-9]+)\s*m""")
+    private val NUM_RE = Regex("[0-9]+")
+    private val YEAR_RE = Regex("(19|20)\\d{2}")
+
     internal fun safeUrl(url: String): String {
         val noQuery = url.substringBefore('?').substringBefore('#')
         val schemeEnd = noQuery.indexOf("://").takeIf { it >= 0 }?.let { it + 3 } ?: return noQuery.take(80)
@@ -54,7 +61,7 @@ object StremioClient {
         if (pathStart < 0) return noQuery.substring(0, schemeEnd) + noQuery.substring(schemeEnd).substringAfter('@')
         val host = noQuery.substring(schemeEnd, pathStart).substringAfter('@')
         val path = noQuery.substring(pathStart)
-        val resource = Regex("""/(manifest\.json|(?:catalog|meta|stream|subtitles)/.*)$""", RegexOption.IGNORE_CASE).find(path)
+        val resource = SAFE_URL_RESOURCE.find(path)
         val cleanPath = when {
             resource == null -> if (path == "/") "/" else "/…"
             resource.range.first > 0 -> "/…${resource.value}"
@@ -72,6 +79,8 @@ object StremioClient {
     private val cacheLock = Any()
     private val cache = LinkedHashMap<String, Cached>(MAX_CACHE_ENTRIES + 8, 0.75f, true)
     private var cacheChars = 0L
+    private val ioScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String?>>()
 
     private fun putCache(url: String, entry: Cached) {
         synchronized(cacheLock) {
@@ -89,19 +98,26 @@ object StremioClient {
     }
 
     /** The JSON at [url]; null when the add-on did not answer in time or sent something else. Answers are kept for [ttlMs]. */
-    suspend fun getJson(url: String, ttlMs: Long = 0L, timeoutSec: Long = 15): JSONObject? {
+    suspend fun getJson(url: String, ttlMs: Long = 0L, timeoutSec: Long = 15): JSONObject? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val now = System.currentTimeMillis()
         if (ttlMs > 0) {
             val hit = synchronized(cacheLock) { cache[url]?.takeIf { now - it.at < ttlMs } }
-            if (hit != null) return runCatching { JSONObject(hit.body) }.getOrNull()
+            if (hit != null) return@withContext runCatching { JSONObject(hit.body) }.getOrNull()
         }
-        return try {
-            val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.get(url, timeout = timeoutSec, headers = mapOf("Accept" to "application/json")).also { runCatching { it.text } } }
-            if (!r.isSuccessful) {
-                Log.w(TAG, "HTTP ${r.code} from ${safeUrl(url)}")
-                return null
+        try {
+            val deferred = inFlight.computeIfAbsent(url) {
+                ioScope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    val r = app.get(url, timeout = timeoutSec, headers = mapOf("Accept" to "application/json"))
+                    if (!r.isSuccessful) {
+                        Log.w(TAG, "HTTP ${r.code} from ${safeUrl(url)}")
+                        null
+                    } else {
+                        r.text
+                    }
+                }.also { d -> d.invokeOnCompletion { inFlight.remove(url, d) } }
             }
-            val text = r.text
+            deferred.start()
+            val text = deferred.await() ?: return@withContext null
             val json = JSONObject(text)
             if (ttlMs > 0) {
                 putCache(url, Cached(now, text))
@@ -116,10 +132,10 @@ object StremioClient {
         }
     }
 
-    suspend fun manifest(manifestUrl: String): StremioManifest? {
+    suspend fun manifest(manifestUrl: String): StremioManifest? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val url = manifestUrl
-        return try {
-            val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.get(url, timeout = 15, headers = mapOf("Accept" to "application/json")).also { runCatching { it.text } } }
+        try {
+            val r = app.get(url, timeout = 15, headers = mapOf("Accept" to "application/json"))
             if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
             StremioManifest.parse(r.text).also { if (it.id.isBlank() && it.name == "Add-on") throw IllegalStateException("not an add-on manifest") }
         } catch (t: Throwable) {
@@ -158,13 +174,13 @@ object StremioClient {
     /** "142 min", "2h22min" (the TMDB add-on), "1h 5m", "PT2H22M" -> minutes; the first number alone made "2h22min" 2 minutes */
     internal fun runtimeMinutes(runtime: String?): Int? {
         val t = runtime?.lowercase() ?: return null
-        val h = Regex("""([0-9]+)\s*h""").find(t)?.groupValues?.get(1)?.toIntOrNull()
-        val m = Regex("""([0-9]+)\s*m""").find(t)?.groupValues?.get(1)?.toIntOrNull()
+        val h = HOURS_RE.find(t)?.groupValues?.get(1)?.toIntOrNull()
+        val m = MINS_RE.find(t)?.groupValues?.get(1)?.toIntOrNull()
         if (h != null) return h * 60 + (m ?: 0)
-        return m ?: Regex("[0-9]+").find(t)?.value?.toIntOrNull()
+        return m ?: NUM_RE.find(t)?.value?.toIntOrNull()
     }
 
-    private fun yearOf(vararg texts: String?): Int? = texts.firstNotNullOfOrNull { t -> t?.let { Regex("(19|20)\\d{2}").find(it)?.value?.toIntOrNull() } }
+    private fun yearOf(vararg texts: String?): Int? = texts.firstNotNullOfOrNull { t -> t?.let { YEAR_RE.find(it)?.value?.toIntOrNull() } }
 
     fun parseMeta(o: JSONObject, defaultType: String = ""): StremioMeta {
         val genres = strings(o.optJSONArray("genres")).ifEmpty { strings(o.optJSONArray("genre")) }

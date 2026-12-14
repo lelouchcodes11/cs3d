@@ -28,6 +28,7 @@ import com.lagradost.desktop.net.PrivateNetworkBlockedException
 import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.lagradost.desktop.runtime.AndroidRuntime
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -250,6 +251,8 @@ object IptvPlaylists {
 internal object Channels {
     private const val TTL = 6 * 3_600_000L
     private const val MAX_PLAYLISTS = 8
+    private val BARE_STREAM_URL = Regex("^(https?|rtmp|rtsp)://", RegexOption.IGNORE_CASE)
+    private val HAS_SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
     private class Cached(val at: Long, val channels: List<IptvChannel>, val guides: List<String>)
     private val cache = ConcurrentHashMap<String, Cached>()
     private val locks = ConcurrentHashMap<String, Mutex>()
@@ -383,7 +386,7 @@ internal object Channels {
                 line.startsWith("#") -> {}
                 else -> {
                     // a bare address with no #EXTINF (a plain list of streams) is a channel too: such lists gave "no channels"
-                    val i = info ?: if (Regex("^(https?|rtmp|rtsp)://", RegexOption.IGNORE_CASE).containsMatchIn(line)) "#EXTINF:-1," else null
+                    val i = info ?: if (BARE_STREAM_URL.containsMatchIn(line)) "#EXTINF:-1," else null
                     if (i != null) {
                         // the name follows the first comma after the attributes (a name may hold commas, an attribute value too)
                         // the first comma outside quotes: a quote in the name ("BBC "HD"") no longer hides it
@@ -398,11 +401,13 @@ internal object Channels {
                         // "url|User-Agent=..&Referer=.." (the form Kodi and many players read)
                         // a path without a scheme is relative to the playlist's own address
                         val url = line.substringBefore('|').let { u ->
-                            if (base != null && !Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(u)) runCatching { base.resolve(u.replace(" ", "%20")).toString() }.getOrDefault(u) else u
+                            if (base != null && !HAS_SCHEME.containsMatchIn(u)) runCatching { base.resolve(u.replace(" ", "%20")).toString() }.getOrDefault(u) else u
                         }
                         if ('|' in line) addHeaders(line.substringAfter('|'))
                         val name = title.ifBlank { a["tvg-name"].orEmpty() }.ifBlank { "Channel ${out.size + 1}" }
-                        out += IptvChannel(name, url, a["tvg-logo"]?.ifBlank { null }, a["group-title"]?.ifBlank { null } ?: extGroup ?: "Channels", a["tvg-id"]?.ifBlank { null }, headers.toMap(), key, licenseUrl)
+                        val group = (a["group-title"]?.ifBlank { null } ?: extGroup ?: "Channels").intern()
+                        val chHeaders = if (headers.isEmpty()) emptyMap() else headers.toMap()
+                        out += IptvChannel(name, url, a["tvg-logo"]?.ifBlank { null }, group, a["tvg-id"]?.ifBlank { null }, chHeaders, key, licenseUrl)
                     }
                     reset()
                 }
@@ -412,25 +417,34 @@ internal object Channels {
     }
 
     /** Xtream Codes: the live categories and streams from player_api.php; the guide is its xmltv.php */
-    private suspend fun xtream(p: IptvPlaylist): Pair<List<IptvChannel>, List<String>> {
+    private suspend fun xtream(p: IptvPlaylist): Pair<List<IptvChannel>, List<String>> = withContext(Dispatchers.IO) {
         val base = p.url.trimEnd('/')
         val auth = "username=${java.net.URLEncoder.encode(p.user!!, "UTF-8")}&password=${java.net.URLEncoder.encode(p.pass!!, "UTF-8")}"
         val ua = mapOf("User-Agent" to IptvPlaylists.USER_AGENT)
-        val cats = runCatching { JSONArray(app.get("$base/player_api.php?$auth&action=get_live_categories", headers = ua, timeout = 60).text) }.getOrNull()
-        val catName = cats?.let { a -> (0 until a.length()).associate { a.getJSONObject(it).optString("category_id") to a.getJSONObject(it).optString("category_name") } }.orEmpty()
-        val body = app.get("$base/player_api.php?$auth&action=get_live_streams", headers = ua, timeout = 90).text
+        val (cats, body) = kotlinx.coroutines.coroutineScope {
+            val catsDeferred = async {
+                runCatching { JSONArray(app.get("$base/player_api.php?$auth&action=get_live_categories", headers = ua, timeout = 60).text) }.getOrNull()
+            }
+            val streamsDeferred = async {
+                app.get("$base/player_api.php?$auth&action=get_live_streams", headers = ua, timeout = 90).text
+            }
+            catsDeferred.await() to streamsDeferred.await()
+        }
+        val catName = cats?.let { a -> (0 until a.length()).associate { a.getJSONObject(it).optString("category_id") to a.getJSONObject(it).optString("category_name").intern() } }.orEmpty()
         if (!body.trimStart().startsWith("[")) throw IllegalStateException("the login was refused")
         val streams = JSONArray(body)
         // (in a path a space is %20: URLEncoder's "+" stayed a plus, and a user name with a space got channels that never played)
         val user = java.net.URLEncoder.encode(p.user!!, "UTF-8").replace("+", "%20"); val pass = java.net.URLEncoder.encode(p.pass!!, "UTF-8").replace("+", "%20")
-        val list = (0 until streams.length()).map { streams.getJSONObject(it) }.map { o ->
-            IptvChannel(
+        val list = ArrayList<IptvChannel>(streams.length())
+        for (idx in 0 until streams.length()) {
+            val o = streams.getJSONObject(idx)
+            list += IptvChannel(
                 o.optString("name").trim().ifBlank { "Channel" }, "$base/live/$user/$pass/${o.optString("stream_id")}.m3u8",
                 o.optString("stream_icon").takeIf { it.startsWith("http") }, catName[o.optString("category_id")]?.ifBlank { null } ?: "Channels",
                 o.optString("epg_channel_id").ifBlank { null }, ua,
             )
         }
-        return list to listOf("$base/xmltv.php?$auth")
+        list to listOf("$base/xmltv.php?$auth")
     }
 }
 
@@ -468,7 +482,21 @@ internal object Guide {
         }
     }
 
-    private fun norm(s: String) = s.lowercase().replace(Regex("""\b(hd|fhd|uhd|4k|sd|hevc)\b"""), "").filter { it.isLetterOrDigit() }
+    /** Evicts oldest cached EPG guides down to [keep] entries to reclaim RAM while minimized. */
+    fun trimTo(keep: Int) {
+        val target = keep.coerceAtLeast(0)
+        if (target == 0) {
+            cache.clear()
+            return
+        }
+        while (cache.size > target) {
+            val oldest = cache.entries.minByOrNull { it.value.at } ?: break
+            cache.remove(oldest.key, oldest.value)
+        }
+    }
+
+    private val NORM_QUALITY = Regex("""\b(hd|fhd|uhd|4k|sd|hevc)\b""")
+    private fun norm(s: String) = s.lowercase().replace(NORM_QUALITY, "").filter { it.isLetterOrDigit() }
 
     private fun sameOriginXtreamUrl(p: IptvPlaylist, url: String): HttpUrl? {
         if (!p.xtream) return null
@@ -656,14 +684,22 @@ internal object Guide {
         Loaded(System.currentTimeMillis(), byId, idByName)
     }
 
-    /** "20261029190000 +0100" -> epoch ms */
+    /** "20261029190000 +0100" -> epoch ms (direct digit parse: zero DateTimeFormatter allocations across 400k+ EPG entries) */
     private fun time(s: String?): Long = runCatching {
-        val t = s!!.trim()
-        // guides that leave out the seconds ("202610291900 +0100") had every programme dropped
-        val digits = t.takeWhile { it in '0'..'9' }.take(14)
-        if (digits.length < 12) return@runCatching 0L
-        val local = java.time.LocalDateTime.parse(digits.padEnd(14, '0'), java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
-        val zone = t.drop(digits.length).trim().takeIf { it.isNotEmpty() }?.let(::offset) ?: java.time.ZoneOffset.UTC
+        val t = s?.trim() ?: return@runCatching 0L
+        var digitLen = 0
+        while (digitLen < t.length && digitLen < 14 && t[digitLen] in '0'..'9') digitLen++
+        if (digitLen < 12) return@runCatching 0L
+        fun d2(off: Int): Int = (t[off] - '0') * 10 + (t[off + 1] - '0')
+        val year = d2(0) * 100 + d2(2)
+        val month = d2(4)
+        val day = d2(6)
+        val hour = d2(8)
+        val minute = d2(10)
+        val second = if (digitLen >= 14) d2(12) else 0
+        val local = java.time.LocalDateTime.of(year, month, day, hour, minute, second)
+        val zoneStr = if (digitLen < t.length) t.substring(digitLen).trim() else ""
+        val zone = if (zoneStr.isNotEmpty()) offset(zoneStr) else java.time.ZoneOffset.UTC
         local.toInstant(zone).toEpochMilli()
     }.getOrDefault(0L)
 

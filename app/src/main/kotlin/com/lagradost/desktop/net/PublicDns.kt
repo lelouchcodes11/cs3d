@@ -30,6 +30,7 @@ object PublicDns {
     private class Entry(val until: Long, val addresses: List<InetAddress>)
 
     private val cache = ConcurrentHashMap<String, Entry>()
+    private val inFlight = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<List<InetAddress>>>()
 
     @Volatile
     private var switchReadAt = 0L
@@ -54,13 +55,26 @@ object PublicDns {
     fun lookup(host: String): List<InetAddress> {
         val now = System.currentTimeMillis()
         cache[host]?.let { if (it.until > now) return it.addresses }
-        var reply = ask(host, TYPE_A)
-        if (reply != null && reply.addresses.isEmpty() && !reply.nxdomain) reply = ask(host, TYPE_AAAA) ?: reply
-        val addresses = reply?.addresses.orEmpty().filterNot { it.isAnyLocalAddress }
-        val ttlMs = if (addresses.isEmpty()) NEGATIVE_TTL_MS else (reply!!.ttlSeconds.coerceIn(MIN_TTL_S, MAX_TTL_S) * 1000L)
-        cache[host] = Entry(System.currentTimeMillis() + ttlMs, addresses)
-        if (addresses.isNotEmpty()) Log.i(TAG, "$host: the system DNS refuses it, public DNS says ${addresses.joinToString { it.hostAddress ?: "?" }}")
-        return addresses
+        val mine = java.util.concurrent.CompletableFuture<List<InetAddress>>()
+        val existing = inFlight.putIfAbsent(host, mine)
+        if (existing != null) {
+            return runCatching { existing.get(TIMEOUT_MS + 1_000L, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+        }
+        return try {
+            var reply = ask(host, TYPE_A)
+            if (reply != null && reply.addresses.isEmpty() && !reply.nxdomain) reply = ask(host, TYPE_AAAA) ?: reply
+            val addresses = reply?.addresses.orEmpty().filterNot { it.isAnyLocalAddress }
+            val ttlMs = if (addresses.isEmpty()) NEGATIVE_TTL_MS else (reply!!.ttlSeconds.coerceIn(MIN_TTL_S, MAX_TTL_S) * 1000L)
+            cache[host] = Entry(System.currentTimeMillis() + ttlMs, addresses)
+            if (addresses.isNotEmpty()) Log.i(TAG, "$host: the system DNS refuses it, public DNS says ${addresses.joinToString { it.hostAddress ?: "?" }}")
+            mine.complete(addresses)
+            addresses
+        } catch (t: Throwable) {
+            mine.complete(emptyList())
+            throw t
+        } finally {
+            inFlight.remove(host, mine)
+        }
     }
 
     private class Reply(val addresses: List<InetAddress>, val ttlSeconds: Int, val nxdomain: Boolean)

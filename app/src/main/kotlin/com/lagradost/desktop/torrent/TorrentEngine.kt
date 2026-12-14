@@ -257,6 +257,10 @@ object TorrentEngine {
             .callTimeout(0, TimeUnit.SECONDS)
             .build()
     }
+    private val httpByTimeout = java.util.concurrent.ConcurrentHashMap<Long, OkHttpClient>()
+    private fun httpWithTimeout(timeoutSec: Long): OkHttpClient =
+        httpByTimeout.computeIfAbsent(timeoutSec) { http.newBuilder().callTimeout(it, TimeUnit.SECONDS).build() }
+
     private val json = "application/json; charset=utf-8".toMediaType()
 
     /** Downloads TorrServer (about 60 MB) into the data folder; [onDone] once it is there or failed. Safe to call again while it runs. */
@@ -469,7 +473,7 @@ object TorrentEngine {
     }
 
     private fun echo(): Boolean = runCatching {
-        http.newBuilder().callTimeout(1, TimeUnit.SECONDS).build().newCall(Request.Builder().url("$base/echo").build()).execute().use { it.isSuccessful }
+        httpWithTimeout(1L).newCall(Request.Builder().url("$base/echo").build()).execute().use { it.isSuccessful }
     }.getOrDefault(false)
 
     private fun freePort(preferred: Int): Int {
@@ -643,7 +647,7 @@ object TorrentEngine {
     }
 
     private fun post(path: String, body: JSONObject, timeoutSec: Long = 20): String? = runCatching {
-        http.newBuilder().callTimeout(timeoutSec, TimeUnit.SECONDS).build().newCall(Request.Builder().url("$base$path").post(body.toString().toRequestBody(json)).build()).execute().use { r ->
+        httpWithTimeout(timeoutSec).newCall(Request.Builder().url("$base$path").post(body.toString().toRequestBody(json)).build()).execute().use { r ->
             if (!r.isSuccessful) { Log.w(TAG, "POST $path: HTTP ${r.code}"); null } else r.body.string()
         }
     }.onFailure { Log.w(TAG, "POST $path: ${it.message}") }.getOrNull()

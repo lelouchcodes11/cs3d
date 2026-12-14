@@ -58,6 +58,7 @@ internal object VBlankClock {
         private set
     @Volatile private var lastAskedAt = 0L
     @Volatile private var failed = false
+    @Volatile private var running = false
     private var thread: Thread? = null
 
     /** True when the refresh grid is known and fresh; starts the helper thread when it is not running */
@@ -66,13 +67,14 @@ internal object VBlankClock {
             if (failed) return false
             val now = System.nanoTime()
             lastAskedAt = now
-            ensureRunning()
+            if (!running) ensureRunning()
             return periodNs > 0 && now - lastVBlankNs < 250_000_000L
         }
 
     @Synchronized
     private fun ensureRunning() {
-        if (thread?.isAlive == true) return
+        if (running && thread?.isAlive == true) return
+        running = true
         thread = Thread(::run, "VBlankClock").apply { isDaemon = true; priority = Thread.NORM_PRIORITY + 2; start() }
     }
 
@@ -118,7 +120,7 @@ internal object VBlankClock {
                     val current = windowDisplay()
                     if (current != display) { Log.i(TAG, "window moved to display $current (was $display)"); return }
                 }
-                if (count >= 8) {
+                if (count >= 8 && (periodNs == 0L || (count and 15) == 0)) {
                     val n = minOf(count, stamps.size)
                     val diffCount = n - 1
                     val first = stamps[(count - n) % stamps.size]
@@ -139,6 +141,7 @@ internal object VBlankClock {
             }
         } finally {
             g.D3DKMTCloseAdapter(Memory(4).also { it.setInt(0, open.getInt(8)) })
+            running = false
             periodNs = 0L
             lastVBlankNs = 0L
         }

@@ -395,24 +395,28 @@ private fun PlayerContent(s: PlayerSession) {
     LaunchedEffect(guardOn, native, guardWindowActive) {
         if (!guardOn || !guardWindowActive || !com.lagradost.desktop.DesktopPlatform.isWindows) return@LaunchedEffect
         ControlsGuard.note("watching (${if (native) "GPU player" else "standard player"})")
-        val watch = ControlsGuard.PointerWatch()
-        val health = ControlsGuard.OverlayHealth()
-        var moveAt = 0L
-        var pokesAtMove = 0
-        var warnedDeaf = false
-        var deaf = 0
-        val pollMs = if (native) 120L else 250L
-        class Look(val sample: ControlsGuard.Sample?, val overlay: Long, val overlayVisible: Boolean, val overlayRect: IntArray?)
-        while (true) {
-            delay(pollMs)
-            if (s.closing || s.isReleased) continue
-            val frame = com.lagradost.desktop.ui.DesktopUiHost.window
-            if (isOverlayOwnerPaused(frame)) {
-                health.clear()
-                moveAt = 0L
-                continue
-            }
-            val look = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val uiDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] ?: kotlinx.coroutines.Dispatchers.Main
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val watch = ControlsGuard.PointerWatch()
+            val health = ControlsGuard.OverlayHealth()
+            var moveAt = 0L
+            var pokesAtMove = 0
+            var warnedDeaf = false
+            var deaf = 0
+            var stillTicks = 0
+            val activePollMs = if (native) 120L else 250L
+            val idlePollMs = if (native) 360L else 500L
+            while (true) {
+                val sleepMs = if (stillTicks >= 4 && moveAt == 0L) idlePollMs else activePollMs
+                delay(sleepMs)
+                if (s.closing || s.isReleased) continue
+                val frame = com.lagradost.desktop.ui.DesktopUiHost.window
+                if (isOverlayOwnerPaused(frame)) {
+                    health.clear()
+                    moveAt = 0L
+                    stillTicks = 0
+                    continue
+                }
                 val overlay = if (native) WinProbe.handleOf(NativeVideo.overlayWindow) else 0L
                 val sample = ControlsGuard.sample(watch, WinProbe.cursor()) { x, y ->
                     val root = WinProbe.rootAt(x, y)
@@ -422,36 +426,38 @@ private fun PlayerContent(s: PlayerSession) {
                         root == WinProbe.handleOf(frame) -> ControlsGuard.Hit.Main
                         else -> ControlsGuard.Hit.Other
                     }
+                } ?: continue
+                val moved = sample.moved
+                val overlayVisible = if (native) WinProbe.isVisible(overlay) else false
+                if (moved || (native && !overlayVisible)) stillTicks = 0 else if (stillTicks < 4) stillTicks++
+                val rect = if (moved && native) WinProbe.rect(overlay) else null
+                val now = System.currentTimeMillis()
+                if (moved && sample.hit != ControlsGuard.Hit.Other && moveAt == 0L) { moveAt = now; pokesAtMove = PlayerDev.pokes }
+                // Compose gets its pointer events first; only a movement it did not see within 0.2 s is covered here
+                if (moveAt != 0L && now - moveAt >= 200) {
+                    if (PlayerDev.pokes == pokesAtMove) {
+                        ControlsGuard.pointerAssists.incrementAndGet()
+                        kotlinx.coroutines.withContext(uiDispatcher) { poke(null) }
+                        if (++deaf == 20 && !warnedDeaf) { warnedDeaf = true; ControlsGuard.note("pointer events do not reach the player, the net shows the controls"); android.util.Log.w("ControlsGuard", "20 pointer movements over the player were not delivered to the window: the safety net shows the controls") }
+                    }
+                    moveAt = 0L
                 }
-                val rect = if (sample?.moved == true && native) WinProbe.rect(overlay) else null
-                Look(sample, overlay, WinProbe.isVisible(overlay), rect)
-            }
-            val sample = look.sample ?: continue
-            val moved = sample.moved
-            val now = System.currentTimeMillis()
-            if (moved && sample.hit != ControlsGuard.Hit.Other && moveAt == 0L) { moveAt = now; pokesAtMove = PlayerDev.pokes }
-            // Compose gets its pointer events first; only a movement it did not see within 0.2 s is covered here
-            if (moveAt != 0L && now - moveAt >= 200) {
-                if (PlayerDev.pokes == pokesAtMove) {
-                    ControlsGuard.pointerAssists.incrementAndGet()
-                    poke(null)
-                    if (++deaf == 20 && !warnedDeaf) { warnedDeaf = true; ControlsGuard.note("pointer events do not reach the player, the net shows the controls"); android.util.Log.w("ControlsGuard", "20 pointer movements over the player were not delivered to the window: the safety net shows the controls") }
-                }
-                moveAt = 0L
-            }
-            if (native && !NativeVideo.broken) {
-                val r = look.overlayRect
-                // inside the controls window, away from its edge (a pixel of the edge can be see-through)
-                val inside = r != null && sample.x in (r[0] + 6) until (r[2] - 6) && sample.y in (r[1] + 6) until (r[3] - 6)
-                when (health.sample(look.overlayVisible, moved && inside, sample.hit)) {
-                    ControlsGuard.Verdict.Fine -> {}
-                    ControlsGuard.Verdict.Heal -> {
-                        val reason = if (look.overlayVisible) "the pointer goes through it to the video" else "it is not visible"
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            ControlsGuard.heal(look.overlay, reason)
+                if (native && !NativeVideo.broken) {
+                    // inside the controls window, away from its edge (a pixel of the edge can be see-through)
+                    val inside = rect != null && sample.x in (rect[0] + 6) until (rect[2] - 6) && sample.y in (rect[1] + 6) until (rect[3] - 6)
+                    when (health.sample(overlayVisible, moved && inside, sample.hit)) {
+                        ControlsGuard.Verdict.Fine -> {}
+                        ControlsGuard.Verdict.Heal -> {
+                            val reason = if (overlayVisible) "the pointer goes through it to the video" else "it is not visible"
+                            ControlsGuard.heal(overlay, reason)
+                        }
+                        ControlsGuard.Verdict.GiveUp -> {
+                            kotlinx.coroutines.withContext(uiDispatcher) {
+                                ControlsGuard.giveUpNative(if (overlayVisible) "the pointer goes through it to the video" else "it is not visible")
+                            }
+                            return@withContext
                         }
                     }
-                    ControlsGuard.Verdict.GiveUp -> { ControlsGuard.giveUpNative(if (look.overlayVisible) "the pointer goes through it to the video" else "it is not visible"); return@LaunchedEffect }
                 }
             }
         }

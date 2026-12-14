@@ -13,13 +13,15 @@ import java.net.NetworkInterface
  * So: when the machine has no globally routable IPv6 address, the IPv6 addresses of a host that also has IPv4 ones are left out.
  */
 object UsableAddresses {
-    private const val CHECK_EVERY_MS = 15_000L
+    private const val CHECK_EVERY_MS = 60_000L
 
     @Volatile
     private var checkedAt = 0L
 
     @Volatile
     private var hasIpv6 = true
+
+    private val ipv6Checking = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** A chosen DNS-over-HTTPS service that failed this many names in a row (and the system DNS knew them) is taken for down */
     private const val DOH_MISSES_TO_DOWN = 2
@@ -100,8 +102,7 @@ object UsableAddresses {
         override fun lookup(hostname: String): List<InetAddress> {
             // a name that is no host name ("*.m4uplay.*": an extractor's address pattern used as an address) makes the SecurityManager's permission check
             // throw IllegalArgumentException, which is no IOException: OkHttp rethrew it on its dispatcher thread and it ended in crash.log
-            var all = try { resolveOrAskPublic(delegate, hostname) } catch (e: IllegalArgumentException) { throw java.net.UnknownHostException("$hostname is not a host name") }
-            if (all.any { it is Inet6Address } && all.any { it is Inet4Address } && !ipv6Usable()) all = all.filter { it is Inet4Address }
+            val all = try { resolveOrAskPublic(delegate, hostname) } catch (e: IllegalArgumentException) { throw java.net.UnknownHostException("$hostname is not a host name") }
             // addresses that just failed (see Quarantine) are tried last
             return if (all.size > 1) all.sortedBy { if (Quarantine.isBadOrSinkhole(hostname, it)) 1 else 0 } else all
         }
@@ -110,13 +111,20 @@ object UsableAddresses {
     private fun ipv6Usable(): Boolean {
         val now = System.currentTimeMillis()
         if (now - checkedAt < CHECK_EVERY_MS) return hasIpv6
-        hasIpv6 = runCatching {
-            NetworkInterface.getNetworkInterfaces().asSequence()
-                .filter { it.isUp && !it.isLoopback }
-                .flatMap { it.inetAddresses.asSequence() }
-                .any { a -> a is Inet6Address && isGlobal(a) }
-        }.getOrDefault(true)
-        checkedAt = now
+        // Coalesce concurrent checks during Home/Search bursts so we don't spawn a thundering herd of GetAdaptersAddresses calls.
+        if (!ipv6Checking.compareAndSet(false, true)) return hasIpv6
+        try {
+            if (System.currentTimeMillis() - checkedAt < CHECK_EVERY_MS) return hasIpv6
+            hasIpv6 = runCatching {
+                NetworkInterface.getNetworkInterfaces().asSequence()
+                    .filter { it.isUp && !it.isLoopback }
+                    .flatMap { it.inetAddresses.asSequence() }
+                    .any { a -> a is Inet6Address && isGlobal(a) }
+            }.getOrDefault(true)
+            checkedAt = System.currentTimeMillis()
+        } finally {
+            ipv6Checking.set(false)
+        }
         return hasIpv6
     }
 

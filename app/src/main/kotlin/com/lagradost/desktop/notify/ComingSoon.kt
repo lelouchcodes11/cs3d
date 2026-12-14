@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.desktop.tmdb.Tmdb
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.time.LocalDate
 
@@ -58,16 +59,18 @@ object ComingSoon {
         val failures = ArrayList<Throwable>()
         val parts = coroutineScope {
             listOf(
-                async { runCatching { movies(Channel.Cinema, today, until) } },
-                async { runCatching { movies(Channel.Streaming, today, until) } },
-                async { runCatching { series(today, until) } },
-                async { runCatching { anime(today, until) } },
+                async { try { Result.success(movies(Channel.Cinema, today, until)) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (t: Throwable) { Result.failure(t) } },
+                async { try { Result.success(movies(Channel.Streaming, today, until)) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (t: Throwable) { Result.failure(t) } },
+                async { try { Result.success(series(today, until)) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (t: Throwable) { Result.failure(t) } },
+                async { try { Result.success(anime(today, until)) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (t: Throwable) { Result.failure(t) } },
             ).map { it.await() }
         }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val out = ArrayList<Item>()
         for (p in parts) p.onSuccess { out += it }.onFailure { failures += it }
         if (out.isEmpty() && failures.size == parts.size) throw failures.first()
         val sorted = out.filter { !it.date.isBefore(today) }.sortedWith(compareBy<Item>({ it.date }, { it.rank }))
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         cached = Cached(now, region, sorted)
         return sorted
     }

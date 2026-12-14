@@ -665,17 +665,39 @@ object WinChrome {
         return (api.GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padded) to (api.GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padded)
     }
 
-    /** What the screen point in [lParam] is over, for the frame window [top] */
+    /** Reusable 24-byte native TRACKMOUSEEVENT struct for WM_NCMOUSEMOVE (eliminates per-pixel Memory malloc + Cleaner). */
+    private val trackMouseMem: Memory by lazy {
+        Memory(24).apply {
+            setInt(0, 24)
+            setInt(4, TME_LEAVE or TME_NONCLIENT)
+            setInt(16, 0)
+        }
+    }
+
+    /** What the screen point in [lParam] is over, for the frame window [top]. Uses cached geometry invalidated on WM_SIZE/MOVE/DPI/DISPLAYCHANGE. */
     private fun hitTest(api: User32Ex, top: WinDef.HWND, lParam: Long): Int {
         val sx = (lParam and 0xFFFF).toShort().toInt()
         val sy = ((lParam shr 16) and 0xFFFF).toShort().toInt()
-        // relative to the client area: the window rectangle also holds the invisible resize borders
+        val originX: Int
+        val originY: Int
+        val clientW: Int
+        val dpi: Int
+        if (top == topHwnd) {
+            synchronized(revealLock) {
+                refreshGeometryLocked(api, top)
+                originX = cachedOriginX
+                originY = cachedOriginY
+                clientW = cachedClientWidth
+                dpi = cachedDpi
+            }
+            return classify(sx - originX, sy - originY, clientW, (if (dpi > 0) dpi else 96) / 96.0, maximized)
+        }
         val origin = intArrayOf(0, 0)
         api.ClientToScreen(top, origin)
         val client = IntArray(4)
         api.GetClientRect(top, client)
-        val dpi = runCatching { api.GetDpiForWindow(top) }.getOrDefault(96).takeIf { it > 0 } ?: 96
-        return classify(sx - origin[0], sy - origin[1], client[2] - client[0], dpi / 96.0, api.IsZoomed(top))
+        val fallbackDpi = runCatching { api.GetDpiForWindow(top) }.getOrDefault(96).takeIf { it > 0 } ?: 96
+        return classify(sx - origin[0], sy - origin[1], client[2] - client[0], fallbackDpi / 96.0, api.IsZoomed(top))
     }
 
     private fun handleChild(api: User32Ex, prev: Pointer, top: WinDef.HWND, hwnd: WinDef.HWND, msg: Int, wParam: Long, lParam: Long): Long {
@@ -760,19 +782,18 @@ object WinChrome {
                     return hitTest(api, hwnd, lParam).toLong()
                 }
                 WM_NCMOUSEMOVE -> {
-                    hover = when ((wParam and 0xFFFF).toInt()) {
+                    val prevHover = hover
+                    val nextHover = when ((wParam and 0xFFFF).toInt()) {
                         HTMINBUTTON -> 1
                         HTMAXBUTTON -> 2
                         HTCLOSE -> 3
                         else -> 0
                     }
-                    // ask for WM_NCMOUSELEAVE so the highlight goes away when the pointer leaves the window
-                    if (hover != 0) {
-                        val event = Memory(24)
-                        event.setInt(0, 24)
-                        event.setInt(4, TME_LEAVE or TME_NONCLIENT)
+                    if (nextHover != prevHover) hover = nextHover
+                    // ask for WM_NCMOUSELEAVE once when entering caption buttons so the highlight clears when leaving the window
+                    if (nextHover != 0 && prevHover == 0) {
+                        val event = trackMouseMem
                         event.setPointer(8, hwnd.pointer)
-                        event.setInt(16, 0)
                         api.TrackMouseEvent(event)
                     }
                 }

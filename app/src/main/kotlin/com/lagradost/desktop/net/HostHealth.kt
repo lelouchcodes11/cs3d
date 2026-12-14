@@ -17,6 +17,7 @@ object HostHealth {
     private const val MEMORY_MS = 6 * 3_600_000L
     private const val PREF = "desktop_source_health_v1"
     private val PRIOR = mapOf("instant download" to 1)
+    private val BRACKET_LABEL = Regex("\\[([^\\]]+)\\]")
 
     private class Entry(var count: Int, var at: Long)
 
@@ -32,11 +33,11 @@ object HostHealth {
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
 
     private fun kind(link: ExtractorLink): String {
-        val label = Regex("\\[([^\\]]+)\\]").find(link.name)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
+        val label = labelOf(link)
         return (link.source.trim().lowercase() + " " + label).trim()
     }
 
-    private fun labelOf(link: ExtractorLink): String = Regex("\\[([^\\]]+)\\]").find(link.name)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
+    private fun labelOf(link: ExtractorLink): String = BRACKET_LABEL.find(link.name)?.groupValues?.get(1)?.trim()?.lowercase().orEmpty()
 
     private fun ensureLoaded() {
         if (loaded) return

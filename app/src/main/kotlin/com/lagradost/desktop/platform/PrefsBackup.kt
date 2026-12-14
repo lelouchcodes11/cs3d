@@ -19,23 +19,23 @@ object PrefsBackup {
     private const val MIN_GAP_MS = 30 * 60 * 1000L
     private const val KEEP = 12
 
-    @Volatile
-    private var last = 0L
+    private val last = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
     private var lastFingerprint: Map<String, Pair<Long, Long>> = emptyMap()
 
     fun maybeBackup(reason: String) {
         val now = System.currentTimeMillis()
-        if (now - last < MIN_GAP_MS) return
-        last = now
-        Thread({ copyNow(reason, now, skipIfUnchanged = true) }, "prefs-backup").apply { isDaemon = true }.start()
+        val prev = last.get()
+        if (now - prev < MIN_GAP_MS) return
+        if (!last.compareAndSet(prev, now)) return
+        com.lagradost.desktop.core.ioTask { copyNow(reason, now, skipIfUnchanged = true) }
     }
 
     /** Copies right now, on the calling thread, whatever the gap: before something replaces the data (restoring a backup file) */
     fun snapshotNow(reason: String) {
         val now = System.currentTimeMillis()
-        last = now
+        last.set(now)
         copyNow(reason, now, skipIfUnchanged = false)
     }
 
@@ -78,7 +78,8 @@ object PrefsBackup {
                 // (the newest copy that still has the extension list is never deleted: a sync that empties the store would otherwise push the
                 // last good copy out within a few starts: 2026-10-14, a profile tombstone from another device wiped the list)
                 val copies = root.listFiles { f -> f.isDirectory && f.name.startsWith("prefs-") }?.sortedBy { it.name }.orEmpty()
-                val lastGood = copies.lastOrNull { c -> containsPluginOrRepoKey(File(c, "rebuild_preference.xml")) }
+                // Scan newest-first so we stop at the first backup containing plugins/repos instead of reading all 12 copies.
+                val lastGood = copies.asReversed().firstOrNull { c -> containsPluginOrRepoKey(File(c, "rebuild_preference.xml")) }
                 copies.dropLast(KEEP).filter { it != lastGood }.forEach { it.deleteRecursively() }
                 Log.i(TAG, "copied ${files.size} preference files to ${folder.name} ($reason)")
                 // and the copy outside the data folder that survives an update

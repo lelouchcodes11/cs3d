@@ -161,6 +161,43 @@ object HlsProxy {
         }
     }
 
+    // Guarded OkHttpClient cache keyed by (baseClient identity, interceptor identity, callTimeoutSec, readTimeoutSec)
+    // so HLS segment & playlist fetches never rebuild OkHttpClient + PrivateNetworkHttp wrappers per request.
+    private data class ClientKey(
+        val baseHash: Int,
+        val interceptorHash: Int,
+        val callTimeoutSec: Long,
+        val readTimeoutSec: Long,
+    )
+    private class CachedClient(
+        val base: okhttp3.OkHttpClient,
+        val interceptor: okhttp3.Interceptor?,
+        val client: okhttp3.OkHttpClient,
+    )
+    private val clientCache = java.util.concurrent.ConcurrentHashMap<ClientKey, CachedClient>()
+
+    private fun guardedClient(
+        base: okhttp3.OkHttpClient,
+        interceptor: okhttp3.Interceptor?,
+        callTimeoutSec: Long,
+        readTimeoutSec: Long = -1L,
+    ): okhttp3.OkHttpClient {
+        val key = ClientKey(System.identityHashCode(base), System.identityHashCode(interceptor), callTimeoutSec, readTimeoutSec)
+        clientCache[key]?.let { hit ->
+            if (hit.base === base && hit.interceptor === interceptor) return hit.client
+        }
+        val builder = base.newBuilder()
+            .callTimeout(callTimeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+            .apply {
+                if (readTimeoutSec >= 0L) readTimeout(readTimeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+                interceptor?.let { addInterceptor(it) }
+            }
+        val built = PrivateNetworkHttp.guard(builder, base.dns).build()
+        if (clientCache.size > 32) clientCache.clear()
+        clientCache[key] = CachedClient(base, interceptor, built)
+        return built
+    }
+
     /** The session ID of a [wrap] or [serve] address, or null if not recognized. */
     fun sessionId(address: String): String? = idOf(address)
 
@@ -175,10 +212,7 @@ object HlsProxy {
         requireAllowedUrl(url)
         val interceptor = interceptorsById[id]
         val base = com.lagradost.cloudstream3.app.baseClient
-        val clientBuilder = base.newBuilder()
-            .callTimeout(if (interceptor != null) 60 else 15, java.util.concurrent.TimeUnit.SECONDS)
-            .apply { interceptor?.let { addInterceptor(it) } }
-        val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+        val client = guardedClient(base, interceptor, callTimeoutSec = if (interceptor != null) 60L else 15L)
         val call = client.newCall(requestFor(url, headers, id))
         activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
         return try {
@@ -742,7 +776,6 @@ object HlsProxy {
                                 if (n < 0) break
                                 if (n > 0) {
                                     out.write(probeBuf, 0, n)
-                                    out.flush()
                                 }
                             }
                         }
@@ -772,11 +805,7 @@ object HlsProxy {
         val headers = headersById[id].orEmpty()
         val interceptor = interceptorsById[id]
         val base = com.lagradost.cloudstream3.app.baseClient
-        val clientBuilder = base.newBuilder()
-            .callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS)
-            .apply { interceptor?.let { addInterceptor(it) } }
-        val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+        val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L)
         val req = requestFor(url, headers, id).newBuilder().header("Range", "bytes=$skipBytes-").build()
         val call = client.newCall(req)
         activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
@@ -797,7 +826,6 @@ object HlsProxy {
                     if (n < 0) break
                     if (n > 0) {
                         out.write(chunk, 0, n)
-                        out.flush()
                     }
                 }
             }
@@ -812,13 +840,7 @@ object HlsProxy {
         val interceptor = interceptorsById[id]
         for (attempt in 1..SEGMENT_RETRIES) {
             val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-            val clientBuilder = base.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).apply {
-                if (interceptor != null) {
-                    readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-                    addInterceptor(interceptor)
-                }
-            }
-            val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+            val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else -1L)
             val call = client.newCall(req)
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
             var headersSent = false
@@ -1352,7 +1374,9 @@ object HlsProxy {
      * read timeout ("SocketTimeoutException: timeout", an HTTP/2 stream) while the others came in 15-900 ms from the same server: 14 s of nothing, twice.
      */
     private fun getHedged(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor?, id: String): Triple<Int, ByteArray, String> {
-        val first = java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id) }, hedgePool)
+        val firstCall = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>()
+        val secondCall = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>()
+        val first = java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id, onCall = { firstCall.set(it) }) }, hedgePool)
         try {
             return first.get(hedgeAfterMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (_: java.util.concurrent.TimeoutException) {
@@ -1361,7 +1385,7 @@ object HlsProxy {
         }
         Log.i(TAG, "playlist slow (${hedgeAfterMs} ms): asking again on a new connection: ${url.take(100)}")
         val second = try {
-            java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id, fresh = true) }, hedgePool)
+            java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id, fresh = true, onCall = { secondCall.set(it) }) }, hedgePool)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             Log.w(TAG, "hedge pool saturated, continuing to wait on first playlist request: ${url.take(100)}")
             try {
@@ -1372,11 +1396,15 @@ object HlsProxy {
         }
         val winner = java.util.concurrent.CompletableFuture<Triple<Int, ByteArray, String>>()
         val ended = java.util.concurrent.atomic.AtomicInteger(0)
-        for (f in listOf(first, second)) f.whenComplete { r, t ->
-            if (t == null && r.first in 200..299) winner.complete(r)
-            else if (ended.incrementAndGet() == 2) { if (r != null) winner.complete(r) else winner.completeExceptionally(t) }
-            // one failed and the other is still on its way: that one decides
+        fun onDone(r: Triple<Int, ByteArray, String>?, t: Throwable?, otherCall: java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>) {
+            if (t == null && r != null && r.first in 200..299) {
+                if (winner.complete(r)) runCatching { otherCall.get()?.cancel() }
+            } else if (ended.incrementAndGet() == 2) {
+                if (r != null) winner.complete(r) else winner.completeExceptionally(t)
+            }
         }
+        first.whenComplete { r, t -> onDone(r, t, secondCall) }
+        second.whenComplete { r, t -> onDone(r, t, firstCall) }
         try {
             return winner.get(60, java.util.concurrent.TimeUnit.SECONDS)
         } catch (e: java.util.concurrent.ExecutionException) {
@@ -1394,8 +1422,7 @@ object HlsProxy {
     ): Triple<Int, ByteArray, String> {
         requireAllowedUrl(url)
         val base = if (fresh) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-        val clientBuilder = base.newBuilder().callTimeout(if (interceptor != null) 60 else 20, java.util.concurrent.TimeUnit.SECONDS).apply { interceptor?.let { addInterceptor(it) } }
-        val client = PrivateNetworkHttp.guard(clientBuilder, base.dns).build()
+        val client = guardedClient(base, interceptor, callTimeoutSec = if (interceptor != null) 60L else 20L)
         val call = client.newCall(requestFor(url, headers, id))
         onCall?.invoke(call)
         if (id != null) {

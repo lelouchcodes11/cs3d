@@ -59,6 +59,29 @@ object WebCookies {
 
     private val lock = Any()
     private var cookies = LinkedHashMap<String, WebCookie>()
+    // Snapshot of domains currently holding a non-expired cf_clearance cookie; lets CloudflarePass.pictures
+    // skip locking, URI parsing, and checkNetwork() in O(1) on every image request when no clearance exists.
+    @Volatile private var clearanceDomains: Set<String> = emptySet()
+
+    private fun rebuildClearanceDomainsLocked() {
+        var domains: HashSet<String>? = null
+        val now = System.currentTimeMillis()
+        for (c in cookies.values) {
+            if (c.name == "cf_clearance" && !c.expired(now)) {
+                if (domains == null) domains = HashSet(4)
+                domains.add(c.domain)
+            }
+        }
+        clearanceDomains = domains ?: emptySet()
+    }
+
+    /** Fast lock-free check whether the jar currently holds any `cf_clearance` cookie matching [host]. */
+    fun hasClearanceForHost(host: String): Boolean {
+        if (!loaded.get()) ensureLoaded()
+        val domains = clearanceDomains
+        if (domains.isEmpty()) return false
+        return domains.any { domainMatches(host, it) }
+    }
     private val tombstones = LinkedHashMap<String, WebCookie>()
     private var allClearGen = 0L
     private var sessionClearGen = 0L
@@ -214,6 +237,7 @@ object WebCookies {
     internal fun resetLoadedForTest() {
         synchronized(lock) {
             cookies = LinkedHashMap()
+            clearanceDomains = emptySet()
             loaded.set(false)
         }
     }
@@ -240,6 +264,7 @@ object WebCookies {
                             if (!c.expired()) map[c.key] = c
                         }
                         cookies = map
+                        rebuildClearanceDomainsLocked()
                     }.onFailure { Log.w(TAG, "cookie store not read") }
                 })
             } finally {
@@ -327,6 +352,7 @@ object WebCookies {
     })
 
     private fun checkNetwork() {
+        if (clearanceDomains.isEmpty()) return
         val now = System.currentTimeMillis()
         synchronized(lock) {
             if (now - networkCheckedAt < 20_000) return
@@ -500,6 +526,7 @@ object WebCookies {
                 cookies[cookie.key] = cookie
                 tombstones.remove(cookie.key)
             }
+            if (cookie.name == "cf_clearance") rebuildClearanceDomainsLocked()
             // Enqueue the native write before a later reader can obtain its revision ticket.
             // Cloudflare's own cookies are the browser's: only the browser gets a real clearance, and the session cookie of a request the app made itself
             // (another client to Cloudflare) or a clearance an extension saved earlier and writes back overwrote the one the check page was using, so every
@@ -549,7 +576,10 @@ object WebCookies {
                     modified = true
                 }
             }
-            if (modified) revision++
+            if (modified) {
+                revision++
+                rebuildClearanceDomainsLocked()
+            }
             modified
         }
         if (changed) scheduleSave()
@@ -577,7 +607,10 @@ object WebCookies {
                 map[k] = merged
             }
             val same = map.keys == cookies.keys && map.all { (k, c) -> cookies[k] == c }
-            if (!same) cookies = map
+            if (!same) {
+                cookies = map
+                rebuildClearanceDomainsLocked()
+            }
             !same
         }
         if (changed) scheduleSave()
@@ -591,6 +624,7 @@ object WebCookies {
             sessionClearGen++
             val session = cookies.values.filter { it.expires == null }
             session.forEach { cookies.remove(it.key) }
+            if (session.isNotEmpty()) rebuildClearanceDomainsLocked()
             backend?.let { b -> session.forEach { runCatching { b.delete(it) } } }
             session
         }
@@ -606,6 +640,7 @@ object WebCookies {
             tombstones.clear()
             val any = cookies.isNotEmpty()
             cookies = LinkedHashMap()
+            clearanceDomains = emptySet()
             backend?.let { runCatching { it.deleteAll() } }
             any
         }

@@ -1173,7 +1173,7 @@ class PlayerSession(
         pendingProgress = null
         progressSavedAt = System.currentTimeMillis()
         save?.invoke()
-        Thread({ com.lagradost.desktop.stats.WatchLog.flush() }, "watchlog-flush").apply { isDaemon = true; start() }
+        com.lagradost.desktop.core.ioTask { com.lagradost.desktop.stats.WatchLog.flush() }
     }
 
     // ------------------------------------------------------------------ diary and tracker status
@@ -1553,12 +1553,14 @@ class PlayerSession(
 
     private fun baseDomain(url: String?): String? = runCatching { java.net.URI(url!!.trim()).host?.lowercase()?.split('.')?.takeLast(2)?.joinToString(".") }.getOrNull()
 
+    private val parenTagRegex = Regex("\\(([^)]+)\\)")
+
     private fun sourceAffinity(sub: SubtitleData): Int {
         val link = selectedLink?.first ?: return 0
         var score = 0
         val subDomain = baseDomain(sub.url)
         if (subDomain != null && (subDomain == baseDomain(link.url) || subDomain == baseDomain(link.referer))) score += 2
-        val tags = Regex("\\(([^)]+)\\)").findAll(sub.name).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
+        val tags = parenTagRegex.findAll(sub.name).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
         if (tags.any { link.name.contains(it, ignoreCase = true) }) score += 1
         // made for the same release (group, BluRay / WEB / HDTV, the IMAX cut) as the file that plays: far more often in sync
         score += com.lagradost.desktop.player.SubtitleRelease.match(sub.name + " " + sub.nameSuffix, link.name + " " + link.url.substringBefore('?').substringAfterLast('/'))

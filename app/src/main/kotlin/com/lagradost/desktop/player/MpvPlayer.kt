@@ -35,6 +35,30 @@ open class MpvPlayer internal constructor(
     constructor() : this({ Mpv.INSTANCE })
     internal constructor(mpv: Mpv) : this({ mpv })
     companion object {
+        // Matches mpv_observe_property reply_userdata 1..14 so hot property-change events avoid JNA Structure/String allocations.
+        private val OBSERVED_PROPERTY_NAMES = arrayOf(
+            "time-pos",
+            "duration",
+            "pause",
+            "paused-for-cache",
+            "eof-reached",
+            "dwidth",
+            "dheight",
+            "track-list/count",
+            "demuxer-cache-time",
+            "sid",
+            "aid",
+            "vid",
+            "seeking",
+            "seekable",
+        )
+
+        // ABI-exact offsets inside mpv_event and mpv_event_property (64-bit: 8, 16, 8, 16; computed portably from Pointer size).
+        private val EVENT_USERDATA_OFFSET = 8L
+        private val EVENT_DATA_OFFSET = 16L
+        private val PROP_FORMAT_OFFSET = com.sun.jna.Native.POINTER_SIZE.toLong()
+        private val PROP_DATA_OFFSET = (com.sun.jna.Native.POINTER_SIZE * 2).toLong()
+
         /** A pool of up to [n] daemon threads that end when idle for 30 s (tasks wait in order when all are busy) */
         internal fun idlePool(n: Int, name: String, queueCapacity: Int = 256): java.util.concurrent.ExecutorService =
             com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
@@ -1097,19 +1121,30 @@ open class MpvPlayer internal constructor(
         if (!core.tryAcquire()) return
         val thread = Thread({
             try {
+                val propNames = OBSERVED_PROPERTY_NAMES
                 while (core.isOpen()) {
                     // release() calls mpv_wakeup() so a 0.5 s idle wait wakes immediately on stop while cutting paused/idle wakeups 10x.
                     val eventPtr = mpv.mpv_wait_event(core.handle, 0.5) ?: continue
-                    // Fast-path MPV_EVENT_NONE (0) directly from Pointer without allocating a JNA Structure.
-                    if (eventPtr.getInt(0) == Mpv.MPV_EVENT_NONE) continue
-                val event = Mpv.MpvEvent(eventPtr)
-                when (event.event_id) {
-                    Mpv.MPV_EVENT_NONE -> {}
-                    Mpv.MPV_EVENT_PROPERTY_CHANGE -> {
-                        val prop = event.getProperty() ?: continue
-                        val propName = prop.name ?: continue
-                        handlePropertyChange(propName, prop.format, prop.data)
+                    // Fast-path MPV_EVENT_NONE (0) and MPV_EVENT_PROPERTY_CHANGE (22) directly from Pointer without allocating JNA Structures or UTF-8 Strings.
+                    val eventId = eventPtr.getInt(0)
+                    if (eventId == Mpv.MPV_EVENT_NONE) continue
+                    if (eventId == Mpv.MPV_EVENT_PROPERTY_CHANGE) {
+                        val propPtr = eventPtr.getPointer(EVENT_DATA_OFFSET) ?: continue
+                        val userdata = eventPtr.getLong(EVENT_USERDATA_OFFSET)
+                        val propName = if (userdata in 1L..propNames.size.toLong()) {
+                            propNames[userdata.toInt() - 1]
+                        } else {
+                            propPtr.getPointer(0)?.getString(0) ?: continue
+                        }
+                        val format = propPtr.getInt(PROP_FORMAT_OFFSET)
+                        val propData = propPtr.getPointer(PROP_DATA_OFFSET)
+                        handlePropertyChange(propName, format, propData)
+                        continue
                     }
+                    val event = Mpv.MpvEvent(eventPtr)
+                    when (eventId) {
+                    Mpv.MPV_EVENT_NONE -> {}
+                    Mpv.MPV_EVENT_PROPERTY_CHANGE -> {}
                     Mpv.MPV_EVENT_START_FILE -> {
                         loadsAtStart = loadsRequested.get()
                         fileLoaded = false
@@ -1271,25 +1306,25 @@ open class MpvPlayer internal constructor(
                     val posMs = (posSec * 1000).toLong()
                     currentPositionMs = posMs
                     if (dvrPending && liveStream) calibrateDvr(posSec)
-                    // time-pos changes every frame; the UI gets position updates about every 250 ms or on jumps
+                    // time-pos changes every frame; throttle UI PositionEvent, skip-stamp scan, and listening-percentage checks to ~250 ms or on jumps
                     if (kotlin.math.abs(posMs - lastPostedPositionMs) >= 250) {
                         postEvent(PositionEvent(PlayerEventSource.Player, lastPostedPositionMs, posMs, currentDurationMs))
                         lastPostedPositionMs = posMs
-                    }
 
-                    // Check timestamps
-                    val matchingStamp = timeStamps.firstOrNull { posMs >= it.timestamp.startMs && posMs <= it.timestamp.endMs }
-                    if (matchingStamp != currentActiveStamp) {
-                        currentActiveStamp = matchingStamp
-                        matchingStamp?.let { postEvent(TimestampInvokedEvent(it)) }
-                    }
+                        // Check timestamps
+                        val matchingStamp = timeStamps.firstOrNull { posMs >= it.timestamp.startMs && posMs <= it.timestamp.endMs }
+                        if (matchingStamp != currentActiveStamp) {
+                            currentActiveStamp = matchingStamp
+                            matchingStamp?.let { postEvent(TimestampInvokedEvent(it)) }
+                        }
 
-                    // Check listening percentages
-                    if (currentDurationMs > 0) {
-                        val pct = ((posMs.toDouble() / currentDurationMs) * 100).toInt()
-                        val req = requestedListeningPercentages
-                        if (req != null && pct in req && pct !in reportedPercentages) {
-                            reportedPercentages.add(pct)
+                        // Check listening percentages
+                        if (currentDurationMs > 0) {
+                            val pct = ((posMs.toDouble() / currentDurationMs) * 100).toInt()
+                            val req = requestedListeningPercentages
+                            if (req != null && pct in req && pct !in reportedPercentages) {
+                                reportedPercentages.add(pct)
+                            }
                         }
                     }
                 }
