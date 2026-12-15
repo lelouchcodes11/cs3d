@@ -46,7 +46,7 @@ composeCompiler {
 val appVersion = "4.9.1"
 
 /** This desktop app's own release version: the installer, the About page and the update checker (a GitHub release tag `v<this>`) */
-val desktopVersion = "1.5.0-beta.1"
+val desktopVersion = "1.5.0"
 /** Numeric MAJOR.MINOR.PATCH for jpackage/MSI metadata (Windows PE/MSI versions reject suffixes such as -beta.1) */
 val desktopNumericVersion = desktopVersion.substringBefore('-')
 

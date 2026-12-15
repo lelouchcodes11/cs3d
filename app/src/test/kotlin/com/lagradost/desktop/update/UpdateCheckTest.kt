@@ -1,7 +1,19 @@
 package com.lagradost.desktop.update
 
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -42,5 +54,157 @@ class UpdateCheckTest {
         assertNull(onlyMsi.installerFor(UpdateCheck.InstallKind.Setup))
         assertNull(onlyMsi.installerFor(UpdateCheck.InstallKind.Portable))
         assertNotNull(onlyMsi.installerFor(UpdateCheck.InstallKind.Msi))
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun testClient(): OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    @Test
+    fun downloadAssetResumesAfterMidStreamDropAndVerifiesSha256() = runBlocking {
+        val payload = ByteArray(256 * 1024) { (it * 31 + 7).toByte() }
+        val split = payload.size / 2
+        val requests = AtomicInteger(0)
+        val observedRanges = mutableListOf<String?>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/setup.exe") { ex ->
+            val n = requests.incrementAndGet()
+            val range = ex.requestHeaders.getFirst("Range")
+            observedRanges.add(range)
+            if (n == 1) {
+                // Advertise full length, write only first half, then close abruptly to simulate mid-stream drop
+                ex.sendResponseHeaders(200, payload.size.toLong())
+                ex.responseBody.write(payload, 0, split)
+                ex.responseBody.flush()
+                ex.close()
+            } else {
+                val offset = range?.removePrefix("bytes=")?.substringBefore('-')?.toIntOrNull() ?: 0
+                val rest = payload.copyOfRange(offset, payload.size)
+                ex.responseHeaders.add("Content-Range", "bytes $offset-${payload.size - 1}/${payload.size}")
+                ex.sendResponseHeaders(206, rest.size.toLong())
+                ex.responseBody.use { it.write(rest) }
+            }
+        }
+        server.start()
+        val dir = Files.createTempDirectory("cs-update-resume").toFile()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/setup.exe"
+            val asset = UpdateCheck.Asset("CloudStream-1.5.0-windows-x64-setup.exe", url, payload.size.toLong(), sha256Hex(payload))
+            val out = UpdateCheck.downloadAsset(
+                asset = asset,
+                dir = dir,
+                client = testClient(),
+                requireChecksum = true,
+                retryDelaysMs = listOf(10L, 10L),
+            )
+            assertTrue(out.isFile)
+            assertContentEquals(payload, out.readBytes())
+            assertFalse(File(dir, out.name + ".part").exists())
+            assertEquals(2, requests.get())
+            assertEquals(listOf(null, "bytes=$split-"), observedRanges)
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun downloadAssetRestartsCleanlyOn416RangeNotSatisfiable() = runBlocking {
+        val payload = ByteArray(64 * 1024) { (it xor 0x5A).toByte() }
+        val requests = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/setup.exe") { ex ->
+            val n = requests.incrementAndGet()
+            if (n == 1 && ex.requestHeaders.getFirst("Range") != null) {
+                ex.sendResponseHeaders(416, -1)
+                ex.close()
+            } else {
+                ex.sendResponseHeaders(200, payload.size.toLong())
+                ex.responseBody.use { it.write(payload) }
+            }
+        }
+        server.start()
+        val dir = Files.createTempDirectory("cs-update-416").toFile()
+        try {
+            File(dir, "CloudStream-1.5.0-windows-x64-setup.exe.part").writeBytes(ByteArray(1024) { 1 })
+            val url = "http://127.0.0.1:${server.address.port}/setup.exe"
+            val asset = UpdateCheck.Asset("CloudStream-1.5.0-windows-x64-setup.exe", url, payload.size.toLong(), sha256Hex(payload))
+            val out = UpdateCheck.downloadAsset(
+                asset = asset,
+                dir = dir,
+                client = testClient(),
+                requireChecksum = true,
+                retryDelaysMs = listOf(10L),
+            )
+            assertContentEquals(payload, out.readBytes())
+            assertEquals(2, requests.get())
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun downloadAssetDeletesPartFileOnChecksumMismatch() = runBlocking {
+        val payload = ByteArray(32 * 1024) { it.toByte() }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/setup.exe") { ex ->
+            ex.sendResponseHeaders(200, payload.size.toLong())
+            ex.responseBody.use { it.write(payload) }
+        }
+        server.start()
+        val dir = Files.createTempDirectory("cs-update-badhash").toFile()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/setup.exe"
+            val asset = UpdateCheck.Asset("CloudStream-1.5.0-windows-x64-setup.exe", url, payload.size.toLong(), "0".repeat(64))
+            assertFailsWith<IllegalStateException> {
+                UpdateCheck.downloadAsset(
+                    asset = asset,
+                    dir = dir,
+                    client = testClient(),
+                    requireChecksum = true,
+                    retryDelaysMs = listOf(10L),
+                )
+            }
+            assertFalse(File(dir, "CloudStream-1.5.0-windows-x64-setup.exe.part").exists())
+            assertFalse(File(dir, "CloudStream-1.5.0-windows-x64-setup.exe").exists())
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fetchReleasesJsonRetriesTransientServerError() = runBlocking {
+        val attempts = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/releases") { ex ->
+            if (attempts.incrementAndGet() == 1) {
+                ex.sendResponseHeaders(502, -1)
+                ex.close()
+            } else {
+                val body = "[]".toByteArray()
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+        }
+        server.start()
+        try {
+            val (code, text) = UpdateCheck.fetchReleasesJson(
+                url = "http://127.0.0.1:${server.address.port}/releases",
+                client = testClient(),
+                retryDelaysMs = listOf(10L),
+            )
+            assertEquals(200, code)
+            assertEquals("[]", text)
+            assertEquals(2, attempts.get())
+        } finally {
+            server.stop(0)
+        }
     }
 }

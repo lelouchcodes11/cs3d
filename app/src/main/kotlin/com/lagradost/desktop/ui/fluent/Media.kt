@@ -208,7 +208,7 @@ fun PosterCard(
     val c = Fluent.colors
     val source = remember { PosterInteractions() }
     val hovered = source.hovered
-    val flat = Appearance.light || Appearance.motion == Motion.Off
+    val flat = Appearance.motion == Motion.Off
     val motion = rememberPosterMotion(hovered, !flat && source.pressed, skin = false)
     val animating = motion != null
     val liftState = motion?.lift?.asState() ?: StaticOneFloat

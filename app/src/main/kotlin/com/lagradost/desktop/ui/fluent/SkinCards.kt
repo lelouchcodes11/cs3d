@@ -79,7 +79,7 @@ fun SkinPosterCard(
     val c = Fluent.colors
     val source = remember { PosterInteractions() }
     val hovered = source.hovered
-    val flat = Appearance.light || Appearance.motion == Motion.Off
+    val flat = Appearance.motion == Motion.Off
     val motion = rememberPosterMotion(hovered, !flat && source.pressed, skin = true)
     val shape = RoundedCornerShape(FluentShapes.card)
     val showInfo = motion?.showing ?: (flat && hovered)

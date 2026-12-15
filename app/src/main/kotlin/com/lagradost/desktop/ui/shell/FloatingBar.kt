@@ -167,7 +167,7 @@ internal fun ExtensionSearch(provider: String?, fieldWidth: Dp = 280.dp) {
     if (ShellState.homeSearchOpen) {
         androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { ShellState.searchFocus.requestFocus() } }
         // it closes with its button, Esc, a search, or by itself when it loses the focus with nothing typed
-        val entrance = if (Appearance.light || Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Off) Modifier else {
+        val entrance = if (Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Off) Modifier else {
             val progress = remember { androidx.compose.animation.core.Animatable(0f) }
             androidx.compose.runtime.LaunchedEffect(progress) { progress.animateTo(1f, FluentMotion.tweenIn(180)) }
             Modifier.graphicsLayer { alpha = 0.45f + 0.55f * progress.value }
@@ -197,7 +197,7 @@ internal fun NavCapsule(
     val c = Fluent.colors
     val items = remember(navItems, footerItems) { navItems + footerItems }
     val selected = items.indexOfFirst { it.id == Navigator.selectedTab.id() }
-    val glide = !Appearance.light && Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
+    val glide = Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
     // Store measured item bounds in plain arrays so sibling expand/shrink animations never trigger
     // NavCapsule + 7x CapsuleItem recomposition cascades; only bump selectedSpotVersion when the selected item's rect changes.
     val spotX = remember(items.size) { FloatArray(items.size) }
@@ -231,7 +231,11 @@ internal fun NavCapsule(
             .padding(4.dp),
     ) {
         if (target != null && selected >= 0) {
-            val spec = FluentMotion.springSoft<Float>()
+            val spec = if (Appearance.light || Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Reduced) {
+                FluentMotion.tweenStd<Float>(FluentMotion.BASE)
+            } else {
+                FluentMotion.springSoft<Float>()
+            }
             val pillX = animateFloatAsState(target.first, spec, label = "pillX")
             val pillW = animateFloatAsState(target.second, spec, label = "pillW")
             Box(

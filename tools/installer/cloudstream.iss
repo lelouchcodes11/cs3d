@@ -1,5 +1,5 @@
 ; Inno Setup script: a per-user installer that does not use Windows Installer to install (msiexec is only used to REMOVE an earlier MSI copy).
-; Build: ISCC.exe /DAppVersion=1.5.0-beta.1 /DPayload="<dir of the app image>" /DOutDir="<out dir>" tools\installer\cloudstream.iss
+; Build: ISCC.exe /DAppVersion=1.5.0 /DPayload="<dir of the app image>" /DOutDir="<out dir>" tools\installer\cloudstream.iss
 ; The payload is the staged app image (app\build\installer\CloudStream after ./gradlew :app:installerImage or :app:installerMsi).
 ; Data stays in %APPDATA%\CloudStream: it is never part of the payload and never removed by the uninstaller.
 ;
@@ -14,7 +14,7 @@
 ;   /DAppIdValue=  /DAppNameValue=  /DMsiUpgradeCode=  /DAppExe=  /DShortcutName=  /DLegacyDataTarget=
 
 #ifndef AppVersion
-  #define AppVersion "1.5.0-beta.1"
+  #define AppVersion "1.5.0"
 #endif
 #ifndef AppNumericVersion
   #if Pos("-", AppVersion) > 0

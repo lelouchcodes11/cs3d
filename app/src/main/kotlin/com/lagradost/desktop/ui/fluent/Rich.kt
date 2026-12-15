@@ -231,7 +231,7 @@ private fun Modifier.onPlacedAt(onPlace: (Float, Float) -> Unit): Modifier =
 fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, counts: List<Int?>? = null) {
     val c = Fluent.colors
     val shape = FluentShapes.pill
-    val glide = !Appearance.light && Appearance.motion != Motion.Off
+    val glide = Appearance.motion != Motion.Off
     // where each tab sits (px, inside the row), so the filled pill can glide from one tab to the next instead of jumping
     val spots = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateMapOf<Int, Pair<Float, Float>>() }
     val target = if (glide) spots[selected] else null

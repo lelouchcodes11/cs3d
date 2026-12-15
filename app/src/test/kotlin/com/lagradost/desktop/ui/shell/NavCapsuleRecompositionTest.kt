@@ -179,4 +179,71 @@ class NavCapsuleRecompositionTest {
             Navigator.stack.addAll(savedStack)
         }
     }
+
+    @Test
+    fun navCapsuleGlidesInLightModeWithoutRecomposingAcrossFrames() {
+        val savedStack = Navigator.stack.toList()
+        val savedMotion = Appearance.motionChoice
+        val savedPerf = Appearance.performance
+        try {
+            Appearance.performance = com.lagradost.desktop.platform.PerformanceMode.Light
+            Appearance.motionChoice = Motion.Full
+            Navigator.stack.clear()
+            Navigator.stack.add(Entry(Route.Home))
+
+            compose.mainClock.autoAdvance = false
+            var capsuleCompositions = 0
+            val itemCompositions = mutableMapOf<String, Int>()
+
+            compose.setContent {
+                FluentTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        NavCapsule(
+                            compact = false,
+                            modifier = Modifier.align(Alignment.Center),
+                            onCompose = { capsuleCompositions++ },
+                            onItemCompose = { id -> itemCompositions[id] = (itemCompositions[id] ?: 0) + 1 },
+                        )
+                    }
+                }
+            }
+
+            repeat(3) {
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+            }
+
+            Navigator.stack.clear()
+            Navigator.stack.add(Entry(Route.Library))
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+
+            val capsuleAfterSwitch = capsuleCompositions
+            val itemsAfterSwitch = itemCompositions.toMap()
+
+            repeat(15) {
+                compose.mainClock.advanceTimeBy(16L)
+                compose.mainClock.advanceTimeByFrame()
+            }
+            compose.waitForIdle()
+
+            assertEquals(
+                0,
+                capsuleCompositions - capsuleAfterSwitch,
+                "NavCapsule must not recompose during Light mode pill glide frames",
+            )
+            for ((id, beforeCount) in itemsAfterSwitch) {
+                assertEquals(
+                    0,
+                    (itemCompositions[id] ?: 0) - beforeCount,
+                    "CapsuleItem($id) must not recompose during Light mode pill glide frames",
+                )
+            }
+        } finally {
+            Appearance.performance = savedPerf
+            Appearance.motionChoice = savedMotion
+            Navigator.stack.clear()
+            Navigator.stack.addAll(savedStack)
+        }
+    }
 }

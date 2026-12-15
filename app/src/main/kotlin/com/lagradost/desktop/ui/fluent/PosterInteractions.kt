@@ -68,7 +68,7 @@ internal class PosterMotion {
 /** Keep the card's animation state and extra layer only through the exit animation. */
 @Composable
 internal fun rememberPosterMotion(hovered: Boolean, pressed: Boolean, skin: Boolean): PosterMotion? {
-    if (Appearance.light || Appearance.motion == Motion.Off) return null
+    if (Appearance.motion == Motion.Off) return null
     var current by remember { mutableStateOf<PosterMotion?>(null) }
     if (!hovered && !pressed && current == null) return null
     val zoom = hovered && Appearance.hoverZoomOn && Appearance.motion == Motion.Full

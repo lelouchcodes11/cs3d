@@ -392,7 +392,7 @@ fun ButtonBase(
             else -> Color.Transparent
         }
     }
-    val animate = !Appearance.light && Appearance.motion != Motion.Off
+    val animate = Appearance.motion != Motion.Off
     val flatNowState = if (animate && flat != null) animateColorAsState(flat, FluentMotion.tweenStd(110), label = "buttonFill") else null
     // the main action is the same flat white pill as Play and Watch now everywhere (primaryFill follows the Settings > Look > Play button choice)
     val accentFill: Brush? = if (flat != null) null else if (!enabled) SolidColor(c.controlDisabled) else c.primaryFill(hovered, pressed)

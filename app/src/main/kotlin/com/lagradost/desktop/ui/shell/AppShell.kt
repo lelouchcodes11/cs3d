@@ -549,7 +549,7 @@ private fun PageHost() {
         }
     }
 
-    val animatePage = !isPlayer && !Appearance.light && Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
+    val animatePage = !isPlayer && !com.lagradost.desktop.platform.Graphics.isSoftwareRenderer && Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
     // Seed the first frame before layout. Resetting opacity from a launched effect flashed the
     // new page at full brightness and then blanked it, especially during rapid tab switches.
     val pageModifier = if (animatePage) {

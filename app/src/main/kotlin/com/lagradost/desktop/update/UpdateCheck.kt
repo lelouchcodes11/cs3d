@@ -36,12 +36,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * The updater: looks for a newer version in the GitHub releases of this app's repository, downloads the installer that fits the way this copy
@@ -67,6 +76,85 @@ object UpdateCheck {
     private const val KEY_CHECKED = "desktop_update_checked_at"
     private const val KEY_LAST_VERSION = "desktop_update_last_version"
     private const val CHECK_EVERY_MS = 6L * 60 * 60 * 1000
+    private val CHECK_RETRY_DELAYS_MS = listOf(1_500L)
+    private val DOWNLOAD_RETRY_DELAYS_MS = listOf(1_500L, 3_000L, 5_000L)
+
+    /** GitHub Releases API client: bounded per-attempt timeouts with retry, inheriting app DNS/TLS/proxy */
+    private fun apiClient(): OkHttpClient = app.baseClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    /**
+     * Installer download client: NO total callTimeout (NiceHttp's `timeout = 60` set OkHttp's callTimeout to 60s,
+     * killing 200+ MB downloads on connections under ~35 Mbps). Only idle stalls with zero bytes for 30s time out.
+     */
+    private fun downloadClient(): OkHttpClient = app.baseClient.newBuilder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private suspend fun executeCancellable(client: OkHttpClient, request: Request): okhttp3.Response {
+        val call = client.newCall(request)
+        val handle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute()
+        } catch (t: Throwable) {
+            handle.dispose()
+            throw t
+        } finally {
+            // Note: keep cancellation hooked only while executing connect/headers; body stream reads check ensureActive() and close response
+            handle.dispose()
+        }
+    }
+
+    internal suspend fun fetchReleasesJson(
+        url: String = apiUrl,
+        client: OkHttpClient = apiClient(),
+        retryDelaysMs: List<Long> = CHECK_RETRY_DELAYS_MS,
+    ): Pair<Int, String> {
+        var lastError: Throwable? = null
+        val maxAttempts = retryDelaysMs.size + 1
+        for (attempt in 0 until maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("Cache-Control", "no-cache")
+                    .get()
+                    .build()
+                executeCancellable(client, request).use { response ->
+                    val code = response.code
+                    val text = response.body.string()
+                    // Retry transient 5xx responses once, never 4xx (rate limit / 404)
+                    if (code in 500..599 && attempt < maxAttempts - 1) {
+                        lastError = IOException("GitHub answered $code")
+                    } else {
+                        return code to text
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                lastError = e
+                if (attempt >= maxAttempts - 1) throw e
+            }
+            delay(retryDelaysMs[attempt])
+        }
+        throw lastError ?: IOException("no connection")
+    }
 
     /** `-Dcloudstream.updateApi=` points a test build at another address (its downloads may then come from anywhere too) */
     private val apiOverride: String? = System.getProperty("cloudstream.updateApi")?.trim()?.takeIf { it.isNotEmpty() }
@@ -324,23 +412,24 @@ object UpdateCheck {
         status = Status.Checking
         val result: Status = withContext(Dispatchers.IO) {
             runCatching {
-                val response = app.get(
-                    apiUrl, headers = mapOf("Accept" to "application/vnd.github+json", "X-GitHub-Api-Version" to "2022-11-28"),
-                    cacheTime = 0, timeout = 20,
-                )
+                val (code, text) = fetchReleasesJson()
                 when {
                     // no releases yet, or the repository is not public (yet)
-                    response.code == 404 -> Status.UpToDate(System.currentTimeMillis())
-                    response.code == 403 || response.code == 429 -> Status.Failed("GitHub is limiting requests from this network, try again later")
-                    response.code !in 200..299 -> Status.Failed("GitHub answered ${response.code}")
+                    code == 404 -> Status.UpToDate(System.currentTimeMillis())
+                    code == 403 || code == 429 -> Status.Failed("GitHub is limiting requests from this network, try again later")
+                    code !in 200..299 -> Status.Failed("GitHub answered $code")
                     else -> {
-                        val offer = newestOffer(parseJson<Array<GhRelease>>(response.text).toList())
+                        val offer = newestOffer(parseJson<Array<GhRelease>>(text).toList())
                         if (offer != null) Status.Available(offer) else Status.UpToDate(System.currentTimeMillis())
                     }
                 }
             }.getOrElse { e ->
                 Log.w(TAG, "update check failed: ${e.message}")
-                Status.Failed(e.message?.takeIf { it.isNotBlank() }?.take(120) ?: "no connection")
+                val reason = when (e) {
+                    is SocketTimeoutException, is InterruptedIOException -> "timed out reaching GitHub, try again"
+                    else -> e.message?.takeIf { it.isNotBlank() }?.take(120) ?: "no connection"
+                }
+                Status.Failed(reason)
             }
         }
         if (result !is Status.Failed) runCatching { prefs.edit().putLong(KEY_CHECKED, System.currentTimeMillis()).apply() }
@@ -437,15 +526,24 @@ object UpdateCheck {
 
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
+        }
+        return hex(digest.digest())
+    }
+
     /** A file that is there already and is the one the release states (a download that was finished earlier) */
     private fun verified(file: File, asset: Asset): Boolean {
         if (!file.isFile || (asset.size > 0 && file.length() != asset.size)) return false
         val expected = asset.sha256 ?: return false
-        return runCatching {
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input -> val buffer = ByteArray(256 * 1024); while (true) { val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) } }
-            hex(digest.digest()) == expected
-        }.getOrDefault(false)
+        return runCatching { sha256Hex(file) == expected }.getOrDefault(false)
     }
 
     /** Only the repository's own release files are downloaded (a test build with its own update address may use any) */
@@ -495,48 +593,158 @@ object UpdateCheck {
         }
     }
 
-    /** To the temp folder, checked against the size and, when GitHub states one, the SHA-256 of the file */
-    private suspend fun download(release: Release, asset: Asset): File = withContext(Dispatchers.IO) {
-        val dir = updateDir()
+    /** To the temp folder, resumed via HTTP Range on drops/timeouts, and checked against size and SHA-256 */
+    private suspend fun download(release: Release, asset: Asset): File = downloadAsset(
+        asset = asset,
+        dir = updateDir(),
+        client = downloadClient(),
+        requireChecksum = apiOverride == null,
+        onProgress = { done, total -> status = Status.Downloading(release, done, total) },
+    )
+
+    internal suspend fun downloadAsset(
+        asset: Asset,
+        dir: File,
+        client: OkHttpClient = downloadClient(),
+        requireChecksum: Boolean = true,
+        retryDelaysMs: List<Long> = DOWNLOAD_RETRY_DELAYS_MS,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): File = withContext(Dispatchers.IO) {
+        dir.mkdirs()
         val file = File(dir, asset.name.replace(Regex("""[\\/:*?"<>|]"""), "_"))
-        // the folder holds only the file that is being updated to; an earlier one is removed
-        dir.listFiles()?.filter { it.isFile && it.name != file.name }?.forEach { it.delete() }
+        val part = File(dir, file.name + ".part")
+        // keep only this release's finished file and in-progress .part so retries can resume without re-downloading
+        dir.listFiles()?.filter { it.isFile && it.name != file.name && it.name != part.name }?.forEach { it.delete() }
         if (verified(file, asset)) {
-            status = Status.Downloading(release, file.length(), file.length())
+            onProgress(file.length(), file.length())
             return@withContext file
         }
-        val part = File(dir, file.name + ".part")
-        val response = app.get(asset.url, cacheTime = 0, timeout = 60)
-        if (response.code !in 200..299) error("the server answered ${response.code}")
-        val body = response.body
-        val total = body.contentLength().takeIf { it > 0 } ?: asset.size
-        val digest = MessageDigest.getInstance("SHA-256")
-        var done = 0L
-        var lastReport = 0L
-        try {
-            body.byteStream().use { input ->
-                part.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        ensureActive()
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        output.write(buffer, 0, n)
-                        digest.update(buffer, 0, n)
-                        done += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastReport > 150) { lastReport = now; status = Status.Downloading(release, done, total) }
+        // Discard an oversized stale .part file before starting
+        if (part.isFile && asset.size > 0 && part.length() > asset.size) {
+            part.delete()
+        }
+
+        val maxAttempts = retryDelaysMs.size + 1
+        var attempt = 0
+        var lastError: Throwable? = null
+        while (attempt < maxAttempts) {
+            ensureActive()
+            val existing = if (part.isFile) part.length() else 0L
+            if (asset.size > 0 && existing == asset.size) {
+                onProgress(existing, asset.size)
+                break
+            }
+            if (existing > 0) {
+                onProgress(existing, asset.size.coerceAtLeast(existing))
+            }
+            val reqBuilder = Request.Builder()
+                .url(asset.url)
+                .header("Cache-Control", "no-cache")
+                .get()
+            if (existing > 0) {
+                reqBuilder.header("Range", "bytes=$existing-")
+            }
+            val call = client.newCall(reqBuilder.build())
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            var shouldRetry = false
+            try {
+                call.execute().use { response ->
+                    when {
+                        response.code == 416 -> {
+                            // Partial file no longer matches server range: reset and retry from 0
+                            part.delete()
+                            shouldRetry = attempt < maxAttempts - 1
+                            if (!shouldRetry) error("the server answered 416")
+                        }
+                        response.code in 500..599 -> {
+                            val err = IOException("the server answered ${response.code}")
+                            lastError = err
+                            shouldRetry = attempt < maxAttempts - 1
+                            if (!shouldRetry) throw err
+                        }
+                        response.code !in 200..299 -> {
+                            error("the server answered ${response.code}")
+                        }
+                        else -> {
+                            val contentRange = response.header("Content-Range")
+                            val appending = response.code == 206 && existing > 0 &&
+                                (contentRange == null || contentRange.startsWith("bytes $existing-", ignoreCase = true))
+                            if (!appending && existing > 0) {
+                                // Server returned full 200 OK instead of 206 Partial Content: restart cleanly from byte 0
+                                part.delete()
+                            }
+                            val body = response.body
+                            val remaining = body.contentLength()
+                            var done = if (appending) existing else 0L
+                            val total = when {
+                                asset.size > 0 -> asset.size
+                                remaining > 0 -> done + remaining
+                                else -> 0L
+                            }
+                            var lastReport = 0L
+                            body.byteStream().use { input ->
+                                FileOutputStream(part, appending).use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    while (true) {
+                                        ensureActive()
+                                        val n = input.read(buffer)
+                                        if (n < 0) break
+                                        output.write(buffer, 0, n)
+                                        done += n
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastReport > 150) {
+                                            lastReport = now
+                                            onProgress(done, total)
+                                        }
+                                    }
+                                    output.flush()
+                                }
+                            }
+                            onProgress(done, total.coerceAtLeast(done))
+                            if (asset.size > 0 && part.length() < asset.size) {
+                                // Premature EOF before expected length: keep .part and resume on next attempt
+                                lastError = IOException("connection closed early at ${part.length()} / ${asset.size} bytes")
+                                shouldRetry = attempt < maxAttempts - 1
+                            } else {
+                                break
+                            }
+                        }
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                Log.w(TAG, "update download attempt ${attempt + 1}/$maxAttempts failed at ${part.length()} bytes: ${e.message}")
+                shouldRetry = attempt < maxAttempts - 1
+                if (!shouldRetry) {
+                    val msg = when (e) {
+                        is SocketTimeoutException, is InterruptedIOException ->
+                            "Timed out downloading update — click Try again to resume"
+                        else ->
+                            "Connection dropped (${e.message?.take(80) ?: "network error"}) — click Try again to resume"
+                    }
+                    throw IOException(msg, e)
+                }
+            } finally {
+                cancelHandle.dispose()
             }
-        } catch (t: Throwable) {
-            part.delete()
-            throw t
+            if (shouldRetry) {
+                delay(retryDelaysMs[attempt])
+            }
+            attempt++
         }
-        if (asset.size > 0 && part.length() != asset.size) { part.delete(); error("the download is incomplete") }
+
+        if (asset.size > 0 && part.length() != asset.size) {
+            if (part.length() > asset.size) part.delete()
+            val detail = lastError?.message?.takeIf { it.isNotBlank() }
+            error(detail ?: "the download is incomplete — click Try again to resume")
+        }
         // an installer is run with the user's rights: without a checksum from the release it is not installed (only a test build with its own update address may)
-        if (asset.sha256 == null && apiOverride == null) { part.delete(); error("the release states no checksum for this file, so it was not installed") }
-        if (asset.sha256 != null && hex(digest.digest()) != asset.sha256) { part.delete(); error("the download does not match the checksum of the release") }
+        if (asset.sha256 == null && requireChecksum) { part.delete(); error("the release states no checksum for this file, so it was not installed") }
+        if (asset.sha256 != null && sha256Hex(part) != asset.sha256) { part.delete(); error("the download does not match the checksum of the release") }
         file.delete()
         if (!part.renameTo(file)) { part.copyTo(file, overwrite = true); part.delete() }
         file

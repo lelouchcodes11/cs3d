@@ -120,6 +120,18 @@ class ScrollHoverAndLazyListTest {
                 Appearance.performance = PerformanceMode.Light
                 hover.value = true
             }
+            // Light mode keeps smooth single-card info fade without hover zoom
+            compose.runOnIdle {
+                assertTrue(normal?.showing == true && skin?.showing == true)
+                assertEquals(1f, normal?.lift?.value)
+                assertEquals(1f, skin?.lift?.value)
+                hover.value = false
+            }
+            compose.runOnIdle {
+                assertTrue(normal == null && skin == null)
+                Appearance.motionChoice = Motion.Off
+                hover.value = true
+            }
             compose.runOnIdle { assertTrue(normal == null && skin == null) }
         } finally {
             Appearance.performance = previous
