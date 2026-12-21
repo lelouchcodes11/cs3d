@@ -19,7 +19,7 @@ object ExternalPlayers {
     const val MPV_PAGE = "https://mpv.io/installation/"
 
     /** Where an external player can be handed a link: the player menu's "Open in" rows */
-    enum class Target { Vlc, Mpv, Energy, Browser }
+    enum class Target { Vlc, Mpv, Energy, Browser, PotPlayer }
 
     /** Changes when the mpv chosen in Settings > Player does (the row that shows it reads this) */
     val mpvVersion = androidx.compose.runtime.mutableIntStateOf(0)
@@ -346,6 +346,20 @@ object ExternalPlayers {
         } catch (t: Throwable) {
             Log.w(TAG, "VLC did not start: $t")
             Outcome(false, "VLC did not start: ${t.message}")
+        }
+    }
+
+    fun openInPotPlayer(link: ExtractorLink): Outcome {
+        if (!vlcCanPlay(link)) return Outcome(false, "PotPlayer needs a video or HLS link")
+        val exe = listOfNotNull(System.getenv("ProgramFiles"), System.getenv("ProgramFiles(x86)"))
+            .flatMap { root -> listOf("PotPlayerMini64.exe", "PotPlayerMini.exe").map { File(root, "DAUM/PotPlayer/$it") } }
+            .firstOrNull { it.isFile } ?: return Outcome(false, "PotPlayer is not installed")
+        return try {
+            val address = VideoProxyRouter.wrap(link, proxyMedia = true)
+            ProcessBuilder(exe.absolutePath, address).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+            Outcome(true)
+        } catch (e: Exception) {
+            Outcome(false, "Could not start PotPlayer")
         }
     }
 

@@ -6,7 +6,6 @@ import androidx.annotation.AnyThread
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.debugWarning
 import com.lagradost.cloudstream3.mvvm.safe
-import com.lagradost.nicehttp.Requests.Companion.await
 import com.lagradost.nicehttp.cookies
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -121,11 +120,13 @@ class CloudflareKiller : Interceptor {
 
         val headers =
             getHeaders(request.headers.toMap() + userAgentMap, cookies + request.cookies)
+        // Not await(): that queues the call on the dispatcher this request already has a place
+        // on, and with requests to the host waiting here none of the queued calls can ever start.
         return app.baseClient.newCall(
             request.newBuilder()
                 .headers(headers)
                 .build()
-        ).await()
+        ).execute()
     }
 
     internal var resolveChallengeForTest: (suspend (WebViewResolver, String) -> Unit)? = null

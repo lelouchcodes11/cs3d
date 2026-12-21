@@ -69,17 +69,37 @@ object CheckWindow {
     /** Checks waiting for the window that is up (a search in all extensions can bring several): the window shows how many, and Skip all */
     private val queued = java.util.concurrent.atomic.AtomicInteger()
 
-    /** Skip all: the window that is up and every one waiting end, and none comes up for a minute (the rest of that search goes on hidden) */
-    @Volatile private var skipGeneration = 0
-    @Volatile private var skippedUntil = 0L
-    @Volatile private var current: Page? = null
-
-    fun skipAll() {
-        skipGeneration++
-        skippedUntil = System.currentTimeMillis() + 60_000
-        current?.cancelled = true
-        Log.i(TAG, "skip all: the check window and ${queued.get()} waiting are closed")
+    private const val POPUPS_KEY = "cloudflare_popups"
+    private fun prefs() = DesktopBootstrap.activityOrNull()?.let {
+        androidx.preference.PreferenceManager.getDefaultSharedPreferences(it)
     }
+    private var skipped by androidx.compose.runtime.mutableStateOf(false)
+    private var enabled by androidx.compose.runtime.mutableStateOf<Boolean?>(null)
+    val popupsEnabled: Boolean get() = !skipped && (enabled ?: prefs()?.getBoolean(POPUPS_KEY, true) ?: true)
+    val skippedForSession: Boolean get() = skipped
+
+    fun setPopupsEnabled(value: Boolean) {
+        prefs()?.edit()?.putBoolean(POPUPS_KEY, value)?.apply()
+        enabled = value
+        skipped = false
+        if (!value) closeWindows()
+    }
+
+    /** Skip the whole session, including checks started later by other extensions. */
+    fun skipAll() {
+        skipped = true
+        closeWindows()
+    }
+
+    private fun closeWindows() {
+        skipGeneration++
+        current?.cancelled = true
+        com.lagradost.desktop.ui.DesktopUiHost.cancelPageDialogs()
+        CloudflareGate.dismissNotice()
+    }
+
+    @Volatile private var skipGeneration = 0
+    @Volatile private var current: Page? = null
 
     /**
      * Runs beside a hidden solve of [url] (whose site is [host]); the caller cancels it as soon as its solve passed. It ends the solve with [stop]
@@ -93,8 +113,9 @@ object CheckWindow {
             Log.i(TAG, "the check of $host did not pass in ${CloudflareGate.UNATTENDED_MS / 1000} s")
             stop()
         }
+        val generation = skipGeneration
         delay(SHOW_AFTER_MS)
-        if (!CloudflareGate.allowsWindowFor(host) || System.currentTimeMillis() < skippedUntil) return unattendedEnd()
+        if (!CloudflareGate.allowsWindowFor(host) || generation != skipGeneration) return unattendedEnd()
         // another solve of this site has its window up: that pass is this one's too
         openFor[host]?.let { other ->
             Log.i(TAG, "the check of $host waits for the window that is up for it")
@@ -104,7 +125,6 @@ object CheckWindow {
             return
         }
         val waitedFrom = System.currentTimeMillis()
-        val generation = skipGeneration
         queued.incrementAndGet()
         var counted = true
         try { oneAtATime.withLock {
@@ -128,7 +148,7 @@ object CheckWindow {
                 page = runCatching { withContext(NonCancellable) { onMain { Page(url, host, userAgent) } } }.onFailure { Log.w(TAG, "no page could be made for the check of $host: $it") }.getOrNull()
                     ?: return unattendedEnd()
                 kotlinx.coroutines.yield() // throws when this call was cancelled meanwhile (the finally closes the page)
-                run(page, url, host, onPassed)
+                run(page, url, host, generation, onPassed)
                 stop()
             } finally {
                 openFor.remove(host, done)
@@ -142,7 +162,7 @@ object CheckWindow {
     }
 
     /** The page's life: looked at hidden, shown once it shows a check, closed when it is through, cancelled or out of time */
-    private suspend fun run(page: Page, url: String, host: String, onPassed: () -> Unit) {
+    private suspend fun run(page: Page, url: String, host: String, generation: Int, onPassed: () -> Unit) {
         val opened = System.currentTimeMillis()
         // 1. hidden: does the site still show a check? It is shown once the check page has loaded and had a moment to draw: shown at its title
         // it was a white box for seconds, and on the owner's PC for a whole minute
@@ -165,7 +185,7 @@ object CheckWindow {
         // 2. shown until it is through, the user closes it or the time is up
         // the extension the site belongs to, or the site itself (a video host while sources load)
         val name = runCatching { CloudflareGate.apisOfHost(host).firstOrNull() }.getOrNull() ?: host.removePrefix("www.")
-        val shown = onMain { page.show(name) }
+        val shown = onMain { generation == skipGeneration && CloudflareGate.allowsWindowFor(host) && page.show(name) }
         if (!shown) { Log.i(TAG, "the check window of $host could not be shown"); return }
         CloudflareGate.markWindowOpen(host)
         showing = true
@@ -179,6 +199,7 @@ object CheckWindow {
         while (System.currentTimeMillis() < until) {
             delay(250)
             page.dialog?.more = queued.get()
+            if (generation != skipGeneration || !CloudflareGate.windowsAllowed()) return
             if (page.cancelled) {
                 CloudflareGate.cancelledByUser(host)
                 return

@@ -15,7 +15,10 @@ import com.lagradost.desktop.runtime.web.CloudflareGate
  * results). The empty Search page does not count as a search: opening it put AnimePahe's check window on screen.
  */
 object ActiveProviders {
+    internal fun allowWindows() = CheckWindow.popupsEnabled && Navigator.stack.lastOrNull()?.route !is Route.Player
+
     fun install() {
+        CloudflareGate.windowsAllowed = ::allowWindows
         CloudflareGate.activeApis = ::names
         CloudflareGate.activeApisForWindows = ::namesForWindows
         CloudflareGate.apisOfLoader = ::ofLoader

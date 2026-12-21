@@ -2011,13 +2011,13 @@ object DevServer {
                 q["inplace"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerSession.active?.let { s -> onEdt { s.setSecondaryInPlace(v == "1") } } }
                 // dev: /player?seekto=<ms> seeks the playing video as a click on the seek bar would (a live channel: inside its window)
                 q["seekto"]?.toLongOrNull()?.let { ms -> val session = com.lagradost.desktop.ui.screens.player.PlayerSession.active; onEdt { session?.seekTo(ms) } }
-                q["hold"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerDev.hold = v == "1" }
-                q["menu"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerDev.menu = v }
-                q["seekhover"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerDev.seekHover = v.toFloatOrNull()?.takeIf { it >= 0f } }
+                q["hold"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.hold = v == "1" } }
+                q["menu"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.menu = v } }
+                q["seekhover"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.seekHover = v.toFloatOrNull()?.takeIf { it >= 0f } } }
                 // dev: artwork and story for the pause screen of a plain link (it has no title page): /player?logo=<url>&plot=<text>
                 q["logo"]?.let { com.lagradost.desktop.ui.screens.player.PlayerDev.pauseLogo = it.takeIf { v -> v.isNotBlank() } }
                 q["plot"]?.let { com.lagradost.desktop.ui.screens.player.PlayerDev.pausePlot = it.takeIf { v -> v.isNotBlank() } }
-                q["pausenow"]?.let { com.lagradost.desktop.ui.screens.player.PlayerDev.pauseNow = it == "1" }
+                q["pausenow"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.pauseNow = v == "1" } }
                 // dev: /player?perf=0..3 sets the step of the performance governor by hand; the answer line has its last note
                 q["perf"]?.toIntOrNull()?.let { com.lagradost.desktop.player.PlaybackGovernor.force(it) }
                 q["stamp"]?.let { type -> com.lagradost.desktop.ui.screens.player.PlayerSession.active?.debugStamp(com.lagradost.cloudstream3.utils.videoskip.SkipType.valueOf(type), q["from"]?.toLong() ?: 0L, q["to"]?.toLong() ?: 60_000L) }

@@ -6,7 +6,8 @@ import com.lagradost.cloudstream3.APIHolder.unixTime
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.isMovieType
-import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
@@ -102,7 +103,8 @@ class RepoLinkGenerator(
 
             // this stops all execution if links are cached
             // no extra get requests
-            if (currentCache.saturated) {
+            // desktop: a cached casting-only result cannot satisfy an in-app request.
+            if (currentCache.saturated && currentCache.linkCache.any { it.type in sourceTypes }) {
                 return true
             }
         }
@@ -153,10 +155,10 @@ class RepoLinkGenerator(
         // (the two used to be mixed: Stremio sources were added to every CloudStream title)
         val result = APIRepository(api).loadLinks(current.data, isCasting = isCasting, subtitleCallback = onSubtitle, callback = onLink)
 
+        // desktop: even one link can be a complete result. Never seal a cancelled or failed load.
+        currentCoroutineContext().ensureActive()
         synchronized(currentCache) {
-            // a search that came back with one or two links (a source that was down for a moment, a rate limit) must not be remembered
-            // for 20 minutes as "everything there is": the next Play looks again and shows what it has found before at once
-            currentCache.saturated = currentCache.linkCache.size >= 4
+            currentCache.saturated = result && currentCache.linkCache.isNotEmpty()
             currentCache.lastCachedTimestamp = unixTime
         }
 

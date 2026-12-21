@@ -218,7 +218,9 @@ actual class WebViewResolver actual constructor(
                     }
                     Log.i(TAG, "Loading WebView URL: $webViewUrl")
                     if (script != null) {
-                        browser?.evaluate(script) { result -> scriptCallback?.invoke(result) }
+                        // The extension's callback runs on the browser/UI thread here, far from
+                        // the coroutine that would catch what it throws
+                        browser?.evaluate(script) { result -> safe { scriptCallback?.invoke(result) } }
                     }
                     if (interceptUrl.containsMatchIn(webViewUrl)) {
                         fixedRequest = r.toOkHttpRequest()?.also { requestCallBack(it) }

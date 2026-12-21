@@ -47,6 +47,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.lagradost.desktop.ui.fluent.onSecondaryClick
+import com.lagradost.desktop.player.ExternalPlayers
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
@@ -310,18 +312,31 @@ private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchO
         }
     }
     val keyedSources = remember(sources) {
-        com.lagradost.desktop.ui.fluent.withUniqueKeys(sources) { src ->
+        com.lagradost.desktop.ui.fluent.withUniqueKeys(sources.sortedBy { it.otherProvider == null }) { src ->
             "${src.link.first?.url ?: src.link.second?.uri ?: ""}|${src.link.first?.source ?: ""}|${src.name}|${src.quality}"
         }
     }
     val state = rememberLazyListState(initialFirstVisibleItemIndex = (sources.indexOfFirst { it.current } - 2).coerceAtLeast(0))
+    val canFind = s.titleResponse != null && !s.live
+    var findOpen by remember(s.titleResponse) { mutableStateOf(false) }
+    var titleQuery by remember(s.defaultSubtitleQuery) { mutableStateOf(s.defaultSubtitleQuery) }
     val showSearch = all.size > 4
     // let the native overlay window become focusable while the search box is present so clicking it can focus it
-    LaunchedEffect(showSearch) { onSearchOpen(showSearch) }
+    LaunchedEffect(showSearch, findOpen) { onSearchOpen(showSearch || findOpen) }
     var boxFocused by remember { mutableStateOf(false) }
     // the controls window takes the keyboard while the box has it (it does not otherwise: the keys belong to the player)
     androidx.compose.runtime.DisposableEffect(Unit) { onDispose { if (boxFocused) s.typing = false } }
     Column {
+        if (canFind) {
+            if (!findOpen) MenuActionButton(if (s.searchingOthers) "Searching other extensions…" else "Search other extensions") { findOpen = true }
+            else Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                com.lagradost.desktop.ui.fluent.TextBox(titleQuery, { titleQuery = it }, Modifier.weight(1f),
+                    onFocusChange = { boxFocused = it; s.typing = it }, pill = true,
+                    onSubmit = { s.searchOtherSources(titleQuery) })
+                if (s.searchingOthers) com.lagradost.desktop.ui.fluent.ProgressRing(size = 16.dp)
+                else MenuChip("Search", false) { s.searchOtherSources(titleQuery) }
+            }
+        }
         if (showSearch) Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
             com.lagradost.desktop.ui.fluent.TextBox(
                 query, { query = it }, Modifier.fillMaxWidth(), placeholder = "Search ${all.size} sources", leadingIcon = Icons.Search,
@@ -339,21 +354,46 @@ private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchO
             MenuChip("Last used first", lastFirst) { lastFirst = !lastFirst; com.lagradost.desktop.net.LastSource.enabled = lastFirst }
         }
         LazyColumn(Modifier.fillMaxWidth().scrollIndicator(state), state = state) {
-            itemsIndexed(keyedSources, key = { _, (k, _) -> k }) { _, (_, src) ->
+            if (s.searchedOthers && !s.searchingOthers && all.none { it.otherProvider != null }) item { Note("No matching sources in other extensions") }
+            itemsIndexed(keyedSources, key = { _, (k, _) -> k }) { index, (_, src) ->
+                if (index == 0 && src.otherProvider != null) Note("Other extensions")
+                if (index > 0 && src.otherProvider == null && keyedSources[index - 1].second.otherProvider != null) Note("Original sources")
                 val detail = listOfNotNull(
+                    src.otherProvider,
                     src.quality.takeIf { it.isNotBlank() },
                     src.sizeGb?.let { if (it >= 1.0) "%.1f GB".format(it) else "%d MB".format((it * 1024).toInt()) },
                     src.seeders?.let { "$it seeders" },
                     if (src.lastUsed) "last used" else null,
                 ).joinToString("  ·  ").ifBlank { null }
-                CheckRow(
-                    src.name.lineSequence().first(),
-                    src.current,
-                    detail = detail,
-                    badge = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.LABEL else null,
-                    badgeTooltip = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.TOOLTIP else null,
-                ) {
-                    if (!src.current) { onPage(null); s.selectSource(src.link) }
+                var expanded by remember { mutableStateOf(false) }
+                Box(Modifier.onSecondaryClick { expanded = !expanded }) {
+                    CheckRow(
+                        src.name.lineSequence().first(),
+                        src.current,
+                        detail = detail,
+                        badge = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.LABEL else null,
+                        badgeTooltip = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.TOOLTIP else null,
+                        more = { MenuChip("…", expanded) { expanded = !expanded } },
+                    ) {
+                        if (!src.current) { onPage(null); s.selectSource(src.link) }
+                    }
+                }
+                if (expanded) Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FText(src.name, style = Fluent.type.caption, color = MenuColors.text)
+                    src.link.first?.takeIf(ExternalPlayers::mpvCanPlay)?.let { link ->
+                        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            MenuChip("Copy link", false) {
+                                val value = java.awt.datatransfer.StringSelection(link.url)
+                                val copied = runCatching { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(value, null) }.isSuccess
+                                com.lagradost.desktop.ui.Toasts.show(if (copied) "Link copied" else "Could not copy link", false)
+                            }
+                            MenuChip("mpv", false) { onPage(null); s.openExternal(ExternalPlayers.Target.Mpv, src) }
+                            if (ExternalPlayers.vlcCanPlay(link)) {
+                                MenuChip("VLC", false) { onPage(null); s.openExternal(ExternalPlayers.Target.Vlc, src) }
+                                if (com.lagradost.desktop.DesktopPlatform.isWindows) MenuChip("PotPlayer", false) { onPage(null); s.openExternal(ExternalPlayers.Target.PotPlayer, src) }
+                            }
+                        }
+                    }
                 }
             }
             if (sources.isEmpty() && !s.loadingMore) item { Note(if (words.isNotEmpty()) "No source matches \"${query.trim()}\"" else "No sources") }
@@ -932,6 +972,7 @@ private fun CheckRow(
     trailing: String? = null,
     badge: String? = null,
     badgeTooltip: String? = null,
+    more: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     Row(rowModifier(onClick, Role.RadioButton, selected).heightIn(min = ROW_HEIGHT).padding(start = 10.dp + indent, end = 10.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -953,6 +994,7 @@ private fun CheckRow(
             }
             if (badgeTooltip != null) com.lagradost.desktop.ui.fluent.Tooltip(badgeTooltip) { pill() } else pill()
         }
+        more?.invoke()
         if (trailing != null) Icon(trailing, Modifier.padding(start = 8.dp), size = 10.dp, tint = MenuColors.tertiary)
     }
 }

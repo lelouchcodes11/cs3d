@@ -2264,7 +2264,7 @@ open class MpvPlayer internal constructor(
         // http-header-fields is a string list: one entry per header (commas in values stay intact with append)
         // nothing shows until the player logic selects a track: the list and the picture must agree
         setMpvPropertyAsync("sid", "no")
-        subtitlesDisabled = false
+        subtitlesDisabled = preferredSubtitle == null
         mpvCommandAsync("change-list", "http-header-fields", "clr", "")
         setMpvPropertyAsync("referrer", "")
         hlsAddress = ""
@@ -3099,7 +3099,14 @@ open class MpvPlayer internal constructor(
             CSPlayerEvent.PrevEpisode -> postEvent(EpisodeSeekEvent(-1, source))
             CSPlayerEvent.SkipCurrentChapter -> {
                 currentActiveStamp?.let {
-                    seekTo(it.timestamp.endMs, source)
+                    if (it.skipToNextEpisode) {
+                        handleEvent(CSPlayerEvent.NextEpisode, source)
+                    } else {
+                        val rawTarget = it.timestamp.endMs + 500L
+                        val dur = getDuration() ?: 0L
+                        val target = if (dur > 0L) minOf(rawTarget, dur) else rawTarget
+                        seekTo(target, source)
+                    }
                     postEvent(TimestampSkippedEvent(it, source))
                 }
             }

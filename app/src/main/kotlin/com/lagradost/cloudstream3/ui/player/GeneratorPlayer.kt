@@ -723,9 +723,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                         SubtitleSearch(
                             query = query ?: return@ioSafe,
                             imdbId = loadResponse?.getImdbId(),
-                            tmdbId = loadResponse?.getTMDbId()?.toInt(),
-                            malId = loadResponse?.getMalId()?.toInt(),
-                            aniListId = loadResponse?.getAniListId()?.toInt(),
+                            tmdbId = loadResponse?.getTMDbId()?.toIntOrNull(),
+                            malId = loadResponse?.getMalId()?.toIntOrNull(),
+                            aniListId = loadResponse?.getAniListId()?.toIntOrNull(),
                             epNumber = currentTempMeta.episode,
                             seasonNumber = currentTempMeta.season,
                             lang = currentLanguageTagIETF.ifBlank { null },
@@ -1100,9 +1100,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                                 SubtitleSearch(
                                     query = queryName,
                                     imdbId = currentLoadResponse?.getImdbId(),
-                                    tmdbId = currentLoadResponse?.getTMDbId()?.toInt(),
-                                    malId = currentLoadResponse?.getMalId()?.toInt(),
-                                    aniListId = currentLoadResponse?.getAniListId()?.toInt(),
+                                    tmdbId = currentLoadResponse?.getTMDbId()?.toIntOrNull(),
+                                    malId = currentLoadResponse?.getMalId()?.toIntOrNull(),
+                                    aniListId = currentLoadResponse?.getAniListId()?.toIntOrNull(),
                                     epNumber = metadata.episode,
                                     seasonNumber = metadata.season,
                                     lang = currentLanguageTagIETF.ifBlank { null },
@@ -1475,10 +1475,11 @@ class GeneratorPlayer : FullScreenPlayer() {
                     // selectTracksDialog = null
                 }
 
-                var audioIndexStart = currentAudioTracks.indexOfFirst { track ->
+                val audioIndexPlaying = currentAudioTracks.indexOfFirst { track ->
                     track.id == tracks.currentAudioTrack?.id &&
                             track.formatIndex == tracks.currentAudioTrack?.formatIndex
                 }.coerceAtLeast(0)
+                var audioIndexStart = audioIndexPlaying
 
                 val audioArrayAdapter =
                     ArrayAdapter<String>(ctx, R.layout.sort_bottom_single_choice)
@@ -1540,12 +1541,16 @@ class GeneratorPlayer : FullScreenPlayer() {
                 }
 
                 binding.applyBtt.setOnClickListener {
-                    val currentTrack = currentAudioTracks.getOrNull(audioIndexStart)
-                    player.setPreferredAudioTrack(
-                        currentTrack?.language,
-                        currentTrack?.id,
-                        currentTrack?.formatIndex,
-                    )
+                    // Apply is also for the video track alone: the audio track, and with it the
+                    // preferred audio language, is set only when another one was picked in the list
+                    if (audioIndexStart != audioIndexPlaying) {
+                        val currentTrack = currentAudioTracks.getOrNull(audioIndexStart)
+                        player.setPreferredAudioTrack(
+                            currentTrack?.language,
+                            currentTrack?.id,
+                            currentTrack?.formatIndex,
+                        )
+                    }
 
                     val currentVideo = currentVideoTracks.getOrNull(videoIndex)
                     val width = currentVideo?.width ?: NO_VALUE

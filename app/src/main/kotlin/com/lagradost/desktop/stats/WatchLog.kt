@@ -56,6 +56,16 @@ object WatchLog {
 
     private val lock = Any()
     private val titles = LinkedHashMap<String, Title>()
+    private var completionWeek = ""
+    private var completedEpisodes = 0
+
+    private fun weekStart(): String = LocalDate.now().with(java.time.DayOfWeek.MONDAY).toString()
+
+    fun episodesThisWeek(): Int = synchronized(lock) {
+        ensureLoaded()
+        if (completionWeek == weekStart()) completedEpisodes else 0
+    }
+
     private val days = LinkedHashMap<String, MutableMap<String, Long>>()
     private var loaded = false
     private var dirty = false
@@ -86,6 +96,8 @@ object WatchLog {
         runCatching {
             if (!file.isFile) return
             val root = JSONObject(file.readText())
+            completionWeek = root.optString("completionWeek")
+            completedEpisodes = root.optInt("completedEpisodes")
             root.optJSONObject("titles")?.let { t ->
                 for (k in t.keys()) {
                     val o = t.optJSONObject(k) ?: continue
@@ -152,7 +164,17 @@ object WatchLog {
             val t = titles[key] ?: return rewatchNoted
             var noted = rewatchNoted
             if (fraction >= 0.9f) {
-                if (t.finished.add(episodeId)) dirty = true
+                if (t.finished.add(episodeId)) {
+                    dirty = true
+                    if (t.type in setOf("TvSeries", "Anime", "Cartoon", "AsianDrama", "OVA")) {
+                        val week = weekStart()
+                        if (completionWeek != week) {
+                            completionWeek = week
+                            completedEpisodes = 0
+                        }
+                        completedEpisodes++
+                    }
+                }
             } else if (fraction in 0.1f..0.5f && !noted && episodeId in t.finished) {
                 t.rewatches++
                 noted = true
@@ -205,6 +227,8 @@ object WatchLog {
                 put("first", v.firstDay); put("finished", JSONArray(v.finished.toList()))
             })
             root.put("titles", t)
+            root.put("completionWeek", completionWeek)
+            root.put("completedEpisodes", completedEpisodes)
             val d = JSONObject()
             // a year of days is plenty for the heat map
             val keep = LocalDate.now(ZoneId.systemDefault()).minusDays(400).toString()
@@ -218,6 +242,8 @@ object WatchLog {
 
     fun reset() = synchronized(writeLock) {
         synchronized(lock) {
+            completionWeek = ""
+            completedEpisodes = 0
             titles.clear(); days.clear(); dirty = false; loaded = true
         }
         runCatching { file.delete() }

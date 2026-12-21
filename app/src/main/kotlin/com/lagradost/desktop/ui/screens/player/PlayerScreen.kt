@@ -77,6 +77,7 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
@@ -383,7 +384,11 @@ object PlayerDev {
 @Composable
 private fun PlayerContent(s: PlayerSession) {
     // the player keeps the Default theme's look whatever the theme is (see Skins.inPlayer); it takes over once the page before has faded out, so that page does not change under its own fade
-    LaunchedEffect(Unit) { delay(260); com.lagradost.desktop.ui.fluent.Skins.inPlayer = true }
+    LaunchedEffect(Unit) {
+        com.lagradost.desktop.ui.DesktopUiHost.cancelPageDialogs()
+        delay(260)
+        com.lagradost.desktop.ui.fluent.Skins.inPlayer = true
+    }
     DisposableEffect(Unit) { onDispose { com.lagradost.desktop.ui.fluent.Skins.inPlayer = false } }
     val c = Fluent.colors
     val focus = remember { FocusRequester() }
@@ -741,6 +746,23 @@ private fun PlayerContent(s: PlayerSession) {
         // When navigating buttons/sliders with keyboard focus, let focused controls take Space/arrows
         if (InputMode.keyboard && !rootFocused && (e.key == Key.Spacebar || e.key == Key.DirectionLeft || e.key == Key.DirectionRight || e.key == Key.DirectionUp || e.key == Key.DirectionDown)) {
             return false
+        }
+        if (action == null && bare && !e.isMetaPressed && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
+            when (enterPromptAction(
+                hasStamp = s.activeStamp != null,
+                hasNext = s.hasNext,
+                durationMs = s.durationMs,
+                positionMs = s.positionMs,
+                pip = pip,
+                overlayOpen = menuPage != null || showEpisodes || loadingSourcesOpen,
+                keyboardNav = InputMode.keyboard,
+                rootFocused = rootFocused,
+                controlsVisible = visible,
+            )) {
+                EnterPromptAction.SkipStamp -> { s.skipStamp(); return true }
+                EnterPromptAction.NextEpisode -> { s.nextEpisode(); return true }
+                null -> return false
+            }
         }
         if (action == PlayerAction.PlayPause && bare) return onSpace(e)
         if (action != null) return runAction(action)
@@ -1297,13 +1319,38 @@ internal fun NextEpisodePrompt(
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     if (pip || !hasNext || durationMs <= 0L || hasStamp) return
     val showNext by remember(stateKey, durationMs) {
-        derivedStateOf { (durationMs - positionMs()) in 1..25_000 }
+        derivedStateOf { showNextPrompt(durationMs, positionMs()) }
     }
     AnimatedVisibility(showNext, modifier, enter = enter, exit = exit) {
         val sec by remember(stateKey, durationMs) {
             derivedStateOf { (((durationMs - positionMs()) / 1000L) + 1L).toInt().coerceIn(1, 25) }
         }
         SkipPill("Next episode in $sec s", (1f - sec / 25f).coerceIn(0f, 1f), onNextEpisode)
+    }
+}
+
+internal fun showNextPrompt(durationMs: Long, positionMs: Long) =
+    durationMs > 0 && durationMs - positionMs in 1..25_000
+
+internal enum class EnterPromptAction { SkipStamp, NextEpisode }
+
+internal fun enterPromptAction(
+    hasStamp: Boolean,
+    hasNext: Boolean,
+    durationMs: Long,
+    positionMs: Long,
+    pip: Boolean,
+    overlayOpen: Boolean,
+    keyboardNav: Boolean,
+    rootFocused: Boolean,
+    controlsVisible: Boolean,
+): EnterPromptAction? {
+    if (pip || overlayOpen) return null
+    if (keyboardNav && !rootFocused && controlsVisible) return null
+    return when {
+        hasStamp -> EnterPromptAction.SkipStamp
+        hasNext && showNextPrompt(durationMs, positionMs) -> EnterPromptAction.NextEpisode
+        else -> null
     }
 }
 

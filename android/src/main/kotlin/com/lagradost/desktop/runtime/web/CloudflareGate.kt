@@ -19,6 +19,9 @@ object CloudflareGate {
     private const val TAG = "CloudflareGate"
     const val KEY = "cloudflare_solvers_key"
 
+    /** desktop: the host can suppress interactive checks while allowing hidden checks. */
+    @Volatile var windowsAllowed: () -> Boolean = { true }
+
     @Volatile internal var solversOnOverrideForTest: Boolean? = null
 
     val solversOn: Boolean
@@ -380,7 +383,7 @@ object CloudflareGate {
      * Whether a hidden check of [host] that did not pass by itself may be shown to the user in a window (to tick the box): [allowsSolving], and for a site of an
      * extension, that extension is one on screen (also each one during a search in all extensions). A site of no extension (a video host while sources load) may.
      */
-    fun allowsWindowFor(host: String): Boolean = allowsSolving(host) && inUse(runCatching { apisOfHost(host) }.getOrDefault(emptySet()), host, window = true)
+    fun allowsWindowFor(host: String): Boolean = windowsAllowed() && allowsSolving(host) && inUse(runCatching { apisOfHost(host) }.getOrDefault(emptySet()), host, window = true)
 
     /** The user closed the check window of [host]: that site is left alone for two minutes, like a Cancel of the bar */
     fun cancelledByUser(host: String) {
@@ -392,7 +395,7 @@ object CloudflareGate {
      * A page of an extension in the sandbox that asks to be shown in a window (its challenge dialog): the same rules as for one that runs in the app. The solvers are on,
      * one of [apis] (the extension's sources) is in use. (That such windows are not coming over and over is checked when the window is shown, see [refuseBrowserDialog].)
      */
-    fun allowsDialogFor(apis: Set<String>, what: String): Boolean = solversOn && inUse(apis, what, window = true)
+    fun allowsDialogFor(apis: Set<String>, what: String): Boolean = windowsAllowed() && solversOn && inUse(apis, what, window = true)
 
     /** The Cancel of a page dialog: its own Cancel button is pressed (the extension is told), or the dialog is cancelled */
     fun cancelBrowserDialog(content: View?, cancel: () -> Unit) {
@@ -429,7 +432,7 @@ object CloudflareGate {
      */
     fun refuseBrowserDialog(content: View?, owner: Class<*>? = null, cancel: () -> Unit): Boolean {
         if (!hasWebView(content)) return false
-        if (solversOn && inUseOwner(owner) && !keepsOpening()) return false
+        if (windowsAllowed() && solversOn && inUseOwner(owner) && !keepsOpening()) return false
         Log.i(TAG, "a page in a dialog was asked for and is not shown")
         cancelBrowserDialog(content, cancel)
         return true

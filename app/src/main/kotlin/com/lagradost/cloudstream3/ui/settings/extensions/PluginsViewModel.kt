@@ -25,6 +25,12 @@ import com.lagradost.cloudstream3.utils.Coroutines.main
 import com.lagradost.cloudstream3.utils.Coroutines.runOnMainThread
 import com.lagradost.cloudstream3.utils.Levenshtein
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -277,9 +283,20 @@ class PluginsViewModel : ViewModel() {
 
         var anySucceeded = false
         val loadedPlugins = mutableListOf<PluginWrapper>()
-        for (repositoryUrl in repositories) {
+        // desktop: bound concurrent index reads for the all-repositories search.
+        val slots = Semaphore(5)
+        val results = coroutineScope {
+            repositories.map { repository ->
+                async(kotlinx.coroutines.Dispatchers.IO) {
+                    slots.withPermit {
+                        ensureActive()
+                        repository to getPlugins(repository, canUseCache = !forceRefresh)
+                    }
+                }
+            }.awaitAll()
+        }
+        for ((repositoryUrl, wrappers) in results) {
             if (loadGeneration.get() != expectedGeneration) return
-            val wrappers = getPlugins(repositoryUrl, canUseCache = !forceRefresh)
             if (wrappers != null) {
                 anySucceeded = true
                 // files that are on the disk but missing in the list of installed extensions are taken back (else they showed as installed here and nowhere else)
@@ -298,7 +315,7 @@ class PluginsViewModel : ViewModel() {
             return
         }
 
-        val list = loadedPlugins.filter {
+        val list = loadedPlugins.distinctBy { it.repositoryData.url to it.plugin.internalName }.filter {
             // Show all non-nsfw plugins or all if nsfw is enabled
             it.plugin.tvTypes?.contains(TvType.NSFW.name) != true || isAdult
         }.map { plugin ->

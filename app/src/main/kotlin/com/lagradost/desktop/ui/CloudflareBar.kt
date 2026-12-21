@@ -73,7 +73,7 @@ fun CloudflareSolveBar() {
             r is com.lagradost.desktop.core.Route.Player || r is com.lagradost.desktop.core.Route.Setup
         }
     }
-    val suppressed = quietHere || CloudflareGate.suppressesProgressChip || com.lagradost.desktop.net.CheckWindow.showing
+    val suppressed = quietHere || !com.lagradost.desktop.net.CheckWindow.popupsEnabled || CloudflareGate.suppressesProgressChip || com.lagradost.desktop.net.CheckWindow.showing
     val waiting = if (suppressed) emptyList() else solveSnapshot.filter { solve ->
         now - solve.startedAt > 10_000 &&
             CloudflareGate.phaseOf(solve.host) !in SUPPRESSED_CF_PHASES

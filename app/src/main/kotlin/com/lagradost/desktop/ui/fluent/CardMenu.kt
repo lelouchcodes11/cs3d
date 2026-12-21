@@ -168,6 +168,9 @@ private fun cardEntries(card: SearchResponse, libraryState: Pair<WatchType, Bool
     return buildList {
         add(MenuItem("Play", Icons.Play) { Navigator.openDetails(card, START_ACTION_RESUME_LATEST, null) })
         add(MenuItem("Open title page", Icons.Info) { Navigator.openDetails(card) })
+        add(MenuItem("Details", Icons.Info) {
+            Overlays.message(card.apiName, listOf(card.name, card.url).joinToString("\n\n"))
+        })
         if (libraryState != null) {
             val (status, favourite) = libraryState
             add(MenuSeparator)

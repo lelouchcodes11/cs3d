@@ -65,6 +65,10 @@ const val SUBTITLE_KEY = "subtitle_settings"
 
 /** desktop: the size (sp) and edge the subtitles have until the user picks others */
 const val DEFAULT_SUBTITLE_SIZE = 17.0f
+// desktop: read old player choices and the Settings "None" value consistently.
+internal fun subtitleLanguage(raw: String?): String =
+    raw.orEmpty().trim().removeSurrounding("\"").takeUnless { it.equals("None", true) }.orEmpty()
+
 const val SUBTITLE_AUTO_SELECT_KEY = "subs_auto_select"
 private const val SHADOW_DEFAULT_KEY = "subtitle_shadow_default_applied"
 const val SUBTITLE_DOWNLOAD_KEY = "subs_auto_download"
@@ -373,7 +377,10 @@ class SubtitlesFragment : BaseDialogFragment<SubtitleSettingsBinding>(
         }
 
         fun getAutoSelectLanguageTagIETF(): String {
-            return getKey<String>(SUBTITLE_AUTO_SELECT_KEY) ?: "en"
+            // desktop: Settings wrote plain tags, older player choices were JSON strings.
+            val raw = com.lagradost.cloudstream3.CloudStreamApp.context
+                ?.getSharedPreferences("rebuild_preference", 0)?.getString(SUBTITLE_AUTO_SELECT_KEY, null)
+            return subtitleLanguage(raw)
         }
     }
 

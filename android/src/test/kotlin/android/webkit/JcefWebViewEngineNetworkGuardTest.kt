@@ -234,6 +234,18 @@ class JcefWebViewEngineNetworkGuardTest {
     }
 
     @Test
+    fun sandboxPopupIsForwardedOnlyForAllowedTargets() {
+        val h = createHarness(PrivateNetworkGuard::isAllowed)
+        val delivered = mutableListOf<String>()
+        h.webView.popupHandler = { url, _ -> delivered.add(url) }
+        h.webView.getSettings().setSupportMultipleWindows(true)
+        invokeHandlePopup(h.engine, "http://127.0.0.1/private")
+        invokeHandlePopup(h.engine, "data:text/plain,allowed")
+        assertEquals(listOf("data:text/plain,allowed"), delivered)
+        assertTrue(h.webView.loadedUrls.isEmpty())
+    }
+
+    @Test
     fun throwingNetworkGuardFailsClosed() {
         val h = createHarness { throw IllegalStateException("boom") }
 

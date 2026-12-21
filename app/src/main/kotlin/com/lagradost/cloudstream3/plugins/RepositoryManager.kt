@@ -184,7 +184,10 @@ object RepositoryManager {
      */
     val problems = androidx.compose.runtime.mutableStateMapOf<String, String>()
 
-    suspend fun parseRepository(url: String, bypassCache: Boolean = false): Repository? {
+    // desktop: keep the original JVM signature used by compiled repository extensions.
+    suspend fun parseRepository(url: String): Repository? = parseRepository(url, false)
+
+    suspend fun parseRepository(url: String, bypassCache: Boolean): Repository? {
         var status: String? = "unreachable"
         val repo = try {
             // Take manifestVersion and such into account later
@@ -368,6 +371,18 @@ object RepositoryManager {
                 currentRepos[index] = repository
             }
             setKey(REPOSITORIES_KEY, currentRepos)
+        }
+        // desktop: import the public repository index when added by URL or short code.
+        com.lagradost.desktop.net.RepositoryIndex.onAdded(repository.url)
+    }
+
+    // desktop: merge once under the writer lock, keeping local names and concurrent edits.
+    internal suspend fun addMissing(entries: List<RepositoryData>) {
+        repoLock.withLock {
+            val current = getRepositories()
+            val known = current.mapTo(HashSet()) { it.url }
+            val missing = entries.filter { known.add(it.url) }
+            if (missing.isNotEmpty()) setKey(REPOSITORIES_KEY, current + missing)
         }
     }
 

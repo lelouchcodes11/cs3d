@@ -39,6 +39,7 @@ object Shortcuts {
     /** Keys of the player that are always the same */
     val fixed: List<Pair<String, String>> = listOf(
         "Esc" to "Leave full screen or picture in picture, close the episode list, go back",
+        "Enter" to "Skip the current segment or start the next episode when prompted",
         "0 – 9" to "Jump to 0 % … 90 % of the video",
         "Mouse wheel" to "Volume",
         "Double click" to "Full screen",

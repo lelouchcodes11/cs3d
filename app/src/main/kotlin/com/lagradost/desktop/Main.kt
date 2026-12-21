@@ -250,6 +250,8 @@ fun main(args: Array<String>) {
         // moment: the composition then read a state another thread had made after its snapshot and the whole window stayed blank (measured 2026-10-11,
         // only 1.1 GB of memory free). The update state is read by the coroutines of the updater in the same way.
         com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive
+        com.lagradost.desktop.ui.screens.player.PlayerDev.hold
+        com.lagradost.desktop.net.CheckWindow.showing
         com.lagradost.desktop.update.UpdateCheck.status
         // Pre-touch singletons holding Compose snapshot state that background startup threads (onCreate/updateLocale/plugins)
         // can also touch concurrently with the first composition snapshot.

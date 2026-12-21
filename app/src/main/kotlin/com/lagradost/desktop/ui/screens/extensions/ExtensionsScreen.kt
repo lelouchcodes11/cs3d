@@ -99,6 +99,7 @@ import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.shell.TopBarHeight
 import androidx.compose.ui.focus.FocusRequester
 
+internal const val ALL_REPOS = "__all_repos__"
 private const val INSTALLED = "__installed__"
 private const val STREMIO = "__stremio__"
 private val extensionsActionScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
@@ -160,8 +161,10 @@ fun ExtensionsScreen() {
     }
     val installedCount = snapshot.installedCount
 
+    LaunchedEffect(ext) {
+        com.lagradost.desktop.net.RepositoryIndex.revision.collect { ext.loadRepositories() }
+    }
     LaunchedEffect(Unit) {
-        ext.loadRepositories()
         ext.loadStats()
         // the icons of the installed plugins (the Installed page has none of its own)
         com.lagradost.desktop.net.ExtensionIcons.start()
@@ -172,6 +175,9 @@ fun ExtensionsScreen() {
         if (sel == INSTALLED) {
             plugins.search(query.ifBlank { null })
             plugins.updatePluginListLocal()
+        } else if (sel == ALL_REPOS) {
+            plugins.search(query.ifBlank { null })
+            plugins.updatePluginList(ctx, repoList.toList(), forceRefresh = retryNonce > 0)
         } else if (sel == STREMIO) {
             plugins.cancelLoad()
             /* Stremio page manages its own data */
@@ -240,6 +246,9 @@ fun ExtensionsScreen() {
                         item(key = INSTALLED) {
                             RepoRow("Installed", "Everything downloaded or loaded locally", null, selected == INSTALLED, Icons.Download, { selectTab(INSTALLED) }, null)
                         }
+                        item(key = ALL_REPOS) {
+                            RepoRow("All repositories", "Search across added repositories", null, selected == ALL_REPOS, Icons.Search, { selectTab(ALL_REPOS) }, null)
+                        }
                         item(key = STREMIO) {
                             RepoRow("Stremio add-ons", "Add-ons, streams and torrents", null, selected == STREMIO, Icons.Link, { selectTab(STREMIO) }, null, customIcon = { StremioLogo(size = 24.dp) })
                         }
@@ -278,7 +287,7 @@ fun ExtensionsScreen() {
                         // the name and address, then the filter and "Install all": side by side when there is room, one under the other when not (the name had vanished)
                         val heading = @Composable { m: Modifier ->
                             Column(m) {
-                                FText(if (sel == INSTALLED) "Installed extensions" else repo?.name ?: "Extensions", style = Fluent.type.subtitle.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), maxLines = 1)
+                                FText(if (sel == INSTALLED) "Installed extensions" else if (sel == ALL_REPOS) "All repositories" else repo?.name ?: "Extensions", style = Fluent.type.subtitle.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), maxLines = 1)
                                 if (repo != null || (list?.second?.size ?: 0) > 0 || (installedCount ?: 0) > 0) FText(repo?.url ?: (list?.second?.size ?: 0).let { n -> val all = installedCount ?: n; if (sel == INSTALLED && query.isBlank() && all > n) "$n of $all shown: your language or type filter hides the others" else com.lagradost.desktop.i18n.Tr.f("{0} extensions", n).let { if (n == 1 && it == "1 extensions") "1 extension" else it } }, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
                             }
                         }
@@ -344,7 +353,7 @@ fun ExtensionsScreen() {
                                     val columns = ((this@BoxWithConstraints.maxWidth - (if (compact) 250.dp else 320.dp) - 44.dp) / 410.dp).toInt().coerceIn(1, 3)
                                     val rows = remember(cards, columns) { cards.chunked(columns) }
                                     val rowKeys = remember(rows) { rows.map { r -> r.joinToString("|") { it.key } } }
-                                    val selectedRepoList = remember(repo) { repo?.let(::listOf) ?: emptyList() }
+                                    val selectedRepoList = if (sel == ALL_REPOS) repoList.toList() else repo?.let(::listOf).orEmpty()
                                     key(sel) {
                                         val listState = remember(sel) { listStates.getOrPut(sel) { LazyListState() } }
                                         Box(Modifier.fillMaxSize()) {
@@ -549,7 +558,7 @@ private fun PluginCard(
                 FText("v${p.version}", style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
             }
             val author = p.authors.takeIf { it.isNotEmpty() }?.joinToString(", ")?.let { "by $it" }
-            val line = listOfNotNull(author, card.about.ifBlank { counts }.takeIf { it.isNotBlank() }, runs.takeIf { it.isNotBlank() }).joinToString(" · ")
+            val line = listOfNotNull(item.pluginWrapper.repositoryData.name.takeIf { repos.size > 1 }, author, card.about.ifBlank { counts }.takeIf { it.isNotBlank() }, runs.takeIf { it.isNotBlank() }).joinToString(" · ")
             if (line.isNotBlank()) FText(line, style = Fluent.type.caption.copy(lineHeight = 17.sp), color = c.textSecondary, maxLines = 2)
             if (syncData != null) {
                 FText(
@@ -604,12 +613,21 @@ private fun PluginCard(
                 )
             }, kind = ButtonKind.Standard, height = 34.dp)
         }
-        if (card.hasSettings) IconButton(Icons.Settings, {
+        var openingSettings by remember(card.key) { mutableStateOf(false) }
+        if (openingSettings) ProgressRing(size = 20.dp, strokeWidth = 2.dp)
+        else if (card.hasSettings) IconButton(Icons.Settings, {
             val instance = (PluginManager.urlPlugins[p.url] ?: PluginManager.plugins[p.url]) as? Plugin
             if (instance?.openSettings != null) {
                 try { instance.openSettings?.invoke(ctx) } catch (t: Throwable) { logError(t); Toasts.show("Could not open settings: ${t.message}", true) }
-            } else if (card.sandboxedPath != null) actionScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                if (!com.lagradost.desktop.isolate.Isolation.openSettings(ctx, card.sandboxedPath)) Toasts.show("Could not open the settings of ${p.name}", true)
+            } else if (card.sandboxedPath != null) {
+                openingSettings = true
+                actionScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                    try {
+                        if (!com.lagradost.desktop.isolate.Isolation.openSettings(ctx, card.sandboxedPath)) Toasts.show("Could not open the settings of ${p.name}", true)
+                    } finally {
+                        openingSettings = false
+                    }
+                }
             }
         }, tooltip = "Extension settings", kind = ButtonKind.Standard, size = 34.dp)
         if (item.isDownloaded) {

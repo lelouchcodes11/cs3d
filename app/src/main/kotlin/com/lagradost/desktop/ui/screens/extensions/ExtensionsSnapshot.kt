@@ -175,7 +175,7 @@ internal suspend fun buildExtensionsSnapshot(
         cards.add(
             PluginCardUiModel(
                 item = item,
-                key = "${p.url}|${p.internalName}",
+                key = if (selected == ALL_REPOS) "${item.pluginWrapper.repositoryData.url}|${p.url}|${p.internalName}" else "${p.url}|${p.internalName}",
                 displayName = stripExtensionDisplayName(p.name),
                 about = about,
                 iconUrl = iconUrl,

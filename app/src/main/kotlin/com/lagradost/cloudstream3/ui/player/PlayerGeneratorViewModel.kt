@@ -109,6 +109,8 @@ data class VideoState(
         // desktop: every link's place is worked out once, before the sort. Read during it, values that change meanwhile (a torrent marked failed or
         // played on another thread, a failure that is 30 min old in the middle of the sort, the "Prefer smooth sources" switch) gave one link two
         // different places, and a long list (Torrentio: 50+ releases) failed with "Comparison method violates its general contract"
+        // desktop: preferred server, language and quality labels outrank old selections.
+        val words = com.lagradost.desktop.net.LastSource.preferredWords.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val smooth = com.lagradost.desktop.ui.fluent.Appearance.smoothSources
         val torrentSnap = com.lagradost.desktop.torrent.TorrentEngine.sortSnapshot()
         return links.map { link ->
@@ -123,6 +125,7 @@ data class VideoState(
             // seeders; a 4K release with 5 seeders was tried before a 1080p one with 500, and a thin swarm never buffers)
             // (desktop: the source that played the last episode of this title comes first, setting "Last used source" in the sources list)
             d to longArrayOf(
+                -com.lagradost.desktop.net.LastSource.keywordScore(l, words),
                 if (com.lagradost.desktop.net.LastSource.isPreferred(l)) 0 else 1,
                 if (tm.isTorrent) 1 else 0,
                 // (torrents: the one that played the episode before first, the ones that failed lately last, see TorrentEngine.history)
@@ -421,7 +424,9 @@ class PlayerGeneratorViewModel : ViewModel() {
         Log.i(TAG, "loadLinks with generator=$generator and index=$episodeIndex")
         linksRequestedAt = System.currentTimeMillis()
         currentJob?.cancel()
-        // one load at a time, as when the preload ran as currentJob; the new load may preload again once it passes 80 %
+        // desktop: a forced refresh belongs to this request only.
+        val refresh = forceClearCache
+        forceClearCache = false
         preloadJob?.cancel()
         preloadedForEpisodeId = null
         val index = episodeIndex
@@ -449,7 +454,7 @@ class PlayerGeneratorViewModel : ViewModel() {
             val loadingState = safeApiCall {
                 generator?.generateLinks(
                     sourceTypes = sourceTypes,
-                    clearCache = forceClearCache,
+                    clearCache = refresh,
                     callback = { link ->
                         if (isActive)
                             modifyState {

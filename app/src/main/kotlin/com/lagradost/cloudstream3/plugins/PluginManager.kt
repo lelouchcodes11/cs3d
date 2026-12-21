@@ -939,6 +939,8 @@ object PluginManager {
 
             // desktop: the extension runs in the sandbox process (a Windows AppContainer) when it can; none of its code is loaded into the app then
             if (tryLoadPlugin(file, data.copy(version = version))) {
+                // desktop: repository installers in the sandbox cannot update the host's list.
+                com.lagradost.desktop.net.RepositoryIndex.onAdded(data.url)
                 Log.i(TAG, "Loaded plugin ${data.internalName} into the sandbox")
                 return true
             }
@@ -989,10 +991,11 @@ object PluginManager {
             Log.i(TAG, "Loaded plugin ${data.internalName} successfully")
             true
         } catch (e: Throwable) {
+            // desktop: a failed load must not suppress a working copy in another repository.
+            synchronized(loadedMeta) { loadedMeta.remove(filePath) }
             if (e is com.lagradost.desktop.isolate.Isolation.Blocked) {
                 // the sandbox cannot start and the user did not allow the app to run extensions itself: one message for all of them was shown by the sandbox
                 Log.w(TAG, e.message ?: "not loaded: the sandbox cannot start")
-                synchronized(loadedMeta) { loadedMeta.remove(file.absolutePath) }
             } else {
                 Log.e(TAG, "Failed to load $file: ${Log.getStackTraceString(e)}")
                 showToast(
@@ -1220,6 +1223,7 @@ object PluginManager {
         try {
             Log.d(TAG, "Downloading plugin: $pluginUrl to ${file.absolutePath}")
             // The plugin file needs to be salted with the repository url hash as to allow multiple repositories with the same internal plugin names
+            val updating = file.exists()
             val newFile = downloadPluginToFile(activity, pluginUrl, file, pluginHash) ?: return false
 
             val data = PluginData(
@@ -1233,10 +1237,16 @@ object PluginManager {
             return if (loadPlugin) {
                 // desktop: the new version's code is converted while the old one still serves (see Isolation.prepareUpdate), and the old one is
                 // unloaded only once a loading slot is held: it waited for one after the unload (3 s, with several updates at once)
-                com.lagradost.desktop.isolate.Isolation.prepareUpdate(file.absolutePath, newFile)
+                // desktop: first installs have no live copy to swap. Converting large bundles
+                // in the host as well as the worker wastes time and memory.
+                if (updating) com.lagradost.desktop.isolate.Isolation.prepareUpdate(file.absolutePath, newFile)
                 PluginLoadGate.limit.withPermit {
-                    unloadPlugin(file.absolutePath)
-                    loadPluginNow(activity, newFile, data)
+                    if (updating) unloadPlugin(file.absolutePath)
+                    val loaded = loadPluginNow(activity, newFile, data)
+                    // desktop: the Install button checks file existence. Leave a failed first
+                    // install retryable, without removing a previously installed extension.
+                    if (!loaded && !updating && newFile.delete()) deletePluginData(data)
+                    loaded
                 }
             } else {
                 setPluginData(data)

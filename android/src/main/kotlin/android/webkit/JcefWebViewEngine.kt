@@ -4,7 +4,6 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
-import android.os.Message
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
@@ -860,19 +859,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
 
     private fun handlePopup(targetUrl: String) {
         if (isBlockedByNetworkGuard(targetUrl, "popup")) return
-        val settings = view.jcefSettings()
-        val chrome = view.chromeClient
-        if (settings.multipleWindows && chrome != null) {
-            val transport = view.WebViewTransport()
-            val handler = object : Handler(Looper.getMainLooper()) {
-                override fun handleMessage(msg: Message) {
-                    val newView = transport.getWebView() ?: return
-                    newView.loadUrl(targetUrl)
-                }
-            }
-            val msg = handler.obtainMessage(0, transport)
-            if (chrome.onCreateWindow(view, false, true, msg)) return
-        }
+        if (view.dispatchPopup(targetUrl, gesture = true)) return
         view.loadUrl(targetUrl)
     }
 

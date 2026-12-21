@@ -90,6 +90,13 @@ internal fun securityGroups(bundle: SettingsUpstreamBundle? = null): List<Settin
             pref(publicDnsPreference(), "dns filter 1.1.1.2 unknown host blocked sink 0.0.0.0 anikoto megaplay movieblast")
             pref(up.key("jsdelivr_proxy_key"), "cdn github blocked")
             pref(cloudflarePreference(), "captcha bot challenge solver browser window flash popup turn off disable")
+            val checks = com.lagradost.desktop.net.CheckWindow
+            card("Show Cloudflare popups",
+                if (checks.skippedForSession) "Skipped until restart. Turn on to show checks again."
+                else "Allow verification windows outside the player. Hidden checks can still run when this is off.",
+                "captcha challenge window skip all disable", glyph = com.lagradost.desktop.ui.fluent.Icons.Lock) {
+                com.lagradost.desktop.ui.fluent.ToggleSwitch(checks.popupsEnabled, checks::setPopupsEnabled)
+            }
         },
         group("Extension security") { securityItems() },
     )
@@ -107,6 +114,12 @@ internal fun playerGroups(bundle: SettingsUpstreamBundle? = null): List<SettingG
         },
         group("Sources") {
             pref(up.title(stringResource(R.string.source_priority)), "quality order profile")
+            card("Preferred source keywords", "Separate preferences with commas. Sources matching more of them play first.", "quality server language audio") {
+                val last = com.lagradost.desktop.net.LastSource
+                val words = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(last.preferredWords) }
+                com.lagradost.desktop.ui.fluent.TextBox(words.value, { words.value = it; last.preferredWords = it },
+                    placeholder = "1080p, Hindi, Dual Audio", pill = true)
+            }
             smoothSourcesItem()
         },
         group("Subtitles") {

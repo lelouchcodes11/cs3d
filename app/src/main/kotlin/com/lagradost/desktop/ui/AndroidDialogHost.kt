@@ -264,11 +264,8 @@ private fun CheckFrame(dialog: com.lagradost.desktop.isolate.CheckDialog, appear
                 com.lagradost.desktop.ui.fluent.FText(status, style = type.caption, color = if (dialog.passed) c.text else c.textTertiary, maxLines = 1, modifier = Modifier.weight(1f))
                 // a page that sits on a blank or endless "Just a moment..." (seen on the owner's PC): loaded again on a click
                 com.lagradost.desktop.ui.fluent.Button("Reload page", { dialog.reload() }, icon = com.lagradost.desktop.ui.fluent.Icons.Refresh)
-                // more checks wait behind this one (a search in all extensions): all of them can go at once
-                if (dialog.more > 0) {
-                    Box(Modifier.width(8.dp))
-                    com.lagradost.desktop.ui.fluent.Button("Skip all", { com.lagradost.desktop.net.CheckWindow.skipAll() })
-                }
+                Box(Modifier.width(8.dp))
+                com.lagradost.desktop.ui.fluent.Button("Skip all", { com.lagradost.desktop.net.CheckWindow.skipAll() })
                 Box(Modifier.width(8.dp))
                 com.lagradost.desktop.ui.fluent.Button("Cancel", { dialog.cancel() })
             }

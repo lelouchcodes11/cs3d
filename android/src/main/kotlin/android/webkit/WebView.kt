@@ -126,6 +126,22 @@ open class WebView : AbsoluteLayout {
     @Volatile
     var networkGuard: ((String) -> Boolean)? = null
 
+    // desktop: a sandboxed client creates its child WebView in the worker process.
+    var popupHandler: ((String, Boolean) -> Unit)? = null
+
+    internal fun dispatchPopup(target: String, gesture: Boolean): Boolean {
+        if (!jcefSettings().multipleWindows) return false
+        popupHandler?.let { it(target, gesture); return true }
+        val chrome = chromeClient ?: return false
+        val transport = WebViewTransport()
+        val handler = object : android.os.Handler(android.os.Looper.getMainLooper()) {
+            override fun handleMessage(msg: android.os.Message) {
+                transport.getWebView()?.loadUrl(target)
+            }
+        }
+        return chrome.onCreateWindow(this, false, gesture, handler.obtainMessage(0, transport))
+    }
+
     internal val engine: WebViewBackend
     private val mSettings: JcefWebSettings
     @Volatile

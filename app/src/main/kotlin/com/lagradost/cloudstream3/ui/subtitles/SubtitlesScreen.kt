@@ -177,7 +177,9 @@ object SubtitlesScreen : SearchableSettings {
         val androidStore = AndroidPreferenceStore(LocalContext.current)
 
         val subtitlesFilterSubLang = androidStore.getBoolean("filter_sub_lang_key", false)
-        val autoSelectSubtitles = dataStore.getString(SUBTITLE_AUTO_SELECT_KEY, "en")
+        // desktop: the unset state is off. Read both plain and JSON-encoded language tags.
+        val autoSelectSubtitles = dataStore.getObjectFromString(SUBTITLE_AUTO_SELECT_KEY, "None",
+            serializer = { it.toJsonLiteral() }, deserializer = { subtitleLanguage(it).ifBlank { "None" } })
         val downloadSubsLanguage =
             dataStore.getObjectFromString(SUBTITLE_DOWNLOAD_KEY, setOf("en"), serializer = { obj ->
                 obj.toList().toJsonLiteral()

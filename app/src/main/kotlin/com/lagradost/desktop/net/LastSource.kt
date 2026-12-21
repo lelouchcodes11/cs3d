@@ -17,6 +17,16 @@ object LastSource {
 
     private val prefs get() = PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
 
+    var preferredWords: String
+        get() = runCatching { prefs.getString("desktop_source_keywords", "") }.getOrNull().orEmpty()
+        set(value) { prefs.edit().putString("desktop_source_keywords", value).apply() }
+
+    fun keywordScore(link: ExtractorLink?, words: List<String>): Long {
+        if (link == null || words.isEmpty()) return 0
+        val text = "${link.name} ${link.source} ${link.quality}p"
+        return words.count { text.contains(it, ignoreCase = true) }.toLong()
+    }
+
     var enabled: Boolean
         get() = runCatching { prefs.getBoolean(KEY_ENABLED, true) }.getOrDefault(true)
         set(v) { runCatching { prefs.edit().putBoolean(KEY_ENABLED, v).apply() } }

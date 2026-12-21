@@ -265,6 +265,9 @@ object RemoteBrowserHost {
                     v.setBackgroundColor(com.lagradost.desktop.net.CheckWindow.pageColor())
                     v.setWebViewClient(forwardClient(page))
                     v.setWebChromeClient(forwardChrome(page))
+                    v.popupHandler = { target, gesture ->
+                        page.send("popup", mapper.createObjectNode().put("target", target).put("gesture", gesture))
+                    }
                     v.setFindListener { active, count, _ ->
                         page.send("findResult", mapper.createObjectNode().put("active", active).put("count", count))
                     }
@@ -324,6 +327,8 @@ object RemoteBrowserHost {
     private fun applySettings(view: WebView, s: JsonNode?) {
         if (s == null || !s.isObject) return
         view.getSettings().apply {
+            setSupportMultipleWindows(s.get("multipleWindows")?.asBoolean() == true)
+            setJavaScriptCanOpenWindowsAutomatically(s.get("jsOpenWindows")?.asBoolean() == true)
             setJavaScriptEnabled(s.get("js")?.asBoolean() == true)
             setDomStorageEnabled(s.get("dom")?.asBoolean() == true)
             s.get("ua")?.takeIf { it.isTextual && it.asText().length <= 600 }?.let { setUserAgentString(it.asText()) }
@@ -616,6 +621,7 @@ object RemoteBrowserHost {
             ?: File(page.path).nameWithoutExtension.ifBlank { page.id }
 
     private fun showWindow(page: Page, extension: String?): Boolean {
+        if (!CloudflareGate.windowsAllowed()) return false
         if (page.dialog != null) return true
         // once an hour at most after the user cancelled a check of this extension, also across restarts
         if (com.lagradost.desktop.runtime.web.CaptchaQuiet.recentlyShown(File(page.path).name)) {

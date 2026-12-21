@@ -59,6 +59,31 @@ import com.lagradost.desktop.ui.shell.TopBarHeight
 /** What the library shows: everything, or only films, only series, or only anime (the filter button in the toolbar) */
 internal enum class Kind(val label: String, val glyph: String) { All("All titles", Icons.Library), Movies("Movies", Icons.Video), Shows("TV shows", Icons.List), Anime("Anime", Icons.Star) }
 
+@Composable
+private fun LibraryPlanner(tags: List<String>, tag: String?, onTag: (String?) -> Unit) {
+    val prefs = remember { PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context) }
+    var goal by remember { mutableStateOf(prefs.getInt("weekly_episode_goal", 0)) }
+    var done by remember { mutableStateOf(0) }
+    LaunchedEffect(goal) {
+        if (goal > 0) done = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.lagradost.desktop.stats.WatchLog.episodesThisWeek()
+        }
+    }
+    androidx.compose.foundation.layout.FlowRow(
+        Modifier.fillMaxWidth().padding(top = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ComboBox(listOf(0, 1, 3, 5, 7, 10, 14, 21), goal,
+            { if (it == 0) "Weekly goal" else com.lagradost.desktop.i18n.Tr.f("{0} episodes per week", it) },
+            { goal = it; prefs.edit().putInt("weekly_episode_goal", it).apply() }, minWidth = 140.dp)
+        if (goal > 0) FText(com.lagradost.desktop.i18n.Tr.f("{0} of {1} this week", done, goal),
+            Modifier.padding(top = 8.dp), color = Fluent.colors.textSecondary)
+        if (tags.isNotEmpty()) ComboBox(listOf("") + tags, tag.orEmpty(), { it.ifEmpty { "All tags" } },
+            { onTag(it.ifEmpty { null }) }, minWidth = 120.dp)
+        Button("Schedule", { Navigator.go(com.lagradost.desktop.core.Route.Schedule) }, kind = ButtonKind.Standard)
+    }
+}
+
 private const val KIND_KEY = "desktop_library_kind"
 
 private fun savedKind(): Kind = runCatching {
@@ -152,7 +177,18 @@ fun LibraryScreen() {
             vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null)
         }
     }
-    val titles = (res as? Resource.Success)?.value
+    val pagesFromTracker = (res as? Resource.Success)?.value
+    val tags = remember(pagesFromTracker) {
+        pagesFromTracker.orEmpty().flatMap { it.items }
+            .flatMap { it.tags.orEmpty() }.filter { it.isNotBlank() }.distinct().sorted()
+    }
+    var tag by remember(apiName) { mutableStateOf<String?>(null) }
+    val activeTag = tag?.takeIf { it in tags }
+    val titles = remember(pagesFromTracker, activeTag) {
+        if (activeTag == null) pagesFromTracker else pagesFromTracker?.map { page ->
+            page.copy(items = page.items.filter { it.tags?.contains(activeTag) == true })
+        }
+    }
     val index = (pageIndex ?: 0).coerceIn(0, ((titles?.size ?: 1) - 1).coerceAtLeast(0))
     val everything = titles?.getOrNull(index)?.items.orEmpty()
     val items = remember(everything, kind) { everything.ofKind(kind) }
@@ -233,6 +269,7 @@ fun LibraryScreen() {
                                     Button("Stats", { Navigator.go(com.lagradost.desktop.core.Route.Stats) }, kind = ButtonKind.Standard, icon = Icons.Chart)
                                 }
                             })
+                            LibraryPlanner(tags, activeTag) { tag = it }
                             if (total > 0) Box(Modifier.height(18.dp))
                             if (total > 0) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TextBox(query, { query = it; if (it.isBlank()) vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null) else vm.sort(ListSorting.Query, it) }, Modifier.weight(1f).widthIn(max = 420.dp), placeholder = "Search your library", leadingIcon = Icons.Search)

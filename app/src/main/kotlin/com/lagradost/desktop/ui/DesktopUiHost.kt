@@ -232,6 +232,10 @@ class DesktopUiHost : UiHost {
             // desktop: the native UI shows simple Android dialogs (message, buttons, plain lists) as Fluent dialogs
             if (com.lagradost.desktop.core.NativeUi.active && FluentAlerts.show(dialog)) return@invokeLater
             if (androidDialogs.contains(dialog) || waiting.contains(dialog)) return@invokeLater
+            if (holdsPage(dialog) && !com.lagradost.desktop.runtime.web.CloudflareGate.windowsAllowed()) {
+                dialog.cancel()
+                return@invokeLater
+            }
             // a page in a dialog (a Cloudflare check) is a window of its own that is drawn above everything: a dialog that comes while one is up waits for it
             // (the donation popup of an extension showed through it as a smear), and so does a second page. A page may open above a plain dialog: an
             // extension's own settings, where its "Bypass Cloudflare" button was clicked, waited under its own window and nothing happened
@@ -248,7 +252,12 @@ class DesktopUiHost : UiHost {
             FluentAlerts.dismiss(dialog)
             com.lagradost.desktop.isolate.Isolation.onSettingsDialogDismissed(dialog)
             // the waiting ones come up in order as long as no page is up (a page among them stops the rest again)
-            while (waiting.isNotEmpty() && androidDialogs.none { holdsPage(it) }) waiting.removeFirst().let { if (it.isShowing()) androidDialogs.add(it) }
+            while (waiting.isNotEmpty() && androidDialogs.none { holdsPage(it) }) waiting.removeFirst().let {
+                if (it.isShowing()) {
+                    if (holdsPage(it) && !com.lagradost.desktop.runtime.web.CloudflareGate.windowsAllowed()) it.cancel()
+                    else androidDialogs.add(it)
+                }
+            }
         }
     }
 

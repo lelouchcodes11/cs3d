@@ -56,7 +56,9 @@ import com.lagradost.desktop.notify.AiringSchedule
 import com.lagradost.desktop.notify.AniListProgress
 import com.lagradost.desktop.notify.UpdateNotices
 import com.lagradost.desktop.ui.components.RemoteImage
-import com.lagradost.desktop.ui.components.SoftImage
+import androidx.compose.ui.BiasAlignment
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import com.lagradost.desktop.ui.fluent.Button
 import com.lagradost.desktop.ui.fluent.ButtonKind
 import com.lagradost.desktop.ui.fluent.EmptyState
@@ -139,6 +141,14 @@ private fun Meter(part: Float, color: Color, modifier: Modifier = Modifier, heig
     }
 }
 
+// Crop portrait artwork near the upper third. Keep the stronger shade behind the text in either direction.
+private val backdropAlignment = BiasAlignment(0f, -0.35f)
+
+private fun backdropShade(color: Color, rtl: Boolean, start: Float, middle: Float, end: Float): Brush {
+    val colors = listOf(color.copy(alpha = start), color.copy(alpha = middle), color.copy(alpha = end))
+    return Brush.horizontalGradient(if (rtl) colors.asReversed() else colors)
+}
+
 /**
  * The next episode of what you follow, with a countdown that ticks. The line under the card fills as the airing comes closer (over the week),
  * the arrows step through the other upcoming ones. Nothing when none of your titles airs this week.
@@ -165,10 +175,13 @@ private fun UpcomingCard() {
             Box(Modifier.fillMaxWidth().height(170.dp).clip(shape).background(c.card, shape)
                 .fluentClickable(source, true, shape, Role.Button) { Navigator.go(Route.Search(a.title)) }) {
                 val scrim = if (c.dark) Color.Black else Color.White
-                val scrimBrush = remember(scrim, hovered) {
-                    Brush.horizontalGradient(listOf(scrim.copy(alpha = 0.92f), scrim.copy(alpha = 0.7f), scrim.copy(alpha = if (hovered) 0.15f else 0.35f)))
+                val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                val scrimBrush = remember(scrim, hovered, rtl) {
+                    backdropShade(scrim, rtl, 0.92f, 0.7f, if (hovered) 0.15f else 0.35f)
                 }
-                SoftImage(a.cover, null, Modifier.fillMaxSize().graphicsLayer { val s = zoomState.value; scaleX = s; scaleY = s }, alpha = if (hovered) 1f else 0.85f)
+                RemoteImage(a.cover, modifier = Modifier.fillMaxSize().graphicsLayer {
+                    val s = zoomState.value; scaleX = s; scaleY = s
+                }, alpha = if (hovered) 1f else 0.85f, alignment = backdropAlignment)
                 Box(Modifier.fillMaxSize().background(scrimBrush))
                 Row(Modifier.fillMaxSize().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.height(138.dp).width(96.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control)) {
@@ -265,10 +278,14 @@ private fun NoticeCard(n: UpdateNotices.Notice) {
         // the poster as a backdrop; a scrim of the page's own colour keeps the text readable and thins out under the pointer
         val scrim = if (c.dark) Color.Black else Color.White
         val base = if (n.read) 0.45f else 0.8f
-        SoftImage(n.poster, n.posterHeaders, Modifier.fillMaxSize().graphicsLayer { val z = zoomState.value; scaleX = z; scaleY = z; alpha = base + (1f - base) * revealState.value })
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        RemoteImage(n.poster, n.posterHeaders, modifier = Modifier.fillMaxSize().graphicsLayer {
+            val z = zoomState.value; scaleX = z; scaleY = z
+            alpha = base + (1f - base) * revealState.value
+        }, alignment = backdropAlignment)
         Box(Modifier.fillMaxSize().drawWithCache {
-            val restBrush = Brush.horizontalGradient(listOf(scrim.copy(alpha = if (n.read) 0.92f else 0.85f), scrim.copy(alpha = 0.62f), scrim.copy(alpha = 0.30f)))
-            val hoverBrush = Brush.horizontalGradient(listOf(scrim.copy(alpha = if (n.read) 0.84f else 0.77f), scrim.copy(alpha = 0.42f), scrim.copy(alpha = 0.05f)))
+            val restBrush = backdropShade(scrim, rtl, if (n.read) 0.92f else 0.85f, 0.68f, 0.30f)
+            val hoverBrush = backdropShade(scrim, rtl, if (n.read) 0.84f else 0.80f, 0.60f, 0.16f)
             onDrawBehind {
                 val r = revealState.value
                 if (r < 0.99f) drawRect(restBrush, alpha = 1f - r)

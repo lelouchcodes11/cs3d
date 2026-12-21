@@ -95,6 +95,7 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
     private fun settingsJson(): JSONObject {
         val s = view.jcefSettings()
         return JSONObject().put("js", s.javaScript).put("dom", s.domStorage).put("ua", s.userAgent ?: JSONObject.NULL)
+            .put("multipleWindows", s.multipleWindows).put("jsOpenWindows", s.jsOpenWindows)
             .put("blockImages", s.blockImages || !s.loadImages).put("blockNetwork", s.blockNetwork)
     }
 
@@ -290,6 +291,12 @@ internal class RemoteEngine(private val view: WebView, private val remote: Remot
     /** The answer for an event that asks one is a JSON object (null: nothing to say); the others are handled on the main thread, as in the phone's WebView */
     fun event(name: String, d: JSONObject): JSONObject? {
         when (name) {
+            "popup" -> {
+                val target = d.optString("target")
+                if (target.isNotBlank()) main.post {
+                    if (!view.dispatchPopup(target, d.optBoolean("gesture"))) view.loadUrl(target)
+                }
+            }
             "started" -> {
                 readState(d)
                 progress = 10

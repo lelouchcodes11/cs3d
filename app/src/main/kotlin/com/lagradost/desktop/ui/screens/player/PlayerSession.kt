@@ -7,7 +7,6 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import androidx.preference.PreferenceManager
-import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.isEpisodeBased
@@ -55,7 +54,6 @@ import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper.ge
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.ResultFragment
 import com.lagradost.cloudstream3.ui.result.SyncViewModel
-import com.lagradost.cloudstream3.ui.subtitles.SUBTITLE_AUTO_SELECT_KEY
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAutoSelectLanguageTagIETF
 import com.lagradost.cloudstream3.utils.AppContextUtils.sortSubs
 import com.lagradost.cloudstream3.utils.DataStoreHelper
@@ -668,11 +666,15 @@ class PlayerSession(
             noLinksFound()
             return
         }
+        startEpisode(first, byHand = false)
+    }
+
+    private fun startEpisode(first: VideoLink, byHand: Boolean) {
         // used once: the flag stayed on after the first episode switch and every later video (a half-watched episode from the list, Reload) began at 0:00
         resumeMs = if (isNextEpisode) 0L else getPos()
         isNextEpisode = false
         positionMs = resumeMs
-        loadLink(first, false)
+        loadLink(first, false, byHand = byHand)
         updateTitle()
     }
 
@@ -859,6 +861,11 @@ class PlayerSession(
     private fun torrentLine(p: com.lagradost.desktop.torrent.TorrentProgress): String = p.phase + if (p.percent > 0 && p.phase.startsWith("Buffer")) " · ${p.percent} %" else ""
 
     internal fun releaseForReload(clearNextEpisode: Boolean = true) {
+        otherSearch?.cancel()
+        otherSearch = null
+        otherProviders.clear()
+        searchingOthers = false
+        searchedOthers = false
         stopThumbs()
         flushProgress()
         SubtitleSync.cancel()
@@ -1530,7 +1537,7 @@ class PlayerSession(
     private fun autoScore(sub: SubtitleData, typical: Typical?): Double = sourceAffinity(sub) * 10.0 - timingPenalty(sub, typical)
 
     private fun autoSubtitle(subtitles: Set<SubtitleData>, settings: Boolean, downloads: Boolean): SubtitleData? {
-        val lang = preferredSubLang ?: return null
+        val lang = preferredSubLang?.takeIf { it.isNotBlank() } ?: return null
         val usable = sortSubs(subtitles).filter { !dead(it) }
         if (downloads) {
             usable.firstOrNull { it.origin == SubtitleOrigin.DOWNLOADED_FILE && it.matchesLanguageCode(lang) }?.let { return it }
@@ -1654,16 +1661,9 @@ class PlayerSession(
     private fun applySubtitle(sub: SubtitleData?, userInitiated: Boolean): Boolean {
         val changed = sub != selectedSubtitle
         if (!userInitiated && sub != null && changed) android.util.Log.i("PlayerSession", "subtitle automatic: ${sub.name.trim()} ${sub.nameSuffix} [rank ${checkRank(sub)}, source ${sourceAffinity(sub)}]")
-        if (changed) {
-            SubtitleSync.cancel()
-            if (userInitiated) {
-                val tag = if (sub == null) "" else sub.getIETF_tag()
-                if (tag != null) {
-                    setKey(SUBTITLE_AUTO_SELECT_KEY, tag)
-                    preferredSubLang = tag
-                }
-            }
-        }
+        if (changed) SubtitleSync.cancel()
+        // A manual choice follows this session, leaving the Settings preference intact.
+        if (userInitiated) preferredSubLang = sub?.getIETF_tag().orEmpty()
         selectedSubtitle = sub
         return player.setPreferredSubtitles(sub)
     }
@@ -1671,12 +1671,12 @@ class PlayerSession(
     private fun autoSelectSubtitles() {
         if (subtitleChosenByUser) return
         runCatching {
-            val lang = preferredSubLang
+            val lang = preferredSubLang?.takeIf { it.isNotBlank() } ?: return
             // the automatic pick stays while it loads or works: more subtitles arriving must not restart it; except that the video's own track of
             // the language, listed once the file is open, replaces an online file (it is always in time with the picture)
             selectedSubtitle?.let { sel ->
-                val ok = !dead(sel) && (lang == null || sel.matchesLanguageCode(lang))
-                val better = if (ok && !lang.isNullOrEmpty() && sel.origin == SubtitleOrigin.URL) vm.state.subtitles.firstOrNull { isFullEmbedded(it) && !dead(it) && it.matchesLanguageCode(lang) } else null
+                val ok = !dead(sel) && sel.matchesLanguageCode(lang)
+                val better = if (ok && sel.origin == SubtitleOrigin.URL) vm.state.subtitles.firstOrNull { isFullEmbedded(it) && !dead(it) && it.matchesLanguageCode(lang) } else null
                 if (better != null) {
                     android.util.Log.i("PlayerSession", "subtitle: the video's own ${better.name.trim()} instead of ${sel.name.trim()}")
                     applySubtitle(better, false)
@@ -1686,8 +1686,8 @@ class PlayerSession(
                 if (ok) { repickSubtitleForSource(); return }
             }
             val current = player.getCurrentPreferredSubtitle()
-            val pick = if (current != null && (lang == null || current.matchesLanguageCode(lang))) current
-            else if (!lang.isNullOrEmpty()) autoSubtitle(vm.state.subtitles, settings = true, downloads = false) else null
+            val pick = if (current != null && !dead(current) && current.matchesLanguageCode(lang)) current
+            else autoSubtitle(vm.state.subtitles, settings = true, downloads = false)
             if (pick != null && applySubtitle(pick, false)) {
                 player.saveData()
                 restartStallClock()
@@ -1715,7 +1715,7 @@ class PlayerSession(
     }
 
     /** All subtitle choices, sorted by name */
-    fun subtitles(): List<SubtitleData> = sortSubs(vm.state.subtitles).filter { !dead(it) || it == selectedSubtitle }.let { list ->
+    fun subtitles(): List<SubtitleData> = sortSubs(vm.state.subtitles).let { list ->
         // within a name the files that work come first, and of those the ones with the timing most files share (the sort by name keeps the order of the names)
         val typical = typicalTiming()
         list.sortedWith(compareBy<SubtitleData>({ it.originalName }, { checkRank(it) }, { (timingPenalty(it, typical) / 5).toInt() }, { it.nameSuffix }))
@@ -1852,8 +1852,8 @@ class PlayerSession(
         val meta = currentMeta as? ResultEpisode
         return SubtitleSearch(
             query = query,
-            imdbId = response?.getImdbId(), tmdbId = response?.getTMDbId()?.toInt(), malId = response?.getMalId()?.toInt(),
-            aniListId = response?.getAniListId()?.toInt(),
+            imdbId = response?.getImdbId(), tmdbId = response?.getTMDbId()?.toIntOrNull(), malId = response?.getMalId()?.toIntOrNull(),
+            aniListId = response?.getAniListId()?.toIntOrNull(),
             epNumber = meta?.takeIf { !it.tvType.isMovieType() }?.episode, seasonNumber = meta?.takeIf { !it.tvType.isMovieType() }?.season,
             lang = lang?.ifBlank { null }, year = vm.currentSubtitleYear.value,
         )
@@ -2118,11 +2118,42 @@ class PlayerSession(
 
     // ------------------------------------------------------------------ sources
 
+    private var otherSearch: Job? = null
+    private val otherProviders = mutableMapOf<String, String>()
+    var searchingOthers by mutableStateOf(false)
+        private set
+    var searchedOthers by mutableStateOf(false)
+        private set
+
+    fun searchOtherSources(query: String) {
+        val page = titleResponse ?: return
+        val episode = currentMeta as? ResultEpisode ?: return
+        if (query.isBlank() || searchingOthers) return
+        val instance = vm.state.instance
+        searchingOthers = true
+        otherSearch = scope.launch {
+            try {
+                OtherSources.find(query.trim(), page, episode) { provider, link ->
+                    launch(Dispatchers.Main.immediate) deliver@{
+                        if (released || instance != vm.state.instance || vm.state.links.any { it.first?.url == link.url }) return@deliver
+                        otherProviders[link.url] = provider
+                        vm.modifyState { add(link to null) }
+                    }
+                }
+            } finally {
+                if (instance == vm.state.instance) {
+                    searchingOthers = false
+                    searchedOthers = true
+                }
+            }
+        }
+    }
+
     @androidx.compose.runtime.Immutable
     class SourceItem(
         val link: VideoLink, val name: String, val quality: String, val usable: Boolean, val current: Boolean,
         val sizeGb: Double? = null, val seeders: Int? = null, val qualityValue: Int = 0, val lastUsed: Boolean = false,
-        val nonSeekable: Boolean = false,
+        val nonSeekable: Boolean = false, val otherProvider: String? = null,
     )
 
     private fun syncSeekable(ok: Boolean) {
@@ -2152,7 +2183,7 @@ class PlayerSession(
             l, l.first?.name ?: l.second?.name ?: "Source", q, it.shouldUseLink, isCurrent,
             sizeGb = com.lagradost.desktop.net.SourceWeight.sizeGb(l.first), seeders = TorrentEngine.seeders(l.first),
             qualityValue = l.first?.quality ?: 0, lastUsed = com.lagradost.desktop.net.LastSource.isPreferred(l.first),
-            nonSeekable = isNonSeekable,
+            nonSeekable = isNonSeekable, otherProvider = l.first?.url?.let(otherProviders::get),
         )
     }
 
@@ -2162,6 +2193,7 @@ class PlayerSession(
 
     fun selectSource(link: VideoLink) {
         if (link == selectedLink) return
+        if (!playerActive) return startEpisode(link, byHand = true)
         // a pick made while an earlier pick is still being tried keeps the source that really played
         if (loadingText == null) fallbackLink = selectedLink
         loadLink(link, true, byHand = true)
@@ -2242,8 +2274,9 @@ class PlayerSession(
     /** Hands the playing link to VLC, mpv, Energy Media Player or the browser; the picture here stops (the other player starts where it was) */
     @Volatile private var torrentHandedOut = false
 
-    fun openExternal(target: com.lagradost.desktop.player.ExternalPlayers.Target) {
-        val link = (if (playingTorrent) resolvedTorrent else null) ?: selectedLink?.first
+    fun openExternal(target: com.lagradost.desktop.player.ExternalPlayers.Target, source: SourceItem? = null) {
+        val link = if (source != null && !source.current) source.link.first
+            else (if (playingTorrent) resolvedTorrent else null) ?: selectedLink?.first
         if (link == null) { Toasts.show("This source can not be handed to another player", false); return }
         val name = listOfNotNull(title, episodeLabel).joinToString(" - ")
         val at = positionMs / 1000.0
@@ -2256,6 +2289,7 @@ class PlayerSession(
                 com.lagradost.desktop.player.ExternalPlayers.Target.Mpv -> players.openInMpv(link, name, subs, at)
                 com.lagradost.desktop.player.ExternalPlayers.Target.Energy -> players.openInEnergy(link, name)
                 com.lagradost.desktop.player.ExternalPlayers.Target.Browser -> players.openInBrowser(link)
+                com.lagradost.desktop.player.ExternalPlayers.Target.PotPlayer -> players.openInPotPlayer(link)
             }
             // the other player reads the torrent from the engine: closing this page must not drop it
             if (outcome.ok && link === resolvedTorrent) torrentHandedOut = true
@@ -2553,8 +2587,11 @@ class PlayerSession(
     fun skipStamp() {
         val stamp = activeStamp ?: return
         if (stamp.skipToNextEpisode) nextEpisode() else {
-            player.seekTo(stamp.timestamp.endMs)
-            markSeek(stamp.timestamp.endMs)
+            // A small margin past the end so the last frames of the skipped section are not shown
+            val rawTarget = stamp.timestamp.endMs + 500L
+            val target = if (durationMs > 0L) minOf(rawTarget, durationMs) else rawTarget
+            player.seekTo(target)
+            markSeek(target)
             activeStamp = null
         }
     }

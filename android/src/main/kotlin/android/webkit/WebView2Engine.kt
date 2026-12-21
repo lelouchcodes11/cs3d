@@ -4,7 +4,6 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
-import android.os.Message
 import android.util.Log
 import android.view.MotionEvent
 import com.lagradost.desktop.runtime.web.BrowserIdentity
@@ -213,7 +212,9 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             if (a == null) return@on
             val url = Com.getString(a, 3)
             Com.putBool(a, 6, true)
-            if (!url.isNullOrEmpty()) main.post { handlePopup(url) }
+            val gesture = Com.getBool(a, 8)
+            if (!url.isNullOrEmpty() && (gesture || view.jcefSettings().jsOpenWindows) &&
+                view.networkGuard?.invoke(url) != false) main.post { handlePopup(url, gesture) }
         }
         on(core, 46, IID_TITLE_CHANGED) { _, _ ->
             val t = Com.getString(core, 48)
@@ -401,20 +402,8 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         execute(core, "document.documentElement.scrollHeight") { v -> contentHeight = v.toDoubleOrNull()?.toInt() ?: 0 }
     }
 
-    private fun handlePopup(targetUrl: String) {
-        val settings = view.jcefSettings()
-        val chrome = view.chromeClient
-        if (settings.multipleWindows && chrome != null) {
-            val transport = view.WebViewTransport()
-            val handler = object : Handler(Looper.getMainLooper()) {
-                override fun handleMessage(msg: Message) {
-                    val newView = transport.getWebView() ?: return
-                    newView.loadUrl(targetUrl)
-                }
-            }
-            val msg = handler.obtainMessage(0, transport)
-            if (chrome.onCreateWindow(view, false, true, msg)) return
-        }
+    private fun handlePopup(targetUrl: String, gesture: Boolean) {
+        if (view.dispatchPopup(targetUrl, gesture)) return
         // the page opened it (window.open): it replaces the page, as on Android (shouldOverrideUrlLoading is asked), but is not a page the
         // extension asked for
         withCore { core -> navigate(core, targetUrl, emptyMap(), null) }
