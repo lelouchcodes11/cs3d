@@ -128,6 +128,7 @@ internal fun PlayerMenu(
     onPage: (MenuPage?) -> Unit,
     maxHeight: Dp,
     modifier: Modifier = Modifier,
+    width: Dp = MENU_WIDTH,
     fromTop: Boolean = false,
     originX: Float = 1f,
     onSearchOpen: (Boolean) -> Unit = {},
@@ -148,7 +149,7 @@ internal fun PlayerMenu(
     val appear = remember { Animatable(if (Appearance.motion == Motion.Off) 1f else 0f) }
     LaunchedEffect(Unit) { appear.animateTo(1f, glide(300)) }
     Box(
-        modifier.width(MENU_WIDTH)
+        modifier.width(width)
             .graphicsLayer {
                 val k = 0.94f + 0.06f * appear.value
                 scaleX = k; scaleY = k; alpha = appear.value
@@ -281,126 +282,14 @@ private fun tier(w: Int?, h: Int?): String? {
     }
 }
 
-private val SOURCES_WHITESPACE_REGEX = Regex("""\s+""")
-
 @Composable
 private fun SourcesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit, onSearchOpen: (Boolean) -> Unit) {
-    val all = remember(s.sourcesVersion) { s.sources() }
-    val usable = remember(all) { all.filter { it.usable || it.current } }
-    val hidden = all.size - usable.size
-    var sort by remember { mutableStateOf(com.lagradost.desktop.net.LastSource.sort) }
-    var lastFirst by remember { mutableStateOf(com.lagradost.desktop.net.LastSource.enabled) }
-    val hasSizes = remember(usable) { usable.any { it.sizeGb != null } }
-    val hasSeeders = remember(usable) { usable.any { it.seeders != null } }
-    // "Best" keeps the profile order (the one the automatic choice uses); the others are for picking by hand
-    val byUse = remember(usable, sort, lastFirst) {
-        val ordered = when (sort) {
-            com.lagradost.desktop.net.LastSource.Sort.Best -> usable
-            com.lagradost.desktop.net.LastSource.Sort.Quality -> usable.sortedByDescending { it.qualityValue }
-            com.lagradost.desktop.net.LastSource.Sort.Size -> usable.sortedByDescending { it.sizeGb ?: -1.0 }
-            com.lagradost.desktop.net.LastSource.Sort.Seeders -> usable.sortedByDescending { it.seeders ?: -1 }
-        }
-        if (lastFirst) ordered.sortedBy { if (it.lastUsed) 0 else 1 } else ordered
-    }
-    // the search: every word has to be in the name, the quality, the site's name or the address (hundreds of sources come from some extensions)
-    var query by remember { mutableStateOf("") }
-    val words = remember(query) { query.trim().lowercase().split(SOURCES_WHITESPACE_REGEX).filter { it.isNotEmpty() } }
-    val sources = remember(byUse, words) {
-        if (words.isEmpty()) byUse else byUse.filter { src ->
-            val hay = (src.name + " " + src.quality + " " + (src.link.first?.source ?: "") + " " + (src.link.first?.url ?: "") + (if (src.nonSeekable) " not seekable non-seekable" else "")).lowercase()
-            words.all { it in hay }
-        }
-    }
-    val keyedSources = remember(sources) {
-        com.lagradost.desktop.ui.fluent.withUniqueKeys(sources.sortedBy { it.otherProvider == null }) { src ->
-            "${src.link.first?.url ?: src.link.second?.uri ?: ""}|${src.link.first?.source ?: ""}|${src.name}|${src.quality}"
-        }
-    }
-    val state = rememberLazyListState(initialFirstVisibleItemIndex = (sources.indexOfFirst { it.current } - 2).coerceAtLeast(0))
-    val canFind = s.titleResponse != null && !s.live
-    var findOpen by remember(s.titleResponse) { mutableStateOf(false) }
-    var titleQuery by remember(s.defaultSubtitleQuery) { mutableStateOf(s.defaultSubtitleQuery) }
-    val showSearch = all.size > 4
-    // let the native overlay window become focusable while the search box is present so clicking it can focus it
-    LaunchedEffect(showSearch, findOpen) { onSearchOpen(showSearch || findOpen) }
-    var boxFocused by remember { mutableStateOf(false) }
-    // the controls window takes the keyboard while the box has it (it does not otherwise: the keys belong to the player)
-    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { if (boxFocused) s.typing = false } }
-    Column {
-        if (canFind) {
-            if (!findOpen) MenuActionButton(if (s.searchingOthers) "Searching other extensions…" else "Search other extensions") { findOpen = true }
-            else Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                com.lagradost.desktop.ui.fluent.TextBox(titleQuery, { titleQuery = it }, Modifier.weight(1f),
-                    onFocusChange = { boxFocused = it; s.typing = it }, pill = true,
-                    onSubmit = { s.searchOtherSources(titleQuery) })
-                if (s.searchingOthers) com.lagradost.desktop.ui.fluent.ProgressRing(size = 16.dp)
-                else MenuChip("Search", false) { s.searchOtherSources(titleQuery) }
-            }
-        }
-        if (showSearch) Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-            com.lagradost.desktop.ui.fluent.TextBox(
-                query, { query = it }, Modifier.fillMaxWidth(), placeholder = "Search ${all.size} sources", leadingIcon = Icons.Search,
-                onFocusChange = { boxFocused = it; s.typing = it }, height = 32.dp, pill = true,
-            )
-        }
-        // sort: the usual chips of the menu, only the orders that mean something for what was found
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            com.lagradost.desktop.net.LastSource.Sort.entries.forEach { m ->
-                if (m == com.lagradost.desktop.net.LastSource.Sort.Size && !hasSizes) return@forEach
-                if (m == com.lagradost.desktop.net.LastSource.Sort.Seeders && !hasSeeders) return@forEach
-                MenuChip(m.label, sort == m) { sort = m; com.lagradost.desktop.net.LastSource.sort = m }
-            }
-            Box(Modifier.weight(1f))
-            MenuChip("Last used first", lastFirst) { lastFirst = !lastFirst; com.lagradost.desktop.net.LastSource.enabled = lastFirst }
-        }
-        LazyColumn(Modifier.fillMaxWidth().scrollIndicator(state), state = state) {
-            if (s.searchedOthers && !s.searchingOthers && all.none { it.otherProvider != null }) item { Note("No matching sources in other extensions") }
-            itemsIndexed(keyedSources, key = { _, (k, _) -> k }) { index, (_, src) ->
-                if (index == 0 && src.otherProvider != null) Note("Other extensions")
-                if (index > 0 && src.otherProvider == null && keyedSources[index - 1].second.otherProvider != null) Note("Original sources")
-                val detail = listOfNotNull(
-                    src.otherProvider,
-                    src.quality.takeIf { it.isNotBlank() },
-                    src.sizeGb?.let { if (it >= 1.0) "%.1f GB".format(it) else "%d MB".format((it * 1024).toInt()) },
-                    src.seeders?.let { "$it seeders" },
-                    if (src.lastUsed) "last used" else null,
-                ).joinToString("  ·  ").ifBlank { null }
-                var expanded by remember { mutableStateOf(false) }
-                Box(Modifier.onSecondaryClick { expanded = !expanded }) {
-                    CheckRow(
-                        src.name.lineSequence().first(),
-                        src.current,
-                        detail = detail,
-                        badge = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.LABEL else null,
-                        badgeTooltip = if (src.nonSeekable) com.lagradost.desktop.net.SourceSeekability.TOOLTIP else null,
-                        more = { MenuChip("…", expanded) { expanded = !expanded } },
-                    ) {
-                        if (!src.current) { onPage(null); s.selectSource(src.link) }
-                    }
-                }
-                if (expanded) Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FText(src.name, style = Fluent.type.caption, color = MenuColors.text)
-                    src.link.first?.takeIf(ExternalPlayers::mpvCanPlay)?.let { link ->
-                        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            MenuChip("Copy link", false) {
-                                val value = java.awt.datatransfer.StringSelection(link.url)
-                                val copied = runCatching { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(value, null) }.isSuccess
-                                com.lagradost.desktop.ui.Toasts.show(if (copied) "Link copied" else "Could not copy link", false)
-                            }
-                            MenuChip("mpv", false) { onPage(null); s.openExternal(ExternalPlayers.Target.Mpv, src) }
-                            if (ExternalPlayers.vlcCanPlay(link)) {
-                                MenuChip("VLC", false) { onPage(null); s.openExternal(ExternalPlayers.Target.Vlc, src) }
-                                if (com.lagradost.desktop.DesktopPlatform.isWindows) MenuChip("PotPlayer", false) { onPage(null); s.openExternal(ExternalPlayers.Target.PotPlayer, src) }
-                            }
-                        }
-                    }
-                }
-            }
-            if (sources.isEmpty() && !s.loadingMore) item { Note(if (words.isNotEmpty()) "No source matches \"${query.trim()}\"" else "No sources") }
-            if (s.loadingMore) item { Note("More sources are being collected…") }
-            if (hidden > 0) item { Note("$hidden hidden by the quality profile") }
-        }
-    }
+    SourcesBrowser(
+        s = s,
+        showLiveStats = true,
+        onCloseAfterPick = { onPage(null) },
+        onSearchOpen = onSearchOpen,
+    )
 }
 
 /** A small choice chip of the player menu (selected = filled) */

@@ -2303,6 +2303,93 @@ class PlayerSession(
         }
     }
 
+    /** Launches [source] in the built-in player or in the chosen external player. */
+    internal fun launchSource(source: SourceItem, target: SourceLaunchTarget) {
+        when (target) {
+            SourceLaunchTarget.BuiltIn -> selectSource(source.link)
+            SourceLaunchTarget.Mpv -> openExternal(com.lagradost.desktop.player.ExternalPlayers.Target.Mpv, source)
+            SourceLaunchTarget.Vlc -> openExternal(com.lagradost.desktop.player.ExternalPlayers.Target.Vlc, source)
+            SourceLaunchTarget.PotPlayer -> openExternal(com.lagradost.desktop.player.ExternalPlayers.Target.PotPlayer, source)
+        }
+    }
+
+    fun canDownloadSource(source: SourceItem): Boolean {
+        val link = source.link.first ?: return false
+        if (live || TorrentEngine.isTorrent(link)) return false
+        return titleResponse != null && currentMeta is ResultEpisode
+    }
+
+    fun downloadSource(source: SourceItem) {
+        val link = source.link.first ?: return
+        val response = titleResponse ?: return
+        val episode = currentMeta as? ResultEpisode ?: return
+        if (live || TorrentEngine.isTorrent(link)) return
+        val subs = vm.state.subtitles.toList()
+        com.lagradost.cloudstream3.utils.downloader.DownloadQueueManager.addToQueue(
+            com.lagradost.cloudstream3.utils.downloader.DownloadObjects.DownloadQueueItem(
+                episode = episode,
+                isMovie = response.type.isMovieType(),
+                resultName = response.name,
+                resultType = response.type,
+                resultPoster = response.posterUrl,
+                apiName = response.apiName,
+                resultId = episode.parentId,
+                resultUrl = response.url,
+                links = listOf(link),
+                subs = subs,
+            ).toWrapper(),
+        )
+        Toasts.show("Download started. The progress is under Downloads.", false)
+    }
+
+    /** Reads live video/audio technical info off the UI thread (called only while the Sources panel is open). */
+    internal suspend fun readLiveMediaStats(): LiveMediaStats? {
+        if (!playerActive || loadingText != null || failure != null || released) return null
+        return withContext(Dispatchers.IO) {
+            if (released) return@withContext null
+            val w = player.getMpvPropertyString("width")?.toIntOrNull()
+            val h = player.getMpvPropertyString("height")?.toIntOrNull()
+            val vCodec = SourceMetadata.formatCodec(
+                player.getMpvPropertyString("video-codec") ?: player.getMpvPropertyString("video-format"),
+            )
+            val fps = SourceMetadata.formatFps(
+                player.getMpvPropertyString("estimated-vf-fps")?.toDoubleOrNull()
+                    ?: player.getMpvPropertyString("container-fps")?.toDoubleOrNull(),
+            )
+            val vBitrate = player.getMpvPropertyString("video-bitrate")?.toDoubleOrNull()
+            val aBitrate = player.getMpvPropertyString("audio-bitrate")?.toDoubleOrNull()
+            val bitrate = SourceMetadata.formatBitrate(
+                when {
+                    vBitrate != null && vBitrate > 0 -> vBitrate + (aBitrate?.takeIf { it > 0 } ?: 0.0)
+                    aBitrate != null && aBitrate > 0 -> aBitrate
+                    else -> null
+                },
+            )
+            val aCodec = SourceMetadata.formatCodec(
+                player.getMpvPropertyString("audio-codec-name") ?: player.getMpvPropertyString("audio-codec"),
+            )
+            val channels = SourceMetadata.formatChannels(
+                player.getMpvPropertyString("audio-params/channel-count")?.toIntOrNull(),
+            )
+            val sampleRate = SourceMetadata.formatSampleRate(
+                player.getMpvPropertyString("audio-params/samplerate")?.toIntOrNull(),
+            )
+            val hwdec = player.getMpvPropertyString("hwdec-current")
+                ?.trim()?.takeIf { it.isNotBlank() && !it.equals("no", ignoreCase = true) }
+            LiveMediaStats(
+                source = sourceName?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() },
+                videoCodec = vCodec,
+                resolution = if (w != null && h != null && w > 0 && h > 0) "${w}×${h}" else resolution,
+                fps = fps,
+                bitrate = bitrate,
+                audioCodec = aCodec,
+                channels = channels,
+                sampleRate = sampleRate,
+                hwdec = hwdec,
+            ).takeIf { it.hasAny }
+        }
+    }
+
     /**
      * Source priority with the sources of this video (Android's player menu does the same): which sources and qualities come first.
      * The profile picked there is used for this video, and the source list is sorted again when the dialog closes.

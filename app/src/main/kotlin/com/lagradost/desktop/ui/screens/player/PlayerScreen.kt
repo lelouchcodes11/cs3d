@@ -401,8 +401,18 @@ private fun PlayerContent(s: PlayerSession) {
     var delayEditing by remember { mutableStateOf(false) }
     // hoisted so both the pre-overlay and overlay-window LoadingOverlay/FailureOverlay share it, and Esc/scroll guards see it
     var loadingSourcesOpen by remember { mutableStateOf(false) }
+    var loadingSourcesSearchOpen by remember { mutableStateOf(false) }
     LaunchedEffect(s.loadingText == null && s.failure == null) {
-        if (s.loadingText == null && s.failure == null) loadingSourcesOpen = false
+        if (s.loadingText == null && s.failure == null) {
+            loadingSourcesOpen = false
+            loadingSourcesSearchOpen = false
+        }
+    }
+    LaunchedEffect(loadingSourcesOpen) {
+        if (!loadingSourcesOpen) {
+            loadingSourcesSearchOpen = false
+            if (menuPage == null) s.typing = false
+        }
     }
     LaunchedEffect(menuPage == null) {
         if (menuPage == null) {
@@ -986,10 +996,10 @@ private fun PlayerContent(s: PlayerSession) {
         )
         // the loading screen fades out over the first picture (it used to cut away)
         AnimatedVisibility(s.loadingText != null && s.failure == null, enter = androidx.compose.animation.EnterTransition.None, exit = fadeOut(tween(com.lagradost.desktop.ui.fluent.FluentMotion.ms(280)))) {
-            LoadingOverlay(s, listOpen = loadingSourcesOpen, onListOpenChange = { loadingSourcesOpen = it })
+            LoadingOverlay(s, listOpen = loadingSourcesOpen, onListOpenChange = { loadingSourcesOpen = it }, onSearchOpen = { loadingSourcesSearchOpen = it })
         }
         LaunchedEffect(s.loadingText == null) { if (s.loadingText == null) { delay(400); if (s.loadingText == null) s.loadingAppearAt = 0L } }
-        if (s.failure != null) FailureOverlay(s, listOpen = loadingSourcesOpen, onListOpenChange = { loadingSourcesOpen = it })
+        if (s.failure != null) FailureOverlay(s, listOpen = loadingSourcesOpen, onListOpenChange = { loadingSourcesOpen = it }, onSearchOpen = { loadingSourcesSearchOpen = it })
         // playing, but no picture moves: waiting for data (shown after 0.3 s so that short stalls do not flicker)
         BufferingRing(s.loadingText == null && s.failure == null && s.status == CSPlayerLoading.IsBuffering, Modifier.align(Alignment.Center))
         // a paused video says so, also when the controls are hidden
@@ -1049,7 +1059,8 @@ private fun PlayerContent(s: PlayerSession) {
             // a button in the upper half (Video & Audio at the top right): the menu hangs below it
             val below = anchor != null && with(density) { anchor.center.y.toDp() } < maxHeight / 2
             val belowTop = anchor?.let { with(density) { it.bottom.toDp() } + 10.dp } ?: 80.dp
-            val menuStart = anchorX?.let { (it - 180.dp).coerceIn(16.dp, (maxWidth - 360.dp - 16.dp).coerceAtLeast(16.dp)) }
+            val menuWidth = (if (page == MenuPage.Sources) 480.dp else 360.dp).coerceAtMost((maxWidth - 32.dp).coerceAtLeast(300.dp))
+            val menuStart = anchorX?.let { (it - menuWidth / 2).coerceIn(16.dp, (maxWidth - menuWidth - 16.dp).coerceAtLeast(16.dp)) }
             PlayerMenu(
                 s, page, { menuPage = it },
                 maxHeight = (if (below) maxHeight - belowTop - 24.dp else maxHeight - 200.dp).coerceAtLeast(200.dp),
@@ -1058,8 +1069,9 @@ private fun PlayerContent(s: PlayerSession) {
                     menuStart != null -> Modifier.align(Alignment.BottomStart).padding(start = menuStart, bottom = 108.dp)
                     else -> Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = if (modernChrome) 108.dp else 80.dp)
                 },
+                width = menuWidth,
                 fromTop = below,
-                originX = if (menuStart != null && anchorX != null) ((anchorX - menuStart) / 360.dp).coerceIn(0f, 1f) else 1f,
+                originX = if (menuStart != null && anchorX != null) ((anchorX - menuStart) / menuWidth).coerceIn(0f, 1f) else 1f,
                 onSearchOpen = { sourcesSearchOpen = it },
                 onDelayEditing = { delayEditing = it },
             )
@@ -1102,7 +1114,7 @@ private fun PlayerContent(s: PlayerSession) {
         }
         if (native) NativeVideoHost(Modifier.fillMaxSize()) else VideoSurface(s, Modifier.fillMaxSize().then(tapGestures))
         if (native) {
-            val menuTextInUse = menuPage != null && !pip && (sourcesSearchOpen || delayEditing)
+            val menuTextInUse = (menuPage != null && !pip && (sourcesSearchOpen || delayEditing)) || (loadingSourcesOpen && loadingSourcesSearchOpen)
             val dialogsOpen = hasPlayerModalDialog() || s.typing || menuTextInUse
             NativeOverlayWindow(focusable = dialogsOpen) {
                 Box(
@@ -1885,6 +1897,7 @@ internal fun LoadingOverlay(
     onArtCompose: (() -> Unit)? = null,
     listOpen: Boolean? = null,
     onListOpenChange: ((Boolean) -> Unit)? = null,
+    onSearchOpen: (Boolean) -> Unit = {},
 ) {
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     var localListOpen by remember { mutableStateOf(false) }
@@ -1977,7 +1990,7 @@ internal fun LoadingOverlay(
         }
         }
         }
-        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp))
+        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp, top = 28.dp, bottom = 28.dp), onSearchOpen = onSearchOpen)
         }
     }
 }
@@ -2047,6 +2060,7 @@ internal fun FailureOverlay(
     onArtCompose: (() -> Unit)? = null,
     listOpen: Boolean? = null,
     onListOpenChange: ((Boolean) -> Unit)? = null,
+    onSearchOpen: (Boolean) -> Unit = {},
 ) {
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     var localListOpen by remember { mutableStateOf(false) }
@@ -2081,63 +2095,53 @@ internal fun FailureOverlay(
             }
         }
         }
-        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp))
+        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp, top = 28.dp, bottom = 28.dp), onSearchOpen = onSearchOpen)
         }
     }
 }
 
-/** The sources found so far, to pick one by hand while the player is still looking (or after it gave up) */
+/** Split-screen sources panel shown beside the title artwork while loading or after a failure */
 @Composable
-internal fun SourcesPanel(s: PlayerSession, onClose: () -> Unit, modifier: Modifier = Modifier) {
-    val items = remember(s.sourcesVersion) { s.sources().filter { it.usable || it.current } }
-    val keyedItems = remember(items) {
-        com.lagradost.desktop.ui.fluent.withUniqueKeys(items) { src ->
-            "${src.link.first?.url ?: src.link.second?.uri ?: ""}|${src.link.first?.source ?: ""}|${src.name}|${src.quality}"
-        }
-    }
-    val listState = rememberLazyListState()
+internal fun SourcesPanel(
+    s: PlayerSession,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    onSearchOpen: (Boolean) -> Unit = {},
+) {
+    val itemsCount = remember(s.sourcesVersion) { s.sources().count { it.usable || it.current } }
     val shape = RoundedCornerShape(18.dp)
-    Column(
-        modifier.width(420.dp).heightIn(max = 460.dp).clip(shape).background(Color(0xF0101114), shape)
-            .consumeOverlayPointer(),
-    ) {
-        Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 10.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                FText("Sources", style = Fluent.type.subtitle, color = Color.White, maxLines = 1)
-                FText("${items.size} found" + if (s.loadingMore) "  ·  still looking" else "", style = Fluent.type.caption, color = Color(0x99FFFFFF), maxLines = 1)
-            }
-            IconButton(Icons.Refresh, { onClose(); s.reloadSources() }, tooltip = "Reload sources: look for them again", tint = Color.White)
-            IconButton(Icons.Close, onClose, tooltip = "Close", tint = Color.White)
-        }
-        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f, fill = false).smoothWheel(listState).padding(bottom = 8.dp)) {
-            if (items.isEmpty()) item { FText("Nothing yet…", Modifier.padding(horizontal = 18.dp, vertical = 12.dp), style = Fluent.type.caption, color = Color(0x99FFFFFF)) }
-            itemsIndexed(keyedItems, key = { _, (k, _) -> k }) { _, (_, src) ->
-                val source = rememberInteraction()
-                val hovered by source.collectIsHoveredAsState()
-                val rowShape = RoundedCornerShape(10.dp)
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(rowShape)
-                        .background(if (src.current) Color(0x26FFFFFF) else if (hovered) Color(0x14FFFFFF) else Color.Transparent, rowShape)
-                        .fluentClickable(source, true, rowShape, Role.Button) { s.selectSource(src.link) }.padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        FText(src.name.lineSequence().first(), style = Fluent.type.bodyStrong, color = Color.White, maxLines = 1)
-                        if (src.quality.isNotBlank() || src.nonSeekable) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                if (src.quality.isNotBlank()) FText(src.quality, style = Fluent.type.caption, color = Color(0xB3FFFFFF), maxLines = 1)
-                                if (src.nonSeekable) InfoChip(
-                                    com.lagradost.desktop.net.SourceSeekability.LABEL,
-                                    caution = true,
-                                    tooltip = com.lagradost.desktop.net.SourceSeekability.TOOLTIP,
-                                )
-                            }
-                        }
-                    }
-                    if (src.current) FText(if (s.startingSource) "Starting…" else "Playing", style = Fluent.type.caption, color = Fluent.colors.accentText, maxLines = 1)
-                    else Icon(Icons.Play, size = 12.dp, tint = Color(0x80FFFFFF))
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier) {
+        val panelWidth = (maxWidth * 0.48f).coerceIn(330.dp, 500.dp)
+        val panelMaxHeight = (maxHeight - 16.dp).coerceIn(320.dp, 680.dp)
+        Column(
+            Modifier.width(panelWidth).heightIn(max = panelMaxHeight)
+                .clip(shape).background(Color(0xF2121316), shape)
+                .border(1.dp, PlayerSurfaceBorder, shape)
+                .consumeOverlayPointer(),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    FText("Sources", style = Fluent.type.subtitle, color = Color.White, maxLines = 1)
+                    FText(
+                        "$itemsCount found" + if (s.loadingMore) "  ·  still looking" else "",
+                        style = Fluent.type.caption,
+                        color = Color(0x99FFFFFF),
+                        maxLines = 1,
+                    )
                 }
+                IconButton(Icons.Refresh, { onClose(); s.reloadSources() }, tooltip = "Reload sources: look for them again", tint = Color.White)
+                IconButton(Icons.Close, onClose, tooltip = "Close", tint = Color.White)
             }
+            SourcesBrowser(
+                s = s,
+                showLiveStats = false,
+                onCloseAfterPick = onClose,
+                onSearchOpen = onSearchOpen,
+                modifier = Modifier.weight(1f, fill = false),
+            )
         }
     }
 }
