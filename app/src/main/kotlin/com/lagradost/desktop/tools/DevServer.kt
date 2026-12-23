@@ -1811,12 +1811,14 @@ object DevServer {
                     q["anime4k"]?.let { v -> a.upscaler = if (v == "true") com.lagradost.desktop.ui.fluent.Upscaler.Anime4kA else com.lagradost.desktop.ui.fluent.Upscaler.Off }
                     q["upscaler"]?.let { v -> a.upscaler = com.lagradost.desktop.ui.fluent.Upscaler.entries.firstOrNull { it.name.equals(v, true) } ?: com.lagradost.desktop.ui.fluent.Upscaler.Off }
                     q["blend"]?.let { v -> com.lagradost.desktop.ui.screens.player.blendDebug = v }
-                    // &theme=midnight (a theme id), &glow=false, &mode=Light|Dark|System
+                    // &theme=midnight (a theme id), &glow=false, &mode=Light|Dark|System, &rawtitles=true|false, &autoplaytrailers=true|false
                     q["theme"]?.let { v -> a.theme = v }
                     q["glow"]?.let { v -> a.themeGlow = v == "true" }
+                    q["rawtitles"]?.let { v -> a.showRawTitles = v == "true" }
+                    q["autoplaytrailers"]?.let { v -> a.autoPlayTrailers = v == "true" }
                     q["mode"]?.let { v -> com.lagradost.desktop.ui.fluent.FluentSettings.themeMode = com.lagradost.desktop.ui.fluent.ThemeMode.valueOf(v) }
                 }
-                ok(ex, "nav=${a.navPosition} style=${a.navStyle} radius=${a.cornerRadius} backdrop=${a.backdrop} player=${a.playerStyle} scale=${a.uiScale}")
+                ok(ex, "nav=${a.navPosition} style=${a.navStyle} radius=${a.cornerRadius} backdrop=${a.backdrop} player=${a.playerStyle} scale=${a.uiScale} rawTitles=${a.showRawTitles} autoPlayTrailers=${a.autoPlayTrailers}")
             }
             "/upscaler" -> {
                 // dev: the player's Upscaling menu: /upscaler?mode=Fsr (Off, Sharp, Quality, Fsr, Anime4kA, Anime4kB, Anime4kC, Anime4kAHq); the same as a click there

@@ -1931,31 +1931,38 @@ internal fun LoadingOverlay(
     // the last words stay while the screen fades out
     val lastText = remember { arrayOf("") }
     s.loadingText?.let { lastText[0] = it }
+    // The loading overlay always sits on a dark player backdrop even in Light mode
+    val darkColors = com.lagradost.desktop.ui.fluent.LocalFluentDarkColors.current ?: Fluent.colors
+    androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.fluent.LocalFluentColors provides darkColors) {
     Box(
         // the page colour of the theme, as every other page (a blue-grey gradient used to show here)
         Modifier.fillMaxSize().background(playerPageColor()).consumeOverlayPointer(),
     ) {
         ScreenArt(s, response, { appear.value }, onCompose = onArtCompose)
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        val overlayWidth = maxWidth
+        val split = overlayWidth >= 780.dp
+        val splitPanelWidth = (overlayWidth * 0.44f).coerceIn(320.dp, 490.dp)
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
         // The title and the line keep their place whatever comes and goes under them (the source's name, the count, the countdown, the buttons): in one
         // centred column every row that appeared or left moved the whole screen up or down by half its height, several times while a video
         // started, which read as the screen shaking. The upper part ends at a fixed height of the screen; the rest hangs under it.
         SteadySplit(
-            Modifier.widthIn(max = 640.dp).padding(horizontal = 32.dp)
+            Modifier.widthIn(max = 640.dp).padding(horizontal = if (showList && split) 20.dp else 32.dp)
                 .graphicsLayer { alpha = appear.value; translationY = (1f - appear.value) * 18.dp.toPx() },
         ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             // the logo's room is kept from the start (the name in letters is lower than the logo that replaces it), and the name is not put up
             // for the moment the logo is still being asked for: name, then logo, then the same again in the controls window was a flicker of its own
             com.lagradost.desktop.ui.fluent.TitleMark(logo, headers, s.title, 104.dp, 440.dp, Modifier.heightIn(min = 104.dp), centered = true) {
-                if (logoState.answered || nameShown)
-                FText(s.title, style = Fluent.type.titleLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Black, fontSize = 40.sp, lineHeight = 46.sp, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), Offset(0f, 2f), 16f)), color = Color.White, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                if (Appearance.showRawTitles || logoState.answered || nameShown)
+                FText(s.title, style = Fluent.type.titleLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Black, fontSize = 40.sp, lineHeight = 46.sp, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), Offset(0f, 2f), 16f)), color = Color.White, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center, translate = false)
             }
             s.episodeLabel?.let { FText(it, style = Fluent.type.bodyStrong.copy(fontSize = 17.sp), color = Color.White, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
             if (facts.isNotBlank()) FText(facts, style = Fluent.type.bodyStrong.copy(fontSize = 13.sp), color = Color(0xCCFFFFFF), maxLines = 1)
             Box(Modifier.height(8.dp))
-            ProgressBar(null, Modifier.width(360.dp), height = 3.dp)
+            ProgressBar(null, Modifier.widthIn(max = 360.dp).fillMaxWidth(0.75f), height = 3.dp)
         }
         Column(verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             FText(s.loadingText ?: lastText[0], color = Color(0xCCFFFFFF), maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
@@ -1966,7 +1973,7 @@ internal fun LoadingOverlay(
             }
             // which source is being started, and how far down the list it is
             if (s.startingSource) {
-                s.sourceName?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { FText(it, color = Color(0xB3FFFFFF), maxLines = 1) }
+                s.sourceName?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { FText(it, color = Color(0xB3FFFFFF), maxLines = 1, translate = false) }
                 s.sourcePosition?.let { FText(it, color = Color(0x99FFFFFF), style = Fluent.type.caption) }
                 LoadingWaitLabel(s.sourceStartedAt)
             }
@@ -1976,7 +1983,11 @@ internal fun LoadingOverlay(
             if (s.linksFound > 0 && !countSaid) {
                 LoadingSourcesCountLabel(s.linksFound, autoPlaying, s.autoPlayAt, s.loadingMore)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 when {
                     // a source is starting: it can be skipped instead of waiting for it to give up
                     s.startingSource -> if (s.hasNextMirror) Button("Try next source", { s.skipStartingSource() }, kind = ButtonKind.Accent, icon = Icons.Next)
@@ -1990,8 +2001,24 @@ internal fun LoadingOverlay(
         }
         }
         }
-        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp, top = 28.dp, bottom = 28.dp), onSearchOpen = onSearchOpen)
+        if (showList && split) SourcesPanel(s, { setShowList(false) }, panelWidth = splitPanelWidth, modifier = Modifier.padding(end = 24.dp, top = 24.dp, bottom = 24.dp), onSearchOpen = onSearchOpen)
         }
+        if (showList && !split) {
+            Box(
+                Modifier.fillMaxSize().background(Color(0xD9000000)).consumeOverlayPointer(),
+                contentAlignment = Alignment.Center,
+            ) {
+                SourcesPanel(
+                    s,
+                    { setShowList(false) },
+                    panelWidth = (overlayWidth - 32.dp).coerceIn(280.dp, 500.dp),
+                    modifier = Modifier.padding(16.dp),
+                    onSearchOpen = onSearchOpen,
+                )
+            }
+        }
+        }
+    }
     }
 }
 
@@ -2072,22 +2099,32 @@ internal fun FailureOverlay(
     val response = remember(s.title, s.episodeVersion) { s.titleResponse }
     val appear = remember { androidx.compose.animation.core.Animatable(0f) }
     LaunchedEffect(Unit) { appear.animateTo(1f, tween(com.lagradost.desktop.ui.fluent.FluentMotion.ms(300), easing = androidx.compose.animation.core.FastOutSlowInEasing)) }
+    val darkColors = com.lagradost.desktop.ui.fluent.LocalFluentDarkColors.current ?: Fluent.colors
+    androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.fluent.LocalFluentColors provides darkColors) {
     Box(Modifier.fillMaxSize().background(playerPageColor()).consumeOverlayPointer()) {
         ScreenArt(s, response, { appear.value }, onCompose = onArtCompose)
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        val overlayWidth = maxWidth
+        val split = overlayWidth >= 780.dp
+        val splitPanelWidth = (overlayWidth * 0.44f).coerceIn(320.dp, 490.dp)
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
         Column(
             verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.widthIn(max = 640.dp).padding(horizontal = 32.dp).graphicsLayer { alpha = appear.value; translationY = (1f - appear.value) * 14.dp.toPx() },
+            modifier = Modifier.widthIn(max = 640.dp).padding(horizontal = if (showList && split) 20.dp else 32.dp).graphicsLayer { alpha = appear.value; translationY = (1f - appear.value) * 14.dp.toPx() },
         ) {
             // Light mode's caution colour is a dark amber made for a light page: on the player's dark screen it is a bright one
             Box(Modifier.size(52.dp).background(Color(0x26FFFFFF), CircleShape), contentAlignment = Alignment.Center) {
                 Icon(Icons.Warning, size = 24.dp, tint = if (Fluent.colors.dark) Fluent.colors.caution else Color(0xFFFFB84D))
             }
-            FText(s.title, style = Fluent.type.bodyStrong.copy(fontSize = 15.sp), color = Color(0xCCFFFFFF), maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            FText(s.title, style = Fluent.type.bodyStrong.copy(fontSize = 15.sp), color = Color(0xCCFFFFFF), maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center, translate = false)
             FText("This video could not be played", style = Fluent.type.titleLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, fontSize = 32.sp, lineHeight = 38.sp), color = Color.White, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             FText(s.failure ?: "", color = Color(0xCCFFFFFF), maxLines = 5, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (s.hasNextMirror) Button("Try next source", { s.nextMirror() }, kind = ButtonKind.Accent, icon = Icons.Next)
                 Button("Reload sources", { s.reloadSources() }, icon = Icons.Refresh)
                 if (s.linksFound > 0) Button(if (showList) "Hide sources" else "Show sources (${s.linksFound})", { val next = !showList; setShowList(next); if (next) s.holdAutoPlay() }, icon = Icons.Link)
@@ -2095,8 +2132,24 @@ internal fun FailureOverlay(
             }
         }
         }
-        if (showList) SourcesPanel(s, { setShowList(false) }, Modifier.padding(end = 28.dp, top = 28.dp, bottom = 28.dp), onSearchOpen = onSearchOpen)
+        if (showList && split) SourcesPanel(s, { setShowList(false) }, panelWidth = splitPanelWidth, modifier = Modifier.padding(end = 24.dp, top = 24.dp, bottom = 24.dp), onSearchOpen = onSearchOpen)
         }
+        if (showList && !split) {
+            Box(
+                Modifier.fillMaxSize().background(Color(0xD9000000)).consumeOverlayPointer(),
+                contentAlignment = Alignment.Center,
+            ) {
+                SourcesPanel(
+                    s,
+                    { setShowList(false) },
+                    panelWidth = (overlayWidth - 32.dp).coerceIn(280.dp, 500.dp),
+                    modifier = Modifier.padding(16.dp),
+                    onSearchOpen = onSearchOpen,
+                )
+            }
+        }
+        }
+    }
     }
 }
 
@@ -2106,15 +2159,22 @@ internal fun SourcesPanel(
     s: PlayerSession,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    panelWidth: Dp? = null,
     onSearchOpen: (Boolean) -> Unit = {},
 ) {
     val itemsCount = remember(s.sourcesVersion) { s.sources().count { it.usable || it.current } }
     val shape = RoundedCornerShape(18.dp)
+    val darkColors = com.lagradost.desktop.ui.fluent.LocalFluentDarkColors.current ?: Fluent.colors
+    val rtlDir = if (com.lagradost.desktop.i18n.Tr.rtl) androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr
+    androidx.compose.runtime.CompositionLocalProvider(
+        com.lagradost.desktop.ui.fluent.LocalFluentColors provides darkColors,
+        androidx.compose.ui.platform.LocalLayoutDirection provides rtlDir,
+    ) {
     androidx.compose.foundation.layout.BoxWithConstraints(modifier) {
-        val panelWidth = (maxWidth * 0.48f).coerceIn(330.dp, 500.dp)
-        val panelMaxHeight = (maxHeight - 16.dp).coerceIn(320.dp, 680.dp)
+        val resolvedWidth = panelWidth ?: (maxWidth * 0.44f).coerceIn(320.dp, 490.dp)
+        val panelMaxHeight = (maxHeight - 16.dp).coerceIn(300.dp, 680.dp)
         Column(
-            Modifier.width(panelWidth).heightIn(max = panelMaxHeight)
+            Modifier.width(resolvedWidth).heightIn(max = panelMaxHeight)
                 .clip(shape).background(Color(0xF2121316), shape)
                 .border(1.dp, PlayerSurfaceBorder, shape)
                 .consumeOverlayPointer(),
@@ -2143,6 +2203,7 @@ internal fun SourcesPanel(
                 modifier = Modifier.weight(1f, fill = false),
             )
         }
+    }
     }
 }
 

@@ -149,7 +149,20 @@ fun SkinPosterCard(
             }
             Box(Modifier.height(8.dp))
             // under the pointer the title is on the card itself (which has grown over this line)
-            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.caption.copy(fontSize = 12.5.sp), color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 1.dp).then(fadeTitle))
+            val rawTitles = Appearance.showRawTitles
+            if (item.name.isNotBlank()) {
+                val titleLabel = @Composable {
+                    FText(
+                        item.name,
+                        style = Fluent.type.caption.copy(fontSize = 12.5.sp),
+                        color = c.textSecondary,
+                        maxLines = if (rawTitles) 2 else 1,
+                        modifier = Modifier.padding(horizontal = 1.dp).then(fadeTitle),
+                        translate = false,
+                    )
+                }
+                if (rawTitles) Tooltip(item.name, translate = false) { titleLabel() } else titleLabel()
+            }
             val sub = subtitle ?: if (showType) typeLabel(item.type) else null
             if (sub != null) FText(sub, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1, modifier = Modifier.padding(horizontal = 1.dp))
         }
@@ -171,7 +184,7 @@ private fun InfoPanel(item: SearchResponse, width: Dp?, owned: Boolean, saved: B
                 Box(Modifier.weight(1f))
                 SkinCircleButton(Icons.ChevronDown, "More Info", onOpen, size = 30.dp)
             }
-            FText(item.name, style = Fluent.type.bodyStrong.copy(fontSize = 13.sp, lineHeight = 17.sp), color = Color.White, maxLines = 2)
+            FText(item.name, style = Fluent.type.bodyStrong.copy(fontSize = 13.sp, lineHeight = 17.sp), color = Color.White, maxLines = if (Appearance.showRawTitles) 3 else 2, translate = false)
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                 matchText(item.score)?.let { FText(it, style = Fluent.type.caption.copy(fontWeight = FontWeight.Bold, fontSize = 11.sp), color = MatchGreen, maxLines = 1, softWrap = false) }
                 val facts = listOfNotNull(CardLibrary.yearOf(item)?.toString(), typeLabel(item.type)).joinToString("  ·  ")

@@ -14,15 +14,19 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import com.lagradost.desktop.ui.components.RemoteImage
 
-/** Show the title immediately. Swap it for the logo only once the image is decoded. */
+/** Show the title immediately. Swap it for the logo only once the image is decoded (skipped when [preferText] is on). */
 @Composable
 fun TitleMark(
     logo: String?, headers: Map<String, String>?, title: String, logoHeight: Dp, logoMaxWidth: Dp,
-    modifier: Modifier = Modifier, centered: Boolean = false, text: @Composable () -> Unit,
+    modifier: Modifier = Modifier, centered: Boolean = false, preferText: Boolean = Appearance.showRawTitles, text: @Composable () -> Unit,
 ) {
+    if (preferText || logo == null) {
+        Box(modifier, contentAlignment = if (centered) Alignment.Center else Alignment.CenterStart) { text() }
+        return
+    }
     var loaded by remember(logo, headers) { mutableStateOf(false) }
     Box(modifier, contentAlignment = if (centered) Alignment.Center else Alignment.CenterStart) {
-        if (logo != null) RemoteImage(
+        RemoteImage(
             logo, headers, title, Modifier.height(logoHeight).widthIn(max = logoMaxWidth), ContentScale.Fit,
             alignment = if (centered) Alignment.Center else Alignment.CenterStart, onSize = { _, _ -> loaded = true },
         )

@@ -158,9 +158,13 @@ internal fun SourcesBrowser(
     )
 
     // The player surface is always dark even when the app uses Light mode: provide the matching dark Fluent palette
-    // so TextBox placeholders, borders, and accentText stay legible on the dark overlay.
+    // and RTL layout direction so Arabic/RTL sources lists read naturally and Light-mode controls stay legible.
     val darkColors = LocalFluentDarkColors.current ?: Fluent.colors
-    CompositionLocalProvider(LocalFluentColors provides darkColors) {
+    val rtlDir = if (com.lagradost.desktop.i18n.Tr.rtl) androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr
+    CompositionLocalProvider(
+        LocalFluentColors provides darkColors,
+        androidx.compose.ui.platform.LocalLayoutDirection provides rtlDir,
+    ) {
     Column(modifier.fillMaxWidth()) {
         // 1. Live active stream technical breakdown (in-player only)
         liveStats?.let { stats ->
@@ -368,6 +372,7 @@ private fun LiveMediaStatsCard(stats: LiveMediaStats, modifier: Modifier = Modif
                     color = Color(0x99FFFFFF),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    translate = false,
                 )
             } ?: Box(Modifier.weight(1f))
             stats.hwdec?.let { hw ->
@@ -493,6 +498,7 @@ private fun StreamSourceCard(
                         color = Color.White,
                         maxLines = if (expanded) 6 else 2,
                         overflow = TextOverflow.Ellipsis,
+                        translate = false,
                     )
                 }
                 val subline = listOfNotNull(
@@ -567,7 +573,7 @@ private fun StreamSourceCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (src.name != parsed.title) {
-                    FText(src.name, style = Fluent.type.caption, color = Color(0xCCFFFFFF))
+                    FText(src.name, style = Fluent.type.caption, color = Color(0xCCFFFFFF), translate = false)
                 }
                 link?.takeIf(ExternalPlayers::mpvCanPlay)?.let { extLink ->
                     FlowRow(

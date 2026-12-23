@@ -210,7 +210,7 @@ fun DetailsScreen(entry: Entry, route: Route.Details) {
         when (val res = page) {
             null, is Resource.Loading -> LoadingPage(route, reload)
             is Resource.Failure -> FailurePage(route, res.errorString, reload)
-            is Resource.Success -> DetailsContent(vm, sync, route, res.value)
+            is Resource.Success -> DetailsContent(entry, vm, sync, route, res.value)
         }
         links?.let { LinkLoadingCard(it.linksLoaded, it.subsLoaded, { vm.skipLoading() }, { vm.cancelLinks() }) }
     }
@@ -541,7 +541,7 @@ private fun DetailsScrollTopBarOverlay(listState: androidx.compose.foundation.la
 }
 
 @Composable
-private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Route.Details, d: ResultData) {
+private fun DetailsContent(entry: Entry, vm: ResultViewModel2, sync: SyncViewModel, route: Route.Details, d: ResultData) {
     val c = Fluent.colors
     val episodes by vm.episodes.observeAsState()
     val movie by vm.movie.observeAsState()
@@ -571,9 +571,38 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
     }
     // the extension's own artwork wins; TMDB fills what it did not send
     val shownData = remember(d, tmdb) { tmdb?.let { t -> d.copy(logoUrl = d.logoUrl ?: t.logo, backgroundPosterUrl = d.backgroundPosterUrl?.takeIf { it != d.posterImage } ?: t.backdrop ?: d.backgroundPosterUrl, posterImage = d.posterImage ?: t.poster) } ?: d }
-    // Settings > Player > Show trailers also decides whether TMDB's trailer is offered
+    // Settings > Appearance > Title pages > Show trailers also decides whether trailers are offered
     val showTrailers = remember { PreferenceManager.getDefaultSharedPreferences(DesktopBootstrap.activity).getBoolean(DesktopBootstrap.activity.getString(R.string.show_trailers_key), true) }
-    val tmdbTrailer = tmdb?.trailerKey?.takeIf { showTrailers }?.let { "https://www.youtube.com/watch?v=$it" }
+    val preferredTrailerLang = remember(com.lagradost.desktop.i18n.Tr.code, com.lagradost.cloudstream3.ui.player.CS3IPlayer.preferredAudioTrackLanguage) {
+        com.lagradost.desktop.tmdb.Tmdb.preferredTrailerLanguage()
+    }
+    val extensionTrailerUrls = remember(trailers) { trailers.orEmpty().flatMap { t -> t.mirros.map { it.second } }.distinct() }
+    val resolvedTrailers by com.lagradost.desktop.core.produceEntryState(
+        "details:trailers",
+        com.lagradost.desktop.tmdb.ResolvedTrailers(),
+        route.url,
+        tmdb?.id,
+        preferredTrailerLang,
+        showTrailers,
+        extensionTrailerUrls,
+    ) {
+        if (!showTrailers || isLive) {
+            value = com.lagradost.desktop.tmdb.ResolvedTrailers()
+            return@produceEntryState
+        }
+        val res = orNullUnlessCancelled {
+            com.lagradost.desktop.tmdb.TrailerResolver.resolve(
+                title = d.title,
+                year = d.yearText.str()?.take(4)?.toIntOrNull(),
+                tmdb = tmdb,
+                preferredLang = preferredTrailerLang,
+                preferredRegion = com.lagradost.desktop.tmdb.Tmdb.region,
+                extensionUrls = extensionTrailerUrls,
+            )
+        } ?: com.lagradost.desktop.tmdb.ResolvedTrailers()
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        value = res
+    }
     val tmdbLinks = tmdb?.let { t -> listOfNotNull(t.imdbId?.let { "IMDb" to "https://www.imdb.com/title/$it/" }, "TMDB" to "https://www.themoviedb.org/${if (t.isMovie) "movie" else "tv"}/${t.id}") }.orEmpty()
     val animeDetails by com.lagradost.desktop.core.produceEntryState("details:animeDetails", AnimeRelations.Details(), route.url, isAnime) {
         val loaded = if (isAnime && com.lagradost.desktop.ui.fluent.Appearance.tmdbEnabled) {
@@ -651,9 +680,26 @@ private fun DetailsContent(vm: ResultViewModel2, sync: SyncViewModel, route: Rou
 
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize().smoothWheel(listState), contentPadding = PaddingValues(bottom = 48.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current)) {
             item(key = "header", contentType = "header") {
-                Header(vm, shownData, route, wide, headerHeight, watch, favorite, subscribed, resume?.result ?: (movie as? Resource.Success)?.value?.second ?: firstToPlay((episodes as? Resource.Success)?.value.orEmpty()), resume?.progress?.progressLeft.str(), trailers.orEmpty().isNotEmpty() || tmdbTrailer != null, (trailers.orEmpty().flatMap { t -> t.mirros.map { it.second } } + listOfNotNull(tmdbTrailer)).distinct(), tmdbLinks, tmdb,
+                Header(
+                    entry = entry,
+                    vm = vm,
+                    d = shownData,
+                    route = route,
+                    wide = wide,
+                    height = headerHeight,
+                    watch = watch,
+                    favorite = favorite,
+                    subscribed = subscribed,
+                    playEpisode = resume?.result ?: (movie as? Resource.Success)?.value?.second ?: firstToPlay((episodes as? Resource.Success)?.value.orEmpty()),
+                    resumeText = resume?.progress?.progressLeft.str(),
+                    showTrailers = showTrailers,
+                    preferredTrailerLang = preferredTrailerLang,
+                    resolvedTrailers = resolvedTrailers,
+                    links = tmdbLinks,
+                    tmdb = tmdb,
                     scroll = { if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else Float.MAX_VALUE },
-                    filmLike = (episodes as? Resource.Success)?.value?.size == 1 && seasons.orEmpty().size <= 1 && shownData.onGoingText.str()?.contains("ongoing", true) != true)
+                    filmLike = (episodes as? Resource.Success)?.value?.size == 1 && seasons.orEmpty().size <= 1 && shownData.onGoingText.str()?.contains("ongoing", true) != true,
+                )
             }
             item(key = "trackers", contentType = "trackers") { TrackerCard(sync) }
             if (tabs.isNotEmpty()) item(key = "tabs", contentType = "tabs") {
@@ -909,6 +955,7 @@ internal fun DetailsBackdrop(
 
 @Composable
 private fun Header(
+    entry: Entry,
     vm: ResultViewModel2,
     d: ResultData,
     route: Route.Details,
@@ -919,8 +966,9 @@ private fun Header(
     subscribed: Boolean?,
     playEpisode: ResultEpisode?,
     resumeText: String?,
-    hasTrailer: Boolean,
-    trailerUrls: List<String>,
+    showTrailers: Boolean,
+    preferredTrailerLang: String,
+    resolvedTrailers: com.lagradost.desktop.tmdb.ResolvedTrailers,
     links: List<Pair<String, String>>,
     tmdb: com.lagradost.desktop.tmdb.TmdbInfo?,
     scroll: () -> Float = { 0f },
@@ -939,6 +987,104 @@ private fun Header(
     val backdrop = if ((enlarged > SOFT_BACKDROP_SCALE || ownSize.height > ownSize.width) && tmdbWide != null) tmdbWide else own
     val poster = d.posterImage
     com.lagradost.desktop.ui.shell.AmbientArtwork(backdrop ?: poster, d.posterHeaders)
+
+    // Inline / background trailer preview state
+    var selectedAudioKind by remember(route.url, resolvedTrailers.localized != null) {
+        mutableStateOf(
+            if (resolvedTrailers.localized != null) com.lagradost.desktop.tmdb.TrailerAudioKind.Localized
+            else com.lagradost.desktop.tmdb.TrailerAudioKind.Original,
+        )
+    }
+    var multiAudioDetected by remember(route.url) { mutableStateOf(false) }
+    val canSwitchAudio = resolvedTrailers.hasBothVersions || multiAudioDetected
+    val activeCandidate = resolvedTrailers.forKind(selectedAudioKind)
+    val autoPlayAllowed = com.lagradost.desktop.tmdb.HeaderTrailerPolicy.shouldAutoPlay(
+        showTrailers = showTrailers,
+        autoPlayPref = com.lagradost.desktop.ui.fluent.Appearance.autoPlayTrailers,
+        lowEndActive = com.lagradost.desktop.ui.fluent.Appearance.light,
+        motion = com.lagradost.desktop.ui.fluent.Appearance.motion,
+    )
+    val isTopScreen = Navigator.current === entry
+    val minimized = com.lagradost.desktop.ui.DesktopUiHost.windowState?.isMinimized == true
+    var trailerPlayer by remember(entry.id) { mutableStateOf<HeaderTrailerPlayer?>(null) }
+    var cachedTrailerLinks by remember(entry.id) { mutableStateOf<Pair<String, List<com.lagradost.cloudstream3.utils.ExtractorLink>>?>(null) }
+
+    fun stopPreview() {
+        trailerPlayer?.close()
+        trailerPlayer = null
+    }
+
+    DisposableEffect(entry.id) {
+        onDispose { stopPreview() }
+    }
+
+    LaunchedEffect(isTopScreen, autoPlayAllowed) {
+        if (!isTopScreen || !autoPlayAllowed) stopPreview()
+    }
+
+    val headerScrolledOut by remember {
+        derivedStateOf {
+            val h = place.height.toFloat()
+            h > 0f && scroll() > h * 0.55f
+        }
+    }
+    LaunchedEffect(trailerPlayer, minimized, headerScrolledOut) {
+        trailerPlayer?.updatePaused(minimized || headerScrolledOut)
+    }
+
+    var previewFallbackIdx by remember(entry.id, activeCandidate?.url, selectedAudioKind) { mutableStateOf(0) }
+    val previewUrls = remember(resolvedTrailers, selectedAudioKind) { resolvedTrailers.urlsForKind(selectedAudioKind) }
+    LaunchedEffect(trailerPlayer?.failed, previewUrls.size) {
+        if (trailerPlayer?.failed == true && previewFallbackIdx + 1 < minOf(previewUrls.size, 3)) {
+            stopPreview()
+            previewFallbackIdx++
+        }
+    }
+
+    LaunchedEffect(entry.id, autoPlayAllowed, isTopScreen, activeCandidate?.url, selectedAudioKind, preferredTrailerLang, previewFallbackIdx) {
+        if (!autoPlayAllowed || !isTopScreen || activeCandidate == null || !HeaderTrailerPlayer.isAvailable()) return@LaunchedEffect
+        val remainingUrls = previewUrls.drop(previewFallbackIdx)
+        if (remainingUrls.isEmpty()) return@LaunchedEffect
+        // Respectful settle delay on initial page entry so fast browsing never spawns libmpv
+        if (trailerPlayer == null && previewFallbackIdx == 0) kotlinx.coroutines.delay(1100)
+        if (Navigator.current !== entry) return@LaunchedEffect
+        val preferOriginal = selectedAudioKind == com.lagradost.desktop.tmdb.TrailerAudioKind.Original
+        val extracted = extractTrailerStreams(
+            urls = remainingUrls,
+            preferredAudioLang = preferredTrailerLang,
+            preferOriginal = preferOriginal,
+        )
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (extracted.hasLocalizedAudio && extracted.hasOriginalAudio) multiAudioDetected = true
+        if (extracted.links.isEmpty()) return@LaunchedEffect
+        val key = "${activeCandidate.url}|$selectedAudioKind"
+        cachedTrailerLinks = key to extracted.links
+        if (Navigator.current !== entry) return@LaunchedEffect
+        // Prefer <= 720p H.264 for lightweight background header playback while keeping 1080p for Fullscreen handoff
+        val previewLink = extracted.links
+            .filter { it.quality in 1..720 }
+            .sortedWith(compareByDescending<com.lagradost.cloudstream3.utils.ExtractorLink> { it.quality }.thenByDescending { it.name.contains("H264") })
+            .firstOrNull() ?: extracted.links.first()
+        val player = trailerPlayer?.takeIf { !it.failed } ?: HeaderTrailerPlayer().also { trailerPlayer = it }
+        player.load(previewLink, startMuted = player.muted)
+    }
+
+    val openTrailerFullscreen = {
+        stopPreview()
+        val preferOriginal = selectedAudioKind == com.lagradost.desktop.tmdb.TrailerAudioKind.Original
+        val cacheKey = activeCandidate?.let { "${it.url}|$selectedAudioKind" }
+        val preloaded = cachedTrailerLinks?.takeIf { it.first == cacheKey }?.second
+        if (!preloaded.isNullOrEmpty()) {
+            Navigator.go(Route.Player(com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator(preloaded, emptyList()), 0, null))
+        } else {
+            playTrailer(
+                urls = resolvedTrailers.urlsForKind(selectedAudioKind),
+                preferredAudioLang = preferredTrailerLang,
+                preferOriginal = preferOriginal,
+            )
+        }
+    }
+
     Box(Modifier.fillMaxWidth().height(height)) {
         // the artwork is the page: it runs edge to edge and fades out into the page at the bottom
         Box(
@@ -965,6 +1111,9 @@ private fun Header(
                     )
                 }
             }
+            trailerPlayer?.takeIf { !it.failed }?.let { tp ->
+                HeaderTrailerVideoLayer(tp, Modifier.fillMaxSize())
+            }
             Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Fluent.colors.artScrim.copy(alpha = 0.94f), 0.45f to Fluent.colors.artScrim.copy(alpha = 0.55f), 0.8f to Fluent.colors.artScrim.copy(alpha = 0.1f), 1f to Color.Transparent)))
             Box(Modifier.fillMaxWidth().height(120.dp).background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))))
         }
@@ -976,7 +1125,7 @@ private fun Header(
                 .background(Color(0x8C000000), RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 6.dp), horizontalAlignment = Alignment.End) {
                 val shade = androidx.compose.ui.graphics.Shadow(Color(0xB3000000), androidx.compose.ui.geometry.Offset(0f, 1f), 10f)
                 FText("SOURCE", style = Fluent.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, letterSpacing = 1.4.sp, shadow = shade), color = Color(0xB3FFFFFF), maxLines = 1)
-                FText(api, style = Fluent.type.bodyStrong.copy(shadow = shade), color = Color.White, maxLines = 1)
+                FText(api, style = Fluent.type.bodyStrong.copy(shadow = shade), color = Color.White, maxLines = 1, translate = false)
             }
         }
 
@@ -985,20 +1134,59 @@ private fun Header(
         if (showUpNext && playEpisode != null) {
             UpNextCard(vm, playEpisode, playEpisode.poster ?: backdrop ?: poster, d.posterHeaders, Modifier.align(Alignment.BottomEnd).padding(end = gutter, bottom = 34.dp).graphicsLayer { alpha = (1f - scroll() / (height.toPx() * 0.4f)).coerceIn(0f, 1f) })
         }
+
+        // Header trailer controls: Dubbed/Original switch (when both versions exist) + Mute/Unmute + Fullscreen handoff
+        val previewReady = trailerPlayer?.let { it.hasFirstFrame && !it.failed } == true
+        if (showTrailers && (previewReady || canSwitchAudio)) {
+            val controlsMod = if (wide) {
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(end = gutter, bottom = if (showUpNext) 136.dp else 34.dp)
+                    .graphicsLayer { alpha = (1f - scroll() / (height.toPx() * 0.4f)).coerceIn(0f, 1f) }
+            } else {
+                Modifier.align(Alignment.TopEnd)
+                    .padding(top = com.lagradost.desktop.ui.shell.TopBarHeight + 70.dp, end = 30.dp)
+                    .graphicsLayer { alpha = (1f - scroll() / (height.toPx() * 0.4f)).coerceIn(0f, 1f) }
+            }
+            HeaderTrailerControls(
+                previewReady = previewReady,
+                muted = trailerPlayer?.muted ?: true,
+                onToggleMute = { trailerPlayer?.let { it.updateMuted(!it.muted) } },
+                onFullscreen = openTrailerFullscreen,
+                canSwitchAudio = canSwitchAudio,
+                selectedKind = selectedAudioKind,
+                localizedLabel = com.lagradost.desktop.tmdb.TrailerResolver.languageDisplayName(resolvedTrailers.localized?.language ?: preferredTrailerLang) ?: "Dubbed",
+                onSelectKind = { selectedAudioKind = it },
+                modifier = controlsMod,
+            )
+        }
+
         Column(
             Modifier.align(Alignment.BottomStart).padding(start = gutter, end = if (showUpNext) gutter + UpNextWidth + 32.dp else gutter, bottom = 30.dp).widthIn(max = 820.dp)
                 .graphicsLayer { val s = scroll().coerceAtMost(height.toPx()); translationY = s * 0.18f; alpha = (1f - s / (height.toPx() * 0.55f)).coerceIn(0f, 1f) },
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            val rawTitles = com.lagradost.desktop.ui.fluent.Appearance.showRawTitles
             com.lagradost.desktop.ui.fluent.TitleMark(d.logoUrl, d.posterHeaders, d.title, 132.dp, 560.dp) {
-                FText(d.title, style = Fluent.type.titleLarge.copy(fontSize = 54.sp, lineHeight = 60.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Black, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), androidx.compose.ui.geometry.Offset(0f, 2f), 16f)), color = Color.White, maxLines = 3)
+                FText(
+                    d.title,
+                    style = Fluent.type.titleLarge.copy(
+                        fontSize = if (rawTitles) 44.sp else 54.sp,
+                        lineHeight = if (rawTitles) 50.sp else 60.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Black,
+                        shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), androidx.compose.ui.geometry.Offset(0f, 2f), 16f),
+                    ),
+                    color = Color.White,
+                    maxLines = 3,
+                    translate = false,
+                )
             }
-            rawSiteTitleSubtitle(route.name, d.title, d.logoUrl)?.let { raw ->
+            rawSiteTitleSubtitle(route.name, d.title, d.logoUrl, rawTitles)?.let { raw ->
                 FText(
                     raw,
                     style = Fluent.type.body.copy(shadow = androidx.compose.ui.graphics.Shadow(Color(0xB3000000), androidx.compose.ui.geometry.Offset(0f, 1f), 8f)),
                     color = Color(0xCCFFFFFF),
                     maxLines = 2,
+                    translate = false,
                 )
             }
             // line one: when, how long, what it is, the age rating
@@ -1030,7 +1218,123 @@ private fun Header(
             }
             d.vpnText.str()?.let { FText(it, style = Fluent.type.caption, color = c.caution) }
             Box(Modifier.height(4.dp))
-            ActionRow(vm, d, route.apiName, watch, favorite, subscribed, playEpisode, resumeText, hasTrailer, trailerUrls, links, filmLike)
+            ActionRow(vm, d, route.apiName, watch, favorite, subscribed, playEpisode, resumeText, showTrailers && resolvedTrailers.hasAny, openTrailerFullscreen, links, filmLike)
+        }
+    }
+}
+
+/** Floating glass pill controls for the Details header trailer preview (Dubbed/Original switcher, Mute/Unmute, Fullscreen). */
+@Composable
+private fun HeaderTrailerControls(
+    previewReady: Boolean,
+    muted: Boolean,
+    onToggleMute: () -> Unit,
+    onFullscreen: () -> Unit,
+    canSwitchAudio: Boolean,
+    selectedKind: com.lagradost.desktop.tmdb.TrailerAudioKind,
+    localizedLabel: String,
+    onSelectKind: (com.lagradost.desktop.tmdb.TrailerAudioKind) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (canSwitchAudio) {
+            Row(
+                Modifier
+                    .clip(FluentShapes.pill)
+                    .background(Color(0xA6121316), FluentShapes.pill)
+                    .border(1.dp, Color(0x33FFFFFF), FluentShapes.pill)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TrailerAudioPill(
+                    label = "Dubbed",
+                    tooltip = localizedLabel.takeIf { !it.equals("Dubbed", ignoreCase = true) },
+                    selected = selectedKind == com.lagradost.desktop.tmdb.TrailerAudioKind.Localized,
+                    onClick = { onSelectKind(com.lagradost.desktop.tmdb.TrailerAudioKind.Localized) },
+                )
+                TrailerAudioPill(
+                    label = "Original",
+                    tooltip = null,
+                    selected = selectedKind == com.lagradost.desktop.tmdb.TrailerAudioKind.Original,
+                    onClick = { onSelectKind(com.lagradost.desktop.tmdb.TrailerAudioKind.Original) },
+                )
+            }
+        }
+        if (previewReady) {
+            Row(
+                Modifier
+                    .clip(FluentShapes.pill)
+                    .background(Color(0xA6121316), FluentShapes.pill)
+                    .border(1.dp, Color(0x33FFFFFF), FluentShapes.pill)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TrailerIconButton(
+                    glyph = if (muted) Icons.Mute else Icons.Volume,
+                    tooltip = if (muted) "Unmute trailer" else "Mute trailer",
+                    onClick = onToggleMute,
+                )
+                TrailerIconButton(
+                    glyph = Icons.Fullscreen,
+                    tooltip = "Watch trailer fullscreen",
+                    onClick = onFullscreen,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrailerAudioPill(label: String, tooltip: String?, selected: Boolean, onClick: () -> Unit) {
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    val bg = when {
+        selected -> Color(0xE6FFFFFF)
+        hovered -> Color(0x2EFFFFFF)
+        else -> Color.Transparent
+    }
+    val fg = if (selected) Color(0xFF111111) else Color(0xE6FFFFFF)
+    val content = @Composable {
+        Box(
+            Modifier
+                .clip(FluentShapes.pill)
+                .background(bg, FluentShapes.pill)
+                .fluentClickable(source, true, FluentShapes.pill, Role.RadioButton, onClick)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            FText(
+                label,
+                style = Fluent.type.caption.copy(fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal),
+                color = fg,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+    if (tooltip != null) com.lagradost.desktop.ui.fluent.Tooltip(tooltip, translate = false) { content() } else content()
+}
+
+@Composable
+private fun TrailerIconButton(glyph: String, tooltip: String, onClick: () -> Unit) {
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    com.lagradost.desktop.ui.fluent.Tooltip(tooltip) {
+        Box(
+            Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(if (hovered) Color(0x33FFFFFF) else Color.Transparent, CircleShape)
+                .fluentClickable(source, true, CircleShape, Role.Button, onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(glyph, size = 14.dp, tint = Color.White)
         }
     }
 }
@@ -1095,20 +1399,25 @@ private fun ActionRow(
     playEpisode: ResultEpisode?,
     resumeText: String?,
     hasTrailer: Boolean,
-    trailerUrls: List<String>,
+    onWatchTrailer: () -> Unit,
     links: List<Pair<String, String>>,
     filmLike: Boolean = false,
 ) {
     val ctx = DesktopBootstrap.activity
     var bookmarkOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+    androidx.compose.foundation.layout.FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
         if (playEpisode != null) {
             val label = when {
                 playEpisode.tvType.isMovieType() || filmLike -> if (playEpisode.getRealPosition() > 0) "Resume" else "Play"
                 else -> (if (playEpisode.getRealPosition() > 0) "Resume " else "Play ") + (if (playEpisode.season != null) "S${playEpisode.season} · " else "") + "E${playEpisode.episode}"
             }
-            com.lagradost.desktop.ui.fluent.PillButton(label, Icons.Play, primary = true, onClick = { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, playEpisode)) }, height = 50.dp, modifier = Modifier.widthIn(min = 180.dp))
+            com.lagradost.desktop.ui.fluent.PillButton(label, Icons.Play, primary = true, onArt = true, onClick = { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, playEpisode)) }, height = 50.dp, modifier = Modifier.widthIn(min = 180.dp))
             // a film that was started: from the beginning instead (an episode has this in its ⋯ menu)
             if ((playEpisode.tvType.isMovieType() || filmLike) && playEpisode.getRealPosition() > 0) {
                 com.lagradost.desktop.ui.fluent.PillButton("Start over", Icons.Previous, primary = false, onClick = {
@@ -1177,52 +1486,89 @@ private fun ActionRow(
         }
         // last in the row: TMDB's trailer is often found a few seconds after the page opened, and a button that appears before ⋯ pushed ⋯ (and
         // Download) aside under the pointer, so a click meant for ⋯ opened the Download menu
-        if (hasTrailer && trailerUrls.isNotEmpty()) com.lagradost.desktop.ui.fluent.GlassCircleButton(Icons.Video, "Watch trailer", { playTrailer(trailerUrls) }, size = 50.dp)
+        if (hasTrailer) com.lagradost.desktop.ui.fluent.GlassCircleButton(Icons.Video, "Watch trailer", onWatchTrailer, size = 50.dp)
     }
 }
 
+private data class ExtractedTrailer(
+    val links: List<com.lagradost.cloudstream3.utils.ExtractorLink>,
+    val hasLocalizedAudio: Boolean = false,
+    val hasOriginalAudio: Boolean = false,
+)
+
+/** Extracts playable trailer streams off-Main: library extractor (NewPipe) first, YouTubeStreams fallback with multi-audio selection. */
+private suspend fun extractTrailerStreams(
+    urls: List<String>,
+    preferredAudioLang: String?,
+    preferOriginal: Boolean,
+): ExtractedTrailer = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    for (url in urls.take(4)) {
+        val found = java.util.Collections.synchronizedList(ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>())
+        kotlinx.coroutines.withTimeoutOrNull(12_000) { runCatching { com.lagradost.cloudstream3.utils.loadExtractor(url, null, {}, { found.add(it) }) } }
+        var hasLocalizedAudio = false
+        var hasOriginalAudio = false
+        if (found.isEmpty() && com.lagradost.desktop.net.YouTubeStreams.isYouTube(url)) {
+            val yt = kotlinx.coroutines.withTimeoutOrNull(12_000) {
+                com.lagradost.desktop.net.YouTubeStreams.resolve(url, preferredAudioLang, preferOriginal)
+            }
+            if (yt != null && yt.links.isNotEmpty()) {
+                found.addAll(yt.links)
+                hasLocalizedAudio = yt.hasLocalizedAudio
+                hasOriginalAudio = yt.hasOriginalAudio
+            }
+        }
+        val links = synchronized(found) { found.toList() }
+        if (links.isEmpty()) continue
+        val fit = links.filter { it.quality in 1..1080 }.ifEmpty { links }
+        val best = fit.sortedWith(compareByDescending<com.lagradost.cloudstream3.utils.ExtractorLink> { it.quality }.thenByDescending { it.name.contains("H264") }).take(6)
+        return@withContext ExtractedTrailer(best, hasLocalizedAudio, hasOriginalAudio)
+    }
+    ExtractedTrailer(emptyList())
+}
+
 /**
- * The trailer in the app's own player. The extension's own trailer addresses come first, then TMDB's YouTube one; each is tried until one gives a
- * picture (the library's extractor, then YouTube's own player service). Only when none does, the first page opens in the browser.
+ * The trailer in the app's own player. The localized/selected trailer address comes first, then original/fallbacks;
+ * each is tried until one gives a picture. Only when none does, the first page opens in the browser.
  */
 /** The trailer being looked for: a second click started a second search, and both opened a player */
 @Volatile private var trailerJob: kotlinx.coroutines.Job? = null
 
-private fun playTrailer(urls: List<String>) {
+private fun playTrailer(
+    urls: List<String>,
+    preferredAudioLang: String? = null,
+    preferOriginal: Boolean = false,
+) {
     if (trailerJob?.isActive == true) return
     // the page it was asked on: a search takes up to a minute, and its result took over whatever page the viewer had gone to meanwhile
     val from = Navigator.current
     Toasts.show("Loading the trailer…", false)
     trailerJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-        for (url in urls.take(4)) {
-            val found = java.util.Collections.synchronizedList(ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>())
-            kotlinx.coroutines.withTimeoutOrNull(12_000) { runCatching { com.lagradost.cloudstream3.utils.loadExtractor(url, null, {}, { found.add(it) }) } }
-            // the library's extractor breaks whenever YouTube changes something: the same streams are asked for the way YouTube's phone app does
-            if (found.isEmpty() && com.lagradost.desktop.net.YouTubeStreams.isYouTube(url)) kotlinx.coroutines.withTimeoutOrNull(15_000) { found.addAll(com.lagradost.desktop.net.YouTubeStreams.links(url)) }
-            // a copy under its lock: an extractor that outlived the timeout still adds to the list
-            val links = synchronized(found) { found.toList() }
-            if (links.isEmpty()) continue
-            // Navigator.current reads a SnapshotStateList mutated on AWT EventQueue; check it on Main instead of racing from IO
-            val samePage = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { Navigator.current === from }
-            if (!samePage) return@launch
-            // up to 1080p (a 4K AV1 trailer asks a lot of the PC), H.264 first at each height
-            val fit = links.filter { it.quality in 1..1080 }.ifEmpty { links }
-            val best = fit.sortedWith(compareByDescending<com.lagradost.cloudstream3.utils.ExtractorLink> { it.quality }.thenByDescending { it.name.contains("H264") }).take(6)
-            Navigator.go(Route.Player(com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator(best, emptyList()), 0, null))
+        val extracted = extractTrailerStreams(urls, preferredAudioLang, preferOriginal)
+        val samePage = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { Navigator.current === from }
+        if (!samePage) return@launch
+        if (extracted.links.isNotEmpty()) {
+            Navigator.go(Route.Player(com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator(extracted.links, emptyList()), 0, null))
             return@launch
         }
-        val samePage = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { Navigator.current === from }
-        if (samePage) urls.firstOrNull()?.let { DesktopPlatform.openExternalBrowser(it) }
+        urls.firstOrNull()?.let { DesktopPlatform.openExternalBrowser(it) }
     }
 }
 
-/** Returns the extension's raw title subtitle when a logo replaces the text title or the card's raw title differs from the cleaned page title. */
-internal fun rawSiteTitleSubtitle(routeName: String?, pageTitle: String?, logoUrl: String?): String? {
+/**
+ * Returns the extension's raw title subtitle when a logo replaces the text title or the card's raw title differs from the cleaned page title.
+ * When [showRawTitles] is enabled, the prominent heading already renders [pageTitle] as text, so only a distinct [routeName] is shown beneath it.
+ */
+internal fun rawSiteTitleSubtitle(
+    routeName: String?,
+    pageTitle: String?,
+    logoUrl: String?,
+    showRawTitles: Boolean = false,
+): String? {
     val card = routeName?.trim().orEmpty()
     val page = pageTitle?.trim().orEmpty()
     return when {
         card.isNotEmpty() && !card.equals(page, ignoreCase = true) -> card
-        !logoUrl.isNullOrBlank() && page.isNotEmpty() -> page
+        !showRawTitles && !logoUrl.isNullOrBlank() && page.isNotEmpty() -> page
         else -> null
     }
 }

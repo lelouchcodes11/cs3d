@@ -544,6 +544,13 @@ fun GroupBuilder.titleInfoItems() {
         val codes = listOf("") + com.lagradost.desktop.tmdb.Tmdb.regions.keys
         ComboBox(codes, Appearance.tmdbRegion, { if (it.isEmpty()) "Windows region (${com.lagradost.desktop.tmdb.Tmdb.region})" else com.lagradost.desktop.tmdb.Tmdb.regions[it] ?: it }, { Appearance.tmdbRegion = it; changed() }, minWidth = 230.dp)
     }
+    card(
+        "Show raw extension titles",
+        "Keep the full extension title text visible on banners, cards and title pages instead of replacing it with a logo.",
+        "raw title extension logo full name wrap original text tmdb",
+    ) {
+        ToggleSwitch(Appearance.showRawTitles, { Appearance.showRawTitles = it; changed() })
+    }
 }
 
 /** Episode lists: hide what is ahead of the viewer */

@@ -571,6 +571,12 @@ object Appearance {
     var homeBanner by mutableStateOf(true)
     var homeContinue by mutableStateOf(true)
 
+    /** Show full extension title text on banners, cards and title pages instead of hiding it behind a logo */
+    var showRawTitles by mutableStateOf(false)
+
+    /** Auto-play a muted trailer preview in the title page header (paused in Low-end PC mode or Reduced/Off motion) */
+    var autoPlayTrailers by mutableStateOf(true)
+
     private const val PREFIX = "desktop_look_"
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
@@ -644,6 +650,8 @@ object Appearance {
             touchSwipes = enumOf(p.getString(PREFIX + "touch_swipes", null), TouchSwipes.Auto)
             homeBanner = p.getBoolean(PREFIX + "home_banner", true)
             homeContinue = p.getBoolean(PREFIX + "home_continue", true)
+            showRawTitles = p.getBoolean(PREFIX + "raw_titles", false)
+            autoPlayTrailers = p.getBoolean(PREFIX + "auto_play_trailers", true)
             hideSpoilers = p.getBoolean(PREFIX + "hide_spoilers", true)
             hideSpoilerTitles = p.getBoolean(PREFIX + "hide_spoiler_titles", false)
             autoSkipStamps = p.getBoolean(PREFIX + "auto_skip_stamps", false)
@@ -713,6 +721,8 @@ object Appearance {
                 .putString(PREFIX + "touch_swipes", touchSwipes.name)
                 .putBoolean(PREFIX + "home_banner", homeBanner)
                 .putBoolean(PREFIX + "home_continue", homeContinue)
+                .putBoolean(PREFIX + "raw_titles", showRawTitles)
+                .putBoolean(PREFIX + "auto_play_trailers", autoPlayTrailers)
                 .putBoolean(PREFIX + "hide_spoilers", hideSpoilers)
                 .putBoolean(PREFIX + "hide_spoiler_titles", hideSpoilerTitles)
                 .apply()
@@ -725,7 +735,7 @@ object Appearance {
         touchSwipes = TouchSwipes.Auto
         navPosition = NavPosition.Floating; navStyle = NavStyle.Hover; cornerRadius = 12; density = Density.Standard
         posterSize = PosterSize.Large; backdrop = Backdrop.Black; buttonStyle = ButtonStyle.White; surfaceTint = SurfaceTint.Balanced; navAccentPill = false; glass = true; motion = Motion.Full; performance = PerformanceMode.Auto; uiScale = 1f
-        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false
+        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false; showRawTitles = false; autoPlayTrailers = true
         FluentSettings.chooseAccent(null)
         FluentSettings.chooseButtonColor(null)
         save()

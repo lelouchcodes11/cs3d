@@ -165,6 +165,13 @@ internal fun appearanceGroups(): List<SettingGroup> {
             titleInfoItems()
             spoilerItems()
             pref(up.key("show_trailers_key"), "video preview")
+            card(
+                "Header trailer preview",
+                "Play a muted trailer preview behind the title page header. Paused in Low-end PC mode or when animations are reduced.",
+                "trailer preview autoplay header video muted background dubbed",
+            ) {
+                com.lagradost.desktop.ui.fluent.ToggleSwitch(Appearance.autoPlayTrailers, { Appearance.autoPlayTrailers = it; Appearance.save() })
+            }
             pref(up.key("show_fillers_key"), "filler episodes anime")
             pref(up.key("display_sub_key"), "dub sub language audio filter")
         },

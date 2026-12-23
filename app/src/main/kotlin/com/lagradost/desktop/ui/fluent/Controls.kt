@@ -470,7 +470,7 @@ fun IconButton(
 }
 
 @Composable
-fun Tooltip(text: String, side: Boolean = false, content: @Composable () -> Unit) {
+fun Tooltip(text: String, side: Boolean = false, translate: Boolean = true, content: @Composable () -> Unit) {
     val c = Fluent.colors
     TooltipArea(
         tooltip = {
@@ -479,7 +479,7 @@ fun Tooltip(text: String, side: Boolean = false, content: @Composable () -> Unit
                     .background(c.flyout, RoundedCornerShape(FluentShapes.control))
                     .hairBorder(c.strokeStrong.copy(alpha = 0.4f), RoundedCornerShape(FluentShapes.control))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) { FText(text, style = Fluent.type.caption, color = c.text, maxLines = 4) }
+            ) { FText(text, style = Fluent.type.caption, color = c.text, maxLines = 4, translate = translate) }
         },
         delayMillis = 500,
         // side: beside the control, centred on it (the dock's icons: the tip under the pointer covered the next icon)

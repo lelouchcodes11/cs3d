@@ -847,8 +847,20 @@ private fun HeroText(item: LoadResponse, compact: Boolean, height: Dp, tmdbLogo:
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             val logo = item.logoUrl ?: tmdbLogo
+            val rawTitles = com.lagradost.desktop.ui.fluent.Appearance.showRawTitles
             com.lagradost.desktop.ui.fluent.TitleMark(logo, item.posterHeaders.takeIf { item.logoUrl != null }, item.name, if (tight) 60.dp else if (compact) 76.dp else 104.dp, 460.dp) {
-                FText(item.name, style = (if (compact) Fluent.type.title else Fluent.type.titleLarge).copy(fontSize = if (compact) 30.sp else 46.sp, lineHeight = if (compact) 36.sp else 52.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Black, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), androidx.compose.ui.geometry.Offset(0f, 2f), 16f)), color = Color.White, maxLines = if (tight || !showPlot) 1 else 2)
+                FText(
+                    item.name,
+                    style = (if (compact) Fluent.type.title else Fluent.type.titleLarge).copy(
+                        fontSize = if (compact) 30.sp else if (rawTitles) 40.sp else 46.sp,
+                        lineHeight = if (compact) 36.sp else if (rawTitles) 46.sp else 52.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Black,
+                        shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), androidx.compose.ui.geometry.Offset(0f, 2f), 16f),
+                    ),
+                    color = Color.White,
+                    maxLines = if (rawTitles) (if (tight) 2 else 3) else if (tight || !showPlot) 1 else 2,
+                    translate = false,
+                )
             }
             // one line: score, age rating, what it is
             val chips = buildList {
@@ -999,8 +1011,12 @@ private fun ResumeCard(card: SearchResponse, width: Dp, subtitle: String?, menu:
                         FText(name, style = Fluent.type.caption, color = Color.White, maxLines = 1, softWrap = false)
                     }
                 }
+                val rawTitles = com.lagradost.desktop.ui.fluent.Appearance.showRawTitles
                 Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = if (fraction != null) 12.dp else 10.dp)) {
-                    FText(card.name, style = Fluent.type.bodyStrong, color = Color.White, maxLines = 1)
+                    val resumeTitle = @Composable {
+                        FText(card.name, style = Fluent.type.bodyStrong, color = Color.White, maxLines = if (rawTitles) 2 else 1, translate = false)
+                    }
+                    if (rawTitles) com.lagradost.desktop.ui.fluent.Tooltip(card.name, translate = false) { resumeTitle() } else resumeTitle()
                     if (!subtitle.isNullOrBlank()) FText(subtitle, style = Fluent.type.caption, color = Color(0xCCFFFFFF), maxLines = 1)
                 }
                 fraction?.let { f ->

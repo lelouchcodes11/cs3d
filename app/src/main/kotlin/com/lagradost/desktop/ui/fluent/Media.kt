@@ -312,7 +312,20 @@ fun PosterCard(
             }
             Box(Modifier.height(8.dp))
             // the title stays under the card; under the pointer it is a little brighter
-            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.body, color = if (hovered) c.text else c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 2.dp), translate = false)
+            val rawTitles = Appearance.showRawTitles
+            if (item.name.isNotBlank()) {
+                val titleLabel = @Composable {
+                    FText(
+                        item.name,
+                        style = Fluent.type.body,
+                        color = if (hovered) c.text else c.textSecondary,
+                        maxLines = if (rawTitles) 2 else 1,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                        translate = false,
+                    )
+                }
+                if (rawTitles) Tooltip(item.name, translate = false) { titleLabel() } else titleLabel()
+            }
             val sub = subtitle ?: if (showType) typeLabel(item.type) else null
             if (sub != null) FText(sub, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 2.dp))
         }

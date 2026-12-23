@@ -175,13 +175,14 @@ private fun SkinHeroText(spec: SkinSpec, item: LoadResponse, gutter: Dp, tmdbLog
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             val logo = item.logoUrl ?: tmdbLogo
+            val rawTitles = com.lagradost.desktop.ui.fluent.Appearance.showRawTitles
             com.lagradost.desktop.ui.fluent.TitleMark(
                 logo, item.posterHeaders.takeIf { item.logoUrl != null }, item.name, logoHeight, 480.dp,
             ) {
-                val size = if (compact || room < 255.dp) 34 else 54
+                val size = if (compact || room < 255.dp) 34 else if (rawTitles) 44 else 54
                 FText(
                     item.name, style = Fluent.type.titleLarge.copy(fontSize = size.sp, lineHeight = (size + 6).sp, fontWeight = FontWeight.Black, shadow = Shadow(Color(0x99000000), Offset(0f, 2f), 14f)),
-                    color = Color.White, maxLines = 2,
+                    color = Color.White, maxLines = if (rawTitles) 3 else 2, translate = false,
                 )
             }
             // the facts: how well it matches (the score times ten), the year, how long

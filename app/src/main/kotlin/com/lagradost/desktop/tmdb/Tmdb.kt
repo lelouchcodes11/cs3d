@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.getValue
@@ -46,6 +47,20 @@ class TmdbCrew(val id: Int, val name: String, val job: String, val group: String
 class TmdbReview(val author: String, val rating: Double?, val text: String, val date: String?)
 class TmdbProvider(val name: String, val logo: String?)
 
+data class TmdbVideo(
+    val key: String,
+    val name: String,
+    val site: String,
+    val type: String,
+    val official: Boolean,
+    val language: String? = null,
+    val country: String? = null,
+    val size: Int = 0,
+    val publishedAt: String? = null,
+) {
+    val youtubeUrl: String get() = "https://www.youtube.com/watch?v=$key"
+}
+
 class TmdbInfo(
     val id: Int, val isMovie: Boolean, val title: String, val tagline: String?, val overview: String?,
     val rating: Double?, val votes: Int, val runtime: Int?, val status: String?, val date: String?, val certification: String?,
@@ -56,6 +71,8 @@ class TmdbInfo(
     val crew: List<TmdbCrew> = emptyList(),
     /** Where it was made, the language it was made in, what it cost and earned (a film), and the logos of its studios and networks by id */
     val country: String? = null, val language: String? = null, val budget: Long? = null, val revenue: Long? = null, val logos: Map<Int, String> = emptyMap(),
+    val originalLanguageCode: String? = null,
+    val videos: List<TmdbVideo> = emptyList(),
 )
 
 class TmdbPersonInfo(
@@ -497,14 +514,56 @@ object Tmdb {
         parseCast(j.optJSONArray("cast"), 60) to parseCrew(j.optJSONArray("crew"))
     }
 
+    /** Preferred ISO 639-1 language for localized trailers: player audio preference first, then app language. */
+    fun preferredTrailerLanguage(): String {
+        val audioPref = runCatching {
+            com.lagradost.cloudstream3.ui.player.CS3IPlayer.preferredAudioTrackLanguage
+                ?: androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
+                    .getString(com.lagradost.desktop.ui.screens.player.PlayerSession.AUDIO_LANG_KEY, null)
+        }.getOrNull()
+        return TrailerResolver.normalizeLanguageCode(audioPref)
+            ?: TrailerResolver.normalizeLanguageCode(com.lagradost.desktop.i18n.Tr.code)
+            ?: "en"
+    }
+
+    internal fun parseVideos(arr: JSONArray?): List<TmdbVideo> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val key = o.optString("key").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            TmdbVideo(
+                key = key,
+                name = o.optString("name"),
+                site = o.optString("site"),
+                type = o.optString("type"),
+                official = o.optBoolean("official"),
+                language = o.optString("iso_639_1").takeIf { it.isNotBlank() && it != "null" },
+                country = o.optString("iso_3166_1").takeIf { it.isNotBlank() && it != "null" },
+                size = o.optInt("size", 0),
+                publishedAt = o.optString("published_at").takeIf { it.isNotBlank() && it != "null" },
+            )
+        }
+    }
+
+    /** Fetches TMDB videos filtered to [languages] (plus unlabelled entries), off the Main thread. */
+    suspend fun videosForLanguages(id: Int, isMovie: Boolean, languages: Collection<String>): List<TmdbVideo> = withContext(Dispatchers.IO) {
+        val kind = if (isMovie) "movie" else "tv"
+        val include = (languages.mapNotNull { TrailerResolver.normalizeLanguageCode(it) } + "null").distinct().joinToString(",")
+        val j = json("/$kind/$id/videos", "include_video_language" to include)
+        ensureActive()
+        parseVideos(j?.optJSONArray("results"))
+    }
+
     private suspend fun load(id: Int, movie: Boolean): TmdbInfo? {
-        val infoKey = "${if (movie) "m" else "t"}:$id:$region"
+        val prefLang = preferredTrailerLanguage()
+        val infoKey = "${if (movie) "m" else "t"}:$id:$region:$prefLang"
         synchronized(infoCache) { infoCache[infoKey] }?.let { (at, cached) ->
             if (System.currentTimeMillis() - at < TTL_MS) return cached
         }
         val kind = if (movie) "movie" else "tv"
         val append = (if (movie) "credits" else "aggregate_credits") + ",images,videos,reviews,recommendations,external_ids,watch/providers," + if (movie) "release_dates" else "content_ratings"
-        val j = json("/$kind/$id", "append_to_response" to append, "include_image_language" to "en,null", "include_video_language" to "en,null") ?: return null
+        val videoLangs = listOfNotNull(prefLang, "en", "null").distinct().joinToString(",")
+        val j = json("/$kind/$id", "append_to_response" to append, "include_image_language" to "en,null", "include_video_language" to videoLangs) ?: return null
         // a series lists only a few people under credits; aggregate_credits has everyone who played in it, with their roles
         val credits = j.optJSONObject(if (movie) "credits" else "aggregate_credits")
         val crew = credits?.optJSONArray("crew")
@@ -528,10 +587,10 @@ object Tmdb {
             }
             out
         }.orEmpty()
-        val trailer = j.optJSONObject("videos")?.optJSONArray("results")?.let { a ->
-            val all = (0 until a.length()).map { a.getJSONObject(it) }.filter { it.optString("site") == "YouTube" }
-            (all.firstOrNull { it.optString("type") == "Trailer" && it.optBoolean("official") } ?: all.firstOrNull { it.optString("type") == "Trailer" } ?: all.firstOrNull())?.optString("key")
-        }
+        val parsedVideos = parseVideos(j.optJSONObject("videos")?.optJSONArray("results"))
+        val origLangCode = j.optString("original_language").takeIf { it.isNotBlank() && it != "null" }
+        val trailer = TrailerResolver.select(parsedVideos, prefLang, origLangCode, region).defaultCandidate?.key
+            ?: parsedVideos.firstOrNull { it.site.equals("YouTube", true) }?.key
         val reviews = j.optJSONObject("reviews")?.optJSONArray("results")?.let { a ->
             val n = minOf(a.length(), 8)
             (0 until n).mapNotNull { i ->
@@ -583,7 +642,10 @@ object Tmdb {
                     for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> poster(o.optString("logo_path"), "w185")?.let { m[o.optInt("id")] = it } }
                 }
             },
+            originalLanguageCode = origLangCode,
+            videos = parsedVideos,
         ).also { info ->
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             synchronized(infoCache) { infoCache[infoKey] = System.currentTimeMillis() to info }
         }
     }
