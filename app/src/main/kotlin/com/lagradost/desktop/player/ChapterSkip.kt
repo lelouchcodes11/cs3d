@@ -104,4 +104,50 @@ object ChapterSkip {
         merged.sortBy { it.timestamp.startMs }
         return merged
     }
+
+    /** Display title for [chapter] at 0-based [index], falling back to "Chapter N" when untitled. */
+    fun displayTitle(index: Int, chapter: RawChapter): String =
+        chapter.title.ifBlank { "Chapter ${index + 1}" }
+
+    /** Index of the chapter active at [posMs], or `-1` when [chapters] is empty. */
+    fun chapterIndexAt(chapters: List<RawChapter>, posMs: Long): Int {
+        if (chapters.isEmpty()) return -1
+        var idx = 0
+        for (i in chapters.indices) {
+            if (chapters[i].startMs <= posMs) idx = i else break
+        }
+        return idx
+    }
+
+    /** Display title of the chapter active at [posMs], or `null` when fewer than 2 chapters exist. */
+    fun chapterTitleAt(chapters: List<RawChapter>, posMs: Long): String? {
+        if (chapters.size < 2) return null
+        val idx = chapterIndexAt(chapters, posMs)
+        return if (idx >= 0) displayTitle(idx, chapters[idx]) else null
+    }
+
+    /** Returns the next chapter strictly after the chapter active at [posMs], or `null` if on the last chapter. */
+    fun nextChapter(chapters: List<RawChapter>, posMs: Long): Pair<Int, RawChapter>? {
+        if (chapters.size < 2) return null
+        val idx = chapterIndexAt(chapters, posMs)
+        val next = idx + 1
+        return if (next in chapters.indices) next to chapters[next] else null
+    }
+
+    /**
+     * Returns the target chapter when jumping backward from [posMs]:
+     * if playback is more than [restartThresholdMs] into the current chapter, restarts the current chapter;
+     * otherwise jumps to the previous chapter (clamped at chapter 0).
+     */
+    fun prevChapter(
+        chapters: List<RawChapter>,
+        posMs: Long,
+        restartThresholdMs: Long = 3_000L,
+    ): Pair<Int, RawChapter>? {
+        if (chapters.size < 2) return null
+        val idx = chapterIndexAt(chapters, posMs).coerceAtLeast(0)
+        val cur = chapters[idx]
+        val targetIdx = if (posMs - cur.startMs > restartThresholdMs || idx == 0) idx else idx - 1
+        return targetIdx to chapters[targetIdx]
+    }
 }

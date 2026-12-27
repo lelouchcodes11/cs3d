@@ -97,4 +97,44 @@ class ChapterSkipTest {
         assertEquals("Chapters", merged[1].source)
         assertEquals(SkipType.Ending, merged[1].timestamp.type)
     }
+
+    @Test
+    fun chapterNavigationHelpersFindActiveNextAndPrevWithRestartThreshold() {
+        val chapters = listOf(
+            ChapterSkip.RawChapter("Prologue", 0L),
+            ChapterSkip.RawChapter("", 60_000L),
+            ChapterSkip.RawChapter("Climax", 300_000L),
+        )
+        assertEquals(0, ChapterSkip.chapterIndexAt(chapters, 15_000L))
+        assertEquals("Prologue", ChapterSkip.chapterTitleAt(chapters, 15_000L))
+        assertEquals("Chapter 2", ChapterSkip.chapterTitleAt(chapters, 120_000L))
+
+        val next = ChapterSkip.nextChapter(chapters, 65_000L)
+        assertEquals(2, next?.first)
+        assertEquals("Climax", next?.second?.title)
+        assertNull(ChapterSkip.nextChapter(chapters, 310_000L))
+
+        // Within 3 s of chapter start -> jump to previous chapter
+        val prevShort = ChapterSkip.prevChapter(chapters, 62_000L)
+        assertEquals(0, prevShort?.first)
+        // More than 3 s into chapter -> restart current chapter
+        val prevRestart = ChapterSkip.prevChapter(chapters, 70_000L)
+        assertEquals(1, prevRestart?.first)
+        assertEquals(60_000L, prevRestart?.second?.startMs)
+    }
+
+    @Test
+    fun screenshotFileNameSanitizesUnsafePathCharacters() {
+        val name = com.lagradost.desktop.ui.screens.player.PlayerSession.screenshotFileName(
+            title = "Spider-Man: No Way Home / 4K?",
+            episodeLabel = "S1 · E2: Finale*",
+            timestamp = "20261227-201500",
+        )
+        assertTrue(name.startsWith("CloudStream-Spider-Man No Way Home"))
+        assertTrue(name.endsWith("-20261227-201500.png"))
+        assertFalse(name.contains(':'))
+        assertFalse(name.contains('/'))
+        assertFalse(name.contains('*'))
+        assertFalse(name.contains('?'))
+    }
 }

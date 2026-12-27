@@ -1002,6 +1002,12 @@ open class MpvPlayer internal constructor(
             mpv.mpv_set_option_string(ctx, "audio-spdif", com.lagradost.desktop.ui.fluent.Appearance.audioDecoder.spdif)
             // stable volume and the compressor of the settings (both off leaves the sound alone)
             com.lagradost.desktop.ui.fluent.Appearance.audioFilter.takeIf { it.isNotEmpty() && !headless }?.let { mpv.mpv_set_option_string(ctx, "af", it) }
+            if (!headless && com.lagradost.desktop.ui.fluent.Appearance.hasVideoAdjust) {
+                mpv.mpv_set_option_string(ctx, "brightness", com.lagradost.desktop.ui.fluent.Appearance.videoBrightness.toString())
+                mpv.mpv_set_option_string(ctx, "contrast", com.lagradost.desktop.ui.fluent.Appearance.videoContrast.toString())
+                mpv.mpv_set_option_string(ctx, "saturation", com.lagradost.desktop.ui.fluent.Appearance.videoSaturation.toString())
+                mpv.mpv_set_option_string(ctx, "gamma", com.lagradost.desktop.ui.fluent.Appearance.videoGamma.toString())
+            }
             if (headless) mpv.mpv_set_option_string(ctx, "ao", "null")
             mpv.mpv_set_option_string(ctx, "keep-open", "yes")
             mpv.mpv_set_option_string(ctx, "idle", "yes")
@@ -1479,6 +1485,14 @@ open class MpvPlayer internal constructor(
 
     /** A new compressor preset or Stable volume switch while a video plays: the audio filter chain is replaced (an empty value takes it away), the position stays */
     fun applyDynamicRange() = setMpvProperty("af", com.lagradost.desktop.ui.fluent.Appearance.audioFilter)
+
+    /** Real-time GPU picture adjustments (brightness, contrast, saturation, gamma) applied asynchronously so slider drags never stall EDT. */
+    fun applyVideoAdjust() {
+        setMpvPropertyAsync("brightness", com.lagradost.desktop.ui.fluent.Appearance.videoBrightness.toString())
+        setMpvPropertyAsync("contrast", com.lagradost.desktop.ui.fluent.Appearance.videoContrast.toString())
+        setMpvPropertyAsync("saturation", com.lagradost.desktop.ui.fluent.Appearance.videoSaturation.toString())
+        setMpvPropertyAsync("gamma", com.lagradost.desktop.ui.fluent.Appearance.videoGamma.toString())
+    }
 
     internal fun resolveEffectiveUpscaler(
         requested: com.lagradost.desktop.ui.fluent.Upscaler = com.lagradost.desktop.ui.fluent.Appearance.upscaler,

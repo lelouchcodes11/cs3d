@@ -86,15 +86,15 @@ import com.lagradost.desktop.ui.fluent.rememberInteraction
 // Same rows, sizes and colours on every page; the player is always dark, so the colours are fixed (not the app theme's).
 
 enum class MenuPage(val title: String) {
-    Root(""), Sources("Source"), Quality("Quality"), Audio("Audio"), Tracks("Video & Audio"), Subtitles("Subtitles"), SecondSubtitle("Second subtitle"), SubtitleTiming("Timing, size, and position"),
+    Root(""), Sources("Source"), Chapters("Chapters"), Quality("Quality"), Audio("Audio"), Tracks("Video & Audio"), Subtitles("Subtitles"), SecondSubtitle("Second subtitle"), SubtitleTiming("Timing, size, and position"),
     Speed("Playback speed"), Picture("Picture size"), Decoder("Audio output"), Compressor("Sound"),
-    Upscaling("Upscaling"), Skip("Skip intro & credits"), ScreenText("Translate on-screen text"), Dimmer("Dimmer"), Sleep("Sleep timer"),
+    Upscaling("Upscaling"), Skip("Skip intro & credits"), ScreenText("Translate on-screen text"), Dimmer("Dimmer"), VideoAdjust("Picture color"), Sleep("Sleep timer"),
     AudioDelay("Audio delay"), VideoDecoder("Hardware decoding"), TranslateSubtitle("Translate subtitles"), More("More settings"),
 }
 
 /** The page the header's back arrow goes to: the rarely used settings live under More, the subtitle extras under Subtitles */
 private fun MenuPage.parent(): MenuPage = when (this) {
-    MenuPage.Dimmer, MenuPage.AudioDelay, MenuPage.Skip, MenuPage.ScreenText, MenuPage.Compressor,
+    MenuPage.Dimmer, MenuPage.VideoAdjust, MenuPage.AudioDelay, MenuPage.Skip, MenuPage.ScreenText, MenuPage.Compressor,
     MenuPage.VideoDecoder, MenuPage.Decoder, MenuPage.Upscaling -> MenuPage.More
     MenuPage.SubtitleTiming, MenuPage.SecondSubtitle, MenuPage.TranslateSubtitle -> MenuPage.Subtitles
     else -> MenuPage.Root
@@ -181,6 +181,7 @@ internal fun PlayerMenu(
                 when (p) {
                     MenuPage.Root -> RootPage(s, onPage)
                     MenuPage.Sources -> SourcesPage(s, onPage) { if (page == MenuPage.Sources) onSearchOpen(it) }
+                    MenuPage.Chapters -> ChaptersPage(s, onPage)
                     MenuPage.Quality -> QualityPage(s)
                     MenuPage.Audio -> AudioPage(s)
                     MenuPage.Tracks -> TracksPage(s)
@@ -191,6 +192,7 @@ internal fun PlayerMenu(
                     MenuPage.Speed -> ChoicePage(speeds.map { speedLabel(it) }, speeds.indexOf(s.speed)) { s.changeSpeed(speeds[it]) }
                     MenuPage.Picture -> ChoicePage(Resize.entries.map { it.label }, Resize.entries.indexOf(s.resize)) { s.changeResize(Resize.entries[it]) }
                     MenuPage.Dimmer -> ChoicePage(dimLevels.map { dimLabel(it) }, dimLevels.indexOfFirst { kotlin.math.abs(it - Appearance.dimmer) < 0.01f }) { Appearance.dimmer = dimLevels[it]; Appearance.save() }
+                    MenuPage.VideoAdjust -> VideoAdjustPage()
                     MenuPage.Sleep -> ChoicePage(sleepMinutes.map { if (it == 0) "Off" else "$it min" }, if (SleepTimer.endsAt == 0L) 0 else -1) { SleepTimer.set(sleepMinutes[it]) }
                     MenuPage.Decoder -> DecoderPage()
                     MenuPage.VideoDecoder -> VideoDecoderPage()
@@ -219,6 +221,10 @@ private fun RootPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
         NavRow(Icons.Video, "Video & Audio", listOfNotNull(qualityLabel(s), s.currentAudio()?.let { a -> audioLabel(a, s.audioTracks().indexOfFirst { it.id == a.id }.coerceAtLeast(0)).substringBefore(" • ") }).joinToString(" · ").ifBlank { null }) { onPage(MenuPage.Tracks) }
         NavRow(Icons.Subtitles, "Subtitles", s.currentSubtitle()?.originalName?.trim() ?: "Off") { onPage(MenuPage.Subtitles) }
         NavRow(Icons.Link, "Sources", s.sourceName?.lineSequence()?.firstOrNull()) { onPage(MenuPage.Sources) }
+        if (s.chapters.size >= 2) {
+            val currentChapter = com.lagradost.desktop.player.ChapterSkip.chapterTitleAt(s.chapters, s.positionMs)
+            NavRow(Icons.List, "Chapters", currentChapter) { onPage(MenuPage.Chapters) }
+        }
         Divider()
         NavRow(Icons.Speed, "Playback speed", speedLabel(s.speed)) { onPage(MenuPage.Speed) }
         NavRow(Icons.Aspect, "Picture size", s.resize.label) { onPage(MenuPage.Picture) }
@@ -235,6 +241,7 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     // the settings scroll when the window is low; the two lines under them stay where they are, so they are never lost below the fold
     Column(Modifier.weight(1f, fill = false).verticalScrollIfNeeded()) {
         NavRow(Icons.Theme, "Dimmer", dimLabel(Appearance.dimmer)) { onPage(MenuPage.Dimmer) }
+        NavRow(Icons.Personalize, "Picture color", if (Appearance.hasVideoAdjust) "Custom" else "Default") { onPage(MenuPage.VideoAdjust) }
         NavRow(Icons.Video, "Hardware decoding", if (com.lagradost.desktop.platform.Graphics.hwdecAllowed) Appearance.videoDecoder.label.substringBefore(" (") else "Off (safe graphics)") { onPage(MenuPage.VideoDecoder) }
         NavRow(Icons.Volume, "Audio output", Appearance.audioDecoder.label.substringBefore(" (")) { onPage(MenuPage.Decoder) }
         NavRow(Icons.Clock, "Audio delay", if (s.audioDelayMs != 0L) "${if (s.audioDelayMs > 0) "+" else ""}${s.audioDelayMs} ms" else "Off") { onPage(MenuPage.AudioDelay) }
@@ -250,6 +257,7 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
         NavRow(Icons.Language, "Translate on-screen text", ScreenText.version.let { ScreenText.fromName().substringBefore(" (") + " → " + ScreenText.toName().substringBefore(" (") }) { onPage(MenuPage.ScreenText) }
     }
         Divider()
+        ActionRow(Icons.Camera, "Save screenshot") { onPage(null); s.saveScreenshot() }
         ActionRow(Icons.Help, "Keyboard shortcuts") { onPage(null); Shortcuts.show() }
         // the other players are rarely needed: chips in one line (Energy only when installed) instead of three rows (the page is taller than a small window as it is)
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 2.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -924,15 +932,16 @@ private fun CheckRow(
     trailing: String? = null,
     badge: String? = null,
     badgeTooltip: String? = null,
+    translate: Boolean = true,
     more: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     Row(rowModifier(onClick, Role.RadioButton, selected).heightIn(min = ROW_HEIGHT).padding(start = 10.dp + indent, end = 10.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.width(30.dp)) { if (selected) Icon(Icons.Check, size = 14.dp, tint = Fluent.colors.accent) }
         Column(Modifier.weight(1f)) {
-            FText(text, style = if (selected) Fluent.type.bodyStrong else Fluent.type.body, color = if (selected) MenuColors.text else MenuColors.secondary, maxLines = 2)
+            FText(text, style = if (selected) Fluent.type.bodyStrong else Fluent.type.body, color = if (selected) MenuColors.text else MenuColors.secondary, maxLines = 2, translate = translate)
             // three lines: the translated descriptions of the upscaling modes are longer than the English ones and ended in the middle of a sentence
-            if (detail != null) FText(detail, style = Fluent.type.caption, color = MenuColors.tertiary, maxLines = 3)
+            if (detail != null) FText(detail, style = Fluent.type.caption, color = MenuColors.tertiary, maxLines = 3, translate = translate)
         }
         if (badge != null) {
             val pill = @Composable {
@@ -1000,6 +1009,77 @@ private fun AudioDelayPage(s: PlayerSession, onDelayEditing: (Boolean) -> Unit) 
             FText("Click the number to type it", Modifier.padding(top = 4.dp), style = Fluent.type.caption, color = MenuColors.tertiary)
         }
         if (s.audioDelayMs != 0L) Box { StepButton("Reset", wide = true) { s.setAudioDelay(0) } }
+    }
+}
+
+@Composable
+private fun ChaptersPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
+    val list = s.chapters
+    val activeIdx = com.lagradost.desktop.player.ChapterSkip.chapterIndexAt(list, s.positionMs)
+    if (list.isEmpty()) {
+        Note("This video has no embedded chapters.")
+        return
+    }
+    Column(Modifier.verticalScrollIfNeeded()) {
+        list.forEachIndexed { idx, ch ->
+            CheckRow(
+                com.lagradost.desktop.player.ChapterSkip.displayTitle(idx, ch),
+                idx == activeIdx,
+                detail = fmt(ch.startMs),
+                translate = false,
+            ) {
+                s.jumpToChapter(idx)
+                onPage(null)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoAdjustPage() {
+    fun applyLive() {
+        com.lagradost.desktop.player.MpvPlayer.active?.applyVideoAdjust()
+    }
+    fun persist() {
+        Appearance.save()
+        applyLive()
+    }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        VideoAdjustSlider("Brightness", Appearance.videoBrightness, { Appearance.videoBrightness = it; applyLive() }, ::persist)
+        VideoAdjustSlider("Contrast", Appearance.videoContrast, { Appearance.videoContrast = it; applyLive() }, ::persist)
+        VideoAdjustSlider("Saturation", Appearance.videoSaturation, { Appearance.videoSaturation = it; applyLive() }, ::persist)
+        VideoAdjustSlider("Gamma", Appearance.videoGamma, { Appearance.videoGamma = it; applyLive() }, ::persist)
+        if (Appearance.hasVideoAdjust) {
+            StepButton("Reset", wide = true) {
+                Appearance.videoBrightness = 0
+                Appearance.videoContrast = 0
+                Appearance.videoSaturation = 0
+                Appearance.videoGamma = 0
+                persist()
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoAdjustSlider(label: String, value: Int, onChange: (Int) -> Unit, onFinished: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            FText(label, color = MenuColors.text)
+            FText(
+                if (value > 0) "+$value" else value.toString(),
+                style = Fluent.type.caption.copy(fontFeatureSettings = "tnum"),
+                color = MenuColors.secondary,
+                translate = false,
+            )
+        }
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onChange(kotlin.math.round(it).toInt().coerceIn(-50, 50)) },
+            valueRange = -50f..50f,
+            steps = 1f,
+            onValueChangeFinished = onFinished,
+        )
     }
 }
 

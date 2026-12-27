@@ -698,6 +698,8 @@ private fun PlayerContent(s: PlayerSession) {
             PlayerAction.SeekForwardLong -> if (seekKeyReady()) s.seekBy(30_000)
             PlayerAction.ToStart -> if (s.liveWindowKnown) s.seekToFraction(0f) else s.seekTo(0)
             PlayerAction.GoLive -> if (s.live) s.goLive() else return false
+            PlayerAction.PrevChapter -> return s.prevChapter()
+            PlayerAction.NextChapter -> return s.nextChapter()
             PlayerAction.NextEpisode -> s.nextEpisode()
             PlayerAction.PrevEpisode -> s.prevEpisode()
             PlayerAction.EpisodeList -> showEpisodes = !showEpisodes
@@ -708,6 +710,7 @@ private fun PlayerContent(s: PlayerSession) {
             PlayerAction.NextSubtitle -> s.cycleSubtitle()
             PlayerAction.PictureSize -> s.cycleResize()
             PlayerAction.Translate -> s.toggleScreenText()
+            PlayerAction.Screenshot -> s.saveScreenshot()
             PlayerAction.Fullscreen -> toggleFullscreen()
             PlayerAction.Pip -> s.togglePip()
             // the fail-safe of the controls: they show and stay until the key is pressed again (works when nothing else brings them up)
@@ -2455,6 +2458,7 @@ private fun SeekBar(s: PlayerSession) {
         barFraction = { s.barFraction },
         barBuffered = { s.barBuffered },
         stampRanges = { s.stampRanges() },
+        chapterStarts = { s.chapterStarts() },
         stampLabelAt = { ms -> s.stampLabelAt(ms) },
         barLabelAt = { f -> s.barLabelAt(f) },
         stillAt = { f -> s.seekThumbs?.frameAt(f) },
@@ -2546,6 +2550,7 @@ internal fun ClassicSeekBar(
     barFraction: () -> Float,
     barBuffered: () -> Float,
     stampRanges: () -> List<Pair<Long, Long>> = { emptyList() },
+    chapterStarts: () -> List<Long> = { emptyList() },
     stampLabelAt: (Long) -> String? = { null },
     barLabelAt: (Float) -> String = { "" },
     stillAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap? = { null },
@@ -2596,6 +2601,19 @@ internal fun ClassicSeekBar(
                 }
                 // the played part: a flat accent fill (no glow)
                 drawRoundRect(accent, Offset(0f, y), Size(size.width * shown, h), r)
+                // embedded chapter dividers
+                if (!isLive && duration > 1L) {
+                    val ticks = chapterStarts()
+                    if (ticks.isNotEmpty()) {
+                        val tickW = 1.5.dp.toPx()
+                        for (ms in ticks) {
+                            val cx = (ms.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                            if (cx > tickW && cx < size.width - tickW) {
+                                drawRect(Color(0x99000000), Offset(cx - tickW / 2f, y), Size(tickW, h))
+                            }
+                        }
+                    }
+                }
                 hoverX?.let { hx -> if (!isLive) drawRect(Color(0x66FFFFFF), Offset(hx - 1f, y), Size(2f, h)) }
                 val t = thumb.value
                 if (t > 0f) {

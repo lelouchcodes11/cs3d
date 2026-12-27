@@ -798,7 +798,9 @@ class PlayerSession(
             )
             if (!sameEpisode) {
                 chapterProbeJob?.cancel()
+                chapters = emptyList()
                 chapterStamps = emptyList()
+                cachedChapterStarts = emptyList()
                 cachedStampsRef = null
                 player.addTimeStamps(emptyList())
                 player.setSubtitleOffset(0)
@@ -1116,7 +1118,7 @@ class PlayerSession(
                     waitingForMore = false
                     fallbackLink = null
                     vm.forceClearCache = false
-                    if (durationMs > 0L && chapterStamps.isEmpty() && !live) probeChapters(durationMs)
+                    if (durationMs > 0L && chapters.isEmpty() && chapterStamps.isEmpty() && !live) probeChapters(durationMs)
                 }
                 publishDiscordPresence(immediate = true)
             }
@@ -2725,20 +2727,23 @@ class PlayerSession(
         publishDiscordPresence(immediate = true)
     }
 
+    /** Embedded MKV/MP4 chapters reported by mpv for the current video (empty if none or < 2 chapters). */
+    var chapters by mutableStateOf<List<com.lagradost.desktop.player.ChapterSkip.RawChapter>>(emptyList()); private set
     private var chapterStamps: List<VideoSkipStamp> = emptyList()
     private var chapterProbeJob: kotlinx.coroutines.Job? = null
     private var cachedStampsRef: Any? = null
     private var cachedChapterRef: Any? = null
     private var cachedMergedStamps: List<VideoSkipStamp> = emptyList()
     private var cachedStampRanges: List<Pair<Long, Long>> = emptyList()
+    private var cachedChapterStarts: List<Long> = emptyList()
 
     private fun allStamps(): List<VideoSkipStamp> {
         val primary = vm.state.stamps
-        val chapters = chapterStamps
-        if (primary === cachedStampsRef && chapters === cachedChapterRef) return cachedMergedStamps
-        val merged = com.lagradost.desktop.player.ChapterSkip.mergeStamps(primary, chapters)
+        val chStamps = chapterStamps
+        if (primary === cachedStampsRef && chStamps === cachedChapterRef) return cachedMergedStamps
+        val merged = com.lagradost.desktop.player.ChapterSkip.mergeStamps(primary, chStamps)
         cachedStampsRef = primary
-        cachedChapterRef = chapters
+        cachedChapterRef = chStamps
         cachedMergedStamps = merged
         cachedStampRanges = if (merged.isEmpty()) emptyList() else merged.map { it.timestamp.startMs to it.timestamp.endMs }
         return merged
@@ -2754,14 +2759,69 @@ class PlayerSession(
         chapterProbeJob?.cancel()
         chapterProbeJob = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val raw = runCatching { player.getMpvPropertyString("chapter-list") }.getOrNull()
-            val chapters = com.lagradost.desktop.player.ChapterSkip.parseChapterList(raw)
-            val parsed = com.lagradost.desktop.player.ChapterSkip.toSkipStamps(chapters, durMs)
-            if (parsed.isNotEmpty() && !released) {
+            val parsedChapters = com.lagradost.desktop.player.ChapterSkip.parseChapterList(raw)
+            val parsedStamps = com.lagradost.desktop.player.ChapterSkip.toSkipStamps(parsedChapters, durMs)
+            if ((parsedChapters.size >= 2 || parsedStamps.isNotEmpty()) && !released) {
+                val starts = if (parsedChapters.size >= 2) parsedChapters.drop(1).map { it.startMs }.filter { it > 0L } else emptyList()
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
                     if (!released) {
-                        chapterStamps = parsed
-                        syncStampsToPlayer()
+                        if (parsedChapters.size >= 2) {
+                            chapters = parsedChapters
+                            cachedChapterStarts = starts
+                        }
+                        if (parsedStamps.isNotEmpty()) {
+                            chapterStamps = parsedStamps
+                            syncStampsToPlayer()
+                        }
                     }
+                }
+            }
+        }
+    }
+
+    /** Start timestamps (ms) of chapter boundaries after the first chapter, cached for draw-phase ticks. */
+    fun chapterStarts(): List<Long> = cachedChapterStarts
+
+    /** Jumps directly to chapter [index] and displays a brief chapter HUD. */
+    fun jumpToChapter(index: Int): Boolean {
+        val ch = chapters.getOrNull(index) ?: return false
+        seekTo(ch.startMs)
+        showHud(Icons.List, com.lagradost.desktop.player.ChapterSkip.displayTitle(index, ch))
+        return true
+    }
+
+    /** Jumps to the next embedded chapter, returning false when none exists. */
+    fun nextChapter(): Boolean {
+        val next = com.lagradost.desktop.player.ChapterSkip.nextChapter(chapters, positionMs) ?: return false
+        return jumpToChapter(next.first)
+    }
+
+    /** Restarts the current chapter (> 3 s in) or jumps to the previous embedded chapter. */
+    fun prevChapter(): Boolean {
+        val prev = com.lagradost.desktop.player.ChapterSkip.prevChapter(chapters, positionMs) ?: return false
+        return jumpToChapter(prev.first)
+    }
+
+    /** Captures a lossless PNG frame of the current video to `<Pictures>/CloudStream/` off the UI thread. */
+    fun saveScreenshot() {
+        if (released || !playerActive) return
+        val currentTitle = title
+        val currentEp = episodeLabel
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val savedFile = runCatching {
+                val dir = java.io.File(com.lagradost.desktop.DesktopPlatform.picturesDir(), "CloudStream")
+                dir.mkdirs()
+                val stamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                val out = java.io.File(dir, screenshotFileName(currentTitle, currentEp, stamp))
+                if (player.captureFrame(out)) out else null
+            }.getOrNull()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                if (released) return@withContext
+                if (savedFile != null) {
+                    showHud(Icons.Camera, "Screenshot saved")
+                    Toasts.show("Screenshot saved: ${savedFile.name}", false)
+                } else {
+                    Toasts.show("Could not capture screenshot", true)
                 }
             }
         }
@@ -2794,9 +2854,10 @@ class PlayerSession(
         return cachedStampRanges
     }
 
-    /** The name of the skip stamp (intro, recap, credits ...) at [ms], for the seek bar bubble */
+    /** The name of the skip stamp (intro, recap, credits ...) or embedded chapter at [ms], for the seek bar bubble */
     fun stampLabelAt(ms: Long): String? = allStamps().firstOrNull { ms >= it.timestamp.startMs && ms < it.timestamp.endMs }
         ?.let { it.timestamp.label ?: it.timestamp.type.name.replace(CAMEL_CASE_SPLIT, " ") }
+        ?: com.lagradost.desktop.player.ChapterSkip.chapterTitleAt(chapters, ms)
 
     /**
      * A live channel. The model is the phone player's (ExoPlayer): a live channel keeps a window of the past, whatever length the channel keeps (20 s,
@@ -3314,6 +3375,17 @@ class PlayerSession(
         ): Boolean = seekPreviewsOn && !lowEndActive && !graphicsRestricted && governorLevel <= 0 && !released
 
         private val CAMEL_CASE_SPLIT = Regex("(?<=[a-z])(?=[A-Z])")
+        private val UNSAFE_FILE_CHARS = Regex("[^A-Za-z0-9._\\- ]+")
+        private val MULTI_SPACES = Regex("\\s+")
+
+        internal fun screenshotFileName(title: String, episodeLabel: String?, timestamp: String): String {
+            val raw = buildString {
+                append(title.ifBlank { "Video" })
+                episodeLabel?.takeIf { it.isNotBlank() }?.let { append(" - ").append(it) }
+            }
+            val clean = UNSAFE_FILE_CHARS.replace(raw, " ").replace(MULTI_SPACES, " ").trim().trim('.').take(64).ifBlank { "Video" }
+            return "CloudStream-$clean-$timestamp.png"
+        }
 
         internal fun shouldPauseSeekThumbs(
             isPlaying: Boolean,

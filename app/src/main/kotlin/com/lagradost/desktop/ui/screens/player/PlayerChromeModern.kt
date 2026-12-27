@@ -583,6 +583,7 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
         barFraction = { s.barFraction },
         barBuffered = { s.barBuffered },
         stampRanges = { s.stampRanges() },
+        chapterStarts = { s.chapterStarts() },
         stampLabelAt = { ms -> s.stampLabelAt(ms) },
         barLabelAt = { f -> s.barLabelAt(f) },
         thumbAt = { f -> s.seekThumbs?.frameAt(f) },
@@ -601,6 +602,7 @@ internal fun ModernSeekBar(
     barFraction: () -> Float,
     barBuffered: () -> Float,
     stampRanges: () -> List<Pair<Long, Long>> = { emptyList() },
+    chapterStarts: () -> List<Long> = { emptyList() },
     stampLabelAt: (Long) -> String? = { null },
     barLabelAt: (Float) -> String = { "" },
     thumbAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap? = { null },
@@ -667,6 +669,19 @@ internal fun ModernSeekBar(
                     if (!isLive && to > size.width * shown) drawRoundRect(Color(0x33FFFFFF), Offset(size.width * shown, y), Size(to - size.width * shown, h), r)
                 }
                 drawRoundRect(accent, Offset(0f, y), Size((size.width * shown).coerceAtLeast(h), h), r)
+                // embedded chapter dividers
+                if (!isLive && duration > 1L) {
+                    val ticks = chapterStarts()
+                    if (ticks.isNotEmpty()) {
+                        val tickW = 1.5.dp.toPx()
+                        for (ms in ticks) {
+                            val cx = (ms.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                            if (cx > tickW && cx < size.width - tickW) {
+                                drawRect(Color(0x99000000), Offset(cx - tickW / 2f, y), Size(tickW, h))
+                            }
+                        }
+                    }
+                }
                 if (knob > 0.01f) {
                     val cx = size.width * shown
                     drawCircle(Color(0x40000000), 11.dp.toPx() * knob, Offset(cx, size.height / 2))

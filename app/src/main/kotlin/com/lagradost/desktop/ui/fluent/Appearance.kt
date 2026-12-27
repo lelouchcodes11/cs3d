@@ -582,6 +582,13 @@ object Appearance {
     /** Hide title and poster in Discord Rich Presence (shows generic "Watching a video" status) */
     var discordHideTitle by mutableStateOf(false)
 
+    /** Real-time mpv GPU picture adjustments (-50..50, 0 = default) */
+    var videoBrightness by mutableStateOf(0)
+    var videoContrast by mutableStateOf(0)
+    var videoSaturation by mutableStateOf(0)
+    var videoGamma by mutableStateOf(0)
+    val hasVideoAdjust: Boolean get() = videoBrightness != 0 || videoContrast != 0 || videoSaturation != 0 || videoGamma != 0
+
     private const val PREFIX = "desktop_look_"
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
@@ -659,6 +666,10 @@ object Appearance {
             autoPlayTrailers = p.getBoolean(PREFIX + "auto_play_trailers", true)
             discordRpc = p.getBoolean(PREFIX + "discord_rpc", false)
             discordHideTitle = p.getBoolean(PREFIX + "discord_hide_title", false)
+            videoBrightness = p.getInt(PREFIX + "video_brightness", 0).coerceIn(-50, 50)
+            videoContrast = p.getInt(PREFIX + "video_contrast", 0).coerceIn(-50, 50)
+            videoSaturation = p.getInt(PREFIX + "video_saturation", 0).coerceIn(-50, 50)
+            videoGamma = p.getInt(PREFIX + "video_gamma", 0).coerceIn(-50, 50)
             hideSpoilers = p.getBoolean(PREFIX + "hide_spoilers", true)
             hideSpoilerTitles = p.getBoolean(PREFIX + "hide_spoiler_titles", false)
             autoSkipStamps = p.getBoolean(PREFIX + "auto_skip_stamps", false)
@@ -732,6 +743,10 @@ object Appearance {
                 .putBoolean(PREFIX + "auto_play_trailers", autoPlayTrailers)
                 .putBoolean(PREFIX + "discord_rpc", discordRpc)
                 .putBoolean(PREFIX + "discord_hide_title", discordHideTitle)
+                .putInt(PREFIX + "video_brightness", videoBrightness)
+                .putInt(PREFIX + "video_contrast", videoContrast)
+                .putInt(PREFIX + "video_saturation", videoSaturation)
+                .putInt(PREFIX + "video_gamma", videoGamma)
                 .putBoolean(PREFIX + "hide_spoilers", hideSpoilers)
                 .putBoolean(PREFIX + "hide_spoiler_titles", hideSpoilerTitles)
                 .apply()
@@ -744,7 +759,7 @@ object Appearance {
         touchSwipes = TouchSwipes.Auto
         navPosition = NavPosition.Floating; navStyle = NavStyle.Hover; cornerRadius = 12; density = Density.Standard
         posterSize = PosterSize.Large; backdrop = Backdrop.Black; buttonStyle = ButtonStyle.White; surfaceTint = SurfaceTint.Balanced; navAccentPill = false; glass = true; motion = Motion.Full; performance = PerformanceMode.Auto; uiScale = 1f
-        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false; showRawTitles = false; autoPlayTrailers = true; discordRpc = false; discordHideTitle = false
+        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false; showRawTitles = false; autoPlayTrailers = true; discordRpc = false; discordHideTitle = false; videoBrightness = 0; videoContrast = 0; videoSaturation = 0; videoGamma = 0
         FluentSettings.chooseAccent(null)
         FluentSettings.chooseButtonColor(null)
         save()
