@@ -370,9 +370,10 @@ fun <T> ComboBox(
     val hovered by source.collectIsHoveredAsState()
     // a pill like every other control; the hairline lights up neutrally (the accent colour is kept for state: switches, sliders, progress)
     val shape = FluentShapes.pill
-    var anchorWidth by remember { mutableStateOf(0) }
+    // Stored in a plain IntArray so initial layout never forces a redundant closed-state recomposition.
+    val anchorWidth = remember { IntArray(1) }
     val density = LocalDensity.current
-    Box(modifier.onSizeChanged { anchorWidth = it.width }) {
+    Box(modifier.onSizeChanged { anchorWidth[0] = it.width }) {
         // the arrow sits at the right edge of the box (it followed the text, so a wide box read "Dark ⌄" and then empty space)
         Box(
             Modifier
@@ -406,7 +407,7 @@ fun <T> ComboBox(
             Popup(popupPositionProvider = BelowAnchor(2), onDismissRequest = { open = false }, properties = PopupProperties(focusable = true)) {
                 DropdownList(
                     items, selected, label,
-                    width = with(density) { anchorWidth.toDp() },
+                    width = with(density) { anchorWidth[0].toDp() },
                     trailingItem = trailingItem, leadingItem = leadingItem,
                     onPick = { open = false; onSelect(it) },
                 )

@@ -33,6 +33,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,7 +93,9 @@ fun RichSectionHeader(title: String, modifier: Modifier = Modifier, subtitle: St
                 // the title and its arrow are one control: the arrow slides a little under the pointer
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
-                val shiftState = animateDpAsState(if (hovered) 3.dp else 0.dp, FluentMotion.tweenIn(160))
+                var everHovered by remember { androidx.compose.runtime.mutableStateOf(false) }
+                if (hovered && !everHovered) everHovered = true
+                val shiftState = if (everHovered) animateDpAsState(if (hovered) 3.dp else 0.dp, FluentMotion.tweenIn(160)) else null
                 val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
                 // Give the keyboard outline space on both sides without shifting the title off the shelf gutter.
                 Row(
@@ -105,7 +110,7 @@ fun RichSectionHeader(title: String, modifier: Modifier = Modifier, subtitle: St
                         Icons.ChevronRight,
                         size = 14.dp,
                         tint = if (hovered) c.text else c.textTertiary,
-                        modifier = Modifier.graphicsLayer {
+                        modifier = if (shiftState == null) Modifier else Modifier.graphicsLayer {
                             val px = shiftState.value.toPx()
                             translationX = if (rtl) -px else px
                         },
@@ -124,19 +129,35 @@ fun RichSectionHeader(title: String, modifier: Modifier = Modifier, subtitle: St
 @Composable
 fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, counts: List<Int?>? = null) {
     val c = Fluent.colors
-    // where each tab sits (px), so the line can glide between them
-    val spots = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateMapOf<Int, Pair<Float, Float>>() }
-    val target = spots[selected]
+    // Store measured tab bounds in plain arrays and push updates via StateFlow so initial placement
+    // and layout shifts never trigger redundant UnderlineTabs recompositions.
+    val spotX = remember(tabs.size) { FloatArray(tabs.size) }
+    val spotW = remember(tabs.size) { FloatArray(tabs.size) }
+    val spotReady = remember(tabs.size) { BooleanArray(tabs.size) }
+    val targetFlow = remember(tabs.size) { MutableStateFlow<Pair<Float, Float>?>(null) }
     val spec = FluentMotion.springSoft<Float>()
     // the line is put under the first tab at its full width when the strip appears (it grew out of a dot at the left edge); it glides only between tabs
     val lineXAnim = remember { androidx.compose.animation.core.Animatable(0f) }
     val lineWAnim = remember { androidx.compose.animation.core.Animatable(0f) }
-    androidx.compose.runtime.LaunchedEffect(target) {
-        val t = target ?: return@LaunchedEffect
-        if (lineWAnim.value == 0f) { lineXAnim.snapTo(t.first); lineWAnim.snapTo(t.second) }
-        else kotlinx.coroutines.coroutineScope {
-            launch { lineXAnim.animateTo(t.first, spec) }
-            launch { lineWAnim.animateTo(t.second, spec) }
+    androidx.compose.runtime.LaunchedEffect(selected, tabs.size) {
+        if (selected in tabs.indices && spotReady[selected]) {
+            targetFlow.value = spotX[selected] to spotW[selected]
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(tabs.size) {
+        var snapped = false
+        targetFlow.collectLatest { pair ->
+            val (tx, tw) = pair ?: return@collectLatest
+            if (!snapped) {
+                snapped = true
+                lineXAnim.snapTo(tx)
+                lineWAnim.snapTo(tw)
+            } else {
+                coroutineScope {
+                    launch { lineXAnim.animateTo(tx, spec) }
+                    launch { lineWAnim.animateTo(tw, spec) }
+                }
+            }
         }
     }
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -161,31 +182,43 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, mo
         }
         val scroll = rememberScrollState()
         // below the smallest size the strip scrolls: the tab that is chosen is brought into view
-        androidx.compose.runtime.LaunchedEffect(selected, target, scroll.maxValue) {
-            val spot = target
-            if (spot != null && scroll.maxValue > 0) scroll.animateScrollTo((spot.first + spot.second / 2 - with(density) { maxWidth.toPx() } / 2).toInt().coerceIn(0, scroll.maxValue))
+        androidx.compose.runtime.LaunchedEffect(selected, scroll.maxValue, room) {
+            targetFlow.collectLatest { spot ->
+                if (spot != null && scroll.maxValue > 0) {
+                    scroll.animateScrollTo((spot.first + spot.second / 2f - room / 2f).toInt().coerceIn(0, scroll.maxValue))
+                }
+            }
         }
     Box(Modifier.horizontalScroll(scroll)) {
+        val labelStyle = remember(base, size) { base.copy(fontSize = size) }
         Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Bottom) {
             visual(tabs.size, rtl).forEach { i ->
                 val text = tabs[i]
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
                 val on = i == selected
-                val tint by animateColorAsState(if (on) c.text else if (hovered) c.textSecondary else c.textTertiary, FluentMotion.tweenStd(160), label = "tabTint")
+                var everActive by remember { androidx.compose.runtime.mutableStateOf(on) }
+                if ((hovered || on) && !everActive) everActive = true
+                val tintTarget = if (on) c.text else if (hovered) c.textSecondary else c.textTertiary
+                val tintState = if (everActive) animateColorAsState(tintTarget, FluentMotion.tweenStd(160), label = "tabTint") else null
+                val tintProvider = remember(tintState, tintTarget) { { tintState?.value ?: tintTarget } }
                 Column(
                     Modifier
                         .onPlacedAt { x, w ->
-                            val next = x to w
-                            if (spots[i] != next) spots[i] = next
+                            if (!spotReady[i] || spotX[i] != x || spotW[i] != w) {
+                                spotX[i] = x
+                                spotW[i] = w
+                                spotReady[i] = true
+                                if (i == selected) targetFlow.value = x to w
+                            }
                         }
                         .semantics { this.selected = on }
                         .fluentClickable(source, true, FluentShapes.pill, Role.Tab) { onSelect(i) },
                 ) {
                     Row(verticalAlignment = Alignment.Bottom) {
-                        FText(text, style = base.copy(fontSize = size), color = tint, maxLines = 1, softWrap = false)
+                        FText(text, colorProvider = tintProvider, style = labelStyle, maxLines = 1, softWrap = false)
                         counts?.getOrNull(i)?.takeIf { it > 0 }?.let { n ->
-                            FText(n.toString(), style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), color = c.textTertiary, maxLines = 1, softWrap = false, modifier = Modifier.padding(start = 6.dp, bottom = 3.dp))
+                            FText(n.toString(), style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), color = c.textTertiary, maxLines = 1, softWrap = false, translate = false, modifier = Modifier.padding(start = 6.dp, bottom = 3.dp))
                         }
                     }
                     Box(Modifier.padding(top = 7.dp).height(2.dp))
@@ -194,7 +227,7 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, mo
         }
         // one tab is a heading: a line under it points at nothing.
         // Read animated X/W in drawBehind so tab-switch spring frames never recompose UnderlineTabs.
-        if (target != null && tabs.size > 1) {
+        if (tabs.size > 1) {
             Box(
                 Modifier
                     .matchParentSize()
@@ -232,21 +265,34 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
     val c = Fluent.colors
     val shape = FluentShapes.pill
     val glide = Appearance.motion != Motion.Off
-    // where each tab sits (px, inside the row), so the filled pill can glide from one tab to the next instead of jumping
-    val spots = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateMapOf<Int, Pair<Float, Float>>() }
-    val target = if (glide) spots[selected] else null
-    val glideX = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
-    val glideW = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
-    var placed by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
-    if (target != null) androidx.compose.runtime.LaunchedEffect(target) {
-        val t = target
-        if (!placed) {
-            glideX.snapTo(t.first); glideW.snapTo(t.second); placed = true
-        } else {
-            val spec = FluentMotion.tweenStd<Float>(FluentMotion.BASE)
-            kotlinx.coroutines.coroutineScope {
-                launch { glideX.animateTo(t.first, spec) }
-                launch { glideW.animateTo(t.second, spec) }
+    // Store measured tab bounds in plain arrays and push updates via StateFlow so initial placement
+    // never triggers redundant PillTabs recompositions.
+    val spotX = remember(tabs.size) { FloatArray(tabs.size) }
+    val spotW = remember(tabs.size) { FloatArray(tabs.size) }
+    val spotReady = remember(tabs.size) { BooleanArray(tabs.size) }
+    val targetFlow = remember(tabs.size) { MutableStateFlow<Pair<Float, Float>?>(null) }
+    val glideX = remember { androidx.compose.animation.core.Animatable(0f) }
+    val glideW = remember { androidx.compose.animation.core.Animatable(0f) }
+    androidx.compose.runtime.LaunchedEffect(selected, glide, tabs.size) {
+        if (glide && selected in tabs.indices && spotReady[selected]) {
+            targetFlow.value = spotX[selected] to spotW[selected]
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(glide, tabs.size) {
+        if (!glide) return@LaunchedEffect
+        var snapped = false
+        targetFlow.collectLatest { pair ->
+            val (tx, tw) = pair ?: return@collectLatest
+            if (!snapped) {
+                snapped = true
+                glideX.snapTo(tx)
+                glideW.snapTo(tw)
+            } else {
+                val spec = FluentMotion.tweenStd<Float>(FluentMotion.BASE)
+                coroutineScope {
+                    launch { glideX.animateTo(tx, spec) }
+                    launch { glideW.animateTo(tw, spec) }
+                }
             }
         }
     }
@@ -254,7 +300,7 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
     val pillBorder = c.primaryBorder(false)
     LeftToRight { rtl ->
     Box(modifier.cardSurface(shape).padding(4.dp)) {
-        if (glide && placed) {
+        if (glide) {
             // Read animated X/W in drawBehind so pill glide frames never recompose PillTabs.
             Box(
                 Modifier
@@ -300,8 +346,12 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
                 Row(
                     Modifier.height(34.dp)
                         .then(if (!glide) Modifier else Modifier.onPlacedAt { x, w ->
-                            val next = x to w
-                            if (spots[i] != next) spots[i] = next
+                            if (!spotReady[i] || spotX[i] != x || spotW[i] != w) {
+                                spotX[i] = x
+                                spotW[i] = w
+                                spotReady[i] = true
+                                if (i == selected) targetFlow.value = x to w
+                            }
                         })
                         .clip(shape)
                         .then(if (!glide && on) Modifier.background(pillFill).hairBorder(pillBorder, shape) else Modifier)
@@ -319,7 +369,7 @@ fun PillTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifie
                         val pillBadgeBg = remember(on, c.control, fgState, fgTarget) {
                             { if (on) (fgState?.value ?: fgTarget).copy(alpha = 0.16f) else c.control }
                         }
-                        Box(Modifier.clip(RoundedCornerShape(50)).drawBehind { drawRect(pillBadgeBg()) }.padding(horizontal = 7.dp, vertical = 1.dp)) {
+                        Box(Modifier.clip(FluentShapes.pill).drawBehind { drawRect(pillBadgeBg()) }.padding(horizontal = 7.dp, vertical = 1.dp)) {
                             FText(n.toString(), colorProvider = fgProvider, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, softWrap = false, translate = false)
                         }
                     }
@@ -410,6 +460,9 @@ fun RankedPoster(rank: Int, width: Dp, content: @Composable () -> Unit) {
     }
 }
 
+private val FeaturedStripShape = RoundedCornerShape(14.dp)
+private val FeaturedStripScrim = Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xCC000000))
+
 /**
  * The active slide expands to show its title and progress. Hover brightens a preview
  * without moving any of the other click targets under the pointer.
@@ -433,9 +486,10 @@ fun FeaturedStrip(count: Int, selected: Int, progress: () -> Float, image: (Int)
             val closed = base(i) * squeeze
             val width = animateDpAsState(if (on) 168.dp else closed, spec, label = "stripW")
             val dimState = animateFloatAsState(if (on) 0f else if (hovered) 0.2f else 0.45f, FluentMotion.tweenIn(140), label = "stripDim")
-            val shape = RoundedCornerShape(14.dp)
+            val shape = FeaturedStripShape
             val (url, headers) = image(i)
             val title = label(i)
+            val onSize = remember(url) { { w: Int, h: Int -> if (url != null && h > 0) ratios[url] = w.toFloat() / h } }
             Box(
                 Modifier.height(64.dp)
                     // Read the animated width in layout so a slide change doesn't recompose every image each frame.
@@ -452,10 +506,10 @@ fun FeaturedStrip(count: Int, selected: Int, progress: () -> Float, image: (Int)
                     .hairBorder(if (on) Color(0x80FFFFFF) else Color(0x24FFFFFF), shape)
                     .fluentClickable(source, true, shape, Role.Button) { onSelect(i) },
             ) {
-                RemoteImage(url, headers, null, Modifier.fillMaxSize(), ContentScale.Crop, onSize = { w, h -> if (url != null && h > 0) ratios[url] = w.toFloat() / h })
+                RemoteImage(url, headers, null, Modifier.fillMaxSize(), ContentScale.Crop, onSize = onSize)
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = dimState.value }.background(Color.Black))
                 if (on) {
-                    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color(0xCC000000))))
+                    Box(Modifier.fillMaxSize().background(FeaturedStripScrim))
                     title.takeIf { it.isNotBlank() }?.let { name ->
                         FText(name, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold), color = Color.White, maxLines = 1, modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, end = 12.dp, bottom = 15.dp))
                     }
@@ -477,12 +531,20 @@ fun GlassCircleButton(glyph: String, tooltip: String, onClick: () -> Unit, modif
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
+    var everHovered by remember { androidx.compose.runtime.mutableStateOf(false) }
+    if (hovered && !everHovered) everHovered = true
     // translucent grey with nothing round it (the Apple TV second button)
-    val glass by animateColorAsState(if (hovered) Color(0x99505058) else Color(0x80505058), FluentMotion.tweenStd(140))
+    val glassTarget = if (hovered) Color(0x99505058) else Color(0x80505058)
+    val glassState = if (everHovered && !active) animateColorAsState(glassTarget, FluentMotion.tweenStd(140), label = "glassCircle") else null
+    val activeFill = if (active) c.primaryFill(hovered, pressed) else null
     Tooltip(tooltip) {
         Box(
             modifier.size(size).iconLabel(tooltip)
-                .background(if (active) c.primaryFill(hovered, pressed) else SolidColor(glass), CircleShape)
+                .clip(CircleShape)
+                .let { m ->
+                    if (activeFill != null) m.background(activeFill, CircleShape)
+                    else m.drawBehind { drawCircle(glassState?.value ?: glassTarget) }
+                }
                 .let { if (edge && active) it.hairBorder(c.primaryBorder(hovered), CircleShape) else it }
                 .fluentClickable(source, true, CircleShape, Role.Button, onClick),
             contentAlignment = Alignment.Center,
@@ -537,7 +599,9 @@ fun PillButton(
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed && active) 0.97f else 1f, FluentMotion.tweenIn(120))
+    var everPressed by remember { androidx.compose.runtime.mutableStateOf(false) }
+    if (pressed && !everPressed) everPressed = true
+    val scaleState = if (everPressed) animateFloatAsState(if (pressed && active) 0.97f else 1f, FluentMotion.tweenIn(120), label = "pillScale") else null
     val shape = FluentShapes.pill
     val plain = !primary && !onImage
     // a primary button over a billboard or hero picture: white with dark text in the light theme too (it was a dark pill on the dark picture)
@@ -565,7 +629,8 @@ fun PillButton(
         else -> Color.Transparent
     }
     Row(
-        modifier.height(height).graphicsLayer { scaleX = scale; scaleY = scale }
+        modifier.height(height)
+            .then(if (scaleState == null) Modifier else Modifier.graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s })
             .background(fill, shape)
             .hairBorder(stroke, shape)
             .fluentClickable(source, active, shape, Role.Button, onClick)
@@ -601,7 +666,7 @@ fun ArtChip(text: String, accent: Boolean = false) {
 @Composable
 fun NoticeBar(message: String, modifier: Modifier = Modifier, action: String? = null, onAction: () -> Unit = {}) {
     val c = Fluent.colors
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     Row(
         modifier.fillMaxWidth().cardSurface(shape).padding(start = 16.dp, end = if (action != null) 8.dp else 16.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

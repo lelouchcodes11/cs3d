@@ -447,7 +447,7 @@ private fun RepoRow(
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     val menu = {
         if (repo == null) emptyList() else listOf(
             MenuItem("Copy link", Icons.Copy) { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection("${repo.name} : ${repo.url}"), null); Toasts.show("Repository copied", false) },
@@ -525,7 +525,7 @@ private fun PluginCard(
     val ctx = DesktopBootstrap.activity
     val item = card.item
     val p = item.pluginWrapper.plugin
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     val repoList = remember(repos, item.pluginWrapper.repositoryData) {
         if (repos.isEmpty()) listOf(item.pluginWrapper.repositoryData) else repos
     }

@@ -392,10 +392,14 @@ fun ButtonBase(
         }
     }
     val animate = Appearance.motion != Motion.Off
-    val flatNowState = if (animate && flat != null) animateColorAsState(flat, FluentMotion.tweenStd(110), label = "buttonFill") else null
+    var everHovered by remember { mutableStateOf(false) }
+    var everPressed by remember { mutableStateOf(false) }
+    if ((hovered || pressed) && !everHovered) everHovered = true
+    if (pressed && !everPressed) everPressed = true
+    val flatNowState = if (animate && flat != null && everHovered) animateColorAsState(flat, FluentMotion.tweenStd(110), label = "buttonFill") else null
     // the main action is the same flat white pill as Play and Watch now everywhere (primaryFill follows the Settings > Look > Play button choice)
     val accentFill: Brush? = if (flat != null) null else if (!enabled) SolidColor(c.controlDisabled) else c.primaryFill(hovered, pressed)
-    val giveState = if (animate) androidx.compose.animation.core.animateFloatAsState(
+    val giveState = if (animate && everPressed) androidx.compose.animation.core.animateFloatAsState(
         if (pressed && enabled) 0.965f else 1f,
         FluentMotion.springPress(), label = "buttonGive",
     ) else null
