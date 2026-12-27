@@ -37,12 +37,13 @@ object SettingsPlayerScreen : SearchableSettings {
     @Composable
     override fun getTitleRes(): String = stringResource(R.string.category_player)
 
+    // desktop: allow skipping unused vector icon decode in quick settings overview
     @Composable
-    internal fun autoplayPreference() = Preference.PreferenceItem.SwitchPreference(
+    internal fun autoplayPreference(includeIcon: Boolean = true) = Preference.PreferenceItem.SwitchPreference(
         preference = rememberAppSettings().player.autoPlayEnabled,
         title = stringResource(R.string.autoplay_next_settings),
         subtitle = stringResource(R.string.autoplay_next_settings_des),
-        icon = painterResource(R.drawable.skip_next_24px),
+        icon = if (includeIcon) painterResource(R.drawable.skip_next_24px) else null,
     )
 
     @Composable

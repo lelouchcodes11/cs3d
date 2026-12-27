@@ -239,7 +239,7 @@ private fun dayTitle(day: LocalDate, first: LocalDate): String = when (day) {
 private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate) -> Int?) {
     val bg = Fluent.colors.bg
     // the header is item 2 (title, tabs, days): scrolled past its own place = stuck
-    val stuck by remember { derivedStateOf { list.firstVisibleItemIndex > 2 || (list.firstVisibleItemIndex == 2 && list.firstVisibleItemScrollOffset > 0) } }
+    val stuck by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 2 || (list.firstVisibleItemIndex == 2 && list.firstVisibleItemScrollOffset > 0) } }
     val topState = animateDpAsState(if (stuck) TopBarHeight + 6.dp else 0.dp, FluentMotion.tweenStd(160), label = "daysTop")
     // the page colour behind the days only while they hold the top of the window over the list that scrolls under them (in their own place the page, and its glow, shows through)
     val coverState = androidx.compose.animation.core.animateFloatAsState(if (stuck) 1f else 0f, FluentMotion.tweenStd(160), label = "daysCover")
@@ -268,17 +268,21 @@ private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate
     }
 }
 
+private val DayButtonShape = RoundedCornerShape(16.dp)
+
 @Composable
 private fun DayButton(day: LocalDate, today: Boolean, on: Boolean, count: Int?, onClick: () -> Unit) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(16.dp)
-    val liftState = animateFloatAsState(if (hovered && !on) 1.03f else 1f, FluentMotion.tweenStd(140), label = "dayLift")
+    var everHovered by remember { mutableStateOf(false) }
+    if (hovered && !everHovered) everHovered = true
+    val shape = DayButtonShape
+    val liftState = if (everHovered) animateFloatAsState(if (hovered && !on) 1.03f else 1f, FluentMotion.tweenStd(140), label = "dayLift") else null
     val fg = if (on) c.primaryContent() else c.text
     val soft = if (on) c.primaryContent().copy(alpha = 0.7f) else c.textSecondary
     Column(
-        Modifier.fillMaxWidth().height(82.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
+        Modifier.fillMaxWidth().height(82.dp).graphicsLayer { val s = liftState?.value ?: 1f; scaleX = s; scaleY = s }
             .background(if (on) c.primaryFill(hovered, false) else SolidColor(if (hovered) c.cardHover else c.card), shape)
             .hairBorder(if (on) c.primaryBorder(hovered) else Color.Transparent, shape)
             .fluentClickable(source, true, shape, Role.Tab, onClick),

@@ -230,13 +230,14 @@ fun SettingsScreen(route: Route.Settings) {
                 Box(Modifier.height(12.dp))
                 // a long list scrolls inside its own column: a short window must still reach About
                 Column(Modifier.weight(1f).verticalScroll(androidx.compose.foundation.rememberScrollState())) {
-                    fun row(p: Page) = @Composable {
-                        CategoryRow(p.title, p.glyph, Color(p.tint), selected = query.isBlank() && p == page.home()) { show(p) }
-                    }
-                    row(Page.Overview)()
+                    val activeHome = page.home()
+                    val noQuery = query.isBlank()
+                    CategoryRow(Page.Overview.title, Page.Overview.glyph, Color(Page.Overview.tint), selected = noQuery && Page.Overview == activeHome) { show(Page.Overview) }
                     for (section in Section.entries) {
                         SectionCaption(section.title)
-                        PAGES_BY_SECTION[section].orEmpty().forEach { row(it)() }
+                        PAGES_BY_SECTION[section].orEmpty().forEach { p ->
+                            CategoryRow(p.title, p.glyph, Color(p.tint), selected = noQuery && p == activeHome) { show(p) }
+                        }
                     }
                 }
             }
@@ -337,7 +338,7 @@ internal fun quickItems(): List<SettingItem> {
     rows.motionItems()
     rows.posterSizeItem()
     rows.spoilerItem()
-    rows.pref(com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen.autoplayPreference(), "next episode continue")
+    rows.pref(com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen.autoplayPreference(includeIcon = false), "next episode continue")
     rows.smoothMotionItem()
     return rows.items
 }
@@ -383,7 +384,7 @@ private fun CategoryTile(title: String, about: String, glyph: String, tint: Colo
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     var everHovered by remember { mutableStateOf(false) }
     if (hovered && !everHovered) everHovered = true
     val fillState = if (everHovered) {
@@ -425,7 +426,7 @@ internal fun QuickSettingsRows(items: List<SettingItem>) {
 @Composable
 private fun RowCard(items: List<SettingItem>) {
     val c = Fluent.colors
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape)) {
         androidx.compose.runtime.CompositionLocalProvider(LocalRowGroup provides true, LocalReserveIcon provides items.any { it.hasIcon }) {
             items.forEachIndexed { i, item ->
@@ -496,7 +497,7 @@ private fun AccountHeader() {
     val live by appVm<com.lagradost.cloudstream3.ui.home.HomeViewModel>().currentAccount.observeAsState()
     val account = live ?: remember { runCatching { com.lagradost.cloudstream3.utils.DataStoreHelper.getCurrentAccount() }.getOrNull() }
     Row(
-        Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.card)).hairBorder(c.stroke, RoundedCornerShape(FluentShapes.card)).padding(12.dp),
+        Modifier.fillMaxWidth().background(c.card, FluentShapes.cardShape).hairBorder(c.stroke, FluentShapes.cardShape).padding(12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Box(Modifier.size(40.dp)) { account?.let { com.lagradost.desktop.ui.shell.ProfileAvatar(it, 40.dp) } }

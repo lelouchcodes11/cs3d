@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -241,7 +242,7 @@ internal fun ExploreHero(first: ExploreRow) {
             index = (index + 1) % items.size
         }
     }
-    val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
+    val shape = com.lagradost.desktop.ui.fluent.FluentShapes.cardShape
     val artScrim = Fluent.colors.artScrim
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val hScrim = remember(artScrim, rtl) {
@@ -283,12 +284,26 @@ internal fun ExploreHero(first: ExploreRow) {
     }
 }
 
+private val ExploreHeroDotShape = RoundedCornerShape(2.dp)
+
 @Composable
 private fun ExploreHeroDots(count: Int, index: Int, modifier: Modifier, onSelect: (Int) -> Unit) {
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         for (i in 0 until count) {
-            val dotWidth by androidx.compose.animation.core.animateDpAsState(if (i == index) 22.dp else 8.dp, androidx.compose.animation.core.spring(0.8f, 420f), label = "heroDot")
-            Box(Modifier.size(dotWidth, 4.dp).clip(RoundedCornerShape(2.dp)).background(if (i == index) Color.White else Color(0x55FFFFFF)).clickable(remember { MutableInteractionSource() }, null) { onSelect(i) })
+            val active = i == index
+            val dotWidthState = androidx.compose.animation.core.animateDpAsState(if (active) 22.dp else 8.dp, androidx.compose.animation.core.spring(0.8f, 420f), label = "heroDot")
+            Box(
+                Modifier
+                    .layout { measurable, constraints ->
+                        val w = dotWidthState.value.roundToPx()
+                        val h = 4.dp.roundToPx()
+                        val placeable = measurable.measure(constraints.copy(minWidth = w, maxWidth = w, minHeight = h, maxHeight = h))
+                        layout(w, h) { placeable.place(0, 0) }
+                    }
+                    .clip(ExploreHeroDotShape)
+                    .background(if (active) Color.White else Color(0x55FFFFFF))
+                    .clickable(remember { MutableInteractionSource() }, null) { onSelect(i) },
+            )
         }
     }
 }

@@ -491,6 +491,8 @@ fun Tooltip(text: String, side: Boolean = false, translate: Boolean = true, cont
 // Toggle, check box
 // ---------------------------------------------------------------------------------------------
 
+private val ToggleSwitchShape = RoundedCornerShape(10.dp)
+
 @Composable
 fun ToggleSwitch(
     checked: Boolean,
@@ -502,37 +504,61 @@ fun ToggleSwitch(
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val knob by animateDpAsState(
-        when {
-            pressed -> 17.dp
-            hovered -> 14.dp
-            else -> 12.dp
-        }, FluentMotion.tweenStd(FluentMotion.FAST),
-    )
-    val x by animateDpAsState(if (checked) 40.dp - 4.dp - knob else 4.dp, FluentMotion.tweenStd(FluentMotion.BASE))
-    val fill by animateColorAsState(
-        when {
-            !enabled -> if (checked) c.controlDisabled else Color.Transparent
-            checked -> if (pressed) c.accentPressed else if (hovered) c.accentHover else c.accent
-            else -> if (hovered) c.controlHover else c.control
-        }, FluentMotion.tweenStd(FluentMotion.FAST),
-    )
-    val shape = RoundedCornerShape(10.dp)
+    val initialChecked = remember { checked }
+    var everAnimated by remember { mutableStateOf(false) }
+    if ((hovered || pressed || checked != initialChecked) && !everAnimated) everAnimated = true
+    val knobTarget = when {
+        pressed -> 17.dp
+        hovered -> 14.dp
+        else -> 12.dp
+    }
+    val xTarget = if (checked) 40.dp - 4.dp - knobTarget else 4.dp
+    val fillTarget = when {
+        !enabled -> if (checked) c.controlDisabled else Color.Transparent
+        checked -> if (pressed) c.accentPressed else if (hovered) c.accentHover else c.accent
+        else -> if (hovered) c.controlHover else c.control
+    }
+    val knobState = if (everAnimated) animateDpAsState(knobTarget, FluentMotion.tweenStd(FluentMotion.FAST), label = "switchKnob") else null
+    val xState = if (everAnimated) animateDpAsState(xTarget, FluentMotion.tweenStd(FluentMotion.BASE), label = "switchX") else null
+    val fillState = if (everAnimated) animateColorAsState(fillTarget, FluentMotion.tweenStd(FluentMotion.FAST), label = "switchFill") else null
+    val borderColor = if (checked) Color.Transparent else if (enabled) c.textSecondary else c.textDisabled
+    val knobColor = if (checked) c.onAccent else if (enabled) c.textSecondary else c.textDisabled
     Box(
         modifier
             .size(40.dp, 20.dp)
-            .background(fill, shape)
-            .hairBorder(if (checked) Color.Transparent else if (enabled) c.textSecondary else c.textDisabled, shape)
+            .drawBehind {
+                val fill = fillState?.value ?: fillTarget
+                val r = size.height / 2f
+                if (fill.alpha > 0f) {
+                    drawRoundRect(color = fill, cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r))
+                }
+                if (borderColor.alpha > 0f) {
+                    val sw = 1.dp.toPx()
+                    drawRoundRect(
+                        color = borderColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(sw / 2f, sw / 2f),
+                        size = androidx.compose.ui.geometry.Size(size.width - sw, size.height - sw),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(sw),
+                    )
+                }
+                val knobPx = (knobState?.value ?: knobTarget).toPx()
+                val xPx = (xState?.value ?: xTarget).toPx()
+                val radius = knobPx / 2f
+                val cx = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
+                    size.width - xPx - radius
+                } else {
+                    xPx + radius
+                }
+                drawCircle(
+                    color = knobColor,
+                    radius = radius,
+                    center = androidx.compose.ui.geometry.Offset(cx, size.height / 2f),
+                )
+            }
             .semantics { toggleableState = ToggleableState(checked) }
-            .fluentClickable(source, enabled, shape, Role.Switch) { onCheckedChange(!checked) },
-    ) {
-        Box(
-            Modifier
-                .offset(x, (20.dp - 2.dp - knob) / 2)
-                .size(knob)
-                .background(if (checked) c.onAccent else if (enabled) c.textSecondary else c.textDisabled, CircleShape),
-        )
-    }
+            .fluentClickable(source, enabled, ToggleSwitchShape, Role.Switch) { onCheckedChange(!checked) },
+    )
 }
 
 @Composable

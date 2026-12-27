@@ -155,7 +155,12 @@ internal fun playerAdvancedGroups(bundle: SettingsUpstreamBundle? = null): List<
 
 @Composable
 internal fun appearanceGroups(): List<SettingGroup> {
-    val up = Upstream(SettingsUIScreen.getPreferences())
+    val settings = rememberAppSettings()
+    val dubSubEntries = mapOf(
+        com.lagradost.cloudstream3.DubStatus.None.name to stringResource(R.string.none),
+        com.lagradost.cloudstream3.DubStatus.Dubbed.name to stringResource(R.string.app_dubbed_text),
+        com.lagradost.cloudstream3.DubStatus.Subbed.name to stringResource(R.string.app_subbed_text),
+    )
     return listOf(
         group("Theme") { themeItems() },
         group("Background") { backgroundItems() },
@@ -164,7 +169,14 @@ internal fun appearanceGroups(): List<SettingGroup> {
         group("Title pages") {
             titleInfoItems()
             spoilerItems()
-            pref(up.key("show_trailers_key"), "video preview")
+            pref(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = settings.ui.trailersEnabled,
+                    title = stringResource(R.string.show_trailers_settings),
+                    icon = painterResource(R.drawable.baseline_theaters_24),
+                ),
+                "video preview",
+            )
             card(
                 "Header trailer preview",
                 "Play a muted trailer preview behind the title page header. Paused in Low-end PC mode or when animations are reduced.",
@@ -172,8 +184,23 @@ internal fun appearanceGroups(): List<SettingGroup> {
             ) {
                 com.lagradost.desktop.ui.fluent.ToggleSwitch(Appearance.autoPlayTrailers, { Appearance.autoPlayTrailers = it; Appearance.save() })
             }
-            pref(up.key("show_fillers_key"), "filler episodes anime")
-            pref(up.key("display_sub_key"), "dub sub language audio filter")
+            pref(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = settings.ui.fillersEnabled,
+                    title = stringResource(R.string.show_fillers_settings),
+                    icon = painterResource(R.drawable.skip_next_24px),
+                ),
+                "filler episodes anime",
+            )
+            pref(
+                Preference.PreferenceItem.MultiSelectListPreference(
+                    title = stringResource(R.string.display_subbed_dubbed_settings),
+                    icon = painterResource(R.drawable.audio_capture_24px),
+                    preference = settings.provider.displayDubSub,
+                    entries = dubSubEntries,
+                ),
+                "dub sub language audio filter",
+            )
         },
     )
 }

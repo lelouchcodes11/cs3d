@@ -72,6 +72,10 @@ import com.lagradost.desktop.ui.fluent.primaryBorder
 import com.lagradost.desktop.ui.fluent.primaryContent
 import com.lagradost.desktop.ui.fluent.primaryFill
 import com.lagradost.desktop.ui.fluent.rememberInteraction
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -84,7 +88,7 @@ import kotlin.math.roundToInt
 internal fun FloatingTopBar() {
     val c = Fluent.colors
     val fadeState = animateFloatAsState(if (ShellState.topBarSolid) 1f else 0f, FluentMotion.tweenStd(260), label = "barFade")
-    val onHome = Navigator.current.route is com.lagradost.desktop.core.Route.Home
+    val onHome by remember { androidx.compose.runtime.derivedStateOf { Navigator.current.route is com.lagradost.desktop.core.Route.Home } }
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
@@ -198,14 +202,42 @@ internal fun NavCapsule(
     val items = remember(navItems, footerItems) { navItems + footerItems }
     val selected = items.indexOfFirst { it.id == Navigator.selectedTab.id() }
     val glide = Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
-    // Store measured item bounds in plain arrays so sibling expand/shrink animations never trigger
-    // NavCapsule + 7x CapsuleItem recomposition cascades; only bump selectedSpotVersion when the selected item's rect changes.
+    // Store measured item bounds in plain arrays and push target updates through a StateFlow so
+    // neither initial layout nor compact-mode expand/shrink frames ever trigger NavCapsule recompositions.
     val spotX = remember(items.size) { FloatArray(items.size) }
     val spotW = remember(items.size) { FloatArray(items.size) }
     val spotReady = remember(items.size) { BooleanArray(items.size) }
-    val selectedSpotVersion = remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    selectedSpotVersion.intValue
-    val target = if (glide && selected in items.indices && spotReady[selected]) spotX[selected] to spotW[selected] else null
+    val targetFlow = remember(items.size) { MutableStateFlow<Pair<Float, Float>?>(null) }
+    val pillX = remember { androidx.compose.animation.core.Animatable(0f) }
+    val pillW = remember { androidx.compose.animation.core.Animatable(0f) }
+    androidx.compose.runtime.LaunchedEffect(selected, glide) {
+        if (glide && selected in items.indices && spotReady[selected]) {
+            targetFlow.value = spotX[selected] to spotW[selected]
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(glide) {
+        if (!glide) return@LaunchedEffect
+        var snapped = false
+        targetFlow.collectLatest { pair ->
+            if (pair == null) return@collectLatest
+            val (tx, tw) = pair
+            if (!snapped) {
+                snapped = true
+                pillX.snapTo(tx)
+                pillW.snapTo(tw)
+            } else {
+                val spec = if (Appearance.light || Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Reduced) {
+                    FluentMotion.tweenStd<Float>(FluentMotion.BASE)
+                } else {
+                    FluentMotion.springSoft<Float>()
+                }
+                coroutineScope {
+                    launch { pillX.animateTo(tx, spec) }
+                    launch { pillW.animateTo(tw, spec) }
+                }
+            }
+        }
+    }
     val shape = CapsuleOuterShape
     val coloredPill = Appearance.navAccentPill
     // the default (classic) look is a dark glass capsule; in Light mode it is white glass with dark ink and a dark selected pill (a dark slab on a light page looked heavy)
@@ -230,14 +262,7 @@ internal fun NavCapsule(
             .hairBorder(if (isClassic) Color(0x2BFFFFFF) else if (light) c.stroke else c.strokeStrong.copy(alpha = 0.55f), shape)
             .padding(4.dp),
     ) {
-        if (target != null && selected >= 0) {
-            val spec = if (Appearance.light || Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Reduced) {
-                FluentMotion.tweenStd<Float>(FluentMotion.BASE)
-            } else {
-                FluentMotion.springSoft<Float>()
-            }
-            val pillX = animateFloatAsState(target.first, spec, label = "pillX")
-            val pillW = animateFloatAsState(target.second, spec, label = "pillW")
+        if (glide && selected >= 0) {
             Box(
                 Modifier
                     .matchParentSize()
@@ -274,7 +299,7 @@ internal fun NavCapsule(
                             spotW[i] = w
                             spotReady[i] = true
                             if (i == selected) {
-                                selectedSpotVersion.intValue++
+                                targetFlow.value = x to w
                             }
                         }
                     },

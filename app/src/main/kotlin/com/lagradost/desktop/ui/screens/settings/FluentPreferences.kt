@@ -101,7 +101,7 @@ fun SettingsCard(
     val source = if (clickable) rememberInteraction() else null
     val hovered = if (source != null) source.collectIsHoveredAsState().value else false
     val grouped = LocalRowGroup.current
-    val shape = if (grouped) RoundedCornerShape(0.dp) else RoundedCornerShape(FluentShapes.card)
+    val shape = if (grouped) androidx.compose.ui.graphics.RectangleShape else FluentShapes.cardShape
     val lit = hovered && clickable
     // in a group the card is the group's (one rounded card, rows divided by a hairline); alone a row is a card of its own
     val base = if (grouped) Modifier.fillMaxWidth().heightIn(min = 60.dp).background(if (lit) c.subtleHover else Color.Transparent)

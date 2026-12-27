@@ -171,25 +171,26 @@ object DesktopPlatform {
         return File(home, if (isMac) macName else name)
     }
 
-    /** The answers of [readWindowsShellFolderNow]: each one started reg.exe, and Settings pages ask while they draw (tens of ms on the UI thread every time) */
+    /** The answers of [readWindowsShellFolderNow]: cached per key after first lookup */
     private val shellFolders = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<File>>()
+    private val envVarRegex = Regex("%([^%]+)%")
 
     private fun readWindowsShellFolder(value: String): File? =
         shellFolders.computeIfAbsent(value) { java.util.Optional.ofNullable(readWindowsShellFolderNow(it)) }.orElse(null)
 
     private fun readWindowsShellFolderNow(value: String): File? {
         return try {
-            val p = ProcessBuilder(
-                "reg", "query",
-                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
-                "/v", value
-            ).redirectErrorStream(true).start()
-            val out = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            val line = out.lines().firstOrNull { it.contains("REG_") } ?: return null
-            var path = line.substringAfter("REG_EXPAND_SZ").substringAfter("REG_SZ").trim()
-            Regex("%([^%]+)%").findAll(path).toList().forEach { m ->
-                System.getenv(m.groupValues[1])?.let { path = path.replace(m.value, it) }
+            val keyPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+            val root = com.sun.jna.platform.win32.WinReg.HKEY_CURRENT_USER
+            val raw = if (com.sun.jna.platform.win32.Advapi32Util.registryValueExists(root, keyPath, value)) {
+                com.sun.jna.platform.win32.Advapi32Util.registryGetStringValue(root, keyPath, value)
+            } else {
+                null
+            } ?: return null
+            var path = raw.trim()
+            if (path.isBlank()) return null
+            if ('%' in path) {
+                path = envVarRegex.replace(path) { m -> System.getenv(m.groupValues[1]) ?: m.value }
             }
             File(path).takeIf { path.isNotBlank() }
         } catch (_: Throwable) {

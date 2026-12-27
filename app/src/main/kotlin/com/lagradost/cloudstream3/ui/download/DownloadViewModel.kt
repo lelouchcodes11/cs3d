@@ -243,10 +243,12 @@ class DownloadViewModel : ViewModel() {
                 downloadStats.totalBytesUsedByChild,
                 downloadStats.currentBytesUsedByChild,
                 downloadStats.totalDownloads
-            )
+            ).also { visual ->
+                // desktop: run storage stats off the main thread
+                updateStorageStats(visual)
+            }
         }
 
-        updateStorageStats(visual)
         postHeaders(visual)
     }
 

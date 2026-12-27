@@ -163,7 +163,8 @@ object SubtitlesScreen : SearchableSettings {
         )
     }
 
-    private val sortedLanguages by lazy {
+    // desktop: allow warming language flag list off the UI thread
+    internal val sortedLanguages by lazy {
         languages.map { it.IETF_tag to it.nameNextToFlagEmoji() }.sortedBy {
             it.second.substringAfter("\u00a0").lowercase()
         }.toMap()
@@ -407,29 +408,31 @@ object SubtitlesScreen : SearchableSettings {
 
             Preference.PreferenceGroup(
                 title = stringResource(R.string.extension_language),
-                preferenceItems = persistentListOf(
-                    Preference.PreferenceItem.ListPreference(
-                        icon = painterResource(R.drawable.language_korean_latin_24px),
-                        title = stringResource(R.string.subs_auto_select_language),
-                        preference = autoSelectSubtitles,
-                        entries = mapOf(
-                            "None" to stringResource(R.string.none)
-                        ) + sortedLanguages,
-                    ),
-                    Preference.PreferenceItem.MultiSelectListPreference(
-                        icon = painterResource(R.drawable.language_download2),
-                        title = stringResource(R.string.subs_download_languages),
-                        preference = downloadSubsLanguage,
-                        entries = mapOf(
-                            "None" to stringResource(R.string.none)
-                        ) + sortedLanguages,
-                    ),
-                    Preference.PreferenceItem.SwitchPreference(
-                        preference = subtitlesFilterSubLang,
-                        icon = painterResource(R.drawable.filter_alt_24px),
-                        title = stringResource(R.string.subtitles_filter_lang),
-                    ),
-                )
+                preferenceItems = run {
+                    val noneLabel = stringResource(R.string.none)
+                    val languageEntries = remember(noneLabel) {
+                        mapOf("None" to noneLabel) + sortedLanguages
+                    }
+                    persistentListOf(
+                        Preference.PreferenceItem.ListPreference(
+                            icon = painterResource(R.drawable.language_korean_latin_24px),
+                            title = stringResource(R.string.subs_auto_select_language),
+                            preference = autoSelectSubtitles,
+                            entries = languageEntries,
+                        ),
+                        Preference.PreferenceItem.MultiSelectListPreference(
+                            icon = painterResource(R.drawable.language_download2),
+                            title = stringResource(R.string.subs_download_languages),
+                            preference = downloadSubsLanguage,
+                            entries = languageEntries,
+                        ),
+                        Preference.PreferenceItem.SwitchPreference(
+                            preference = subtitlesFilterSubLang,
+                            icon = painterResource(R.drawable.filter_alt_24px),
+                            title = stringResource(R.string.subtitles_filter_lang),
+                        ),
+                    )
+                }
             ),
             Preference.PreferenceGroup(
                 title = stringResource(R.string.pref_category_ui_features),

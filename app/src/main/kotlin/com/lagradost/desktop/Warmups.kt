@@ -59,20 +59,146 @@ object Warmups {
                 com.lagradost.desktop.ui.shell.ProfileIconLoader.loadAsync(defaultIcon)
             }
             if (light) return@ioSafe
-            val cl = Warmups::class.java.classLoader
-            for (name in listOf(
+            // Wait until the initial window reveal finishes so class loading never competes with startup frames.
+            com.lagradost.desktop.ui.Startup.awaitRevealed()
+            if (com.lagradost.desktop.ui.fluent.Appearance.light || com.lagradost.desktop.ui.fluent.Appearance.limitPreloading) return@ioSafe
+            preloadUiClasses()
+        }
+    }
+
+    /**
+     * Loads bytecode for heavy screen, settings, and Fluent helper classes off the UI thread (`initialize = false`,
+     * so no static initializers run off-EDT). Eliminates 200-600 ms disk + `ClassLoader.defineClass` hitches
+     * when opening Settings, Search, Library, Schedule, Downloads, Extensions, or Details for the first time.
+     */
+    private suspend fun preloadUiClasses() {
+        val cl = Warmups::class.java.classLoader
+        val batches = listOf(
+            // Settings & preferences (heaviest first-visit stall)
+            listOf(
+                "com.lagradost.desktop.ui.screens.settings.SettingsScreenKt",
+                "com.lagradost.desktop.ui.screens.settings.ComposableSingletons\$SettingsScreenKt",
+                "com.lagradost.desktop.ui.screens.settings.SettingsPagesKt",
+                "com.lagradost.desktop.ui.screens.settings.SettingsModelKt",
+                "com.lagradost.desktop.ui.screens.settings.FluentPreferencesKt",
+                "com.lagradost.desktop.ui.screens.settings.LookSettingsKt",
+                "com.lagradost.desktop.ui.screens.settings.PerformanceSettingsKt",
+                "com.lagradost.desktop.ui.screens.settings.SecuritySettingsKt",
+                "com.lagradost.desktop.ui.screens.settings.AboutHeroKt",
+                "com.lagradost.desktop.ui.screens.settings.UpdateCardsKt",
+                "com.lagradost.desktop.ui.screens.settings.SkinPreviewKt",
+                "com.lagradost.desktop.ui.screens.settings.SubtitleSettingsKt",
+                "com.lagradost.desktop.ui.screens.settings.StremioSettingsKt",
+                "com.lagradost.desktop.ui.screens.settings.IptvSettingsKt",
+                "com.lagradost.desktop.ui.screens.settings.ResetDialogsKt",
+                "com.lagradost.cloudstream3.ui.settings.SettingsGeneralScreen",
+                "com.lagradost.cloudstream3.ui.settings.SettingsPlayerScreen",
+                "com.lagradost.cloudstream3.ui.settings.SettingsUIScreen",
+                "com.lagradost.cloudstream3.ui.settings.SettingsUpdatesScreen",
+                "com.lagradost.cloudstream3.ui.settings.SettingsAccountScreen",
+                "com.lagradost.cloudstream3.ui.subtitles.SubtitlesScreen",
+                "androidx.compose.ui.graphics.vector.VectorPainterKt",
+                "androidx.compose.ui.graphics.vector.VectorPainter",
+                "androidx.compose.ui.graphics.vector.VectorComponent",
+                "androidx.compose.ui.graphics.vector.GroupComponent",
+                "androidx.compose.ui.graphics.vector.PathComponent",
+                "androidx.compose.ui.graphics.SkiaBackedPath_skikoKt",
+            ),
+            // Main navigation destinations
+            listOf(
+                "com.lagradost.desktop.ui.screens.home.HomeScreenKt",
                 "com.lagradost.desktop.ui.screens.search.SearchScreenKt",
+                "com.lagradost.desktop.ui.screens.search.ComposableSingletons\$SearchScreenKt",
+                "com.lagradost.desktop.ui.screens.explore.ExploreScreenKt",
+                "com.lagradost.desktop.ui.screens.explore.CompactExploreKt",
+                "com.lagradost.desktop.ui.screens.explore.ExploreClient",
                 "com.lagradost.desktop.ui.screens.library.LibraryScreenKt",
                 "com.lagradost.desktop.ui.screens.schedule.ScheduleScreenKt",
+                "com.lagradost.desktop.ui.screens.schedule.TimetableTabKt",
+                "com.lagradost.desktop.ui.screens.schedule.ComingSoonTabKt",
+                "com.lagradost.desktop.ui.screens.schedule.NoticesTabKt",
                 "com.lagradost.desktop.ui.screens.downloads.DownloadsScreenKt",
                 "com.lagradost.desktop.ui.screens.extensions.ExtensionsScreenKt",
-                "com.lagradost.desktop.ui.screens.settings.SettingsScreenKt",
+                "com.lagradost.desktop.ui.screens.extensions.ExtensionsSnapshotKt",
+                "com.lagradost.desktop.ui.screens.history.HistoryScreenKt",
+                "com.lagradost.desktop.ui.screens.stats.StatsScreenKt",
+            ),
+            // Details, player, and shared Fluent components
+            listOf(
                 "com.lagradost.desktop.ui.screens.details.DetailsScreenKt",
-                "com.lagradost.desktop.ui.screens.explore.ExploreScreenKt",
                 "com.lagradost.desktop.ui.screens.player.PlayerScreenKt",
-            )) {
+                "com.lagradost.desktop.ui.fluent.MediaKt",
+                "com.lagradost.desktop.ui.fluent.SkinCardsKt",
+                "com.lagradost.desktop.ui.fluent.RichKt",
+                "com.lagradost.desktop.ui.fluent.ScrollbarsKt",
+                "com.lagradost.desktop.ui.shell.FloatingBarKt",
+                "com.lagradost.desktop.ui.shell.ProviderSelectorKt",
+            ),
+        )
+        for (batch in batches) {
+            if (com.lagradost.desktop.ui.fluent.Appearance.light) return
+            for (name in batch) {
                 runCatching { Class.forName(name, false, cl) }
             }
+            delay(40)
+        }
+        // Pre-warm pure data caches used by Settings subpages so first visit never blocks EDT.
+        runCatching { com.lagradost.desktop.player.SubtitleEncoding.entries() }
+        runCatching { com.lagradost.cloudstream3.actions.VideoClickActionHolder.getPlayers() }
+        runCatching { com.lagradost.cloudstream3.ui.subtitles.SubtitlesScreen.sortedLanguages }
+        // Pre-parse Settings vector drawables off-EDT so painterResource() hits AndroidResourceImages cache
+        // synchronously instead of triggering 3-6 cascading produceState recompositions per Settings page.
+        val density = androidx.compose.ui.unit.Density(1f)
+        val settingsDrawables = intArrayOf(
+            com.lagradost.cloudstream3.R.drawable.language_korean_latin_24px,
+            com.lagradost.cloudstream3.R.drawable.plugin_lang,
+            com.lagradost.cloudstream3.R.drawable.movie_edit_24px,
+            com.lagradost.cloudstream3.R.drawable.netflix_download,
+            com.lagradost.cloudstream3.R.drawable.arrow_or_edge_24px,
+            com.lagradost.cloudstream3.R.drawable.arrow_and_edge_24px,
+            com.lagradost.cloudstream3.R.drawable.battery_alert_24px,
+            com.lagradost.cloudstream3.R.drawable.dns_24px,
+            com.lagradost.cloudstream3.R.drawable.copy_all_24px,
+            com.lagradost.cloudstream3.R.drawable.wifi_proxy_24px,
+            com.lagradost.cloudstream3.R.drawable.ic_github_logo,
+            com.lagradost.cloudstream3.R.drawable.quick_novel_icon,
+            com.lagradost.cloudstream3.R.drawable.ic_baseline_discord_24,
+            com.lagradost.cloudstream3.R.drawable.description_24px,
+            com.lagradost.cloudstream3.R.drawable.benene,
+            com.lagradost.cloudstream3.R.drawable.baseline_network_ping_24,
+            com.lagradost.cloudstream3.R.drawable.play_arrow_24px,
+            com.lagradost.cloudstream3.R.drawable.ic_baseline_people_24,
+            com.lagradost.cloudstream3.R.drawable.pip_24px,
+            com.lagradost.cloudstream3.R.drawable.aspect_ratio_24px,
+            com.lagradost.cloudstream3.R.drawable.ic_baseline_speed_24,
+            com.lagradost.cloudstream3.R.drawable.speedup,
+            com.lagradost.cloudstream3.R.drawable.skip_next_24px,
+            com.lagradost.cloudstream3.R.drawable.pause_24px,
+            com.lagradost.cloudstream3.R.drawable.keyboard_double_arrow_right_24px,
+            com.lagradost.cloudstream3.R.drawable.subtitles_gear_24px,
+            com.lagradost.cloudstream3.R.drawable.cast,
+            com.lagradost.cloudstream3.R.drawable.extension_24px,
+            com.lagradost.cloudstream3.R.drawable.ic_baseline_tv_24,
+            com.lagradost.cloudstream3.R.drawable.ic_baseline_filter_list_24,
+            com.lagradost.cloudstream3.R.drawable.outline_18_up_rating_24,
+            com.lagradost.cloudstream3.R.drawable.extention_renew2,
+            com.lagradost.cloudstream3.R.drawable.extention_download,
+            com.lagradost.cloudstream3.R.drawable.article_24px,
+            com.lagradost.cloudstream3.R.drawable.save_as_24px,
+            com.lagradost.cloudstream3.R.drawable.save_clock_24px,
+            com.lagradost.cloudstream3.R.drawable.folder_24px,
+            com.lagradost.cloudstream3.R.drawable.restore_page_24px,
+            com.lagradost.cloudstream3.R.drawable.construction_24px,
+            com.lagradost.cloudstream3.R.drawable.mobile_arrow_down_24px,
+            com.lagradost.cloudstream3.R.drawable.baseline_theaters_24,
+            com.lagradost.cloudstream3.R.drawable.audio_capture_24px,
+            com.lagradost.cloudstream3.R.drawable.autorenew_24px,
+            com.lagradost.cloudstream3.R.drawable.baseline_sync_24,
+            com.lagradost.cloudstream3.R.drawable.ic_outline_account_circle_24,
+        )
+        for (id in settingsDrawables) {
+            if (com.lagradost.desktop.ui.fluent.Appearance.light) return
+            com.lagradost.desktop.ui.AndroidResourceImages.load(id, density, quiet = true)
         }
     }
 
@@ -106,6 +232,8 @@ object Warmups {
     private fun warmSavedData() {
         timed("saved data") {
             val account = DataStoreHelper.currentAccount
+            runCatching { com.lagradost.cloudstream4.warmAppSettings() }
+            runCatching { DesktopPlatform.downloadsDir() }
             runCatching { DataStoreHelper.searchPreferenceTags }
             runCatching { warmRecord<DownloadObjects.ResumeWatching>(account, RESULT_RESUME_WATCHING) }
             runCatching { warmRecord<DataStoreHelper.BookmarkedData>(account, RESULT_WATCH_STATE_DATA) }

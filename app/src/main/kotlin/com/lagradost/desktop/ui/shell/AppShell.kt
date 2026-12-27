@@ -478,7 +478,7 @@ private val InactiveTabMotionPolicy = com.lagradost.desktop.ui.fluent.UiMotionPo
  * is instantaneous (< 5 ms) instead of tearing down and rebuilding entire screens (150–300 ms stalls).
  */
 internal object PageHostCache {
-    private const val MAX_WARM_TABS = 4
+    private const val MAX_WARM_TABS = 7
     private val trimVersion = androidx.compose.runtime.mutableIntStateOf(0)
 
     internal fun version(): Int = trimVersion.intValue
@@ -764,6 +764,17 @@ internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
     )
     val dock = Appearance.navPosition == NavPosition.Bottom
     val floating = Appearance.navPosition == NavPosition.Dock
+    val onHome by remember { androidx.compose.runtime.derivedStateOf { Navigator.current.route is Route.Home } }
+    // the Search page has its own big box until a search is made: a second one at the top would only repeat it
+    val searchLanding by remember {
+        androidx.compose.runtime.derivedStateOf {
+            (Navigator.current.route as? Route.Search)?.let { it.query.isNullOrBlank() } == true
+        }
+    }
+    val routeTitle by remember { androidx.compose.runtime.derivedStateOf { titleOf(Navigator.current.route) } }
+    val searchOnly by remember {
+        androidx.compose.runtime.derivedStateOf { (Navigator.current.route as? Route.Search)?.only }
+    }
     Box(
         Modifier
             .fillMaxWidth()
@@ -771,9 +782,6 @@ internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
             .drawBehind { drawRect(bgState.value) }
             .padding(horizontal = 12.dp),
     ) {
-        val onHome = Navigator.current.route is Route.Home
-        // the Search page has its own big box until a search is made: a second one at the top would only repeat it
-        val searchLanding = (Navigator.current.route as? Route.Search)?.let { it.query.isNullOrBlank() } == true
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             // the title bar above the app has Back while the window is not maximized
             if ((topNav || dock || floating) && !com.lagradost.desktop.platform.WinChrome.windowedBar) {
@@ -786,7 +794,7 @@ internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
                 }
                 Box(Modifier.width(12.dp))
             } else {
-                val title = titleOf(Navigator.current.route)
+                val title = routeTitle
                 if (title != null) FText(title, style = Fluent.type.subtitle, maxLines = 1, modifier = Modifier.widthIn(max = 320.dp))
             }
             Box(Modifier.weight(1f))
@@ -794,7 +802,7 @@ internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
             // on the Home page the box searches the extension chosen at the right, everywhere else all of them
             if (!floating) {
                 Box(Modifier.weight(3f).widthIn(min = 180.dp, max = 520.dp)) {
-                    if (!searchLanding) GlobalSearchBox(Modifier.fillMaxWidth().noWindowDrag("search"), only = if (onHome) selectedHomeProvider() else (Navigator.current.route as? Route.Search)?.only)
+                    if (!searchLanding) GlobalSearchBox(Modifier.fillMaxWidth().noWindowDrag("search"), only = if (onHome) selectedHomeProvider() else searchOnly)
                 }
                 Box(Modifier.weight(1f))
             }
@@ -827,9 +835,9 @@ private fun TopTab(item: NavItem, iconOnly: Boolean = false) {
     val selected = Navigator.selectedTab.id() == item.id
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(50)
+    val shape = FluentShapes.pill
     val colored = Appearance.navAccentPill
-    val hoverBg by androidx.compose.animation.animateColorAsState(
+    val hoverBgState = androidx.compose.animation.animateColorAsState(
         when {
             selected && colored -> c.button
             selected -> if (c.dark) Color(0x24FFFFFF) else Color(0x14000000)
@@ -841,7 +849,7 @@ private fun TopTab(item: NavItem, iconOnly: Boolean = false) {
     val body = @Composable {
         Row(
             Modifier.height(34.dp).clip(shape)
-                .background(hoverBg, shape)
+                .drawBehind { val col = hoverBgState.value; if (col.alpha > 0f) drawRect(col) }
                 .noWindowDrag("tab-" + item.id)
                 .fluentClickable(source, true, shape, Role.Tab) { Navigator.goTab(tabOf(item.id)) }
                 .padding(horizontal = if (iconOnly) 9.dp else 14.dp),
@@ -894,13 +902,28 @@ private fun FloatingDockItem(item: NavItem) {
     val selected = Navigator.selectedTab.id() == item.id
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val bar by animateDpAsState(if (selected) 20.dp else 0.dp, FluentMotion.tweenIn(220), label = "dockBar")
+    val barState = animateDpAsState(if (selected) 20.dp else 0.dp, FluentMotion.tweenIn(220), label = "dockBar")
     val shape = RoundedCornerShape(14.dp)
     val colored = Appearance.navAccentPill
+    val barColor = if (colored) c.button else c.accent
     Tooltip(item.label, side = true) {
-        Box(Modifier.width(56.dp).height(46.dp), contentAlignment = Alignment.Center) {
-            // the mark of the page you are on, at the pill's edge
-            Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(3.dp, bar).clip(RoundedCornerShape(2.dp)).background(if (colored) c.button else c.accent))
+        Box(
+            Modifier.width(56.dp).height(46.dp).drawBehind {
+                val h = barState.value.toPx()
+                if (h > 0.5f) {
+                    val w = 3.dp.toPx()
+                    val x = 4.dp.toPx()
+                    val r = 2.dp.toPx()
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(x, (size.height - h) / 2f),
+                        size = androidx.compose.ui.geometry.Size(w, h),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                    )
+                }
+            },
+            contentAlignment = Alignment.Center,
+        ) {
             Box(
                 Modifier.size(40.dp).clip(shape)
                     .background(if (selected && colored) c.button.copy(alpha = 0.22f) else if (hovered) (if (c.dark) Color(0x18FFFFFF) else c.subtleHover) else Color.Transparent, shape)
@@ -960,10 +983,14 @@ private fun DockItem(item: NavItem) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val liftState = animateFloatAsState(if (hovered && Appearance.hoverZoomOn) 1.12f else 1f, FluentMotion.tweenIn(180), label = "dock")
-    val pill by animateDpAsState(if (selected) 26.dp else 0.dp, FluentMotion.tweenIn(260), label = "pill")
+    val pillState = animateDpAsState(if (selected) 26.dp else 0.dp, FluentMotion.tweenIn(260), label = "pill")
     val shape = RoundedCornerShape(FluentShapes.card.coerceAtLeast(10.dp))
     val colored = Appearance.navAccentPill
     val activeFg = if (colored) c.onButton else c.text
+    val pillColor = if (selected) {
+        if (colored) c.button
+        else if (c.dark) Color(0x24FFFFFF) else Color(0x14000000)
+    } else Color.Transparent
     Tooltip(item.label) {
         Column(
             Modifier.width(64.dp).clip(shape)
@@ -972,16 +999,24 @@ private fun DockItem(item: NavItem) {
                 .padding(vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(Modifier.height(30.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }, contentAlignment = Alignment.Center) {
-                Box(
-                    Modifier.width(pill + 18.dp).height(30.dp).background(
-                        if (selected) {
-                            if (colored) c.button
-                            else if (c.dark) Color(0x24FFFFFF) else Color(0x14000000)
-                        } else Color.Transparent,
-                        RoundedCornerShape(50),
-                    ),
-                )
+            Box(
+                Modifier.fillMaxWidth().height(30.dp)
+                    .graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
+                    .drawBehind {
+                        if (pillColor.alpha > 0f) {
+                            val w = (pillState.value + 18.dp).toPx()
+                            val h = size.height
+                            val r = h / 2f
+                            drawRoundRect(
+                                color = pillColor,
+                                topLeft = androidx.compose.ui.geometry.Offset((size.width - w) / 2f, 0f),
+                                size = androidx.compose.ui.geometry.Size(w, h),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
                 NavIcon(item, size = 18.dp, tint = if (selected) activeFg else c.textSecondary)
             }
             FText(item.label, style = Fluent.type.caption, color = if (selected) c.text else c.textTertiary, maxLines = 1, softWrap = false)
