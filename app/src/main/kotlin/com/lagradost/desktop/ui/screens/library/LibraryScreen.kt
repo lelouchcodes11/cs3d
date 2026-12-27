@@ -293,6 +293,20 @@ fun LibraryScreen() {
                                             onDismiss = { filterOpen = false },
                                         )
                                     }
+                                    var lastSurpriseUrl by remember(apiName, index, kind, activeTag) { mutableStateOf<String?>(null) }
+                                    if (items.size >= 2) {
+                                        IconButton(
+                                            Icons.Shuffle,
+                                            {
+                                                com.lagradost.desktop.ui.screens.details.EpisodeShuffle.pickTitle(items, lastSurpriseUrl)?.let { picked ->
+                                                    lastSurpriseUrl = picked.url
+                                                    openLibraryItem(picked)
+                                                }
+                                            },
+                                            tooltip = "Surprise me",
+                                            kind = ButtonKind.Standard,
+                                        )
+                                    }
                                     IconButton(Icons.Refresh, { vm.reloadPages(true) }, tooltip = "Refresh", kind = ButtonKind.Standard)
                                 }
                                 if (maxWidth >= 720.dp) {

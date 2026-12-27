@@ -400,7 +400,7 @@ class PlayerSession(
         }
         vm.currentStamps.watch { live ->
             if (live == null || live.instance != vm.state.instance) return@watch
-            player.addTimeStamps(live.value)
+            syncStampsToPlayer()
         }
         vm.currentSubtitles.watch { live ->
             if (live == null || live.instance != vm.state.instance) return@watch
@@ -474,6 +474,7 @@ class PlayerSession(
                             if (it != durationMs) durationMs = it
                             // the subtitles were waiting for the film's length (a file that fits can only be told from one that does not now)
                             if (firstTime && !subtitleChosenByUser) afterSubtitleCheck()
+                            if (firstTime && !live) probeChapters(it)
                         }
                     }
                     val buf = runCatching { (player.exoPlayer.bufferedPosition) }.getOrDefault(0L)
@@ -495,8 +496,9 @@ class PlayerSession(
                         }
                     }
                     val pos = positionMs
-                    val stamp = vm.state.stamps.firstOrNull { pos >= it.timestamp.startMs && pos < it.timestamp.endMs }
+                    val stamp = allStamps().firstOrNull { pos >= it.timestamp.startMs && pos < it.timestamp.endMs }
                     if (stamp != activeStamp) activeStamp = stamp
+                    if (status == CSPlayerLoading.IsPlaying && loadingText == null) publishDiscordPresence(immediate = false)
                 }
                 val hudShown = PlayerDev.controlsShown
                 val nearEnd = durationMs > 0L && (durationMs - positionMs) in 1..30_000L
@@ -795,6 +797,9 @@ class PlayerSession(
                 preview = true,
             )
             if (!sameEpisode) {
+                chapterProbeJob?.cancel()
+                chapterStamps = emptyList()
+                cachedStampsRef = null
                 player.addTimeStamps(emptyList())
                 player.setSubtitleOffset(0)
                 subtitleDelayMs = 0
@@ -1111,7 +1116,9 @@ class PlayerSession(
                     waitingForMore = false
                     fallbackLink = null
                     vm.forceClearCache = false
+                    if (durationMs > 0L && chapterStamps.isEmpty() && !live) probeChapters(durationMs)
                 }
+                publishDiscordPresence(immediate = true)
             }
             is PositionEvent -> positionChanged(event.toMs, event.durationMs)
             // while a torrent is being opened the player is not playing it: an error is the file before's
@@ -1391,6 +1398,7 @@ class PlayerSession(
             val ep = if (season == null) "Episode $episode" else "S$season · E$episode"
             if (sub.isNullOrBlank() || sub == header) ep else "$ep · $sub"
         } else sub?.takeIf { it.isNotBlank() && it != header }
+        if (playerActive) publishDiscordPresence(immediate = true)
     }
 
     // ------------------------------------------------------------------ subtitles
@@ -2695,6 +2703,7 @@ class PlayerSession(
         player.seekTo(target)
         markSeek(target)
         positionMs = target
+        publishDiscordPresence(immediate = true)
         // jumps in a row (presses, or a key held down) add up in the bubble: +10 s, +20 s, +30 s ...; the other direction or a pause starts again
         val now = System.currentTimeMillis()
         seekBubbleMs = if (now - seekBubbleAt < SEEK_BUBBLE_MS && (seekBubbleMs > 0) == (ms > 0)) seekBubbleMs + ms else ms
@@ -2713,22 +2722,80 @@ class PlayerSession(
         player.seekTo(ms)
         markSeek(ms)
         positionMs = ms
+        publishDiscordPresence(immediate = true)
     }
 
+    private var chapterStamps: List<VideoSkipStamp> = emptyList()
+    private var chapterProbeJob: kotlinx.coroutines.Job? = null
     private var cachedStampsRef: Any? = null
+    private var cachedChapterRef: Any? = null
+    private var cachedMergedStamps: List<VideoSkipStamp> = emptyList()
     private var cachedStampRanges: List<Pair<Long, Long>> = emptyList()
 
+    private fun allStamps(): List<VideoSkipStamp> {
+        val primary = vm.state.stamps
+        val chapters = chapterStamps
+        if (primary === cachedStampsRef && chapters === cachedChapterRef) return cachedMergedStamps
+        val merged = com.lagradost.desktop.player.ChapterSkip.mergeStamps(primary, chapters)
+        cachedStampsRef = primary
+        cachedChapterRef = chapters
+        cachedMergedStamps = merged
+        cachedStampRanges = if (merged.isEmpty()) emptyList() else merged.map { it.timestamp.startMs to it.timestamp.endMs }
+        return merged
+    }
+
+    private fun syncStampsToPlayer() {
+        cachedStampsRef = null
+        player.addTimeStamps(allStamps())
+    }
+
+    private fun probeChapters(durMs: Long) {
+        if (released || durMs <= 0L || live) return
+        chapterProbeJob?.cancel()
+        chapterProbeJob = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val raw = runCatching { player.getMpvPropertyString("chapter-list") }.getOrNull()
+            val chapters = com.lagradost.desktop.player.ChapterSkip.parseChapterList(raw)
+            val parsed = com.lagradost.desktop.player.ChapterSkip.toSkipStamps(chapters, durMs)
+            if (parsed.isNotEmpty() && !released) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                    if (!released) {
+                        chapterStamps = parsed
+                        syncStampsToPlayer()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun publishDiscordPresence(immediate: Boolean = false) {
+        if (released || !playerActive || title.isBlank()) return
+        if (!com.lagradost.desktop.ui.fluent.Appearance.discordRpc) return
+        val ep = currentMeta as? ResultEpisode
+        val resp = vm.state.generatorState?.response
+        val isNsfw = ep?.tvType == com.lagradost.cloudstream3.TvType.NSFW || resp?.type == com.lagradost.cloudstream3.TvType.NSFW
+        val poster = ep?.poster ?: resp?.posterUrl
+        com.lagradost.desktop.platform.DiscordRpc.update(
+            com.lagradost.desktop.platform.DiscordRpc.Presence(
+                title = title,
+                episodeLabel = episodeLabel,
+                playing = status == CSPlayerLoading.IsPlaying && loadingText == null,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                live = live,
+                posterUrl = poster,
+                isNsfw = isNsfw,
+            ),
+            immediate = immediate,
+        )
+    }
+
     fun stampRanges(): List<Pair<Long, Long>> {
-        val current = vm.state.stamps
-        if (current === cachedStampsRef) return cachedStampRanges
-        val ranges = if (current.isEmpty()) emptyList() else current.map { it.timestamp.startMs to it.timestamp.endMs }
-        cachedStampsRef = current
-        cachedStampRanges = ranges
-        return ranges
+        allStamps()
+        return cachedStampRanges
     }
 
     /** The name of the skip stamp (intro, recap, credits ...) at [ms], for the seek bar bubble */
-    fun stampLabelAt(ms: Long): String? = vm.state.stamps.firstOrNull { ms >= it.timestamp.startMs && ms < it.timestamp.endMs }
+    fun stampLabelAt(ms: Long): String? = allStamps().firstOrNull { ms >= it.timestamp.startMs && ms < it.timestamp.endMs }
         ?.let { it.timestamp.label ?: it.timestamp.type.name.replace(CAMEL_CASE_SPLIT, " ") }
 
     /**
@@ -3094,6 +3161,8 @@ class PlayerSession(
         removers.clear()
         verifyJob?.cancel()
         torrentJob?.cancel()
+        chapterProbeJob?.cancel()
+        com.lagradost.desktop.platform.DiscordRpc.clear()
         if (!torrentHandedOut) TorrentEngine.release(this)
         scope.cancel()
         runCatching { player.onSeekableChanged = null }

@@ -280,7 +280,8 @@ fun main(args: Array<String>) {
             NativeWindow()
         }
     }
-    // Stop background services (downloads, torrent server) and exit
+    // Stop background services (downloads, torrent server, Discord IPC) and exit
+    runCatching { com.lagradost.desktop.platform.DiscordRpc.disconnect() }
     exitProcess(0)
 }
 

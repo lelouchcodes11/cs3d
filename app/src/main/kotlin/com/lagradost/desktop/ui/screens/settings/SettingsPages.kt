@@ -110,7 +110,32 @@ internal fun playerGroups(bundle: SettingsUpstreamBundle? = null): List<SettingG
             pref(up.key("player_default_key"), "external vlc mpv open with")
             mpvItem()
             pref(up.key("autoplay_next_key"), "next episode continue")
-            pref(up.key("enable_skip_op_from_database"), "skip intro opening ending credits aniskip")
+            pref(up.key("enable_skip_op_from_database"), "skip intro opening ending credits aniskip chapter")
+            card(
+                "Discord Rich Presence",
+                "Show what you are watching in your Discord status. Automatically paused for adult content.",
+                "discord rpc rich presence status activity watching",
+                glyph = com.lagradost.desktop.ui.fluent.Icons.Share,
+            ) {
+                com.lagradost.desktop.ui.fluent.ToggleSwitch(Appearance.discordRpc, {
+                    Appearance.discordRpc = it
+                    Appearance.save()
+                    com.lagradost.desktop.platform.DiscordRpc.onSettingsChanged()
+                })
+            }
+            if (Appearance.discordRpc) {
+                card(
+                    "Hide title in Discord",
+                    "Show \"Watching a video\" instead of the title name and poster.",
+                    "discord privacy hide title rpc",
+                ) {
+                    com.lagradost.desktop.ui.fluent.ToggleSwitch(Appearance.discordHideTitle, {
+                        Appearance.discordHideTitle = it
+                        Appearance.save()
+                        com.lagradost.desktop.platform.DiscordRpc.onSettingsChanged()
+                    })
+                }
+            }
         },
         group("Sources") {
             pref(up.title(stringResource(R.string.source_priority)), "quality order profile")

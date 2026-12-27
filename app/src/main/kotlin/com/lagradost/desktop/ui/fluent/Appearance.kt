@@ -577,6 +577,11 @@ object Appearance {
     /** Auto-play a muted trailer preview in the title page header (paused in Low-end PC mode or Reduced/Off motion) */
     var autoPlayTrailers by mutableStateOf(true)
 
+    /** Share currently playing title/episode with Discord Rich Presence over local IPC (off by default) */
+    var discordRpc by mutableStateOf(false)
+    /** Hide title and poster in Discord Rich Presence (shows generic "Watching a video" status) */
+    var discordHideTitle by mutableStateOf(false)
+
     private const val PREFIX = "desktop_look_"
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
@@ -652,6 +657,8 @@ object Appearance {
             homeContinue = p.getBoolean(PREFIX + "home_continue", true)
             showRawTitles = p.getBoolean(PREFIX + "raw_titles", false)
             autoPlayTrailers = p.getBoolean(PREFIX + "auto_play_trailers", true)
+            discordRpc = p.getBoolean(PREFIX + "discord_rpc", false)
+            discordHideTitle = p.getBoolean(PREFIX + "discord_hide_title", false)
             hideSpoilers = p.getBoolean(PREFIX + "hide_spoilers", true)
             hideSpoilerTitles = p.getBoolean(PREFIX + "hide_spoiler_titles", false)
             autoSkipStamps = p.getBoolean(PREFIX + "auto_skip_stamps", false)
@@ -723,6 +730,8 @@ object Appearance {
                 .putBoolean(PREFIX + "home_continue", homeContinue)
                 .putBoolean(PREFIX + "raw_titles", showRawTitles)
                 .putBoolean(PREFIX + "auto_play_trailers", autoPlayTrailers)
+                .putBoolean(PREFIX + "discord_rpc", discordRpc)
+                .putBoolean(PREFIX + "discord_hide_title", discordHideTitle)
                 .putBoolean(PREFIX + "hide_spoilers", hideSpoilers)
                 .putBoolean(PREFIX + "hide_spoiler_titles", hideSpoilerTitles)
                 .apply()
@@ -735,7 +744,7 @@ object Appearance {
         touchSwipes = TouchSwipes.Auto
         navPosition = NavPosition.Floating; navStyle = NavStyle.Hover; cornerRadius = 12; density = Density.Standard
         posterSize = PosterSize.Large; backdrop = Backdrop.Black; buttonStyle = ButtonStyle.White; surfaceTint = SurfaceTint.Balanced; navAccentPill = false; glass = true; motion = Motion.Full; performance = PerformanceMode.Auto; uiScale = 1f
-        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false; showRawTitles = false; autoPlayTrailers = true
+        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false; showRawTitles = false; autoPlayTrailers = true; discordRpc = false; discordHideTitle = false
         FluentSettings.chooseAccent(null)
         FluentSettings.chooseButtonColor(null)
         save()

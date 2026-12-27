@@ -775,6 +775,7 @@ internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
     val searchOnly by remember {
         androidx.compose.runtime.derivedStateOf { (Navigator.current.route as? Route.Search)?.only }
     }
+    val downloadPill = rememberDownloadPillState()
     Box(
         Modifier
             .fillMaxWidth()
@@ -812,6 +813,10 @@ internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
                     Box(Modifier.width(6.dp))
                 }
                 ProviderSelector(Modifier.widthIn(max = 230.dp).noWindowDrag("provider"))
+            }
+            if (downloadPill.visible) {
+                Box(Modifier.width(6.dp))
+                DownloadPill(downloadPill, Modifier.noWindowDrag("downloadPill"))
             }
             if (topNav) {
                 Box(Modifier.width(6.dp))

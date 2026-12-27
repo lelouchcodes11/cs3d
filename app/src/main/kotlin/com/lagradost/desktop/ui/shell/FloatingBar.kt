@@ -102,10 +102,12 @@ internal fun FloatingTopBar() {
             },
     ) {
         // Search and the provider controls share one slot. Opening it must never relocate the tabs.
+        val downloadPill = rememberDownloadPillState()
+        val downloadReserve = if (downloadPill.visible) 86.dp else 0.dp
         val integrated = !com.lagradost.desktop.platform.WinChrome.windowedBar
         val leading = if (integrated) 94.dp else 16.dp
-        val actions = (maxWidth - leading - 304.dp - 56.dp).coerceIn(0.dp, 326.dp)
-        val trailing = actions + 56.dp
+        val actions = (maxWidth - leading - 304.dp - 56.dp - downloadReserve).coerceIn(0.dp, 326.dp)
+        val trailing = actions + 56.dp + downloadReserve
         val room = maxWidth - leading - trailing
         val showReload = actions >= 292.dp
         val showSearch = actions >= 196.dp
@@ -133,6 +135,10 @@ internal fun FloatingTopBar() {
                     ProviderSelector(Modifier.widthIn(max = (actions - buttons - 8.dp).coerceIn(0.dp, 200.dp)).noWindowDrag("provider"))
                     Box(Modifier.width(8.dp))
                 }
+            }
+            if (downloadPill.visible) {
+                DownloadPill(downloadPill, Modifier.noWindowDrag("downloadPill"))
+                Box(Modifier.width(6.dp))
             }
             AccountAvatar()
             Box(Modifier.width(captionInset))

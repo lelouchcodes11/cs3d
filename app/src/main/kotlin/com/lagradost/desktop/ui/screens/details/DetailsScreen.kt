@@ -762,7 +762,19 @@ private fun DetailsContent(entry: Entry, vm: ResultViewModel2, sync: SyncViewMod
                             )
                             // the whole season (or the range picked) in one go: one download per episode was the only way
                             val downloadable = realEpisodes
+                            var lastShuffledId by remember(route.url) { mutableStateOf<Int?>(null) }
                             if (downloadable.size >= 2 && episodes is Resource.Success) {
+                                com.lagradost.desktop.ui.fluent.Chip(
+                                    "Shuffle",
+                                    false,
+                                    onClick = {
+                                        EpisodeShuffle.pickEpisode(downloadable, ::isWatched, lastShuffledId)?.let { picked ->
+                                            lastShuffledId = picked.id
+                                            vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, picked))
+                                        }
+                                    },
+                                    icon = Icons.Shuffle,
+                                )
                                 val what = d.title + (seasonList.getOrNull(seasonIdx ?: 0)?.first.str()?.let { " · $it" } ?: "")
                                 com.lagradost.desktop.ui.fluent.Chip("Download all", false, onClick = { downloadAll(vm, downloadable, what) }, icon = Icons.Download)
                             }
