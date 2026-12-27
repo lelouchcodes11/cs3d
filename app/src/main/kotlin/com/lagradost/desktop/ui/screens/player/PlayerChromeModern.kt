@@ -584,6 +584,7 @@ internal fun ModernSeekBar(s: PlayerSession, modifier: Modifier = Modifier.fillM
         barBuffered = { s.barBuffered },
         stampRanges = { s.stampRanges() },
         chapterStarts = { s.chapterStarts() },
+        abLoop = { s.abLoop },
         stampLabelAt = { ms -> s.stampLabelAt(ms) },
         barLabelAt = { f -> s.barLabelAt(f) },
         thumbAt = { f -> s.seekThumbs?.frameAt(f) },
@@ -603,6 +604,7 @@ internal fun ModernSeekBar(
     barBuffered: () -> Float,
     stampRanges: () -> List<Pair<Long, Long>> = { emptyList() },
     chapterStarts: () -> List<Long> = { emptyList() },
+    abLoop: () -> com.lagradost.desktop.player.AbLoopState = { com.lagradost.desktop.player.AbLoopState() },
     stampLabelAt: (Long) -> String? = { null },
     barLabelAt: (Float) -> String = { "" },
     thumbAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap? = { null },
@@ -669,6 +671,20 @@ internal fun ModernSeekBar(
                     if (!isLive && to > size.width * shown) drawRoundRect(Color(0x33FFFFFF), Offset(size.width * shown, y), Size(to - size.width * shown, h), r)
                 }
                 drawRoundRect(accent, Offset(0f, y), Size((size.width * shown).coerceAtLeast(h), h), r)
+                // A–B repeat loop highlight
+                if (!isLive && duration > 1L) {
+                    val loop = abLoop()
+                    val la = loop.aMs
+                    val lb = loop.bMs
+                    if (la != null && lb != null) {
+                        val a = (la.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                        val b = (lb.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                        if (b > a) drawRoundRect(Color(0xB338BDF8), Offset(a, y), Size(b - a, h), r)
+                    } else if (la != null) {
+                        val a = (la.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                        drawRect(Color(0xE638BDF8), Offset(a - 1.25.dp.toPx(), y - 2.dp.toPx()), Size(2.5.dp.toPx(), h + 4.dp.toPx()))
+                    }
+                }
                 // embedded chapter dividers
                 if (!isLive && duration > 1L) {
                     val ticks = chapterStarts()

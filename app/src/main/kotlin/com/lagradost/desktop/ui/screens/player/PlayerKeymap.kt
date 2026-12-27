@@ -100,11 +100,14 @@ enum class PlayerAction(val id: String, val group: KeyGroup, val label: String, 
     Slower("speed_down", KeyGroup.Playback, "Slower", "0.25× at a time", listOf(KeyCombo.of(Key.Comma))),
     Faster("speed_up", KeyGroup.Playback, "Faster", "0.25× at a time", listOf(KeyCombo.of(Key.Period))),
     NormalSpeed("speed_normal", KeyGroup.Playback, "Normal speed", null, emptyList()),
+    AbLoop("ab_loop", KeyGroup.Playback, "A–B repeat loop", "Press once for A, again for B, a third time to clear", listOf(KeyCombo.of(Key.B))),
 
     SeekBack("seek_back", KeyGroup.Seeking, "Back 10 s", "Keep it down to go further", listOf(KeyCombo.of(Key.DirectionLeft), KeyCombo.of(Key.J))),
     SeekForward("seek_forward", KeyGroup.Seeking, "Forward 10 s", "Keep it down to go further", listOf(KeyCombo.of(Key.DirectionRight), KeyCombo.of(Key.L))),
     SeekBackLong("seek_back_long", KeyGroup.Seeking, "Back 30 s", null, listOf(KeyCombo.of(Key.DirectionLeft, shift = true))),
     SeekForwardLong("seek_forward_long", KeyGroup.Seeking, "Forward 30 s", null, listOf(KeyCombo.of(Key.DirectionRight, shift = true))),
+    FrameBack("frame_back", KeyGroup.Seeking, "Previous frame", "Pauses and steps back one frame", listOf(KeyCombo.of(Key.LeftBracket))),
+    FrameForward("frame_forward", KeyGroup.Seeking, "Next frame", "Pauses and steps forward one frame", listOf(KeyCombo.of(Key.RightBracket))),
     ToStart("to_start", KeyGroup.Seeking, "Back to the start", null, listOf(KeyCombo.of(Key.MoveHome))),
     GoLive("go_live", KeyGroup.Seeking, "Live channel: go to the live picture", null, listOf(KeyCombo.of(Key.MoveEnd))),
     PrevChapter("prev_chapter", KeyGroup.Seeking, "Previous chapter", null, listOf(KeyCombo.of(Key.PageUp))),
@@ -195,7 +198,7 @@ object PlayerKeymap {
             c.alt && !c.ctrl && !c.shift && k == Key.DirectionLeft -> "Alt + ← goes back everywhere in the app"
             c.alt && k == Key.F4 -> "Alt + F4 closes the window"
             c.alt && k == Key.Tab -> "Alt + Tab belongs to Windows"
-            c.ctrl && !c.alt && !c.shift && (k == Key.K || k == Key.E) -> "Ctrl + ${c.key?.let { KeyCombo.keyName(Key(it)) }} opens search everywhere in the app"
+            c.ctrl && !c.alt && !c.shift && (k == Key.K || k == Key.E) -> "Ctrl + ${KeyCombo.keyName(k)} opens search everywhere in the app"
             !c.ctrl && !c.alt && !c.shift && k != null && k in digits -> "0 – 9 jump to 0 % … 90 % of the video"
             else -> null
         }

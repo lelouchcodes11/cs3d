@@ -1494,6 +1494,21 @@ open class MpvPlayer internal constructor(
         setMpvPropertyAsync("gamma", com.lagradost.desktop.ui.fluent.Appearance.videoGamma.toString())
     }
 
+    /** Configures mpv's hardware-accurate A–B repeat loop properties (`"no"` clears). */
+    fun setAbLoop(aSeconds: String, bSeconds: String) {
+        setMpvPropertyAsync("ab-loop-a", aSeconds)
+        setMpvPropertyAsync("ab-loop-b", bSeconds)
+    }
+
+    /** Steps playback forward or backward by a single video frame (mpv pauses automatically). */
+    fun stepFrame(forward: Boolean) {
+        withCoreLease { ctx ->
+            runCatching {
+                mpv.mpv_command_async(ctx, 0L, arrayOf(if (forward) "frame-step" else "frame-back-step", null))
+            }
+        }
+    }
+
     internal fun resolveEffectiveUpscaler(
         requested: com.lagradost.desktop.ui.fluent.Upscaler = com.lagradost.desktop.ui.fluent.Appearance.upscaler,
     ): com.lagradost.desktop.ui.fluent.Upscaler = PlaybackGovernor.effectiveUpscaler(

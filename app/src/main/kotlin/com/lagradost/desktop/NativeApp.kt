@@ -33,6 +33,7 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -374,7 +375,38 @@ object NativeKeys {
                 host.setFullscreen(!host.isFullscreen())
                 true
             }
+            // Global desktop tab switching (Ctrl+1..6, Ctrl+,) and Home refresh (F5 / Ctrl+R) outside the video player
+            !locked && !modalOpen && !InputMode.textInputFocused && Navigator.current.route !is com.lagradost.desktop.core.Route.Player &&
+                resolveGlobalTabShortcut(e.key, e.isCtrlPressed, e.isShiftPressed, e.isAltPressed) != null -> {
+                resolveGlobalTabShortcut(e.key, e.isCtrlPressed, e.isShiftPressed, e.isAltPressed)?.let { Navigator.goTab(it) }
+                true
+            }
+            !locked && !modalOpen && !InputMode.textInputFocused && Navigator.current.route is com.lagradost.desktop.core.Route.Home &&
+                ((e.key == Key.F5 && !e.isCtrlPressed && !e.isAltPressed && !e.isShiftPressed) ||
+                    (e.key == Key.R && e.isCtrlPressed && !e.isAltPressed && !e.isShiftPressed)) -> {
+                ShellState.homeActions?.reload?.invoke()
+                true
+            }
             else -> !locked && playerKey(e)
+        }
+    }
+
+    /** Maps desktop-standard Ctrl+1..6 and Ctrl+, shortcuts to top-level tabs; returns null for all other chords. */
+    internal fun resolveGlobalTabShortcut(
+        key: Key,
+        ctrl: Boolean,
+        shift: Boolean,
+        alt: Boolean,
+    ): com.lagradost.desktop.core.Tab? {
+        if (!ctrl || shift || alt) return null
+        return when (key) {
+            Key.One -> com.lagradost.desktop.core.Tab.Home
+            Key.Two -> com.lagradost.desktop.core.Tab.Search
+            Key.Three -> com.lagradost.desktop.core.Tab.Library
+            Key.Four -> com.lagradost.desktop.core.Tab.Schedule
+            Key.Five -> com.lagradost.desktop.core.Tab.Downloads
+            Key.Six, Key.Comma -> com.lagradost.desktop.core.Tab.Settings
+            else -> null
         }
     }
 

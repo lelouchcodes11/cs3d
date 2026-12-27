@@ -802,6 +802,10 @@ class PlayerSession(
                 chapterStamps = emptyList()
                 cachedChapterStarts = emptyList()
                 cachedStampsRef = null
+                if (abLoop.hasA) {
+                    abLoop = abLoop.clear()
+                    player.setAbLoop("no", "no")
+                }
                 player.addTimeStamps(emptyList())
                 player.setSubtitleOffset(0)
                 subtitleDelayMs = 0
@@ -2729,6 +2733,8 @@ class PlayerSession(
 
     /** Embedded MKV/MP4 chapters reported by mpv for the current video (empty if none or < 2 chapters). */
     var chapters by mutableStateOf<List<com.lagradost.desktop.player.ChapterSkip.RawChapter>>(emptyList()); private set
+    /** Active A–B repeat loop points (cleared automatically on episode switch or session close). */
+    var abLoop by mutableStateOf(com.lagradost.desktop.player.AbLoopState()); private set
     private var chapterStamps: List<VideoSkipStamp> = emptyList()
     private var chapterProbeJob: kotlinx.coroutines.Job? = null
     private var cachedStampsRef: Any? = null
@@ -2800,6 +2806,27 @@ class PlayerSession(
     fun prevChapter(): Boolean {
         val prev = com.lagradost.desktop.player.ChapterSkip.prevChapter(chapters, positionMs) ?: return false
         return jumpToChapter(prev.first)
+    }
+
+    /** Cycles A–B repeat loop: 1st press sets Point A, 2nd press sets Point B & loops, 3rd press clears. */
+    fun cycleAbLoop() {
+        if (released || !playerActive || live) return
+        val next = abLoop.cycle(positionMs)
+        abLoop = next
+        val (a, b) = next.mpvValues()
+        player.setAbLoop(a, b)
+        when {
+            next.active -> showHud(Icons.Refresh, "Loop ${fmt(next.aMs!!)} – ${fmt(next.bMs!!)}")
+            next.hasA -> showHud(Icons.Refresh, "Loop A · ${fmt(next.aMs!!)}")
+            else -> showHud(Icons.Refresh, "Loop off")
+        }
+    }
+
+    /** Steps playback forward or backward by a single video frame (mpv pauses automatically). */
+    fun stepFrame(forward: Boolean) {
+        if (released || !playerActive || live) return
+        player.stepFrame(forward)
+        showHud(if (forward) Icons.FastForward else Icons.Rewind, if (forward) "Frame +1" else "Frame −1")
     }
 
     /** Captures a lossless PNG frame of the current video to `<Pictures>/CloudStream/` off the UI thread. */

@@ -1863,8 +1863,12 @@ private fun TrackerCard(sync: SyncViewModel) {
             ) {
                 Column(Modifier.weight(1f)) {
                     FText("Tracking on ${names.joinToString(" · ")}", style = Fluent.type.bodyStrong, color = c.textSecondary, maxLines = 1)
-                    down.firstOrNull()?.let { FText(com.lagradost.desktop.i18n.Tr.t(it) + " " + com.lagradost.desktop.i18n.Tr.t("Changes are not saved until it answers."), style = Fluent.type.caption, color = c.caution, maxLines = 2) }
-                        ?: if (unsaved) FText("Changed here, not saved yet", style = Fluent.type.caption, color = c.caution, maxLines = 1) else null
+                    val firstDown = down.firstOrNull()
+                    if (firstDown != null) {
+                        FText(com.lagradost.desktop.i18n.Tr.t(firstDown) + " " + com.lagradost.desktop.i18n.Tr.t("Changes are not saved until it answers."), style = Fluent.type.caption, color = c.caution, maxLines = 2)
+                    } else if (unsaved) {
+                        FText("Changed here, not saved yet", style = Fluent.type.caption, color = c.caution, maxLines = 1)
+                    }
                 }
                 controls()
             }
@@ -1872,8 +1876,12 @@ private fun TrackerCard(sync: SyncViewModel) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.fillMaxWidth()) {
                     FText("Tracking on ${names.joinToString(" · ")}", style = Fluent.type.bodyStrong, color = c.textSecondary, maxLines = 1)
-                    down.firstOrNull()?.let { FText(com.lagradost.desktop.i18n.Tr.t(it) + " " + com.lagradost.desktop.i18n.Tr.t("Changes are not saved until it answers."), style = Fluent.type.caption, color = c.caution, maxLines = 2) }
-                        ?: if (unsaved) FText("Changed here, not saved yet", style = Fluent.type.caption, color = c.caution, maxLines = 1) else null
+                    val firstDown = down.firstOrNull()
+                    if (firstDown != null) {
+                        FText(com.lagradost.desktop.i18n.Tr.t(firstDown) + " " + com.lagradost.desktop.i18n.Tr.t("Changes are not saved until it answers."), style = Fluent.type.caption, color = c.caution, maxLines = 2)
+                    } else if (unsaved) {
+                        FText("Changed here, not saved yet", style = Fluent.type.caption, color = c.caution, maxLines = 1)
+                    }
                 }
                 FlowRow(
                     Modifier.fillMaxWidth(),

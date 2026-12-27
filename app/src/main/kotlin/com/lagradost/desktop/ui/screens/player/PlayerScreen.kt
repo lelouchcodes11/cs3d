@@ -692,10 +692,13 @@ private fun PlayerContent(s: PlayerSession) {
             PlayerAction.Slower -> s.changeSpeed((s.speed - 0.25f).coerceAtLeast(0.25f))
             PlayerAction.Faster -> s.changeSpeed((s.speed + 0.25f).coerceAtMost(3f))
             PlayerAction.NormalSpeed -> s.changeSpeed(1f)
+            PlayerAction.AbLoop -> s.cycleAbLoop()
             PlayerAction.SeekBack -> if (seekKeyReady()) s.seekBy(-10_000)
             PlayerAction.SeekForward -> if (seekKeyReady()) s.seekBy(10_000)
             PlayerAction.SeekBackLong -> if (seekKeyReady()) s.seekBy(-30_000)
             PlayerAction.SeekForwardLong -> if (seekKeyReady()) s.seekBy(30_000)
+            PlayerAction.FrameBack -> s.stepFrame(false)
+            PlayerAction.FrameForward -> s.stepFrame(true)
             PlayerAction.ToStart -> if (s.liveWindowKnown) s.seekToFraction(0f) else s.seekTo(0)
             PlayerAction.GoLive -> if (s.live) s.goLive() else return false
             PlayerAction.PrevChapter -> return s.prevChapter()
@@ -2459,6 +2462,7 @@ private fun SeekBar(s: PlayerSession) {
         barBuffered = { s.barBuffered },
         stampRanges = { s.stampRanges() },
         chapterStarts = { s.chapterStarts() },
+        abLoop = { s.abLoop },
         stampLabelAt = { ms -> s.stampLabelAt(ms) },
         barLabelAt = { f -> s.barLabelAt(f) },
         stillAt = { f -> s.seekThumbs?.frameAt(f) },
@@ -2551,6 +2555,7 @@ internal fun ClassicSeekBar(
     barBuffered: () -> Float,
     stampRanges: () -> List<Pair<Long, Long>> = { emptyList() },
     chapterStarts: () -> List<Long> = { emptyList() },
+    abLoop: () -> com.lagradost.desktop.player.AbLoopState = { com.lagradost.desktop.player.AbLoopState() },
     stampLabelAt: (Long) -> String? = { null },
     barLabelAt: (Float) -> String = { "" },
     stillAt: (Float) -> androidx.compose.ui.graphics.ImageBitmap? = { null },
@@ -2601,6 +2606,20 @@ internal fun ClassicSeekBar(
                 }
                 // the played part: a flat accent fill (no glow)
                 drawRoundRect(accent, Offset(0f, y), Size(size.width * shown, h), r)
+                // A–B repeat loop highlight
+                if (!isLive && duration > 1L) {
+                    val loop = abLoop()
+                    val la = loop.aMs
+                    val lb = loop.bMs
+                    if (la != null && lb != null) {
+                        val a = (la.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                        val b = (lb.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                        if (b > a) drawRect(Color(0xB338BDF8), Offset(a, y), Size(b - a, h))
+                    } else if (la != null) {
+                        val a = (la.toFloat() / duration).coerceIn(0f, 1f) * size.width
+                        drawRect(Color(0xE638BDF8), Offset(a - 1.25.dp.toPx(), y - 2.dp.toPx()), Size(2.5.dp.toPx(), h + 4.dp.toPx()))
+                    }
+                }
                 // embedded chapter dividers
                 if (!isLive && duration > 1L) {
                     val ticks = chapterStarts()
