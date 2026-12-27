@@ -1,13 +1,23 @@
 package com.lagradost.desktop.tmdb
 
+import com.lagradost.cloudstream3.app
 import com.lagradost.desktop.net.YouTubeStreams
 import com.lagradost.desktop.ui.fluent.Motion
+import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.awt.EventQueue
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.*
 
 class TrailerResolverTest {
@@ -223,5 +233,127 @@ class TrailerResolverTest {
         assertNotNull(HeaderTrailerPolicy.pauseReason(showTrailers = true, autoPlayPref = true, lowEndActive = true, motion = Motion.Full))
         assertNotNull(HeaderTrailerPolicy.pauseReason(showTrailers = true, autoPlayPref = true, lowEndActive = false, motion = Motion.Reduced))
         assertNull(HeaderTrailerPolicy.pauseReason(showTrailers = true, autoPlayPref = true, lowEndActive = false, motion = Motion.Full))
+    }
+
+    @Test
+    fun resolveDoesNotCacheTransientFailureAndRefreshesWhenVideosOrTtlChange() = runBlocking {
+        val now = AtomicLong(1_000_000L)
+        TrailerResolver.clock = { now.get() }
+        val shouldFail = AtomicBoolean(true)
+        val attempts = AtomicInteger(0)
+
+        val first = TrailerResolver.resolve(
+            title = "Transient Film",
+            year = 2025,
+            tmdb = null,
+            preferredLang = "hi",
+            preferredRegion = "IN",
+            searchYouTube = { _, _, _, _ ->
+                attempts.incrementAndGet()
+                if (shouldFail.get()) throw IOException("simulated timeout")
+                YouTubeStreams.TrailerSearchHit("rec_vid_123", "Transient Film Official Hindi Trailer", 100, false)
+            },
+        )
+        assertFalse(first.hasAny, "First attempt should be empty on transient error")
+        val attemptsAfterFailure = attempts.get()
+        assertTrue(attemptsAfterFailure >= 1)
+
+        shouldFail.set(false)
+        val recovered = TrailerResolver.resolve(
+            title = "Transient Film",
+            year = 2025,
+            tmdb = null,
+            preferredLang = "hi",
+            preferredRegion = "IN",
+            searchYouTube = { _, _, _, _ ->
+                attempts.incrementAndGet()
+                YouTubeStreams.TrailerSearchHit("rec_vid_123", "Transient Film Official Hindi Trailer", 100, false)
+            },
+        )
+        val attemptsAfterRecovery = attempts.get()
+        assertTrue(attemptsAfterRecovery > attemptsAfterFailure, "Transient network failure must not be cached")
+        assertEquals("rec_vid_123", recovered.localized?.key)
+
+        // Cached while within TTL
+        TrailerResolver.resolve(
+            title = "Transient Film",
+            year = 2025,
+            tmdb = null,
+            preferredLang = "hi",
+            preferredRegion = "IN",
+            searchYouTube = { _, _, _, _ ->
+                attempts.incrementAndGet()
+                null
+            },
+        )
+        assertEquals(attemptsAfterRecovery, attempts.get(), "Successful resolution should hit cache within TTL")
+
+        // Advances past 6h TTL -> re-resolves
+        now.addAndGet(7L * 3_600_000L)
+        val refreshed = TrailerResolver.resolve(
+            title = "Transient Film",
+            year = 2025,
+            tmdb = null,
+            preferredLang = "hi",
+            preferredRegion = "IN",
+            searchYouTube = { _, _, _, _ ->
+                attempts.incrementAndGet()
+                YouTubeStreams.TrailerSearchHit("new_vid_456", "Transient Film Official Hindi Trailer", 100, false)
+            },
+        )
+        assertEquals(attemptsAfterRecovery + 1, attempts.get(), "Expired cache entry should re-resolve")
+        assertEquals("new_vid_456", refreshed.localized?.key)
+    }
+
+    @Test
+    fun youtubeSearchTrailerDoesNotCacheNetworkFailureAndExpiresMisses() = runBlocking {
+        val savedApp = app
+        val now = AtomicLong(2_000_000L)
+        YouTubeStreams.clock = { now.get() }
+        val calls = AtomicInteger(0)
+        try {
+            val client = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    when (calls.incrementAndGet()) {
+                        1 -> throw IOException("offline")
+                        2 -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body("""{"contents":{}}""".toResponseBody("application/json".toMediaType()))
+                            .build()
+                        else -> Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(
+                                """{"contents":{"videoRenderer":{"videoId":"abc12345678","title":{"simpleText":"Dune Official Trailer"},"lengthText":{"simpleText":"2:10"}}}}"""
+                                    .toResponseBody("application/json".toMediaType()),
+                            )
+                            .build()
+                    }
+                })
+                .build()
+            app = Requests(baseClient = client, responseParser = savedApp.responseParser)
+
+            // 1. Network failure returns null and must NOT poison searchCache
+            assertNull(YouTubeStreams.searchTrailer("Dune", 2021, "en", "English"))
+            // 2. Confirmed empty response returns null and IS cached until miss TTL expires
+            assertNull(YouTubeStreams.searchTrailer("Dune", 2021, "en", "English"))
+            assertEquals(2, calls.get(), "Network failure should not be cached")
+            // 3. Within 30 min miss TTL, returns cached null without network call
+            assertNull(YouTubeStreams.searchTrailer("Dune", 2021, "en", "English"))
+            assertEquals(2, calls.get(), "Confirmed empty search should hit miss cache within TTL")
+            // 4. After 30 min miss TTL, queries again and picks up the new trailer
+            now.addAndGet(31L * 60_000L)
+            val hit = YouTubeStreams.searchTrailer("Dune", 2021, "en", "English")
+            assertEquals(3, calls.get())
+            assertEquals("abc12345678", hit?.videoId)
+        } finally {
+            app = savedApp
+            YouTubeStreams.clearSearchCacheForTest()
+        }
     }
 }

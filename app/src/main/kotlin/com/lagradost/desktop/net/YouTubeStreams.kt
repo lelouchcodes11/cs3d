@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.desktop.tmdb.TrailerResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -134,6 +135,7 @@ object YouTubeStreams {
             requestBody = body.toString().toRequestBody("application/json".toMediaType()),
             timeout = 10,
         ).text
+        currentCoroutineContext().ensureActive()
         val json = JSONObject(text)
         val status = json.optJSONObject("playabilityStatus")?.optString("status")
         val streaming = json.optJSONObject("streamingData")
@@ -199,12 +201,20 @@ object YouTubeStreams {
 
     // ------------------------------------------------------------------ YouTube trailer / clip fallback search
 
-    private val searchCache = object : LinkedHashMap<String, TrailerSearchHit?>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TrailerSearchHit?>?) = size > 64
+    private const val SEARCH_HIT_TTL_MS = 6L * 3_600_000L
+    private const val SEARCH_MISS_TTL_MS = 30L * 60_000L
+
+    private class SearchCacheEntry(val hit: TrailerSearchHit?, val cachedAt: Long)
+
+    internal var clock: () -> Long = System::currentTimeMillis
+
+    private val searchCache = object : LinkedHashMap<String, SearchCacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SearchCacheEntry>?) = size > 64
     }
 
     internal fun clearSearchCacheForTest() {
         synchronized(searchCache) { searchCache.clear() }
+        clock = System::currentTimeMillis
     }
 
     private val SPAM_VIDEO_REGEX = Regex(
@@ -279,8 +289,14 @@ object YouTubeStreams {
         if (cleanTitle.isBlank()) return@withContext null
         val normLang = TrailerResolver.normalizeLanguageCode(languageCode)
         val cacheKey = "$cleanTitle|${year ?: ""}|${normLang ?: ""}"
+        val now = clock()
         synchronized(searchCache) {
-            if (searchCache.containsKey(cacheKey)) return@withContext searchCache[cacheKey]
+            val cached = searchCache[cacheKey]
+            if (cached != null) {
+                val ttl = if (cached.hit != null) SEARCH_HIT_TTL_MS else SEARCH_MISS_TTL_MS
+                if (now - cached.cachedAt < ttl) return@withContext cached.hit
+                searchCache.remove(cacheKey)
+            }
         }
 
         val query = buildString {
@@ -290,6 +306,7 @@ object YouTubeStreams {
             append(" official trailer")
         }
 
+        var requestSucceeded = false
         val result = try {
             val body = JSONObject()
                 .put(
@@ -311,6 +328,7 @@ object YouTubeStreams {
             ).text
             ensureActive()
             val hits = parseSearchHits(JSONObject(text))
+            requestSucceeded = true
             pickBestSearchHit(hits, cleanTitle, normLang, languageName)
         } catch (e: CancellationException) {
             throw e
@@ -320,7 +338,9 @@ object YouTubeStreams {
         }
 
         ensureActive()
-        synchronized(searchCache) { searchCache[cacheKey] = result }
+        if (requestSucceeded) {
+            synchronized(searchCache) { searchCache[cacheKey] = SearchCacheEntry(result, clock()) }
+        }
         result
     }
 

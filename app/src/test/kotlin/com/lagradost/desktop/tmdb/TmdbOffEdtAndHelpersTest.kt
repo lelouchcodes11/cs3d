@@ -7,6 +7,7 @@ import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.screens.home.stripHtml
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -20,12 +21,15 @@ import java.awt.EventQueue
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TmdbOffEdtAndHelpersTest {
@@ -175,5 +179,71 @@ class TmdbOffEdtAndHelpersTest {
             stripHtml("<p>Hello &amp; <b>world</b><br/>Line &quot;2&quot; &#39;ok&#39;&nbsp;</p>")
         )
         assertEquals("A\nB", stripHtml("A<BR>B"))
+    }
+
+    @Test
+    fun disabledTmdbDoesNotReturnStaleCachedInfo() = runBlocking {
+        val calls = AtomicInteger(0)
+        stubApp { chain ->
+            calls.incrementAndGet()
+            jsonResponse(
+                chain,
+                JSONObject()
+                    .put("id", 101)
+                    .put("title", "Cached Film")
+                    .put("overview", "Overview")
+                    .toString(),
+            )
+        }
+
+        val initial = Tmdb.byId(101, movie = true)
+        assertNotNull(initial)
+        assertEquals("Cached Film", initial.title)
+        assertEquals(1, calls.get())
+
+        Appearance.tmdbEnabled = false
+        assertNull(Tmdb.byId(101, movie = true), "byId must return null when TMDB is disabled")
+        assertNull(Tmdb.info("Cached Film", 2024, isMovie = true, hints = listOf("tmdb:101")), "info must return null when TMDB is disabled")
+        assertEquals(1, calls.get(), "No network request should be made while TMDB is disabled")
+    }
+
+    @Test
+    fun backgroundStaleRevalidationEvictsStaleInfoCache() = runBlocking {
+        val currentTitle = AtomicReference("Old Title")
+        stubApp { chain ->
+            jsonResponse(
+                chain,
+                JSONObject()
+                    .put("id", 707)
+                    .put("title", currentTitle.get())
+                    .put("overview", "Overview")
+                    .toString(),
+            )
+        }
+
+        val seeded = Tmdb.byId(707, movie = true)
+        assertEquals("Old Title", seeded?.title)
+
+        val cacheDir = File(requireNotNull(tempDataDir), "cache/tmdb")
+        val diskFiles = cacheDir.listFiles { f -> f.name.endsWith(".json") }.orEmpty()
+        assertTrue(diskFiles.isNotEmpty(), "Expected TMDB disk cache file to be written")
+        val fourDaysAgo = System.currentTimeMillis() - 4L * 24 * 3_600_000L
+        diskFiles.forEach { assertTrue(it.setLastModified(fourDaysAgo)) }
+
+        // Clear in-memory caches so next read serves stale disk entry and triggers background revalidation
+        Tmdb.clearCacheForTest()
+        currentTitle.set("Fresh Title")
+
+        val stale = Tmdb.byId(707, movie = true)
+        assertEquals("Old Title", stale?.title)
+
+        // Wait for background revalidation to finish and evict the stale infoCache entry
+        var refreshedTitle: String? = null
+        repeat(80) {
+            delay(25)
+            refreshedTitle = Tmdb.byId(707, movie = true)?.title
+            if (refreshedTitle == "Fresh Title") return@repeat
+        }
+        assertEquals("Fresh Title", refreshedTitle, "infoCache must be evicted when background stale-while-revalidate completes")
     }
 }

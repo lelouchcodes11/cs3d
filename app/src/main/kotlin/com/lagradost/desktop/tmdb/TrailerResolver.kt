@@ -288,12 +288,19 @@ object TrailerResolver {
         )
     }
 
-    private val resolvedCache = object : LinkedHashMap<String, ResolvedTrailers>(48, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ResolvedTrailers>?) = size > 48
+    private const val CACHE_TTL_MS = 6L * 3_600_000L
+
+    private class CacheEntry(val value: ResolvedTrailers, val cachedAt: Long)
+
+    internal var clock: () -> Long = System::currentTimeMillis
+
+    private val resolvedCache = object : LinkedHashMap<String, CacheEntry>(48, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?) = size > 48
     }
 
     internal fun clearCacheForTest() {
         synchronized(resolvedCache) { resolvedCache.clear() }
+        clock = System::currentTimeMillis
     }
 
     /**
@@ -318,12 +325,21 @@ object TrailerResolver {
     ): ResolvedTrailers = withContext(Dispatchers.IO) {
         val pref = normalizeLanguageCode(preferredLang)
         val orig = normalizeLanguageCode(tmdb?.originalLanguageCode)
-        val cacheKey = "${tmdb?.id ?: 0}|${tmdb?.isMovie}|$title|$year|$pref|$preferredRegion|${extensionUrls.joinToString(",")}"
-        synchronized(resolvedCache) { resolvedCache[cacheKey] }?.let { return@withContext it }
+        val videoSig = tmdb?.videos.orEmpty().joinToString(",") { "${it.key}:${it.type}:${it.language.orEmpty()}" }
+        val cacheKey = "${tmdb?.id ?: 0}|${tmdb?.isMovie}|$title|$year|$pref|$preferredRegion|${extensionUrls.joinToString(",")}|$videoSig"
+        val now = clock()
+        synchronized(resolvedCache) {
+            val entry = resolvedCache[cacheKey]
+            if (entry != null) {
+                if (now - entry.cachedAt < CACHE_TTL_MS) return@withContext entry.value
+                resolvedCache.remove(cacheKey)
+            }
+        }
 
         val mergedVideos = LinkedHashMap<String, TmdbVideo>()
         tmdb?.videos.orEmpty().forEach { v -> if (v.key.isNotBlank()) mergedVideos[v.key] = v }
 
+        var fetchMoreFailed = false
         // Fetch original-language or preferred-language TMDB videos if they weren't covered by the initial load
         if (tmdb != null && Tmdb.enabled) {
             val existingLangs = mergedVideos.values.mapNotNull { normalizeLanguageCode(it.language) }.toSet()
@@ -334,6 +350,7 @@ object TrailerResolver {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
+                    fetchMoreFailed = true
                     emptyList()
                 }
                 ensureActive()
@@ -352,6 +369,7 @@ object TrailerResolver {
         val wantsLocalized = pref != null && (orig == null || pref != orig)
         val searchTitle = tmdb?.title?.takeIf { it.isNotBlank() } ?: Tmdb.cleanTitle(title).ifBlank { title }
 
+        var localizedSearchFailed = false
         // If user prefers a dubbed/localized language and TMDB has no localized trailer/clip, try YouTube search fallback
         if (wantsLocalized && resolved.localized == null && searchTitle.isNotBlank()) {
             val langName = languageDisplayName(pref)
@@ -360,6 +378,7 @@ object TrailerResolver {
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
+                localizedSearchFailed = true
                 null
             }
             ensureActive()
@@ -379,6 +398,7 @@ object TrailerResolver {
             }
         }
 
+        var fallbackSearchFailed = false
         // If neither TMDB nor the extension had any trailer at all, try a YouTube trailer/clip fallback
         if (!resolved.hasAny && searchTitle.isNotBlank()) {
             val hit = try {
@@ -386,6 +406,7 @@ object TrailerResolver {
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
+                fallbackSearchFailed = true
                 null
             }
             ensureActive()
@@ -406,7 +427,13 @@ object TrailerResolver {
         }
 
         ensureActive()
-        synchronized(resolvedCache) { resolvedCache[cacheKey] = resolved }
+        val incompleteFromFailure =
+            (fetchMoreFailed && (!resolved.hasAny || (wantsLocalized && resolved.localized == null))) ||
+                (localizedSearchFailed && resolved.localized == null) ||
+                (fallbackSearchFailed && !resolved.hasAny)
+        if (!incompleteFromFailure) {
+            synchronized(resolvedCache) { resolvedCache[cacheKey] = CacheEntry(resolved, clock()) }
+        }
         resolved
     }
 }

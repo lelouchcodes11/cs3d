@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -28,19 +29,29 @@ internal object RepositoryIndex {
             try {
                 val existing = RepositoryManager.getRepositories().map { it.url }.toSet()
                 val slots = Semaphore(5)
-                val additions = parse(app.get(INDEX).text).filterNot { it in existing }.map { url ->
-                    async {
-                        slots.withPermit {
-                            if (!PrivateNetworkGuard.isAllowed(url)) return@withPermit null
-                            val repo = RepositoryManager.parseRepository(url) ?: return@withPermit null
-                            RepositoryData(repo.iconUrl, repo.name, url)
+                val indexText = app.get(INDEX, timeout = 15).text
+                ensureActive()
+                val additions = supervisorScope {
+                    parse(indexText).filterNot { it in existing }.map { repoUrl ->
+                        async {
+                            slots.withPermit {
+                                try {
+                                    if (!PrivateNetworkGuard.isAllowed(repoUrl)) return@withPermit null
+                                    val repo = RepositoryManager.parseRepository(repoUrl) ?: return@withPermit null
+                                    RepositoryData(repo.iconUrl, repo.name, repoUrl)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            }
                         }
-                    }
-                }.awaitAll().filterNotNull()
+                    }.awaitAll().filterNotNull()
+                }
                 ensureActive()
                 if (additions.isNotEmpty()) {
                     RepositoryManager.addMissing(additions)
-                    revision.value++
+                    revision.update { it + 1 }
                 }
             } catch (e: CancellationException) {
                 throw e

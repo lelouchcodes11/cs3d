@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.desktop.core.writeTextAtomic
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,10 +15,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** Lightweight persisted metadata for a provider so Home and the top selector know installed sources before they finish loading. */
 data class CachedProvider(
@@ -51,6 +55,9 @@ object PluginLoadState {
     private const val TAG = "PluginLoadState"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cacheLoaded = AtomicBoolean(false)
+    private val persistMutex = Mutex()
+    private val persistPending = AtomicBoolean(false)
+    private val persistGeneration = AtomicLong(0L)
     private val _state = MutableStateFlow(PluginLoadSnapshot())
     val state: StateFlow<PluginLoadSnapshot> = _state.asStateFlow()
 
@@ -67,8 +74,8 @@ object PluginLoadState {
 
     /** Synchronously reads `provider_catalog.json` if not yet loaded (must be called off Main). */
     fun loadCacheSync() {
-        if (!cacheLoaded.compareAndSet(false, true)) return
         val file = catalogFile() ?: return
+        if (!cacheLoaded.compareAndSet(false, true)) return
         val parsed = runCatching {
             if (!file.isFile) return@runCatching emptyList()
             parseCatalog(file.readText())
@@ -77,8 +84,14 @@ object PluginLoadState {
         }.getOrDefault(emptyList())
         if (parsed.isNotEmpty()) {
             _state.update { cur ->
-                if (cur.cachedProviders.isEmpty()) cur.copy(cachedProviders = parsed, revision = cur.revision + 1)
-                else cur
+                // Merge persisted entries for paths not yet updated by live onPluginFinished() calls so fast startup plugins do not drop the rest of the catalog.
+                val existingPaths = cur.cachedProviders.mapTo(HashSet()) { normalizePath(it.pluginPath) }
+                val missing = parsed.filter { normalizePath(it.pluginPath) !in existingPaths }
+                if (missing.isEmpty()) cur
+                else cur.copy(
+                    cachedProviders = (cur.cachedProviders + missing).distinctBy { it.name to normalizePath(it.pluginPath) },
+                    revision = cur.revision + 1,
+                )
             }
         }
     }
@@ -152,28 +165,46 @@ object PluginLoadState {
     }.getOrDefault(emptyList())
 
     private fun persistCatalogAsync() {
+        val gen = persistGeneration.get()
+        persistPending.set(true)
         scope.launch {
-            runCatching {
-                val installedPaths = buildSet {
-                    PluginManager.getPluginsOnline().forEach { add(normalizePath(it.filePath)) }
-                    PluginManager.getPluginsLocal().forEach { add(normalizePath(it.filePath)) }
+            persistMutex.withLock {
+                while (persistPending.getAndSet(false)) {
+                    if (persistGeneration.get() != gen) return@withLock
+                    try {
+                        persistCatalogOnce(gen)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Could not persist provider catalog: ${t.message}")
+                    }
                 }
-                val live = APIHolder.allProviders.toList()
-                    .filter { !it.sourcePlugin.isNullOrBlank() }
-                    .map { it.toCachedProvider() }
-                val livePaths = live.mapTo(HashSet()) { normalizePath(it.pluginPath) }
-                // Keep cached entries for still-installed plugins that haven't registered yet, prune uninstalled ones.
-                val retained = _state.value.cachedProviders.filter { entry ->
-                    val p = normalizePath(entry.pluginPath)
-                    p in installedPaths && p !in livePaths
-                }
-                val combined = (live + retained).distinctBy { it.name to normalizePath(it.pluginPath) }
-                _state.update { cur -> cur.copy(cachedProviders = combined) }
-                catalogFile()?.writeTextAtomic(serializeCatalog(combined))
-            }.onFailure {
-                Log.w(TAG, "Could not persist provider catalog: ${it.message}")
             }
         }
+    }
+
+    private fun persistCatalogOnce(gen: Long) {
+        val installedPaths = buildSet {
+            PluginManager.getPluginsOnline().forEach { add(normalizePath(it.filePath)) }
+            PluginManager.getPluginsLocal().forEach { add(normalizePath(it.filePath)) }
+        }
+        val live = APIHolder.allProviders.toList()
+            .filter { !it.sourcePlugin.isNullOrBlank() }
+            .map { it.toCachedProvider() }
+        val livePaths = live.mapTo(HashSet()) { normalizePath(it.pluginPath) }
+        // Keep cached entries for still-installed plugins that haven't registered yet, prune uninstalled ones.
+        val retained = _state.value.cachedProviders.filter { entry ->
+            val p = normalizePath(entry.pluginPath)
+            p in installedPaths && p !in livePaths
+        }
+        val combined = (live + retained).distinctBy { it.name to normalizePath(it.pluginPath) }
+        if (persistGeneration.get() != gen) return
+        _state.update { cur ->
+            if (cur.cachedProviders == combined) cur
+            else cur.copy(cachedProviders = combined, revision = cur.revision + 1)
+        }
+        if (persistGeneration.get() != gen) return
+        catalogFile()?.writeTextAtomic(serializeCatalog(combined))
     }
 
     private fun MainAPI.toCachedProvider(): CachedProvider = CachedProvider(
@@ -227,6 +258,8 @@ object PluginLoadState {
     }
 
     internal fun resetForTest(snapshot: PluginLoadSnapshot = PluginLoadSnapshot()) {
+        persistGeneration.incrementAndGet()
+        persistPending.set(false)
         cacheLoaded.set(false)
         _state.value = snapshot
     }

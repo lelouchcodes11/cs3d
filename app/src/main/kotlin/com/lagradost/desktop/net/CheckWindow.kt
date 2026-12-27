@@ -13,6 +13,7 @@ import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.isolate.CheckDialog
 import com.lagradost.desktop.runtime.web.CloudflareGate
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -153,9 +154,14 @@ object CheckWindow {
             } finally {
                 openFor.remove(host, done)
                 done.complete(Unit)
-                page?.let { p -> withContext(NonCancellable) { runCatching { onMain { p.close() } } } }
+                withContext(NonCancellable) {
+                    runCatching {
+                        onMain {
+                            try { page?.close() } finally { showing = false }
+                        }
+                    }
+                }
                 CloudflareGate.clearPhase(host)
-                showing = false
                 current = null
             }
         } } finally { if (counted) queued.decrementAndGet() }
@@ -185,10 +191,13 @@ object CheckWindow {
         // 2. shown until it is through, the user closes it or the time is up
         // the extension the site belongs to, or the site itself (a video host while sources load)
         val name = runCatching { CloudflareGate.apisOfHost(host).firstOrNull() }.getOrNull() ?: host.removePrefix("www.")
-        val shown = onMain { generation == skipGeneration && CloudflareGate.allowsWindowFor(host) && page.show(name) }
+        val shown = onMain {
+            val ok = generation == skipGeneration && CloudflareGate.allowsWindowFor(host) && page.show(name)
+            if (ok) showing = true
+            ok
+        }
         if (!shown) { Log.i(TAG, "the check window of $host could not be shown"); return }
         CloudflareGate.markWindowOpen(host)
-        showing = true
         current = page
         Log.i(TAG, "the check of $host is shown to the user (for $name)")
         attention()
@@ -263,6 +272,7 @@ object CheckWindow {
         if (Looper.myLooper() == Looper.getMainLooper()) block()
         else suspendCancellableCoroutine { c ->
             main.post {
+                if (!c.isActive) return@post
                 try { c.resume(block()) } catch (t: Throwable) { c.resumeWithException(t) }
             }
         }
@@ -312,13 +322,17 @@ object CheckWindow {
 
         suspend fun isVisiblyBlank(): Boolean {
             val result = CompletableDeferred<String?>()
-            runCatching {
+            try {
                 onMain {
                     view.evaluateJavascript(
                         "(function(){var t=(document.body&&document.body.innerText||'').trim().length;var f=document.querySelectorAll('iframe').length;return t+','+f;})()",
                     ) { result.complete(it) }
                 }
-            }.onFailure { return false }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                return false
+            }
             val raw = withTimeoutOrNull(2_000) { result.await() }?.trim()?.trim('"') ?: return false
             val parts = raw.split(',')
             val textLen = parts.getOrNull(0)?.toIntOrNull() ?: return false

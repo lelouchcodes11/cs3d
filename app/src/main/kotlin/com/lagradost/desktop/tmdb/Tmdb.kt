@@ -8,10 +8,12 @@ import com.lagradost.cloudstream3.app
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -170,7 +172,7 @@ object Tmdb {
         fun read(url: String): Pair<String, Long>? = runCatching {
             val f = file(url)
             if (!f.isFile) return null
-            val age = System.currentTimeMillis() - f.lastModified()
+            val age = (System.currentTimeMillis() - f.lastModified()).coerceAtLeast(0L)
             if (age > GIVE_UP_MS) null else f.readText() to age
         }.getOrNull()
 
@@ -184,12 +186,16 @@ object Tmdb {
                 val f = file(url)
                 f.parentFile?.mkdirs()
                 val tmp = java.io.File(f.parentFile, "${f.name}.${Thread.currentThread().threadId()}.${System.nanoTime()}.tmp")
-                tmp.writeText(text)
                 try {
-                    java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-                } catch (_: Exception) {
-                    runCatching { java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
-                        .onFailure { tmp.delete() }
+                    tmp.writeText(text)
+                    try {
+                        java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    } catch (_: Exception) {
+                        java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    }
+                } catch (t: Throwable) {
+                    tmp.delete()
+                    throw t
                 }
                 // now and then: no more than ~600 answers (a title's page is ~100 KB), the oldest go first
                 if (writes.incrementAndGet() % 40 == 0) {
@@ -202,8 +208,20 @@ object Tmdb {
 
     private val background = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Deferred<JSONObject?>>()
+    private val titlePathRegex = Regex("""/(movie|tv)/(\d+)\?""")
 
     private fun valid(j: JSONObject) = !(j.has("status_code") && !j.has("id") && !j.has("results"))
+
+    private fun evictInfoCacheForUrl(url: String) {
+        val m = titlePathRegex.find(url) ?: return
+        val prefix = (if (m.groupValues[1] == "movie") "m" else "t") + ":" + m.groupValues[2] + ":"
+        synchronized(infoCache) {
+            val it = infoCache.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().key.startsWith(prefix)) it.remove()
+            }
+        }
+    }
 
     private suspend fun fetch(url: String): JSONObject? {
         // the pages ask from a LaunchedEffect, i.e. on the UI thread: reading the body there was a stall of 40 to 100 ms per answer, and parsing it (a title's
@@ -211,15 +229,35 @@ object Tmdb {
         val deferred = inFlight.computeIfAbsent(url) {
             background.async(start = CoroutineStart.LAZY) {
                 val host = "api.themoviedb.org"
-                var text = runCatching { app.get(url, timeout = 4).text }.getOrNull()
+                var text = try {
+                    app.get(url, timeout = 4).text
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                ensureActive()
                 if (text == null && com.lagradost.desktop.net.PublicDns.enabled && com.lagradost.desktop.net.Quarantine.hasRecentConnectFailure(host)) {
                     // First attempt hit an ISP DNS sinkhole and quarantined it; retry once with a fresh Call on PublicDns.
-                    text = runCatching { app.get(url, timeout = 10).text }.getOrNull()
+                    text = try {
+                        app.get(url, timeout = 10).text
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    ensureActive()
                 }
                 val body = text ?: return@async null
                 val j = runCatching { JSONObject(body) }.getOrNull() ?: return@async null
                 if (!valid(j)) return@async null
-                synchronized(cache) { cache[url] = System.currentTimeMillis() to j }
+                ensureActive()
+                if (enabled) {
+                    synchronized(cache) {
+                        cache[url] = System.currentTimeMillis() to j
+                        evictInfoCacheForUrl(url)
+                    }
+                }
                 Disk.write(url, body)
                 j
             }.also { d ->
@@ -262,14 +300,19 @@ object Tmdb {
     internal fun clearCacheForTest() {
         synchronized(cache) { cache.clear() }
         synchronized(infoCache) { infoCache.clear() }
+        inFlight.values.forEach { it.cancel() }
         inFlight.clear()
     }
 
-    suspend fun json(path: String, vararg params: Pair<String, String>): JSONObject? {
+    suspend fun json(path: String, vararg params: Pair<String, String>): JSONObject? =
+        jsonEntry(path, *params)?.third
+
+    private suspend fun jsonEntry(path: String, vararg params: Pair<String, String>): Triple<String, Long, JSONObject>? {
         if (!enabled) return null
+        currentCoroutineContext().ensureActive()
         val query = (listOf("api_key" to key, "language" to "en-US") + params).joinToString("&") { (k, v) -> k + "=" + URLEncoder.encode(v, "UTF-8") }
         val url = "$BASE$path?$query"
-        synchronized(cache) { cache[url] }?.let { (at, j) -> if (System.currentTimeMillis() - at < TTL_MS) return j }
+        synchronized(cache) { cache[url] }?.let { (at, j) -> if (System.currentTimeMillis() - at < TTL_MS) return Triple(url, at, j) }
         val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             Disk.read(url)?.let { (text, age) -> runCatching { JSONObject(text) }.getOrNull()?.takeIf { valid(it) }?.let { it to age } }
         }
@@ -286,9 +329,11 @@ object Tmdb {
             synchronized(cache) { cache[url] = cachedAt to j }
             // Stale-while-revalidate: serve cached Explore/metadata immediately so Search never stalls on skeletons, refreshing in background.
             if (age >= TTL_MS || !Disk.fresh(url, age)) background.launch { fetch(url) }
-            return j
+            return Triple(url, cachedAt, j)
         }
-        return fetch(url)
+        val fetched = fetch(url) ?: return null
+        val cachedAt = synchronized(cache) { cache[url]?.first } ?: System.currentTimeMillis()
+        return Triple(url, cachedAt, fetched)
     }
 
     // ------------------------------------------------------------------ lists (Explore, collections)
@@ -418,6 +463,7 @@ object Tmdb {
     }
 
     suspend fun info(title: String, year: Int?, isMovie: Boolean, hints: Collection<String>, anime: Boolean = false): TmdbInfo? = withContext(Dispatchers.IO) {
+        if (!enabled) return@withContext null
         // the viewer said which entry it is ("Wrong match?" on the title page), or that none is
         chosenMatch(title, isMovie)?.let { (m, chosen) -> return@withContext if (chosen > 0) load(chosen, m) else null }
         val joined = hints.joinToString(" ")
@@ -569,6 +615,7 @@ object Tmdb {
     }
 
     private suspend fun load(id: Int, movie: Boolean): TmdbInfo? {
+        if (!enabled) return null
         val prefLang = preferredTrailerLanguage()
         val infoKey = "${if (movie) "m" else "t"}:$id:$region:$prefLang"
         synchronized(infoCache) { infoCache[infoKey] }?.let { (at, cached) ->
@@ -577,7 +624,7 @@ object Tmdb {
         val kind = if (movie) "movie" else "tv"
         val append = (if (movie) "credits" else "aggregate_credits") + ",images,videos,reviews,recommendations,external_ids,watch/providers," + if (movie) "release_dates" else "content_ratings"
         val videoLangs = listOfNotNull(prefLang, "en", "null").distinct().joinToString(",")
-        val j = json("/$kind/$id", "append_to_response" to append, "include_image_language" to "en,null", "include_video_language" to videoLangs) ?: return null
+        val (url, entryAt, j) = jsonEntry("/$kind/$id", "append_to_response" to append, "include_image_language" to "en,null", "include_video_language" to videoLangs) ?: return null
         // a series lists only a few people under credits; aggregate_credits has everyone who played in it, with their roles
         val credits = j.optJSONObject(if (movie) "credits" else "aggregate_credits")
         val crew = credits?.optJSONArray("crew")
@@ -659,8 +706,14 @@ object Tmdb {
             originalLanguageCode = origLangCode,
             videos = parsedVideos,
         ).also { info ->
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            synchronized(infoCache) { infoCache[infoKey] = System.currentTimeMillis() to info }
+            currentCoroutineContext().ensureActive()
+            if (enabled) {
+                synchronized(cache) {
+                    if (cache[url]?.second === j) {
+                        synchronized(infoCache) { infoCache[infoKey] = entryAt to info }
+                    }
+                }
+            }
         }
     }
 

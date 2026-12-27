@@ -19,12 +19,12 @@ object HostHealth {
     private val PRIOR = mapOf("instant download" to 1)
     private val BRACKET_LABEL = Regex("\\[([^\\]]+)\\]")
 
-    private class Entry(var count: Int, var at: Long)
+    private data class Entry(val count: Int, val at: Long)
 
     private val entries = ConcurrentHashMap<String, Entry>()
 
     /** How long each kind took to its first picture lately (a running average), kept for two weeks: see [started] */
-    private class Start(var avgMs: Double, var at: Long)
+    private data class Start(val avgMs: Double, val at: Long)
     private val starts = ConcurrentHashMap<String, Start>()
     private const val START_PREF = "desktop_source_start_v1"
     private const val START_MEMORY_MS = 14 * 24 * 3_600_000L
@@ -65,6 +65,7 @@ object HostHealth {
         runCatching {
             val json = JSONObject()
             val now = System.currentTimeMillis()
+            entries.entries.removeIf { (_, e) -> e.count <= 0 || now - e.at >= MEMORY_MS }
             for ((k, e) in entries) if (e.count > 0 && now - e.at < MEMORY_MS) json.put(k, JSONObject().put("c", e.count).put("t", e.at))
             prefs().edit().putString(PREF, json.toString()).apply()
         }
@@ -73,20 +74,25 @@ object HostHealth {
     fun failed(link: ExtractorLink?) {
         link ?: return
         ensureLoaded()
-        val e = entries.getOrPut(kind(link)) { Entry(0, 0) }
-        e.count = minOf(e.count + 1, 5)
-        e.at = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        entries.compute(kind(link)) { _, prev ->
+            val base = prev?.takeIf { now - it.at < MEMORY_MS }?.count ?: 0
+            Entry(minOf(base + 1, 5), now)
+        }
         save()
     }
 
     fun worked(link: ExtractorLink?) {
         link ?: return
         ensureLoaded()
-        val e = entries[kind(link)] ?: return
-        if (e.count > 0) {
-            e.count--
-            save()
+        var changed = false
+        val now = System.currentTimeMillis()
+        entries.computeIfPresent(kind(link)) { _, prev ->
+            changed = true
+            if (now - prev.at >= MEMORY_MS || prev.count <= 1) null
+            else Entry(prev.count - 1, prev.at)
         }
+        if (changed) save()
     }
 
 
@@ -99,8 +105,11 @@ object HostHealth {
         if (ms <= 0 || ms > 120_000) return
         ensureLoaded()
         val now = System.currentTimeMillis()
-        val s = starts[kind(link)]?.takeIf { now - it.at < START_MEMORY_MS }
-        starts[kind(link)] = if (s == null) Start(ms.toDouble(), now) else Start(s.avgMs * 0.7 + ms * 0.3, now)
+        starts.compute(kind(link)) { _, prev ->
+            val valid = prev?.takeIf { now - it.at < START_MEMORY_MS }
+            if (valid == null) Start(ms.toDouble(), now) else Start(valid.avgMs * 0.7 + ms * 0.3, now)
+        }
+        starts.entries.removeIf { (_, v) -> now - v.at >= START_MEMORY_MS }
         runCatching {
             val json = JSONObject()
             for ((k, v) in starts) if (now - v.at < START_MEMORY_MS) json.put(k, JSONObject().put("ms", v.avgMs).put("t", v.at))

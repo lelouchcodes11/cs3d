@@ -4,10 +4,13 @@ import android.util.Log
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A second opinion for names the machine's own DNS refuses. A filtering resolver (Cloudflare's 1.1.1.2 "malware" service, family and school
@@ -53,19 +56,27 @@ object PublicDns {
 
     /** The addresses public resolvers give for [host]; empty when they do not know it (or cannot be reached) */
     fun lookup(host: String): List<InetAddress> {
+        val key = host.lowercase(Locale.ROOT)
         val now = System.currentTimeMillis()
-        cache[host]?.let { if (it.until > now) return it.addresses }
+        cache[key]?.let { if (it.until > now) return it.addresses }
         val mine = java.util.concurrent.CompletableFuture<List<InetAddress>>()
-        val existing = inFlight.putIfAbsent(host, mine)
+        val existing = inFlight.putIfAbsent(key, mine)
         if (existing != null) {
             return runCatching { existing.get(TIMEOUT_MS + 1_000L, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
         }
         return try {
-            var reply = ask(host, TYPE_A)
-            if (reply != null && reply.addresses.isEmpty() && !reply.nxdomain) reply = ask(host, TYPE_AAAA) ?: reply
+            var reply = ask(key, TYPE_A)
+            if (reply != null && reply.addresses.isEmpty() && !reply.nxdomain) reply = ask(key, TYPE_AAAA) ?: reply
             val addresses = reply?.addresses.orEmpty().filterNot { it.isAnyLocalAddress }
             val ttlMs = if (addresses.isEmpty()) NEGATIVE_TTL_MS else (reply!!.ttlSeconds.coerceIn(MIN_TTL_S, MAX_TTL_S) * 1000L)
-            cache[host] = Entry(System.currentTimeMillis() + ttlMs, addresses)
+            val cacheNow = System.currentTimeMillis()
+            if (cache.size >= 512) {
+                cache.entries.removeIf { it.value.until <= cacheNow }
+                if (cache.size >= 512) {
+                    cache.entries.sortedBy { it.value.until }.dropLast(384).forEach { cache.remove(it.key, it.value) }
+                }
+            }
+            cache[key] = Entry(cacheNow + ttlMs, addresses)
             if (addresses.isNotEmpty()) Log.i(TAG, "$host: the system DNS refuses it, public DNS says ${addresses.joinToString { it.hostAddress ?: "?" }}")
             mine.complete(addresses)
             addresses
@@ -73,7 +84,7 @@ object PublicDns {
             mine.complete(emptyList())
             throw t
         } finally {
-            inFlight.remove(host, mine)
+            inFlight.remove(key, mine)
         }
     }
 
@@ -85,33 +96,57 @@ object PublicDns {
     /** All resolvers at once, the first usable answer wins (a resolver that cannot be reached must not make the others wait) */
     private fun ask(host: String, type: Int): Reply? {
         val queue = LinkedBlockingQueue<Reply>()
-        for (server in SERVERS) Thread.ofVirtual().name("public-dns").start { queue.put(runCatching { query(server, host, type) }.getOrNull() ?: NO_ANSWER) }
-        val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS + 500)
-        var waiting = SERVERS.size
-        var nx: Reply? = null
-        while (waiting > 0) {
-            val left = end - System.nanoTime()
-            if (left <= 0) break
-            val r = queue.poll(left, TimeUnit.NANOSECONDS) ?: break
-            waiting--
-            if (r.addresses.isNotEmpty()) return r
-            if (r.nxdomain) nx = r
+        val sockets = CopyOnWriteArrayList<DatagramSocket>()
+        val finished = AtomicBoolean(false)
+        for (server in SERVERS) {
+            Thread.ofVirtual().name("public-dns").start {
+                queue.put(runCatching { query(server, host, type, sockets, finished) }.getOrNull() ?: NO_ANSWER)
+            }
         }
-        return nx
+        try {
+            val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS + 500)
+            var waiting = SERVERS.size
+            var nx: Reply? = null
+            while (waiting > 0) {
+                val left = end - System.nanoTime()
+                if (left <= 0) break
+                val r = queue.poll(left, TimeUnit.NANOSECONDS) ?: break
+                waiting--
+                if (r.addresses.isNotEmpty()) return r
+                if (r.nxdomain) nx = r
+            }
+            return nx
+        } finally {
+            finished.set(true)
+            sockets.forEach { runCatching { it.close() } }
+        }
     }
 
-    private fun query(server: String, host: String, type: Int): Reply? {
+    private fun query(
+        server: String,
+        host: String,
+        type: Int,
+        sockets: CopyOnWriteArrayList<DatagramSocket>,
+        finished: AtomicBoolean,
+    ): Reply? {
+        if (finished.get()) return null
         val id = ThreadLocalRandom.current().nextInt(0x10000)
         val packet = buildQuery(id, host, type) ?: return null
         DatagramSocket().use { socket ->
-            socket.soTimeout = TIMEOUT_MS.toInt()
-            socket.send(DatagramPacket(packet, packet.size, InetAddress.getByName(server), 53))
-            val buffer = ByteArray(1500)
-            val end = System.currentTimeMillis() + TIMEOUT_MS
-            while (System.currentTimeMillis() < end) {
-                val received = DatagramPacket(buffer, buffer.size)
-                socket.receive(received)
-                if (received.length >= 12 && u16(buffer, 0) == id) return parse(buffer, received.length, host)
+            sockets.add(socket)
+            try {
+                if (finished.get()) return null
+                socket.soTimeout = TIMEOUT_MS.toInt()
+                socket.send(DatagramPacket(packet, packet.size, InetAddress.getByName(server), 53))
+                val buffer = ByteArray(1500)
+                val end = System.currentTimeMillis() + TIMEOUT_MS
+                while (System.currentTimeMillis() < end && !finished.get()) {
+                    val received = DatagramPacket(buffer, buffer.size)
+                    socket.receive(received)
+                    if (received.length >= 12 && u16(buffer, 0) == id) return parse(buffer, received.length, host)
+                }
+            } finally {
+                sockets.remove(socket)
             }
         }
         return null

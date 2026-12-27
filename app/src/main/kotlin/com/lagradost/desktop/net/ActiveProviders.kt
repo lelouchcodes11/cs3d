@@ -15,7 +15,7 @@ import com.lagradost.desktop.runtime.web.CloudflareGate
  * results). The empty Search page does not count as a search: opening it put AnimePahe's check window on screen.
  */
 object ActiveProviders {
-    internal fun allowWindows() = CheckWindow.popupsEnabled && Navigator.stack.lastOrNull()?.route !is Route.Player
+    internal fun allowWindows() = CheckWindow.popupsEnabled && Navigator.stack.toList().lastOrNull()?.route !is Route.Player
 
     fun install() {
         CloudflareGate.windowsAllowed = ::allowWindows
@@ -46,20 +46,27 @@ object ActiveProviders {
     }
 
     /** The Extensions or Settings page is on top: a plugin's own settings window is wanted there */
-    private fun managing(): Boolean = Navigator.stack.lastOrNull()?.route.let { it is Route.Extensions || it is Route.Settings }
+    private fun managing(): Boolean = Navigator.stack.toList().lastOrNull()?.route.let { it is Route.Extensions || it is Route.Settings }
 
-    private fun ofLoader(loader: ClassLoader?): Set<String> {
+    internal fun ofLoader(loader: ClassLoader?): Set<String> {
         val file = PluginManager.pluginFileOfLoader(loader) ?: return emptySet()
-        val own = APIHolder.allProviders.filter { it.sourcePlugin == file }.map { it.name }.toSet()
+        val normFile = PluginLoadState.normalizePath(file)
+        val own = APIHolder.allProviders.toList()
+            .filter { api -> api.sourcePlugin?.let { PluginLoadState.normalizePath(it) == normFile } == true }
+            .map { it.name }.toSet()
         // a plugin whose extensions are not registered yet is still loading: what it asks for now (AnimePahe checks its site there) is nobody's request,
         // so it counts as an extension that is not in use (an empty answer would mean "not an extension's window: show it")
         return own.ifEmpty { setOf("plugin:" + java.io.File(file).name) }
     }
 
-    private fun ofHost(host: String): Set<String> =
-        APIHolder.allProviders.filter { api ->
-            val h = runCatching { java.net.URI(api.mainUrl).host }.getOrNull()?.removePrefix("www.") ?: return@filter false
-            val x = host.removePrefix("www.")
+    internal fun ofHost(host: String): Set<String> {
+        val x = host.trim().lowercase(java.util.Locale.ROOT).removePrefix("www.")
+        if (x.isEmpty()) return emptySet()
+        return APIHolder.allProviders.toList().filter { api ->
+            val h = runCatching { java.net.URI(api.mainUrl).host }.getOrNull()
+                ?.trim()?.lowercase(java.util.Locale.ROOT)?.removePrefix("www.")
+                ?.takeIf { it.isNotEmpty() } ?: return@filter false
             h == x || x.endsWith(".$h") || h.endsWith(".$x")
         }.map { it.name }.toSet()
+    }
 }

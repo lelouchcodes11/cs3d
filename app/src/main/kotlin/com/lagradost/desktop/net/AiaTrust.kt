@@ -142,10 +142,11 @@ object AiaTrust {
         return null
     }
 
-    // one download per address at a time: connections opened together (a page's pictures) each downloaded it, every one inside its TLS handshake
-    private val downloadLocks = ConcurrentHashMap<String, Any>()
+    // one download per address at a time (fixed stripe table avoids unbounded per-URL lock growth)
+    private val downloadLocks = Array(32) { Any() }
 
-    private fun download(url: String): List<X509Certificate> = synchronized(downloadLocks.computeIfAbsent(url) { Any() }) { downloadLocked(url) }
+    private fun download(url: String): List<X509Certificate> =
+        synchronized(downloadLocks[(url.hashCode() and Int.MAX_VALUE) % downloadLocks.size]) { downloadLocked(url) }
 
     internal fun clearCacheForTest() {
         fetched.clear()
@@ -227,7 +228,7 @@ object AiaTrust {
         if (fetched.size >= 64) {
             fetched.entries.removeIf { it.value.certs.isEmpty() && now - it.value.at >= NEGATIVE_TTL_MS }
             if (fetched.size >= 64) {
-                fetched.entries.sortedBy { it.value.at }.take(fetched.size - 48).forEach { fetched.remove(it.key, it.value) }
+                fetched.entries.sortedBy { it.value.at }.dropLast(48).forEach { fetched.remove(it.key, it.value) }
             }
         }
         fetched[url] = Fetched(certs, now)

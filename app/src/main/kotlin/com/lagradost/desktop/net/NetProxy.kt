@@ -174,6 +174,12 @@ object NetProxy {
         }
         // IPv4 first: an IPv6 address on a machine without IPv6 routes costs seconds
         val ordered = found.sortedBy { if (it is Inet4Address) 0 else 1 }
+        if (dnsCache.size >= 256) {
+            dnsCache.entries.removeIf { now - it.value.first >= DNS_TTL_MS }
+            if (dnsCache.size >= 256) {
+                dnsCache.entries.sortedBy { it.value.first }.dropLast(192).forEach { dnsCache.remove(it.key, it.value) }
+            }
+        }
         dnsCache[normalized] = now to ordered
         return ordered
     }
@@ -321,8 +327,11 @@ object NetProxy {
                     out.flush()
                     val first = readFirstFlight(client, input)
                     val (up, firstByte) = tunnel(host, port, first, upstream) ?: return
-                    if (firstByte >= 0) { out.write(firstByte); out.flush() }
-                    up.use { pipe(client, input, out, it) }
+                    opened = up
+                    up.use {
+                        if (firstByte >= 0) { out.write(firstByte); out.flush() }
+                        pipe(client, input, out, it)
+                    }
                     return
                 } else {
                     val uri = runCatching { URI(target) }.getOrNull()

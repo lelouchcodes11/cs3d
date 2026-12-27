@@ -1,5 +1,6 @@
 package com.lagradost.desktop.sandbox
 
+import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import java.awt.AWTPermission
 import java.io.FilePermission
 import java.lang.reflect.ReflectPermission
@@ -91,7 +92,16 @@ class SandboxRulesTest {
         fine(RuntimePermission("shutdownHooks"))
         fine(RuntimePermission("getenv.PATH"))
         fine(RuntimePermission("accessClassInPackage.org.mozilla.javascript"))
-        fine(SocketPermission("example.com:443", "connect,resolve"))
+        val resolver = PrivateNetworkGuard.testResolver
+        try {
+            PrivateNetworkGuard.testResolver = { host ->
+                assertEquals("example.com", host)
+                arrayOf(java.net.InetAddress.getByName("93.184.216.34"))
+            }
+            fine(SocketPermission("example.com:443", "connect,resolve"))
+        } finally {
+            PrivateNetworkGuard.testResolver = resolver
+        }
         fine(SocketPermission("8.8.8.8:443", "connect,resolve"))
         fine(PropertyPermission("user.dir", "read"))
         fine(SecurityPermission("insertProvider.BC"))

@@ -35,9 +35,10 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
             // a site the app has just answered for: straight to the app. Asking Cloudflare first only fetched its refusal again (a second request for
             // every page of AnimePahe, which also counts against the site's rate limit: 429s while Home loaded)
             val host = request.url.host
-            if ((appServed[host] ?: 0L) > System.currentTimeMillis()) {
+            val now = System.currentTimeMillis()
+            if ((appServed[host] ?: 0L) > now) {
                 val r = byApp(request)
-                if (r != null && !challenged(r)) { appServed[host] = System.currentTimeMillis() + APP_SERVED_MS; return r }
+                if (r != null && !challenged(r)) { markAppServed(host, now + APP_SERVED_MS); return r }
                 appServed.remove(host)
                 if (r != null) return r
             }
@@ -45,7 +46,7 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
             if (!challenged(direct)) return direct
             val r = byApp(request) ?: return direct
             direct.close()
-            if (!challenged(r)) appServed[host] = System.currentTimeMillis() + APP_SERVED_MS
+            if (!challenged(r)) markAppServed(host, System.currentTimeMillis() + APP_SERVED_MS)
             return r
         }
         val own = request.header("Cookie")
@@ -89,6 +90,14 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
         /** Sandbox: sites whose requests the app answered (Cloudflare refuses the sandbox there), until when (renewed by each answer) */
         private val appServed = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private const val APP_SERVED_MS = 10 * 60_000L
+
+        private fun markAppServed(host: String, until: Long) {
+            if (appServed.size >= 256) {
+                val now = System.currentTimeMillis()
+                appServed.entries.removeIf { it.value <= now }
+            }
+            appServed[host] = until
+        }
 
         /** The sandbox's side: the app's answer to [request], or null when it has none (no pass for the site, not allowed, too big) */
         private fun byApp(request: Request): Response? {
@@ -155,10 +164,15 @@ class CloudflarePass private constructor(private val evenWithoutCookies: Boolean
          */
         internal fun publicClient(base: okhttp3.OkHttpClient = com.lagradost.cloudstream3.app.baseClient): okhttp3.OkHttpClient {
             serveClientRef?.let { (b, c) -> if (b === base) return c }
-            return synchronized(this) {
-                serveClientRef?.let { (b, c) -> if (b === base) return@synchronized c }
-                buildPublicClient(base).also { serveClientRef = base to it }
+            val (client, previous) = synchronized(this) {
+                serveClientRef?.let { (b, c) -> if (b === base) return c }
+                val old = serveClientRef?.second
+                val created = buildPublicClient(base)
+                serveClientRef = base to created
+                created to old
             }
+            previous?.let { runCatching { it.connectionPool.evictAll() } }
+            return client
         }
 
         internal fun buildPublicClient(base: okhttp3.OkHttpClient): okhttp3.OkHttpClient {
