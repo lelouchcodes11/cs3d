@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -628,7 +629,7 @@ fun GroupBuilder.themeItems() {
             }
             Box(Modifier.height(14.dp))
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val cols = (maxWidth / 168.dp).toInt().coerceIn(2, 5)
+                val cols = ((maxWidth + 12.dp) / 180.dp).toInt().coerceIn(1, 5)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val palette = Themes.byId(Appearance.palette)
                     ThemeTile(
@@ -792,14 +793,14 @@ fun GroupBuilder.colorItems() {
             )
 
             Box(Modifier.height(14.dp))
-            // Live interactive preview bar
-            Row(
+            FlowRow(
                 Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(FluentShapes.control))
-                    .background(c.layer, RoundedCornerShape(FluentShapes.control))
-                    .hairBorder(c.stroke, RoundedCornerShape(FluentShapes.control))
+                    .clip(FluentShapes.rowShape)
+                    .background(c.layer, FluentShapes.rowShape)
+                    .hairBorder(c.stroke, FluentShapes.rowShape)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                itemVerticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 FText("Live preview", style = Fluent.type.caption, color = c.textSecondary, modifier = Modifier.padding(end = 4.dp))
@@ -808,7 +809,6 @@ fun GroupBuilder.colorItems() {
                 Button("Trailer", onClick = {}, kind = ButtonKind.Standard, icon = Icons.Video)
                 Chip("Movies", selected = true, onClick = {})
                 Chip("Series", selected = false, onClick = {})
-                Spacer(Modifier.weight(1f))
                 Badge("4K HDR", accent = true)
             }
         }
@@ -934,12 +934,13 @@ private fun ColorSwatchGrid(
     onSelect: (Color?) -> Unit,
 ) {
     val c = Fluent.colors
-    val pillShape = RoundedCornerShape(50)
+    val pillShape = FluentShapes.pill
     val defaultSelected = selectedColor == null
-    Row(
+    FlowRow(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         // Default / Auto chip
         Box(
@@ -956,34 +957,7 @@ private fun ColorSwatchGrid(
             }
         }
 
-        // Swatches
-        Row(
-            Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            richColorSwatches.forEach { (name, argb) ->
-                val swatchColor = Color(argb)
-                val isSelected = selectedColor?.value == swatchColor.value
-                Tooltip(name) {
-                    Box(
-                        Modifier.size(26.dp).clip(CircleShape)
-                            .background(swatchColor, CircleShape)
-                            .border(
-                                if (isSelected) 2.dp else 1.dp,
-                                if (isSelected) c.text else c.strokeStrong,
-                                CircleShape,
-                            )
-                            .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) { onSelect(swatchColor) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (isSelected) {
-                            Icon(Icons.Check, size = 12.dp, tint = contrastText(swatchColor))
-                        }
-                    }
-                }
-            }
-        }
+        PaletteSwatches(selectedColor, { onSelect(it) })
     }
 }
 
@@ -998,11 +972,12 @@ private fun ButtonColorSwatchGrid(
     onSelectColor: (Color) -> Unit,
 ) {
     val c = Fluent.colors
-    val pillShape = RoundedCornerShape(50)
-    Row(
+    val pillShape = FluentShapes.pill
+    FlowRow(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         // 1. White (default) chip
         Box(
@@ -1034,31 +1009,30 @@ private fun ButtonColorSwatchGrid(
             }
         }
 
-        // 3. Solid color swatches
-        Row(
-            Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            richColorSwatches.forEach { (name, argb) ->
-                val swatchColor = Color(argb)
-                val isSelected = selectedColor?.value == swatchColor.value
-                Tooltip(name) {
-                    Box(
-                        Modifier.size(26.dp).clip(CircleShape)
-                            .background(swatchColor, CircleShape)
-                            .border(
-                                if (isSelected) 2.dp else 1.dp,
-                                if (isSelected) c.text else c.strokeStrong,
-                                CircleShape,
-                            )
-                            .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) { onSelectColor(swatchColor) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (isSelected) {
-                            Icon(Icons.Check, size = 12.dp, tint = contrastText(swatchColor))
-                        }
-                    }
+        PaletteSwatches(selectedColor, onSelectColor)
+    }
+}
+
+@Composable
+private fun PaletteSwatches(selectedColor: Color?, onSelect: (Color) -> Unit) {
+    val c = Fluent.colors
+    richColorSwatches.forEach { (name, argb) ->
+        val swatchColor = Color(argb)
+        val isSelected = selectedColor?.value == swatchColor.value
+        Tooltip(name) {
+            Box(
+                Modifier.size(26.dp).clip(CircleShape)
+                    .background(swatchColor, CircleShape)
+                    .border(
+                        if (isSelected) 2.dp else 1.dp,
+                        if (isSelected) c.text else c.strokeStrong,
+                        CircleShape,
+                    )
+                    .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) { onSelect(swatchColor) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isSelected) {
+                    Icon(Icons.Check, size = 12.dp, tint = contrastText(swatchColor))
                 }
             }
         }

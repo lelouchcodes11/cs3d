@@ -15,6 +15,8 @@ import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import com.lagradost.desktop.platform.WindowsTouch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -39,7 +41,8 @@ fun Modifier.touchScroll(state: ScrollableState, orientation: Orientation = Orie
     val mode = Appearance.touchSwipes
     if (mode == TouchSwipes.Off) return this
     val fling = ScrollableDefaults.flingBehavior()
-    return pointerInput(state, orientation, mode, fling) {
+    val direction = if (orientation == Orientation.Horizontal && LocalLayoutDirection.current == LayoutDirection.Rtl) 1f else -1f
+    return pointerInput(state, orientation, mode, fling, direction) {
         coroutineScope {
             val jobs = this
             var scrolling: kotlinx.coroutines.Job? = null
@@ -82,8 +85,8 @@ fun Modifier.touchScroll(state: ScrollableState, orientation: Orientation = Orie
                             amount = distance - kotlin.math.sign(distance) * viewConfiguration.touchSlop
                             scrolling = jobs.launch {
                                 state.scroll(MutatePriority.UserInput) {
-                                    for (pixels in deltas) scrollBy(-pixels)
-                                    with(fling) { performFling(-velocity) }
+                                    for (pixels in deltas) scrollBy(direction * pixels)
+                                    with(fling) { performFling(direction * velocity) }
                                 }
                             }
                         }

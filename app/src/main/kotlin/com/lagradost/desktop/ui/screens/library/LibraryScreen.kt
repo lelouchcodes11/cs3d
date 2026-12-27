@@ -2,7 +2,9 @@ package com.lagradost.desktop.ui.screens.library
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -72,15 +74,16 @@ private fun LibraryPlanner(tags: List<String>, tag: String?, onTag: (String?) ->
         }
     }
     val tagOptions = remember(tags) { if (tags.isEmpty()) emptyList() else listOf("") + tags }
-    androidx.compose.foundation.layout.FlowRow(
+    FlowRow(
         Modifier.fillMaxWidth().padding(top = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         ComboBox(WeeklyGoalOptions, goal,
             { if (it == 0) "Weekly goal" else com.lagradost.desktop.i18n.Tr.f("{0} episodes per week", it) },
             { goal = it; prefs.edit().putInt("weekly_episode_goal", it).apply() }, minWidth = 140.dp)
         if (goal > 0) FText(com.lagradost.desktop.i18n.Tr.f("{0} of {1} this week", done, goal),
-            Modifier.padding(top = 8.dp), color = Fluent.colors.textSecondary)
+            color = Fluent.colors.textSecondary)
         if (tagOptions.isNotEmpty()) ComboBox(tagOptions, tag.orEmpty(), { it.ifEmpty { "All tags" } },
             { onTag(it.ifEmpty { null }) }, minWidth = 120.dp)
         Button("Schedule", { Navigator.go(com.lagradost.desktop.core.Route.Schedule) }, kind = ButtonKind.Standard)
@@ -274,24 +277,41 @@ fun LibraryScreen() {
                             })
                             LibraryPlanner(tags, activeTag) { tag = it }
                             if (total > 0) Box(Modifier.height(18.dp))
-                            if (total > 0) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextBox(query, { query = it; if (it.isBlank()) vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null) else vm.sort(ListSorting.Query, it) }, Modifier.weight(1f).widthIn(max = 420.dp), placeholder = "Search your library", leadingIcon = Icons.Search)
-                                Box(Modifier.weight(0.01f))
-                                if (vm.sortingMethods.size > 1) ComboBox(
-                                    vm.sortingMethods, vm.currentSortingMethod, { ctx.getString(it.stringRes) },
-                                    { vm.sort(it, query.ifBlank { null }) }, icon = Icons.Sort, minWidth = 150.dp,
-                                )
-                                if (apis.size > 1) ComboBox(apis, apiName?.takeIf { it in apis } ?: apis.firstOrNull(), { it }, { vm.switchList(it) }, icon = Icons.Cloud, minWidth = 140.dp)
-                                // movies / TV shows / anime: one button with a menu (it is lit while a filter is on); the counts are those of the whole list
-                                var filterOpen by remember { mutableStateOf(false) }
-                                Box {
-                                    IconButton(Icons.Filter, { filterOpen = true }, tooltip = "Show: ${kind.label}", kind = if (kind == Kind.All) ButtonKind.Standard else ButtonKind.Accent)
-                                    if (filterOpen) com.lagradost.desktop.ui.fluent.MenuFlyout(
-                                        Kind.entries.map { k -> MenuItem(k.label + "   " + counts.value.total(k), k.glyph, checked = k == kind) { kind = k; saveKind(k) } },
-                                        onDismiss = { filterOpen = false },
+                            if (total > 0) BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                val controls: @Composable () -> Unit = {
+                                    if (vm.sortingMethods.size > 1) ComboBox(
+                                        vm.sortingMethods, vm.currentSortingMethod, { ctx.getString(it.stringRes) },
+                                        { vm.sort(it, query.ifBlank { null }) }, icon = Icons.Sort, minWidth = 150.dp,
                                     )
+                                    if (apis.size > 1) ComboBox(apis, apiName?.takeIf { it in apis } ?: apis.firstOrNull(), { it }, { vm.switchList(it) }, icon = Icons.Cloud, minWidth = 140.dp)
+                                    // movies / TV shows / anime: one button with a menu (it is lit while a filter is on); the counts are those of the whole list
+                                    var filterOpen by remember { mutableStateOf(false) }
+                                    Box {
+                                        IconButton(Icons.Filter, { filterOpen = true }, tooltip = "Show: ${kind.label}", kind = if (kind == Kind.All) ButtonKind.Standard else ButtonKind.Accent)
+                                        if (filterOpen) com.lagradost.desktop.ui.fluent.MenuFlyout(
+                                            Kind.entries.map { k -> MenuItem(k.label + "   " + counts.value.total(k), k.glyph, checked = k == kind) { kind = k; saveKind(k) } },
+                                            onDismiss = { filterOpen = false },
+                                        )
+                                    }
+                                    IconButton(Icons.Refresh, { vm.reloadPages(true) }, tooltip = "Refresh", kind = ButtonKind.Standard)
                                 }
-                                IconButton(Icons.Refresh, { vm.reloadPages(true) }, tooltip = "Refresh", kind = ButtonKind.Standard)
+                                if (maxWidth >= 720.dp) {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextBox(query, { query = it; if (it.isBlank()) vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null) else vm.sort(ListSorting.Query, it) }, Modifier.weight(1f).widthIn(max = 420.dp), placeholder = "Search your library", leadingIcon = Icons.Search)
+                                        Box(Modifier.weight(0.01f))
+                                        controls()
+                                    }
+                                } else {
+                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextBox(query, { query = it; if (it.isBlank()) vm.sort(vm.currentSortingMethod ?: ListSorting.Query, null) else vm.sort(ListSorting.Query, it) }, Modifier.fillMaxWidth(), placeholder = "Search your library", leadingIcon = Icons.Search)
+                                        FlowRow(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            itemVerticalAlignment = Alignment.CenterVertically,
+                                        ) { controls() }
+                                    }
+                                }
                             }
                             Box(Modifier.height(18.dp))
                             // the statuses (Watching, Completed ...)

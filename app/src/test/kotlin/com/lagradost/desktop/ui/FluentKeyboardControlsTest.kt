@@ -23,6 +23,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -30,6 +31,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.LayoutDirection
@@ -101,6 +103,59 @@ class FluentKeyboardControlsTest {
     // -----------------------------------------------------------------------------------------
     // 1. Slider focusability and RTL-aware keyboard handling
     // -----------------------------------------------------------------------------------------
+
+    @Test
+    fun pointerUsesRangeRelativeStepsAndCommitsOncePerGesture() {
+        var value by mutableFloatStateOf(3f)
+        var finished = 0
+        compose.setContent {
+            FluentTheme {
+                Slider(value, { value = it }, Modifier.width(240.dp).testTag("stepped"),
+                    valueRange = 3f..24f, steps = 5f, onValueChangeFinished = { finished++ })
+            }
+        }
+        val node = compose.onNodeWithTag("stepped")
+        node.performMouseInput { click(center) }
+        compose.runOnIdle {
+            assertEquals(13f, value)
+            assertEquals(1, finished)
+        }
+        node.performMouseInput {
+            moveTo(center)
+            press()
+            moveTo(centerRight)
+            release()
+        }
+        compose.runOnIdle {
+            assertEquals(24f, value)
+            assertEquals(2, finished)
+        }
+    }
+
+    @Test
+    fun rtlPointerReachesBothEndsAndFixedRangesIgnoreInput() {
+        var value by mutableFloatStateOf(50f)
+        var fixed by mutableStateOf(false)
+        var finished = 0
+        compose.setContent {
+            FluentTheme {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Slider(value, { value = it }, Modifier.width(240.dp).testTag("mirrored"),
+                        valueRange = if (fixed) 0f..0f else 0f..100f, onValueChangeFinished = { finished++ })
+                }
+            }
+        }
+        val node = compose.onNodeWithTag("mirrored")
+        node.performMouseInput { click(centerLeft) }
+        compose.runOnIdle { assertEquals(100f, value) }
+        node.performMouseInput { click(centerRight) }
+        compose.runOnIdle {
+            assertEquals(0f, value)
+            fixed = true
+        }
+        node.performMouseInput { click(center) }
+        compose.runOnIdle { assertEquals(2, finished) }
+    }
 
     @Test
     fun sliderAcceptsFocusAdjustsValueWithKeysInLtrAndConsumesHandledEvents() {

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.layout.layout
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -231,8 +232,9 @@ fun SearchScreen(route: Route.Search) {
             rankSearchResults(current.orEmpty(), query, route.only, homeProvider, pinnedNames, ranks)
         }
         val searched = (total - pending.size).coerceAtLeast(0)
+        val compactHeader = maxWidth < 720.dp
         val header: @Composable (androidx.compose.ui.unit.Dp) -> Unit = { inset ->
-            ResultsHeader(query, loading, searched, total, route.only, { Navigator.search(query) }, types, validTypes, merged, { types = it; DataStoreHelper.searchPreferenceTags = it; run() }, { merged = it }, { chooseProviders(apis) { apis = it; DataStoreHelper.searchPreferenceProviders = it.toList(); run() } }, inset = inset)
+            ResultsHeader(query, loading, searched, total, route.only, { Navigator.search(query) }, types, validTypes, merged, { types = it; DataStoreHelper.searchPreferenceTags = it; run() }, { merged = it }, { chooseProviders(apis) { apis = it; DataStoreHelper.searchPreferenceProviders = it.toList(); run() } }, inset = inset, compact = compactHeader)
         }
 
         // one grid of every extension: titles named as typed first, then those with every word in them, then the rest (each group keeps the
@@ -295,10 +297,11 @@ fun SearchScreen(route: Route.Search) {
                             Box(Modifier.height(12.dp))
                             val state = rememberLazyListState()
                             if (list.hasNext) {
-                                LaunchedEffect(state, list.list.size) {
-                                    snapshotFlow { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { last ->
-                                        if (last >= list.list.size - 3 && list.hasNext) scope.launch { vm.expandAndReturn(name, query) }
-                                    }
+                                LaunchedEffect(state, name, query, list.list.size) {
+                                    snapshotFlow { (state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= list.list.size - 3 }
+                                        .collect { nearEnd ->
+                                            if (nearEnd && list.hasNext) vm.expandAndReturn(name, query)
+                                        }
                                 }
                             }
                             Shelf(list.list, cardWidth, gutter = gutter, spacing = 14.dp, state = state, key = { it.url }) { card ->
@@ -338,6 +341,7 @@ private fun ResultsHeader(
     onProviders: () -> Unit,
     // 0 inside the poster grid of "All results", which has the same margin of its own (the header stood 36 dp further in than the posters)
     inset: androidx.compose.ui.unit.Dp = gutter,
+    compact: Boolean = false,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = inset).padding(bottom = 22.dp)) {
         val subtitle = when {
@@ -346,13 +350,25 @@ private fun ResultsHeader(
             loading -> "Searching…"
             else -> null
         }
-        com.lagradost.desktop.ui.fluent.PageHeader("“$query”", subtitle = subtitle) {
+        val controls: @Composable () -> Unit = {
             if (only == null) {
                 com.lagradost.desktop.ui.fluent.PillTabs(listOf("By extension", "All results"), if (merged) 1 else 0, { onMerged(it == 1) })
                 Button("Extensions", onProviders, icon = Icons.Filter, height = 36.dp)
             } else {
                 Button("Search all extensions", onSearchAll, icon = Icons.Search, height = 36.dp)
             }
+        }
+        com.lagradost.desktop.ui.fluent.PageHeader("“$query”", subtitle = subtitle) {
+            if (!compact) controls()
+        }
+        if (compact) {
+            Box(Modifier.height(10.dp))
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) { controls() }
         }
         // the looks whose bar has no search box (the floating bar, the dock, the skins) show one here: the search is changed where its results are
         if (!com.lagradost.desktop.ui.shell.barHasSearchBox()) {
@@ -555,7 +571,8 @@ private fun HistoryPage(history: List<SearchHistoryItem>, vm: SearchViewModel, v
                         }, kind = ButtonKind.Subtle, height = 28.dp)
                     }
                     Box(Modifier.height(8.dp))
-                    Shelf(history.take(24), 160.dp, gutter = 0.dp, spacing = 8.dp, key = { it.key }) { item ->
+                    val recentHistory = remember(history) { history.take(24) }
+                    Shelf(recentHistory, 160.dp, gutter = 0.dp, spacing = 8.dp, key = { it.key }) { item ->
                         HistoryChip(item, onOpen = { ShellState.searchText = item.searchText; Navigator.search(item.searchText) }, onRemove = {
                             removeKey("$currentAccount/$SEARCH_HISTORY_KEY", item.key)
                             vm.updateHistory()

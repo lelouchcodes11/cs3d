@@ -72,7 +72,7 @@ fun PageHeader(title: String, modifier: Modifier = Modifier, subtitle: String? =
     val c = Fluent.colors
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            FText(Skins.pageTitle(title), style = Fluent.type.title.copy(fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.8).sp), maxLines = 1)
+            FText(Skins.pageTitle(title), style = Fluent.type.title.copy(fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.8).sp), maxLines = 2)
             // two lines before it is cut: a page with tiles beside its title (Extensions) had its sentence end in dots
             if (subtitle != null) FText(subtitle, color = c.textSecondary, maxLines = 2, modifier = Modifier.padding(top = 2.dp))
         }

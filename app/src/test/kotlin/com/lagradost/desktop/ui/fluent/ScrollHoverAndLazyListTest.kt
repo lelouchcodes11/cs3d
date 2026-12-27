@@ -298,6 +298,14 @@ class ScrollHoverAndLazyListTest {
     }
 
     @Test
+    fun duplicateKeysNeverReplaceOriginalExtensionKeysWithNumberedSuffixes() {
+        val input = listOf("a", "a", "a#1", "a#2", "a", "a#1", "a#1#1")
+        val keyed = withUniqueKeys(input) { it }
+        assertEquals(listOf("a", "a#3", "a#1", "a#2", "a#4", "a#1#2", "a#1#1"), keyed.map { it.first })
+        assertEquals(input, keyed.map { it.second })
+    }
+
+    @Test
     fun withUniqueKeysPreservesStableKeysAndDisambiguatesDuplicates() {
         val input = listOf("a", "b", "a", "c", "a", "b")
         val keyed = withUniqueKeys(input) { "k:$it" }

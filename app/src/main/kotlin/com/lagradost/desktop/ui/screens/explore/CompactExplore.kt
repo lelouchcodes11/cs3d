@@ -60,15 +60,35 @@ internal fun rememberCompactPage(filters: ExploreFilters, rows: List<ExploreRow>
 internal fun LazyListScope.compactCollection(filters: ExploreFilters, rows: List<ExploreRow>, page: CompactPage) {
     val cards = page.cards
     item(key = "collection-controls", contentType = "collection-controls") {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 36.dp).padding(bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(Modifier.weight(1f)) {
-                ComboBox(rows, page.row, { it.title }, { filters.collection = it.title },
-                    Modifier.widthIn(max = 360.dp), minWidth = 194.dp, height = 36.dp)
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 36.dp).padding(bottom = 12.dp)) {
+            if (maxWidth >= 500.dp) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        ComboBox(rows, page.row, { it.title }, { filters.collection = it.title },
+                            Modifier.widthIn(max = 360.dp), minWidth = 194.dp, height = 36.dp)
+                    }
+                    ComboBox(ExploreSort.entries, filters.sort, { it.label }, { filters.sort = it },
+                        icon = Icons.Sort, minWidth = 136.dp, height = 36.dp)
+                    if (!cards.isNullOrEmpty()) Button("See all", { openCollection(page.row, cards, filters.sort) }, kind = ButtonKind.Subtle)
+                }
+            } else {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ComboBox(rows, page.row, { it.title }, { filters.collection = it.title },
+                        minWidth = 194.dp.coerceAtMost(this@BoxWithConstraints.maxWidth), height = 36.dp)
+                    ComboBox(ExploreSort.entries, filters.sort, { it.label }, { filters.sort = it },
+                        icon = Icons.Sort, minWidth = 136.dp, height = 36.dp)
+                    if (!cards.isNullOrEmpty()) Button("See all", { openCollection(page.row, cards, filters.sort) }, kind = ButtonKind.Subtle)
+                }
             }
-            ComboBox(ExploreSort.entries, filters.sort, { it.label }, { filters.sort = it },
-                icon = Icons.Sort, minWidth = 136.dp, height = 36.dp)
-            if (!cards.isNullOrEmpty()) Button("See all", { openCollection(page.row, cards, filters.sort) }, kind = ButtonKind.Subtle)
         }
     }
     if (cards != null && cards.isEmpty()) {

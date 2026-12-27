@@ -5,6 +5,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -165,7 +166,7 @@ object TorrentPicker {
                     ComboBox(listOf(0, 2160, 1080, 720, 480), resolution, { if (it == 0) "Any" else "${it}p" }, { resolution = it }, minWidth = 100.dp)
                 }
                 FText("Providers", style = Fluent.type.caption, color = c.textSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     TorrentSearch.Provider.entries.forEach { p ->
                         val on = p in providers
                         Chip(p.label + if (answer?.failed?.contains(p) == true) " (no answer)" else "", on, {
@@ -176,7 +177,12 @@ object TorrentPicker {
             }
             // ---------------------------------------------------------------- the releases
             Column(Modifier.weight(1f).fillMaxSize()) {
-                Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
                     FText(if (loading && answer == null) "Searching…" else com.lagradost.desktop.ui.counted(shown.size, "result"), style = Fluent.type.bodyStrong, maxLines = 1)
                     if (loading) ProgressRing(size = 16.dp, strokeWidth = 2.dp)
                     Box(Modifier.weight(1f))
@@ -235,7 +241,11 @@ object TorrentPicker {
                 FText(r.group ?: r.provider.label, Modifier.padding(4.dp), style = Fluent.type.caption.copy(fontWeight = FontWeight.Bold), color = c.text, maxLines = 2)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
                     FText(when { r.episode != null -> "Episode ${r.episode}"; r.batch -> "Batch"; else -> "Release" }, style = Fluent.type.bodyStrong, maxLines = 1)
                     r.resolution?.let { Badge("${it}p", c.control, c.text) }
                     if (r.dualAudio) Badge("Dual audio", Color(0x33B07CFF), Color(0xFFC9A6FF))

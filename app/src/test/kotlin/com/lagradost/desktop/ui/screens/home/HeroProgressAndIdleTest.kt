@@ -2,10 +2,14 @@ package com.lagradost.desktop.ui.screens.home
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
@@ -15,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
 import com.lagradost.cloudstream3.LoadResponse
@@ -37,6 +42,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class HeroProgressAndIdleTest {
@@ -90,15 +96,16 @@ class HeroProgressAndIdleTest {
         DesktopLifecycle.windowMinimized(false)
     }
 
-    private fun fakeHeroItems(): List<LoadResponse> {
+    private fun fakeHeroItems(provider: String = "TestHeroProvider", prefix: String = "Hero"): List<LoadResponse> {
         val api = object : MainAPI() {
-            override var name = "TestHeroProvider"
+            override var name = provider
             override var mainUrl = "https://example.invalid"
         }
+        val slug = provider.lowercase()
         return runBlocking {
             listOf(
-                api.newMovieLoadResponse("First Hero Title", "https://example.invalid/1", TvType.Movie, "video-1"),
-                api.newMovieLoadResponse("Second Hero Title", "https://example.invalid/2", TvType.Movie, "video-2"),
+                api.newMovieLoadResponse("First $prefix Title", "https://example.invalid/$slug/1", TvType.Movie, "video-1"),
+                api.newMovieLoadResponse("Second $prefix Title", "https://example.invalid/$slug/2", TvType.Movie, "video-2"),
             )
         }
     }
@@ -454,5 +461,52 @@ class HeroProgressAndIdleTest {
         compose.onNodeWithContentDescription("Second Hero Title").performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithText("Second Hero Title").assertIsDisplayed()
+    }
+
+    @Test
+    fun homeHeroResetsToFirstSlideWhenProviderChanges() {
+        val items = mutableStateOf(fakeHeroItems("ProviderA", "Alpha"))
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            FluentTheme {
+                HomeHero(items.value, height = 460.dp, compact = true, width = 760.dp, scroll = { 0f })
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithContentDescription("Second Alpha Title").performClick()
+        compose.mainClock.advanceTimeBy(500L, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithContentDescription("Second Alpha Title").assertIsSelected()
+
+        compose.runOnIdle { items.value = fakeHeroItems("ProviderB", "Beta") }
+        compose.mainClock.advanceTimeBy(500L, ignoreFrameDuration = true)
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithContentDescription("First Beta Title").assertIsSelected()
+        compose.onNodeWithText("First Beta Title").assertIsDisplayed()
+    }
+
+    @Test
+    fun heroScrimMirrorsInRtlAndProgressSegmentRendersInRtlWithoutRecomposing() {
+        assertNotEquals(
+            heroHorizontalScrim(Color.Black, rtl = false),
+            heroHorizontalScrim(Color.Black, rtl = true),
+            "Hero horizontal scrim should mirror its gradient stops for RTL",
+        )
+        val progress = mutableFloatStateOf(0.25f)
+        var compositions = 0
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                SideEffect { compositions++ }
+                Box(Modifier.width(34.dp)) {
+                    HeroProgressSegment(active = true, progress = { progress.floatValue })
+                }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals(1, compositions)
+        progress.floatValue = 0.75f
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals(1, compositions)
     }
 }

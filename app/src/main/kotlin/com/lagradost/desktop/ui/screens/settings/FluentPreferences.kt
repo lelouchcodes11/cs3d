@@ -137,7 +137,7 @@ fun SettingsCard(
                 if (!subtitle.isNullOrBlank()) {
                     val translated = com.lagradost.desktop.i18n.Tr.t(subtitle)
                     val caption = if (translated.endsWith(".") && translated.count { it == '.' } == 1) translated.dropLast(1) else translated
-                    FText(caption, style = Fluent.type.caption, color = if (enabled) c.textSecondary else c.textDisabled, maxLines = 8, translate = false)
+                    FText(caption, style = Fluent.type.caption, color = if (enabled) c.textSecondary else c.textDisabled, translate = false)
                 }
                 if (below != null) { Box(Modifier.height(8.dp)); below() }
             }
@@ -313,7 +313,7 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
         is Preference.PreferenceItem.InfoPreference -> {
             Row(Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.card)).padding(14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                 Icon(Icons.Info, size = 16.dp, tint = c.accentText)
-                FText(item.title, color = c.textSecondary, maxLines = 12)
+                FText(item.title, color = c.textSecondary)
             }
         }
         is Preference.PreferenceItem.CustomPreference -> {

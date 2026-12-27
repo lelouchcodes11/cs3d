@@ -1,11 +1,19 @@
 package com.lagradost.desktop.ui.screens.explore
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.TvType
@@ -15,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -88,5 +97,33 @@ class CompactExploreTest {
         compose.waitForIdle()
         assertEquals("Cached", page.get().cards?.single()?.name)
         assertEquals(1, loads.get())
+    }
+
+    @Test
+    fun narrowCompactControlsAndEmptyShelfKeepActionsWithinBounds() {
+        val filters = ExploreFilters()
+        val row = ExploreRow("Trending today", null) { emptyList() }
+        val page = CompactPage(row, listOf(card("Sample", 2025, 80)), 1) {}
+        val emptyRow = ExploreRow("Empty shelf", null) { emptyList() }
+        val viewportWidth = 440.dp
+        compose.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                FluentTheme {
+                    Box(Modifier.width(viewportWidth)) {
+                        LazyColumn {
+                            compactCollection(filters, listOf(row), page)
+                            item(key = "empty-shelf") { ExploreShelf(emptyRow, 140.dp) }
+                        }
+                    }
+                }
+            }
+        }
+        compose.waitUntil(5_000) {
+            runCatching { compose.onNodeWithText("Try again").assertIsDisplayed(); true }.getOrDefault(false)
+        }
+        val seeAll = compose.onNodeWithText("See all").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val tryAgain = compose.onNodeWithText("Try again").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(seeAll.left >= 0.dp && seeAll.right <= viewportWidth, "See all should stay inside narrow RTL viewport: $seeAll")
+        assertTrue(tryAgain.left >= 0.dp && tryAgain.right <= viewportWidth, "Try again should stay inside narrow RTL viewport: $tryAgain")
     }
 }

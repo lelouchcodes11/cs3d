@@ -5,13 +5,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import org.junit.After
 import org.junit.Rule
 import org.junit.Test
@@ -112,6 +115,25 @@ class TouchScrollInteractionTest {
             assertEquals(0, page.firstVisibleItemIndex)
             assertEquals(0, clicks.intValue)
         }
+    }
+
+    @Test fun rightwardSwipeAdvancesRtlRow() {
+        Appearance.touchSwipes = TouchSwipes.On
+        val row = LazyListState()
+        compose.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                TouchLazyRow(Modifier.size(300.dp, 150.dp).testTag("rtl"), state = row) {
+                    items(20) { Box(Modifier.size(100.dp)) }
+                }
+            }
+        }
+        compose.onNodeWithTag("rtl").performMouseInput {
+            moveTo(Offset(30f, 70f))
+            press()
+            repeat(10) { advanceEventTime(20); moveBy(Offset(15f, 0f)) }
+            release()
+        }
+        compose.runOnIdle { assertTrue(row.canScrollBackward) }
     }
 
     @Test fun verticalSwipeOverShelfScrollsPageNotShelf() {

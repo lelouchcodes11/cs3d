@@ -34,7 +34,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.preference.PreferenceManager
@@ -241,7 +243,11 @@ internal fun ExploreHero(first: ExploreRow) {
     }
     val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
     val artScrim = Fluent.colors.artScrim
-    val hScrim = remember(artScrim) { Brush.horizontalGradient(0f to artScrim.copy(alpha = 0.95f), 0.5f to artScrim.copy(alpha = 0.6f), 1f to artScrim.copy(alpha = 0.1f)) }
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val hScrim = remember(artScrim, rtl) {
+        if (rtl) Brush.horizontalGradient(0f to artScrim.copy(alpha = 0.1f), 0.5f to artScrim.copy(alpha = 0.6f), 1f to artScrim.copy(alpha = 0.95f))
+        else Brush.horizontalGradient(0f to artScrim.copy(alpha = 0.95f), 0.5f to artScrim.copy(alpha = 0.6f), 1f to artScrim.copy(alpha = 0.1f))
+    }
     val vScrim = remember(artScrim) { Brush.verticalGradient(0.6f to Color.Transparent, 1f to artScrim.copy(alpha = 0.6f)) }
     Box(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 30.dp).height(340.dp).clip(shape).hoverable(source)) {
         Crossfade(
@@ -254,7 +260,7 @@ internal fun ExploreHero(first: ExploreRow) {
                 Box(Modifier.fillMaxSize().background(hScrim))
                 Box(Modifier.fillMaxSize().background(vScrim))
                 Column(Modifier.align(Alignment.BottomStart).padding(28.dp).widthIn(max = 620.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         typeLabel(item.type)?.let { ArtChip(it, accent = true) }
                         item.year?.let { ArtChip(it.toString()) }
                         item.score.shown()?.let { ArtChip("★ " + it.toString(10, 1, removeTrailingZeros = false)) }
@@ -311,21 +317,22 @@ internal fun ExploreShelf(row: ExploreRow, cardWidth: Dp) {
         val list = cards
         when {
             list == null -> PosterSkeletonRow(cardWidth, Modifier.padding(horizontal = gutter))
-            list.isEmpty() -> Row(Modifier.padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            list.isEmpty() -> Row(Modifier.fillMaxWidth().padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 // with no internet every row said "Nothing to show here, or the list could not be loaded": it says what it is, and the row
                 // loads again by itself when the connection is back (the check is shared and reused for a few seconds, not one per row)
                 com.lagradost.desktop.net.Online.Watch { attempt++ }
                 FText(
                     if (com.lagradost.desktop.net.Online.offline) com.lagradost.desktop.net.Online.TITLE + ": the list loads when the connection is back."
                     else "Nothing to show here, or the list could not be loaded.",
+                    Modifier.weight(1f, fill = false),
                     color = Fluent.colors.textSecondary,
                 )
                 Button("Try again", { attempt++ }, kind = ButtonKind.Standard, icon = Icons.Refresh, height = 32.dp)
             }
             row.ranked && !Appearance.light -> {
-                val shown = remember(list) { list.take(10) }
-                Shelf(shown, cardWidth, gutter = gutter, spacing = 6.dp, key = { it.url }) { card ->
-                    RankedPoster(shown.indexOf(card) + 1, cardWidth) { PosterCard(card, { Navigator.search(card.name) }, null) }
+                val shown = remember(list) { list.take(10).withIndex().toList() }
+                Shelf(shown, cardWidth, gutter = gutter, spacing = 6.dp, key = { it.value.url }) { (rankIdx, card) ->
+                    RankedPoster(rankIdx + 1, cardWidth) { PosterCard(card, { Navigator.search(card.name) }, null) }
                 }
             }
             else -> Shelf(list, cardWidth, gutter = gutter, spacing = 14.dp, key = { it.url }) { card ->

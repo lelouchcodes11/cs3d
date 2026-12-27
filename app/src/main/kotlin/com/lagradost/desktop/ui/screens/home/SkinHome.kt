@@ -16,6 +16,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,11 +40,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.LoadResponse
@@ -87,15 +90,18 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
     val c = Fluent.colors
     val gutter = 36.dp + LocalDockStart.current
     val items = remember(all, all.size) { all.take(8) }
-    var index by remember { mutableStateOf(0) }
+    val first = items.firstOrNull() ?: return
+    val heroKey = remember(first.apiName, first.url) { first.apiName to first.url }
+    var index by remember(heroKey) { mutableStateOf(0) }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val progress = remember { mutableFloatStateOf(0f) }
+    val progress = remember(heroKey) { mutableFloatStateOf(0f) }
     // paused while the window is not active or Motion.Off / light / software renderer is active
     val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
     val active = policy.heroAutoRotateActive
     val snapHero = policy.imageCrossfadeMs == 0
-    LaunchedEffect(index, hovered, items.size, active) {
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    LaunchedEffect(heroKey, index, hovered, items.size, active) {
         if (items.size <= 1 || hovered || !active) return@LaunchedEffect
         while (progress.floatValue < 1f) {
             kotlinx.coroutines.delay(HERO_TICK_MS.toLong())
@@ -105,15 +111,19 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
         progress.floatValue = 0f
         index = (index + 1) % items.size
     }
-    val current = items[index.coerceIn(0, items.lastIndex)]
-    val art = rememberHeroArt(items, index, width, height, active)
+    val activeIndex = index.coerceIn(0, items.lastIndex)
+    val current = items[activeIndex]
+    val art = rememberHeroArt(items, activeIndex, width, height, active)
     AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
         Crossfade(current, animationSpec = if (snapHero) snap() else FluentMotion.tweenStd(800), label = "skinHeroBackdrop") { item ->
             HeroBackdrop(item, art[item.url]?.backdrop, scroll, scrims = false, fadeStart = 0.5f, tmdbPending = art.isPending(item.url))
         }
-        // the shade that keeps the white text readable: dark at the left, clear at the right
-        val hScrim = remember { Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.66f), 0.5f to Color.Black.copy(alpha = 0.2f), 0.85f to Color.Transparent) }
+        // the shade that keeps the white text readable: dark at the start edge, clear at the end (mirrored in RTL)
+        val hScrim = remember(rtl) {
+            if (rtl) Brush.horizontalGradient(0.15f to Color.Transparent, 0.5f to Color.Black.copy(alpha = 0.2f), 1f to Color.Black.copy(alpha = 0.66f))
+            else Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.66f), 0.5f to Color.Black.copy(alpha = 0.2f), 0.85f to Color.Transparent)
+        }
         val vScrim = remember(c.bg) { Brush.verticalGradient(0.62f to Color.Transparent, 1f to c.bg) }
         Box(Modifier.fillMaxSize().background(hScrim))
         // ... which does not stop at the billboard's foot with a visible edge: the page colour takes over there
@@ -143,7 +153,7 @@ internal fun SkinHero(spec: SkinSpec, all: List<LoadResponse>, height: Dp, width
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
             items.forEachIndexed { i, slide ->
-                val activeSlide = i == index
+                val activeSlide = i == activeIndex
                 Box(
                     Modifier.size(width = if (activeSlide) 26.dp else 14.dp, height = 14.dp)
                         .semantics { contentDescription = slide.name; selected = activeSlide }
@@ -171,7 +181,7 @@ private fun SkinHeroText(spec: SkinSpec, item: LoadResponse, gutter: Dp, tmdbLog
     val logoHeight = if (room < 255.dp) 64.dp else if (compact) 84.dp else 124.dp
     Box(Modifier.fillMaxSize()) {
         Column(
-            Modifier.align(Alignment.BottomStart).padding(start = gutter, bottom = bottom, top = TopBarHeight + 8.dp).widthIn(max = 560.dp),
+            Modifier.align(Alignment.BottomStart).padding(start = gutter, end = gutter, bottom = bottom, top = TopBarHeight + 8.dp).widthIn(max = 560.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             val logo = item.logoUrl ?: tmdbLogo
@@ -198,7 +208,11 @@ private fun SkinHeroText(spec: SkinSpec, item: LoadResponse, gutter: Dp, tmdbLog
             if (tags.isNotEmpty() && showTags) FText(tags.joinToString("  •  "), style = Fluent.type.bodyStrong.copy(fontSize = 14.sp), color = Color(0xCCFFFFFF), maxLines = 1)
             if (showPlot) item.plot?.takeIf { it.isNotBlank() }?.let { FText(stripHtml(it), style = Fluent.type.bodyLarge.copy(fontSize = 17.sp, lineHeight = 25.sp, shadow = Shadow(Color(0x99000000), Offset(0f, 1f), 8f)), color = Color(0xF2FFFFFF), maxLines = 3) }
             Box(Modifier.height(2.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
                 SkinButton(spec.play, Icons.Play, SkinButtonKind.Primary, { Navigator.go(Route.Details(item.url, item.apiName, item.name, item.posterUrl, START_ACTION_RESUME_LATEST)) })
                 SkinButton(spec.more, Icons.Info, SkinButtonKind.Secondary, { Navigator.go(Route.Details(item.url, item.apiName, item.name, item.posterUrl)) })
             }

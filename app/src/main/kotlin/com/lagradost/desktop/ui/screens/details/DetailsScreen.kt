@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -62,8 +63,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.DubStatus
@@ -331,7 +334,10 @@ private fun FailurePage(route: Route.Details, message: String, retry: () -> Unit
             FText(problem.text, color = c.textSecondary, maxLines = 4, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.widthIn(max = 560.dp))
             problem.detail?.let { FText(it, style = Fluent.type.caption, color = c.textTertiary, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.widthIn(max = 520.dp)) }
             Box(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Button("Try again", retry, kind = ButtonKind.Accent, icon = Icons.Refresh)
                 if (route.url.startsWith("http")) Button("Open in browser", { DesktopPlatform.openExternalBrowser(route.url) }, icon = Icons.OpenInNewWindow)
                 Button("Back", { Navigator.back() })
@@ -343,15 +349,15 @@ private fun FailurePage(route: Route.Details, message: String, retry: () -> Unit
 @Composable
 private fun LinkLoadingCard(links: Int, subs: Int, skip: () -> Unit, cancel: () -> Unit) {
     val c = Fluent.colors
-    Box(Modifier.fillMaxSize().padding(bottom = 36.dp), contentAlignment = Alignment.BottomCenter) {
+    Box(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 36.dp), contentAlignment = Alignment.BottomCenter) {
         Row(
             Modifier.glass(FluentShapes.overlay, elevation = 28.dp, strong = true).padding(horizontal = 22.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             ProgressRing(size = 26.dp, strokeWidth = 3.dp)
-            Column {
-                FText("Finding sources…", style = Fluent.type.bodyStrong)
-                FText("$links link${if (links == 1) "" else "s"}  ·  $subs subtitle${if (subs == 1) "" else "s"}", style = Fluent.type.caption, color = c.textSecondary)
+            Column(Modifier.weight(1f, fill = false)) {
+                FText("Finding sources…", style = Fluent.type.bodyStrong, maxLines = 1)
+                FText("$links link${if (links == 1) "" else "s"}  ·  $subs subtitle${if (subs == 1) "" else "s"}", style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
             }
             if (links > 0) Button("Play now", skip, kind = ButtonKind.Accent, icon = Icons.Play, height = 36.dp)
             Button("Cancel", cancel, height = 36.dp)
@@ -651,10 +657,11 @@ private fun DetailsContent(entry: Entry, vm: ResultViewModel2, sync: SyncViewMod
         DetailsScrollTopBarOverlay(listState)
         FluentScrollbar(listState, com.lagradost.desktop.ui.shell.TopBarHeight)
         val cast = d.actors.orEmpty()
-        val recs = recommendations.orEmpty().ifEmpty { tmdb?.similar.orEmpty() }
+        val recs = remember(recommendations, tmdb) { recommendations.orEmpty().ifEmpty { tmdb?.similar.orEmpty() } }
         val tmdbCast = tmdb?.cast.orEmpty()
         val isMovie = movie != null
         val actorsTextStr = d.actorsText.str()
+        val defaultPlayEpisode = remember(sentEpisodes) { firstToPlay(sentEpisodes) }
         val tabs = remember(isMovie, related.isNotEmpty(), anilistRecs.isNotEmpty(), recs.isNotEmpty(), cast.isNotEmpty(), tmdbCast.isNotEmpty(), actorsTextStr, tmdb != null) {
             buildList {
                 if (!isMovie) add(DetailsTab.Episodes)
@@ -696,7 +703,7 @@ private fun DetailsContent(entry: Entry, vm: ResultViewModel2, sync: SyncViewMod
                     watch = watch,
                     favorite = favorite,
                     subscribed = subscribed,
-                    playEpisode = resume?.result ?: (movie as? Resource.Success)?.value?.second ?: firstToPlay((episodes as? Resource.Success)?.value.orEmpty()),
+                    playEpisode = resume?.result ?: (movie as? Resource.Success)?.value?.second ?: defaultPlayEpisode,
                     resumeText = resume?.progress?.progressLeft.str(),
                     showTrailers = showTrailers,
                     preferredTrailerLang = preferredTrailerLang,
@@ -1122,8 +1129,14 @@ private fun Header(
                 HeaderTrailerVideoLayer(tp, Modifier.fillMaxSize())
             }
             val artScrim = Fluent.colors.artScrim
-            val hScrim = remember(artScrim) {
-                Brush.horizontalGradient(
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            val hScrim = remember(artScrim, rtl) {
+                if (rtl) Brush.horizontalGradient(
+                    0f to Color.Transparent,
+                    0.2f to artScrim.copy(alpha = 0.1f),
+                    0.55f to artScrim.copy(alpha = 0.55f),
+                    1f to artScrim.copy(alpha = 0.94f),
+                ) else Brush.horizontalGradient(
                     0f to artScrim.copy(alpha = 0.94f),
                     0.45f to artScrim.copy(alpha = 0.55f),
                     0.8f to artScrim.copy(alpha = 0.1f),
@@ -1181,12 +1194,12 @@ private fun Header(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             val rawTitles = com.lagradost.desktop.ui.fluent.Appearance.showRawTitles
-            com.lagradost.desktop.ui.fluent.TitleMark(d.logoUrl, d.posterHeaders, d.title, 132.dp, 560.dp) {
+            com.lagradost.desktop.ui.fluent.TitleMark(d.logoUrl, d.posterHeaders, d.title, if (wide) 132.dp else 88.dp, 560.dp) {
                 FText(
                     d.title,
                     style = Fluent.type.titleLarge.copy(
-                        fontSize = if (rawTitles) 44.sp else 54.sp,
-                        lineHeight = if (rawTitles) 50.sp else 60.sp,
+                        fontSize = if (!wide) 34.sp else if (rawTitles) 44.sp else 54.sp,
+                        lineHeight = if (!wide) 40.sp else if (rawTitles) 50.sp else 60.sp,
                         fontWeight = androidx.compose.ui.text.font.FontWeight.Black,
                         shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), androidx.compose.ui.geometry.Offset(0f, 2f), 16f),
                     ),
@@ -1206,7 +1219,11 @@ private fun Header(
             }
             // line one: when, how long, what it is, the age rating
             val facts = listOfNotNull(d.yearText.str(), d.durationText.str()?.takeIf { it.isNotBlank() } ?: tmdb?.runtime?.let { if (it >= 60) "${it / 60} h ${it % 60} min" else "$it min" }, d.typeText.str())
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (facts.isNotEmpty()) FText(facts.joinToString("  •  "), style = Fluent.type.bodyStrong, color = Color(0xE6FFFFFF), maxLines = 1)
                 (d.contentRatingText.str()?.takeIf { it.isNotBlank() } ?: tmdb?.certification)?.let { com.lagradost.desktop.ui.fluent.ArtChip(it) }
                 // over the picture: the accent of the dark set (the light set's dark blue could not be read on the banner in Light mode)
@@ -1217,7 +1234,11 @@ private fun Header(
             // the extension's own score only when it adds something: TMDB's is the same number most of the time
             val scoreText = d.ratingText.str()?.takeIf { it.isNotBlank() }?.substringBefore('/')?.removePrefix("★")?.trim()
                 ?.takeIf { shown -> val own = shown.replace(',', '.').toFloatOrNull(); tmdb?.rating == null || own == null || kotlin.math.abs(own - tmdb.rating!!.toFloat()) >= 0.3f }
-            if (tmdb?.rating != null || scoreText != null || genres.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (tmdb?.rating != null || scoreText != null || genres.isNotEmpty()) FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
                 tmdb?.rating?.let { ScoreMark("%.1f".format(it), "TMDB") }
                 scoreText?.let { ScoreMark(it, d.apiName.str()) }
                 if (genres.isNotEmpty()) FText(genres.joinToString("  •  "), style = Fluent.type.bodyStrong, color = Color(0xCCFFFFFF), maxLines = 1)
@@ -1798,15 +1819,7 @@ private fun TrackerCard(sync: SyncViewModel) {
     // changed here and not sent yet: "Save" is the thing to press; otherwise the services already have what is shown
     val unsaved = status != null && saved != null && saved != Triple(status.status, status.score?.toInt(10), status.watchedEpisodes)
 
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 4.dp, bottom = 22.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            FText("Tracking on ${names.joinToString(" · ")}", style = Fluent.type.bodyStrong, color = c.textSecondary, maxLines = 1)
-            down.firstOrNull()?.let { FText(com.lagradost.desktop.i18n.Tr.t(it) + " " + com.lagradost.desktop.i18n.Tr.t("Changes are not saved until it answers."), style = Fluent.type.caption, color = c.caution, maxLines = 2) }
-                ?: if (unsaved) FText("Changed here, not saved yet", style = Fluent.type.caption, color = c.caution, maxLines = 1) else null
-        }
+    val controls: @Composable () -> Unit = {
         when {
             user is Resource.Loading -> ProgressRing(size = 22.dp, strokeWidth = 2.dp)
             status != null -> {
@@ -1827,6 +1840,36 @@ private fun TrackerCard(sync: SyncViewModel) {
             // a service that is down could not be asked: "not found" would read as "not on your list"
             down.isNotEmpty() -> {}
             else -> FText("Not found on these services", style = Fluent.type.caption, color = c.textTertiary)
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 4.dp, bottom = 22.dp)) {
+        if (maxWidth >= 760.dp) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    FText("Tracking on ${names.joinToString(" · ")}", style = Fluent.type.bodyStrong, color = c.textSecondary, maxLines = 1)
+                    down.firstOrNull()?.let { FText(com.lagradost.desktop.i18n.Tr.t(it) + " " + com.lagradost.desktop.i18n.Tr.t("Changes are not saved until it answers."), style = Fluent.type.caption, color = c.caution, maxLines = 2) }
+                        ?: if (unsaved) FText("Changed here, not saved yet", style = Fluent.type.caption, color = c.caution, maxLines = 1) else null
+                }
+                controls()
+            }
+        } else {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.fillMaxWidth()) {
+                    FText("Tracking on ${names.joinToString(" · ")}", style = Fluent.type.bodyStrong, color = c.textSecondary, maxLines = 1)
+                    down.firstOrNull()?.let { FText(com.lagradost.desktop.i18n.Tr.t(it) + " " + com.lagradost.desktop.i18n.Tr.t("Changes are not saved until it answers."), style = Fluent.type.caption, color = c.caution, maxLines = 2) }
+                        ?: if (unsaved) FText("Changed here, not saved yet", style = Fluent.type.caption, color = c.caution, maxLines = 1) else null
+                }
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) { controls() }
+            }
         }
     }
 }

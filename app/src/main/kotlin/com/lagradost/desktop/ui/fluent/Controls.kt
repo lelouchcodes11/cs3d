@@ -21,7 +21,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -88,7 +87,6 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -750,14 +748,12 @@ fun Slider(
     enabled: Boolean = true,
 ) {
     val c = Fluent.colors
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val thumbHalfPx = with(density) { 8.dp.toPx() }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    var width by remember { mutableStateOf(1f) }
-    var dragging by remember { mutableStateOf(false) }
     val span = valueRange.endInclusive - valueRange.start
-    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val adjustable = enabled && span > 0f
+    var dragging by remember(adjustable, valueRange) { mutableStateOf(false) }
+    val fraction = if (span > 0f) ((value - valueRange.start) / span).coerceIn(0f, 1f) else 0f
     // a white knob that grows a little under the pointer: the same as the player's seek bar (one look for every bar)
     val thumb by animateDpAsState(if (dragging || hovered) 16.dp else 14.dp, FluentMotion.tweenStd(FluentMotion.FAST))
     // in a right-to-left language the bar fills from the right: the pointer's x is counted from there
@@ -768,14 +764,6 @@ fun Slider(
     val stepNow by androidx.compose.runtime.rememberUpdatedState(steps)
     val rtlNow by androidx.compose.runtime.rememberUpdatedState(rtl)
     val valueNow by androidx.compose.runtime.rememberUpdatedState(value)
-    fun setFromX(x: Float) {
-        val travel = (width - 2f * thumbHalfPx).coerceAtLeast(1f)
-        val local = (if (rtlNow) width - x else x) - thumbHalfPx
-        var v = valueRange.start + (local / travel).coerceIn(0f, 1f) * span
-        val st = stepNow
-        if (st != null && st > 0f) v = (v / st).roundToInt() * st
-        onChange(v.coerceIn(valueRange.start, valueRange.endInclusive))
-    }
     fun stepSize(): Float {
         val st = stepNow
         return if (st != null && st > 0f) st else (span / 20f).coerceAtLeast(0f)
@@ -788,7 +776,7 @@ fun Slider(
             (span / 10f).coerceAtLeast(0f)
         }
     }
-    fun setKeyboardValue(target: Float) {
+    fun setValue(target: Float) {
         var next = target.coerceIn(valueRange.start, valueRange.endInclusive)
         val st = stepNow
         if (st != null && st > 0f && next != valueRange.start && next != valueRange.endInclusive) {
@@ -796,7 +784,6 @@ fun Slider(
                 .coerceIn(valueRange.start, valueRange.endInclusive)
         }
         onChange(next)
-        onFinish?.invoke()
     }
     Box(
         modifier
@@ -817,28 +804,31 @@ fun Slider(
                     Key.MoveEnd -> valueRange.endInclusive
                     else -> return@onKeyEvent false
                 }
-                setKeyboardValue(target)
+                setValue(target)
+                onFinish?.invoke()
                 true
             }
-            .focusable(enabled, interactionSource = source)
-            .onSizeChanged { width = it.width.toFloat().coerceAtLeast(1f) }
-            .pointerInput(enabled, valueRange) {
-                if (!enabled) return@pointerInput
-                detectDragGestures(
-                    onDragStart = { dragging = true; setFromX(it.x) },
-                    onDragEnd = { dragging = false; onFinish?.invoke() },
-                    onDragCancel = { dragging = false; onFinish?.invoke() },
-                ) { change, _ -> change.consume(); setFromX(change.position.x) }
-            }
-            .pointerInput(enabled, valueRange) {
-                if (!enabled) return@pointerInput
+            .focusable(adjustable, interactionSource = source)
+            .pointerInput(adjustable, valueRange) {
+                if (!adjustable) return@pointerInput
+                // One gesture owns the whole edit, including taps. Only its release commits it.
                 awaitPointerEventScope {
                     while (true) {
                         val e = awaitPointerEvent()
-                        if (e.type == PointerEventType.Press && e.primaryContactPressed && !dragging) {
-                            setFromX(e.changes.first().position.x)
+                        if (e.type == PointerEventType.Press && e.primaryContactPressed) dragging = true
+                        if (!dragging) continue
+                        if (!e.primaryContactPressed) {
+                            dragging = false
+                            onFinish?.invoke()
+                        } else if (e.type == PointerEventType.Press || e.type == PointerEventType.Move) {
+                            val change = e.changes.firstOrNull { it.pressed } ?: continue
+                            val half = 8.dp.toPx()
+                            val travel = (size.width - 2f * half).coerceAtLeast(1f)
+                            val x = if (rtlNow) size.width - change.position.x else change.position.x
+                            val f = ((x - half) / travel).coerceIn(0f, 1f)
+                            setValue(valueRange.start + f * span)
+                            change.consume()
                         }
-                        if (e.type == PointerEventType.Release && !dragging) onFinish?.invoke()
                     }
                 }
             },
@@ -846,44 +836,23 @@ fun Slider(
     ) {
         val trackInactive = c.strokeStrong.copy(alpha = 0.4f)
         val trackActive = if (enabled) c.accent else c.textDisabled
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(16.dp)
-                .drawBehind {
-                    val h = 4.dp.toPx()
-                    val y = (size.height - h) / 2f
-                    val r = androidx.compose.ui.geometry.CornerRadius(h / 2f, h / 2f)
-                    // Inset track ends inside the thumb's min radius (7 dp) so neither the inactive nor
-                    // active track ever pokes out past the left edge at 0% or the right edge at 100%.
-                    val inset = 2.dp.toPx()
-                    val half = 8.dp.toPx()
-                    val trackW = (size.width - 2f * inset).coerceAtLeast(0f)
-                    if (trackW > 0f) {
-                        drawRoundRect(trackInactive, Offset(inset, y), Size(trackW, h), r)
-                    }
-                    if (fraction > 0f && size.width > 2f * half) {
-                        val travel = (size.width - 2f * half).coerceAtLeast(0f)
-                        if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
-                            val cx = size.width - half - fraction * travel
-                            val activeW = (size.width - inset - cx).coerceAtLeast(0f)
-                            if (activeW > 0f) drawRoundRect(trackActive, Offset(cx, y), Size(activeW, h), r)
-                        } else {
-                            val cx = half + fraction * travel
-                            val activeW = (cx - inset).coerceAtLeast(0f)
-                            if (activeW > 0f) drawRoundRect(trackActive, Offset(inset, y), Size(activeW, h), r)
-                        }
-                    }
-                },
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Box(
-                Modifier
-                    .offset { androidx.compose.ui.unit.IntOffset((fraction * (width - 16.dp.toPx()).coerceAtLeast(0f)).roundToInt(), 0) }
-                    .size(16.dp),
-                contentAlignment = Alignment.Center,
-            ) { Box(Modifier.size(thumb).background(if (enabled) Color.White else c.textDisabled, CircleShape).hairBorder(if (c.dark) Color(0x33000000) else c.strokeStrong, CircleShape)) }
-        }
+        val thumbColor = if (enabled) Color.White else c.textDisabled
+        val outline = if (c.dark) Color(0x33000000) else c.strokeStrong
+        Box(Modifier.fillMaxWidth().height(16.dp).drawBehind {
+            // Track and knob share one centre, even on the first frame after a resize.
+            val half = minOf(8.dp.toPx(), size.width / 2f)
+            val travel = size.width - 2f * half
+            val x = half + (if (rtl) 1f - fraction else fraction) * travel
+            val start = if (rtl) size.width - half else half
+            val center = Offset(x, size.height / 2f)
+            val stroke = 4.dp.toPx()
+            drawLine(trackInactive, Offset(half, center.y), Offset(size.width - half, center.y), stroke, StrokeCap.Round)
+            if (fraction > 0f) drawLine(trackActive, Offset(start, center.y), center, stroke, StrokeCap.Round)
+            val radius = thumb.toPx() / 2f
+            val edge = 1.dp.toPx().coerceAtLeast(1f)
+            drawCircle(thumbColor, radius, center)
+            drawCircle(outline, radius - edge / 2f, center, style = Stroke(edge))
+        })
     }
 }
 

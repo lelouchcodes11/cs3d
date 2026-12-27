@@ -228,7 +228,12 @@ private fun SourcePickerBody(links: List<ExtractorLink>, onPick: (Int) -> Unit) 
             query, { query = it }, Modifier.fillMaxWidth().padding(bottom = 10.dp),
             placeholder = "Search ${rows.size} sources", leadingIcon = Icons.Search, height = 36.dp,
         )
-        Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(
+            Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             LastSource.Sort.entries.forEach { m ->
                 if (m == LastSource.Sort.Ping) return@forEach
                 if (m == LastSource.Sort.Size && !hasSizes) return@forEach

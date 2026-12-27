@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.animation.core.animateDecay
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -484,15 +485,19 @@ fun <T> Shelf(
     // the row can be held and dragged with the mouse (a touch screen does that by itself, a mouse only had the wheel and the arrows); a short
     // movement is still a click on the card, and the row carries on a little after the button is let go
     val dragState = androidx.compose.foundation.gestures.rememberDraggableState { delta -> state.dispatchRawDelta(-delta) }
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == LayoutDirection.Rtl
     val drag = Modifier.draggable(
         dragState, androidx.compose.foundation.gestures.Orientation.Horizontal,
+        reverseDirection = rtl,
+        onDragStarted = { state.stopScroll() },
         onDragStopped = { velocity ->
-            scope.launch {
+            // Register inertia with the list so another grab can stop the previous fling.
+            if (velocity != 0f && Appearance.motion != Motion.Off) state.scroll {
                 var last = 0f
                 androidx.compose.animation.core.AnimationState(0f, -velocity).animateDecay(androidx.compose.animation.core.exponentialDecay(frictionMultiplier = 1.4f)) {
                     val step = value - last
                     last = value
-                    if ((step > 0f && !state.canScrollForward) || (step < 0f && !state.canScrollBackward)) cancelAnimation() else state.dispatchRawDelta(step)
+                    if ((step > 0f && !state.canScrollForward) || (step < 0f && !state.canScrollBackward)) cancelAnimation() else scrollBy(step)
                 }
             }
         },

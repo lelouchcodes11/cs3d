@@ -46,8 +46,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
@@ -181,26 +183,29 @@ fun TmdbStrip(info: TmdbInfo, pageWidth: Dp) {
     Column(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 6.dp, bottom = 22.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
         info.tagline?.let { FText("“$it”", style = Fluent.type.bodyLarge, color = c.textSecondary, maxLines = 3, modifier = Modifier.widthIn(max = 900.dp)) }
         // the facts: a label over its value, two to a row
-        val facts = buildList<Pair<String, String>> {
-            info.status?.let { add("Status" to it) }
-            info.date?.let { add((if (info.isMovie) "Release date" else "First aired") to it) }
-            info.runtime?.let { add((if (info.isMovie) "Runtime" else "Episode runtime") to (runtimeText(it) + if (!info.isMovie) " per episode" else "")) }
-            info.certification?.takeIf { it.isNotBlank() }?.let { add("Age rating" to it) }
-            info.country?.let { add("Origin country" to it) }
-            info.language?.let { add("Original language" to it) }
-            if (!info.isMovie && info.seasons != null) add("Seasons" to (info.seasons.toString() + info.episodes?.let { " · " + com.lagradost.desktop.ui.counted(it, "episode") }.orEmpty()))
-            info.rating?.let { r -> add("TMDB rating" to ("★ " + "%.1f".format(r) + (if (info.votes > 0) "  ·  ${compactCount(info.votes)} votes" else ""))) }
-            info.budget?.let { add("Budget" to moneyText(it)) }
-            info.revenue?.let { add("Revenue" to moneyText(it)) }
+        val facts = remember(info) {
+            buildList<Pair<String, String>> {
+                info.status?.let { add("Status" to it) }
+                info.date?.let { add((if (info.isMovie) "Release date" else "First aired") to it) }
+                info.runtime?.let { add((if (info.isMovie) "Runtime" else "Episode runtime") to (runtimeText(it) + if (!info.isMovie) " per episode" else "")) }
+                info.certification?.takeIf { it.isNotBlank() }?.let { add("Age rating" to it) }
+                info.country?.let { add("Origin country" to it) }
+                info.language?.let { add("Original language" to it) }
+                if (!info.isMovie && info.seasons != null) add("Seasons" to (info.seasons.toString() + info.episodes?.let { " · " + com.lagradost.desktop.ui.counted(it, "episode") }.orEmpty()))
+                info.rating?.let { r -> add("TMDB rating" to ("★ " + "%.1f".format(r) + (if (info.votes > 0) "  ·  ${compactCount(info.votes)} votes" else ""))) }
+                info.budget?.let { add("Budget" to moneyText(it)) }
+                info.revenue?.let { add("Revenue" to moneyText(it)) }
+            }
         }
         val columns = if (pageWidth - gutter * 2 >= 700.dp) 2 else 1
+        val factRows = remember(facts, columns) { facts.chunked(columns) }
         val shape = RoundedCornerShape(FluentShapes.card)
-        val writers = info.writers.filter { w -> info.directors.none { it.first == w.first } }
+        val writers = remember(info) { info.writers.filter { w -> info.directors.none { it.first == w.first } } }
         if (facts.isNotEmpty() || info.genres.isNotEmpty()) Column(
             Modifier.widthIn(max = 1000.dp).fillMaxWidth().clip(shape).background(c.card).hairBorder(c.stroke, shape).padding(22.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            facts.chunked(columns).forEach { row ->
+            factRows.forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
                     row.forEach { (label, value) ->
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -271,9 +276,10 @@ private fun bigShot(url: String): String = url.replace("/t/p/w780/", "/t/p/origi
 @Composable
 fun TmdbGallery(info: TmdbInfo, pageWidth: Dp) {
     val per = ((pageWidth - gutter * 2 + 14.dp) / (300.dp + 14.dp)).toInt().coerceIn(2, 5)
+    val rows = remember(info.backdrops, per) { info.backdrops.chunked(per) }
     Column(Modifier.padding(horizontal = gutter), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         var index = 0
-        info.backdrops.chunked(per).forEach { row ->
+        rows.forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 row.forEach { url ->
                     val at = index++
@@ -298,13 +304,14 @@ fun TmdbGallery(info: TmdbInfo, pageWidth: Dp) {
 private fun openShots(urls: List<String>, start: Int) {
     Overlays.show(Overlays.Dialog(title = null, close = null, dismissOnOutside = true, fullscreen = true) { dismiss ->
         var i by remember { mutableIntStateOf(start.coerceIn(0, urls.lastIndex)) }
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         val focus = remember { FocusRequester() }
         LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
         Box(
             Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0xE8000000)).padding(horizontal = 24.dp, vertical = 56.dp).focusRequester(focus).focusable().onPreviewKeyEvent { e ->
                 if (e.type != KeyEventType.KeyDown) false else when (e.key) {
-                    Key.DirectionLeft -> { if (i > 0) i--; true }
-                    Key.DirectionRight -> { if (i < urls.lastIndex) i++; true }
+                    Key.DirectionLeft -> { if (rtl) { if (i < urls.lastIndex) i++ } else { if (i > 0) i-- }; true }
+                    Key.DirectionRight -> { if (rtl) { if (i > 0) i-- } else { if (i < urls.lastIndex) i++ }; true }
                     else -> false
                 }
             },
@@ -324,10 +331,13 @@ private fun openShots(urls: List<String>, start: Int) {
 @Composable
 fun TmdbReviews(reviews: List<TmdbReview>, pageWidth: Dp) {
     val columns = if (pageWidth - gutter * 2 >= 900.dp) reviews.size.coerceIn(1, 2) else 1
+    val buckets = remember(reviews, columns) {
+        List(columns) { col -> reviews.filterIndexed { i, _ -> i % columns == col } }
+    }
     Row(Modifier.padding(horizontal = gutter).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        repeat(columns) { col ->
+        buckets.forEach { items ->
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                reviews.filterIndexed { i, _ -> i % columns == col }.forEach { r -> ReviewCard(r) }
+                items.forEach { r -> ReviewCard(r) }
             }
         }
     }

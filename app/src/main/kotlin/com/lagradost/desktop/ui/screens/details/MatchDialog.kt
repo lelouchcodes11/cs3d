@@ -35,6 +35,7 @@ import com.lagradost.desktop.ui.fluent.ProgressRing
 import com.lagradost.desktop.ui.fluent.TextBox
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.Toasts
+import kotlinx.coroutines.ensureActive
 
 /**
  * "Wrong match?" on a title page: when the cast, story or pictures that TMDB gave belong to another film (a remake, a namesake), the viewer
@@ -64,7 +65,9 @@ private fun MatchBody(title: String, year: Int?, isMovie: Boolean, dismiss: () -
     var results by remember { mutableStateOf<List<TmdbCard>?>(null) }
     LaunchedEffect(asked) {
         results = null
-        results = runCatching { Tmdb.searchCandidates(asked) }.getOrDefault(emptyList())
+        val found = runCatching { Tmdb.searchCandidates(asked) }.getOrDefault(emptyList())
+        ensureActive()
+        results = found
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         TextBox(query, { query = it }, Modifier.fillMaxWidth(), placeholder = "Title and year", leadingIcon = Icons.Search, onSubmit = { asked = query })

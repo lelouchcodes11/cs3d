@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -139,7 +140,12 @@ fun CastAndCrewTab(info: TmdbInfo?, extensionCast: List<ActorData>, actorsText: 
         val canOpenAll = info != null && total > 8
         val openAll = { info?.let { Navigator.go(Route.FullCast(mediaTitle, it.id, it.isMovie, seasonNumbers, season)) }; Unit }
         // header
-        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(
+            Modifier.fillMaxWidth().padding(bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             FText(if (season != null) (if (season == 0) "Specials cast & crew" else "Season $season cast & crew") else "Cast & crew", style = Fluent.type.subtitle)
             if (info != null && seasonNumbers.size >= 2) ComboBox(
                 listOf(-1) + seasonNumbers, season ?: -1, { seasonLabel(it) }, { season = it.takeIf { n -> n >= 0 } }, minWidth = 150.dp, height = 32.dp,
@@ -248,43 +254,60 @@ fun FullCastScreen(route: Route.FullCast) {
     val listState = rememberLazyListState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val perRow = ((maxWidth - 72.dp + 18.dp) / (CastTileWidth + 18.dp)).toInt().coerceAtLeast(2)
+        val cr = credits
+        val allSections = remember(cr) {
+            if (cr == null) emptyList()
+            else buildList {
+                add(Triple("Cast", null as String?, cr.castEntries()))
+                CrewHeadings.forEach { h -> add(Triple(h.title, h.badge, cr.entries(h))) }
+            }
+        }
+        val filteredSections = remember(allSections, query) {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) allSections.filter { it.third.isNotEmpty() }
+            else allSections.map { (t, badge, people) ->
+                Triple(t, badge, people.filter { p -> p.name.contains(trimmed, true) || p.role?.contains(trimmed, true) == true })
+            }.filter { it.third.isNotEmpty() }
+        }
+        val chunkedSections = remember(filteredSections, perRow) {
+            filteredSections.map { (title, badge, people) -> Triple(title, badge, people.size to people.chunked(perRow)) }
+        }
         FluentScrollbar(listState, TopBarHeight)
         LazyColumn(
             Modifier.fillMaxSize().smoothWheel(listState), state = listState,
             contentPadding = PaddingValues(start = 36.dp, end = 36.dp, top = TopBarHeight + 20.dp, bottom = 40.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
         ) {
-            item { PageHeader("Cast & crew", Modifier.padding(bottom = 12.dp), subtitle = route.title) }
-            item {
-                Row(Modifier.padding(bottom = 18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            item(key = "cast-header") { PageHeader("Cast & crew", Modifier.padding(bottom = 12.dp), subtitle = route.title) }
+            item(key = "cast-toolbar") {
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(bottom = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
                     TextBox(query, { query = it }, Modifier.width(320.dp), placeholder = "Search by name or role", leadingIcon = Icons.Search)
                     if (route.seasons.size >= 2) ComboBox(listOf(-1) + route.seasons, season ?: -1, { seasonLabel(it) }, { season = it.takeIf { n -> n >= 0 } }, minWidth = 170.dp, height = 32.dp)
                 }
             }
-            val cr = credits
-            if (cr == null) item {
+            if (cr == null) item(key = "cast-loading") {
                 if (failed) com.lagradost.desktop.ui.fluent.EmptyState(Icons.Warning, "The cast list could not be loaded", "TMDB did not answer. Check the connection and try again.") {
                     Button("Try again", { tries++ }, kind = ButtonKind.Accent, icon = Icons.Refresh, height = 36.dp)
                 } else FText("Loading…", color = c.textSecondary)
             }
             else {
-                fun matches(p: CastEntry) = query.isBlank() || p.name.contains(query.trim(), true) || p.role?.contains(query.trim(), true) == true
-                val sections = buildList {
-                    add("Cast" to cr.castEntries())
-                    CrewHeadings.forEach { h -> add(h.title to cr.entries(h)) }
-                }.map { (t, people) -> t to people.filter(::matches) }.filter { it.second.isNotEmpty() }
-                if (sections.isEmpty()) item { EmptyState(Icons.Search, "No one found", "Nothing in the cast or crew matches that.") }
-                sections.forEach { (title, people) ->
+                if (chunkedSections.isEmpty()) item(key = "cast-empty") { EmptyState(Icons.Search, "No one found", "Nothing in the cast or crew matches that.") }
+                chunkedSections.forEach { (title, badge, sizedRows) ->
+                    val (count, rows) = sizedRows
                     item(key = "h-$title") {
                         Row(Modifier.padding(top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             FText(title, style = Fluent.type.subtitle)
-                            FText(people.size.toString(), style = Fluent.type.caption, color = c.textTertiary)
+                            FText(count.toString(), style = Fluent.type.caption, color = c.textTertiary)
                         }
                     }
-                    val rows = people.chunked(perRow)
                     rows.forEachIndexed { i, row ->
                         item(key = "r-$title-$i") {
                             Row(Modifier.padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                                row.forEach { p -> CastCard(p.name, p.image, p.role, if (title == "Cast") null else CrewHeadings.firstOrNull { it.title == title }?.badge, p.id?.let { { openPerson(p) } }) }
+                                row.forEach { p -> CastCard(p.name, p.image, p.role, badge, p.id?.let { { openPerson(p) } }) }
                             }
                         }
                     }

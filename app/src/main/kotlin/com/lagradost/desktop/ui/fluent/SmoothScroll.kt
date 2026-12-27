@@ -120,13 +120,24 @@ fun InteractionSource.collectIsHoveredWhenStillAsState(): State<Boolean> {
 internal fun <T> withUniqueKeys(items: List<T>, baseKey: (T) -> String): List<Pair<String, T>> {
     if (items.isEmpty()) return emptyList()
     val counts = HashMap<String, Int>(items.size)
-    return items.map { item ->
+    var duplicates = false
+    val keyed = items.mapTo(ArrayList(items.size)) { item ->
         val raw = baseKey(item)
-        val seen = counts[raw] ?: 0
-        counts[raw] = seen + 1
-        val unique = if (seen == 0) raw else "$raw#$seen"
-        unique to item
+        if (counts.put(raw, 0) != null) duplicates = true
+        raw to item
     }
+    if (!duplicates) return keyed
+    // Reserve all original keys first. An extension can supply "a#1" after two copies of "a".
+    for (i in keyed.indices) {
+        val (raw, item) = keyed[i]
+        var suffix = counts.getValue(raw)
+        if (suffix > 0) {
+            while ("$raw#$suffix" in counts) suffix++
+            keyed[i] = "$raw#$suffix" to item
+        }
+        counts[raw] = suffix + 1
+    }
+    return keyed
 }
 
 private class WheelGlide(private val state: ScrollableState, private val scope: CoroutineScope) {

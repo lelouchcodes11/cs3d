@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -65,7 +66,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.ui.fluent.watchedFraction
 import com.lagradost.desktop.ui.fluent.shimmer
@@ -331,7 +334,7 @@ fun HomeScreen() {
             if (bm != null && bm.second.isNotEmpty()) {
                 item(key = "bookmarks", contentType = "shelf") {
                     Column(Modifier.let { if (!resumeShown) it.climb() else it }.reveal("home/$apiName/bookmarks", 120).padding(bottom = space)) {
-                        BookmarksHeader(vm, statusTypes, skin)
+                        BookmarksHeader(vm, statusTypes, skin, compact = this@BoxWithConstraints.maxWidth < 900.dp)
                         Box(Modifier.height(12.dp))
                         Shelf(bm.second, cardWidth, gutter = gutter, spacing = 14.dp, key = { it.url }) { card ->
                             PosterCard(card, { openCard(card) }, cardWidth, onPlay = { playCard(card) })
@@ -504,25 +507,33 @@ private fun HomeHeader(vm: HomeViewModel, apiName: String?, rowNames: List<Strin
 }
 
 @Composable
-private fun BookmarksHeader(vm: HomeViewModel, statusTypes: Pair<Set<WatchType>, Set<WatchType>>?, skin: com.lagradost.desktop.ui.fluent.SkinSpec? = null) {
+private fun BookmarksHeader(vm: HomeViewModel, statusTypes: Pair<Set<WatchType>, Set<WatchType>>?, skin: com.lagradost.desktop.ui.fluent.SkinSpec? = null, compact: Boolean = false) {
     val ctx = DesktopBootstrap.activityOrNull()
     val selected = statusTypes?.first.orEmpty()
     val types = statusTypes?.second?.sortedBy { it.internalId }.orEmpty()
+    val chips: @Composable () -> Unit = {
+        types.forEach { type ->
+            Chip(
+                ctx?.getString(type.stringRes) ?: type.name, type in selected,
+                onClick = {
+                    val next = if (type in selected) selected - type else selected + type
+                    vm.loadStoredData(if (next.isEmpty()) setOf(type) else next)
+                },
+            )
+        }
+    }
     val trailing: @Composable () -> Unit = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                types.forEach { type ->
-                    Chip(
-                        ctx?.getString(type.stringRes) ?: type.name, type in selected,
-                        onClick = {
-                            val next = if (type in selected) selected - type else selected + type
-                            vm.loadStoredData(if (next.isEmpty()) setOf(type) else next)
-                        },
-                    )
-                }
-            }
+        if (!compact) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) { chips() }
     }
     if (skin != null) com.lagradost.desktop.ui.fluent.SkinRowHeader(skin, "Your library", Modifier.padding(horizontal = gutter), trailing = trailing)
     else com.lagradost.desktop.ui.fluent.RichSectionHeader("Your library", Modifier.padding(horizontal = gutter), trailing = trailing)
+    if (compact && types.isNotEmpty()) {
+        FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) { chips() }
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -544,19 +555,29 @@ private fun SkeletonRow(cardWidth: Dp) {
 
 private val HeroTopScrim = Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))
 
+internal fun heroHorizontalScrim(artScrim: Color, rtl: Boolean): Brush = if (rtl) {
+    Brush.horizontalGradient(
+        0f to Color.Transparent,
+        0.3f to artScrim.copy(alpha = 0.2f),
+        0.62f to artScrim.copy(alpha = 0.7f),
+        1f to artScrim.copy(alpha = 0.95f),
+    )
+} else {
+    Brush.horizontalGradient(
+        0f to artScrim.copy(alpha = 0.95f),
+        0.38f to artScrim.copy(alpha = 0.7f),
+        0.7f to artScrim.copy(alpha = 0.2f),
+        1f to Color.Transparent,
+    )
+}
+
 @Composable
 private fun HeroSkeleton(height: Dp, pending: SearchResponse?) {
     // Soft full-bleed atmospheric backdrop while Home rows / hero details are loading — never a half-screen vertical poster.
     val c = Fluent.colors
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val fadeStart = if (c.dark) 0.6f else 0.79f
-    val hScrim = remember(c.artScrim) {
-        Brush.horizontalGradient(
-            0f to c.artScrim.copy(alpha = 0.95f),
-            0.38f to c.artScrim.copy(alpha = 0.7f),
-            0.7f to c.artScrim.copy(alpha = 0.2f),
-            1f to Color.Transparent,
-        )
-    }
+    val hScrim = remember(c.artScrim, rtl) { heroHorizontalScrim(c.artScrim, rtl) }
     Box(Modifier.fillMaxWidth().height(height)) {
         Box(Modifier.fillMaxSize().fadeIntoPage(fadeStart)) {
             Box(Modifier.fillMaxSize().background(c.card.copy(alpha = 0.4f)))
@@ -569,10 +590,10 @@ private fun HeroSkeleton(height: Dp, pending: SearchResponse?) {
             Box(Modifier.fillMaxSize().background(hScrim))
             Box(Modifier.fillMaxWidth().height(120.dp).background(HeroTopScrim))
         }
-        Column(Modifier.align(Alignment.BottomStart).padding(start = gutter, bottom = 80.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(Modifier.align(Alignment.BottomStart).padding(start = gutter, end = gutter, bottom = 80.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Box(Modifier.size(90.dp, 22.dp).clip(RoundedCornerShape(50)).shimmer())
-            Box(Modifier.size(420.dp, 52.dp).clip(RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.control)).shimmer())
-            Box(Modifier.size(520.dp, 18.dp).clip(RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.control)).shimmer())
+            Box(Modifier.widthIn(max = 420.dp).fillMaxWidth().height(52.dp).clip(RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.control)).shimmer())
+            Box(Modifier.widthIn(max = 520.dp).fillMaxWidth().height(18.dp).clip(RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.control)).shimmer())
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(Modifier.size(130.dp, 44.dp).clip(RoundedCornerShape(50)).shimmer())
                 Box(Modifier.size(150.dp, 44.dp).clip(RoundedCornerShape(50)).shimmer())
@@ -587,19 +608,22 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
     // as many titles as the strip has room for (the slices stay clear of the buttons at the left), at most the eight the page loads
     val cap = if (compact) 8 else (((width - gutter * 2 - 300.dp - 168.dp) / 62.dp).toInt() + 1).coerceIn(3, 8)
     val items = remember(all, all.size, cap) { all.take(cap) }
-    var index by remember { mutableStateOf(0) }
+    val first = items.firstOrNull() ?: return
+    val heroKey = remember(first.apiName, first.url) { first.apiName to first.url }
+    var index by remember(heroKey) { mutableStateOf(0) }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     // the shown item's thumbnail fills while it is on screen; hovering the hero pauses the rotation
     // in steps of a few frames a second, not one per frame: an animation that runs all the time makes the whole window redraw 60 times a second
     // (a third of a core and the GPU for a thin line), and the pages are redrawn as a whole
-    val progress = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val progress = remember(heroKey) { androidx.compose.runtime.mutableFloatStateOf(0f) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     // and while the window is not the active one (minimised, another app in front), or in Motion.Off/light/software mode: hold the slide
     val policy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
     val active = policy.heroAutoRotateActive
     val snapHero = policy.imageCrossfadeMs == 0
-    LaunchedEffect(index, hovered, items.size, active) {
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    LaunchedEffect(heroKey, index, hovered, items.size, active) {
         if (items.size <= 1) return@LaunchedEffect
         if (hovered || !active) return@LaunchedEffect
         while (progress.floatValue < 1f) {
@@ -612,8 +636,9 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
         progress.floatValue = 0f
         index = (index + 1) % items.size
     }
-    val current = items[index.coerceIn(0, items.lastIndex)]
-    val art = rememberHeroArt(items, index, width, height, active)
+    val activeIndex = index.coerceIn(0, items.lastIndex)
+    val current = items[activeIndex]
+    val art = rememberHeroArt(items, activeIndex, width, height, active)
     com.lagradost.desktop.ui.shell.AmbientArtwork(current.backgroundPosterUrl ?: current.posterUrl, current.posterHeaders)
     Box(Modifier.fillMaxWidth().height(height).hoverable(source)) {
         if (snapHero) {
@@ -629,7 +654,7 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
                 current,
                 modifier = Modifier.graphicsLayer { val s = scroll().coerceAtMost(height.toPx()); translationY = s * 0.18f; alpha = (1f - s / (height.toPx() * 0.5f)).coerceIn(0f, 1f) },
                 transitionSpec = {
-                    (fadeIn(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(420)) + androidx.compose.animation.slideInHorizontally(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(520)) { -it / 14 }) togetherWith
+                    (fadeIn(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(420)) + androidx.compose.animation.slideInHorizontally(com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(520)) { if (rtl) it / 14 else -it / 14 }) togetherWith
                         fadeOut(com.lagradost.desktop.ui.fluent.FluentMotion.tweenOut(160))
                 },
                 label = "heroText",
@@ -640,7 +665,7 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
                 // slim segments at the right: the shown one fills while it is on screen (hovering the banner holds it)
                 Row(Modifier.align(Alignment.BottomEnd).padding(end = gutter, bottom = 22.dp)) {
                     items.forEachIndexed { i, slide ->
-                        val activeSlide = i == index
+                        val activeSlide = i == activeIndex
                         val interaction = rememberInteraction()
                         val over by interaction.collectIsHoveredAsState()
                         com.lagradost.desktop.ui.fluent.Tooltip(slide.name) {
@@ -663,7 +688,7 @@ internal fun HomeHero(all: List<LoadResponse>, height: Dp, compact: Boolean, wid
             } else {
                 // the next titles as a strip: the shown one is open, the rest are slices of their artwork
                 com.lagradost.desktop.ui.fluent.FeaturedStrip(
-                    count = items.size, selected = index, progress = { if (hovered) 1f else progress.floatValue },
+                    count = items.size, selected = activeIndex, progress = { if (hovered) 1f else progress.floatValue },
                     image = { i ->
                         val slide = items[i]
                         val extra = art[slide.url]?.backdrop.takeIf { slide.backgroundPosterUrl == null }
@@ -711,7 +736,9 @@ internal fun HeroProgressSegment(active: Boolean, progress: () -> Float, modifie
                 if (active) {
                     val fraction = progress().coerceIn(0f, 1f)
                     if (fraction > 0f) {
-                        drawRoundRect(ink, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height), cornerRadius = radius)
+                        val fillWidth = size.width * fraction
+                        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - fillWidth else 0f
+                        drawRoundRect(ink, topLeft = androidx.compose.ui.geometry.Offset(x, 0f), size = androidx.compose.ui.geometry.Size(fillWidth, size.height), cornerRadius = radius)
                     }
                 }
             },
@@ -832,17 +859,11 @@ internal fun HeroBackdrop(
                 )
             }
         }
-        // scrims: left for the text, top for the title bar
+        // scrims: start edge for the text (mirrored in RTL), top for the title bar
         if (scrims) {
             val artScrim = Fluent.colors.artScrim
-            val hScrim = remember(artScrim) {
-                Brush.horizontalGradient(
-                    0f to artScrim.copy(alpha = 0.95f),
-                    0.38f to artScrim.copy(alpha = 0.7f),
-                    0.7f to artScrim.copy(alpha = 0.2f),
-                    1f to Color.Transparent,
-                )
-            }
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            val hScrim = remember(artScrim, rtl) { heroHorizontalScrim(artScrim, rtl) }
             Box(Modifier.fillMaxSize().background(hScrim))
             Box(Modifier.fillMaxWidth().height(120.dp).background(HeroTopScrim))
         }
@@ -859,7 +880,7 @@ private fun HeroText(item: LoadResponse, compact: Boolean, height: Dp, tmdbLogo:
     val tight = room < 230.dp
     Box(Modifier.fillMaxSize()) {
         Column(
-            Modifier.align(Alignment.BottomStart).padding(start = gutter, bottom = bottomPad).widthIn(max = 620.dp),
+            Modifier.align(Alignment.BottomStart).padding(start = gutter, end = gutter, bottom = bottomPad).widthIn(max = 620.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             val logo = item.logoUrl ?: tmdbLogo
@@ -899,7 +920,11 @@ private fun HeroText(item: LoadResponse, compact: Boolean, height: Dp, tmdbLogo:
                 item.duration?.takeIf { it > 0 }?.let { add(if (it >= 60) "${it / 60} h ${it % 60} min" else "$it min") }
                 item.tags?.take(3)?.forEach { add(it) }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
                 item.score.shown()?.let { s ->
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                         com.lagradost.desktop.ui.fluent.Icon(Icons.StarFilled, size = 15.dp, tint = Color(0xFFFFC53D))
