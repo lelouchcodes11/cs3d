@@ -2,16 +2,19 @@ package com.lagradost.desktop.net
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
-import java.net.Socket
-import java.net.URI
+import java.nio.channels.SocketChannel
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -44,18 +47,19 @@ object StreamPing {
 
     private val cache = ConcurrentHashMap<String, Cached>()
 
+    private val probeSlots = Semaphore(MAX_CONCURRENT)
+    private val guardedDns = PrivateNetworkHttp.GuardedDns(okhttp3.Dns.SYSTEM)
+    private val authorityEnd = charArrayOf('/', '?', '#')
+
     fun endpointOf(url: String?): Endpoint? {
-        val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
-        val scheme = uri.scheme?.lowercase() ?: return null
-        if (scheme != "http" && scheme != "https") return null
-        val host = uri.host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = when {
-            uri.port in 1..65535 -> uri.port
-            scheme == "https" -> 443
-            else -> 80
-        }
-        return Endpoint(host, port)
+        val raw = url?.trim() ?: return null
+        val schemeEnd = raw.indexOf("://")
+        if (schemeEnd !in 4..5) return null
+        // Only parse the authority. Signed stream URLs may have long, unescaped paths or queries.
+        val end = raw.indexOfAny(authorityEnd, schemeEnd + 3)
+        val parsed = (if (end < 0) raw else raw.substring(0, end)).toHttpUrlOrNull() ?: return null
+        val host = if (':' in parsed.host) "[${parsed.host}]" else parsed.host
+        return Endpoint(host, parsed.port)
     }
 
     fun hostKey(url: String?): String? = endpointOf(url)?.key
@@ -111,20 +115,33 @@ object StreamPing {
         if (!forceRefresh) {
             cachedByKey(endpoint.key)?.let { return@withContext it }
         }
+        currentCoroutineContext().ensureActive()
+        val effectiveTimeout = timeoutMs.coerceAtLeast(1)
         val measured = try {
             val startNs = System.nanoTime()
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(endpoint.host, endpoint.port), timeoutMs)
+            // Use the validated address directly, and let cancellation interrupt an in-progress connect.
+            val address = guardedDns.lookup(endpoint.host.trim('[', ']')).first()
+            currentCoroutineContext().ensureActive()
+            runInterruptible {
+                SocketChannel.open().use { channel ->
+                    channel.socket().connect(InetSocketAddress(address, endpoint.port), effectiveTimeout)
+                }
             }
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs).toInt().coerceAtLeast(1)
             Result.Ok(elapsedMs)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
             Result.Unreachable
         }
         currentCoroutineContext().ensureActive()
-        cache[endpoint.key] = Cached(measured, System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        if (cache.size >= 512) {
+            cache.entries.removeIf { now - it.value.atMs >= CACHE_TTL_MS }
+            if (cache.size >= 512) cache.entries.sortedBy { it.value.atMs }.dropLast(384).forEach { cache.remove(it.key, it.value) }
+        }
+        cache[endpoint.key] = Cached(measured, now)
         measured
     }
 
@@ -154,24 +171,41 @@ object StreamPing {
             onUpdate(HashMap(results))
         }
         if (pending.isNotEmpty()) {
-            val sem = Semaphore(MAX_CONCURRENT)
-            val lastEmitMs = AtomicLong(System.currentTimeMillis())
+            val updates = Channel<Unit>(Channel.CONFLATED)
+            val version = AtomicLong(0L)
+            val lastEmittedVersion = AtomicLong(0L)
             coroutineScope {
-                for (ep in pending) {
-                    launch {
-                        sem.withPermit {
-                            val res = probeEndpoint(ep, timeoutMs = timeoutMs, forceRefresh = forceRefresh)
-                            results[ep.key] = res
-                            val nowMs = System.currentTimeMillis()
-                            val prev = lastEmitMs.get()
-                            if (nowMs - prev >= UPDATE_THROTTLE_MS && lastEmitMs.compareAndSet(prev, nowMs)) {
-                                onUpdate(HashMap(results))
-                            }
+                val emitter = launch {
+                    for (ignored in updates) {
+                        delay(UPDATE_THROTTLE_MS)
+                        val v = version.get()
+                        if (v != lastEmittedVersion.get()) {
+                            lastEmittedVersion.set(v)
+                            onUpdate(HashMap(results))
                         }
                     }
                 }
+                try {
+                    val workers = pending.map { ep ->
+                        launch {
+                            probeSlots.withPermit {
+                                val res = probeEndpoint(ep, timeoutMs = timeoutMs, forceRefresh = forceRefresh)
+                                results[ep.key] = res
+                                version.incrementAndGet()
+                                updates.trySend(Unit)
+                            }
+                        }
+                    }
+                    for (w in workers) w.join()
+                } finally {
+                    updates.close()
+                    emitter.cancel()
+                }
             }
-            onUpdate(HashMap(results))
+            currentCoroutineContext().ensureActive()
+            if (version.get() != lastEmittedVersion.get()) {
+                onUpdate(HashMap(results))
+            }
         }
         HashMap(results)
     }

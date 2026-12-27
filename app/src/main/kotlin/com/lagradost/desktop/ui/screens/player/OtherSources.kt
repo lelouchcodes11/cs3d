@@ -25,10 +25,11 @@ internal object OtherSources {
     private const val LINKS_TIMEOUT_MS = 28_000L
 
     private val bracketedMeta = Regex("""[\(\[\{][^)\]}]*[\)\]\}]""")
-    private val trailingTags = Regex(
-        """(?i)\b(2160p|1440p|1080p|720p|480p|360p|4k|uhd|fhd|hdrip|web[\s.-]?dl|web[\s.-]?rip|blu[\s.-]?ray|bdrip|brrip|remux|camrip|hdcam|hdts|dual[\s.-]?audio|multi[\s.-]?audio|hindi|english|tamil|telugu|dubbed|subbed|uncut|extended|full\s+movie)\b.*$""",
-    )
-    private val trailingYear = Regex("""\b(19|20)\d{2}\s*$""")
+    private val trailingTagToken =
+        """(?:2160p|1440p|1080p|720p|480p|360p|4k|uhd|fhd|hdrip|web[\s.-]?dl|web[\s.-]?rip|blu[\s.-]?ray|bdrip|brrip|remux|camrip|hdcam|hdts|dual[\s.-]?audio|multi[\s.-]?audio|hindi|english|tamil|telugu|dubbed|subbed|uncut|extended|full\s+movie|x265|x264|h\.?265|h\.?264|hevc|avc|10[\s.-]?bit|aac|ddp|hdr10\+?|hdr|dv|(?:19|20)\d{2})"""
+    private val trailingTags = Regex("""(?i)(?:[\s._-]+$trailingTagToken)+\s*$""")
+    private val trailingYear = Regex("""[\s._-]+((?:19|20)\d{2})\s*$""")
+    private val parenYear = Regex("""[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]""")
 
     private val animeTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
     private val movieTypes = setOf(TvType.Movie, TvType.AnimeMovie, TvType.Video)
@@ -38,10 +39,9 @@ internal object OtherSources {
     internal fun rawKey(value: String): String = value.filter(Char::isLetterOrDigit).lowercase()
 
     internal fun cleanTitleKey(value: String): String {
-        var s = bracketedMeta.replace(value, " ")
-        s = trailingTags.replace(s, " ")
-        s = trailingYear.replace(s.trim(), " ")
-        return rawKey(s)
+        val noBrackets = bracketedMeta.replace(value, " ").trim()
+        val stripped = trailingYear.replace(trailingTags.replace(noBrackets, " ").trim(), " ").trim()
+        return rawKey(stripped).ifEmpty { rawKey(noBrackets) }
     }
 
     internal fun matchesTitle(candidateName: String, rawNames: Set<String>, cleanNames: Set<String>): Boolean {
@@ -105,8 +105,44 @@ internal object OtherSources {
             )
     }
 
-    internal fun episodeData(episodes: List<Episode>, number: Int, season: Int?): String? =
-        episodes.singleOrNull { it.episode == number && (it.season ?: 1) == (season ?: 1) }?.data
+    internal fun episodeData(episodes: List<Episode>, number: Int, season: Int?): String? {
+        val targetSeason = season ?: 1
+        return episodes.singleOrNull {
+            it.episode == number && (it.season ?: 1) == targetSeason && it.data.isNotBlank()
+        }?.data
+    }
+
+    internal fun resolvePageData(page: LoadResponse, isMovie: Boolean, episode: ResultEpisode): String? = when {
+        isMovie && page is MovieLoadResponse -> page.dataUrl.takeIf { it.isNotBlank() }
+        isMovie && page is AnimeLoadResponse -> page.episodes.values.firstNotNullOfOrNull { eps ->
+            eps.singleOrNull()?.data?.takeIf { it.isNotBlank() }
+        }
+        isMovie && page is TvSeriesLoadResponse -> page.episodes.singleOrNull()?.data?.takeIf { it.isNotBlank() }
+        !isMovie && page is TvSeriesLoadResponse -> episodeData(page.episodes, episode.episode, episode.season)
+        !isMovie && page is AnimeLoadResponse -> page.episodes.values.firstNotNullOfOrNull {
+            episodeData(it, episode.episode, episode.season)
+        }
+        else -> null
+    }
+
+    private fun extractHitYear(hit: SearchResponse, exactTitle: Boolean): Int? {
+        val explicit = when (hit) {
+            is MovieSearchResponse -> hit.year
+            is TvSeriesSearchResponse -> hit.year
+            is AnimeSearchResponse -> hit.year
+            else -> null
+        }
+        if (explicit != null && explicit in 1880..2100) return explicit
+        // A number in the requested title itself (e.g. "Blade Runner 2049") isn't a release date.
+        if (exactTitle) return null
+        val name = hit.name.trim()
+        val paren = parenYear.findAll(name).lastOrNull()?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (paren != null) return paren
+        val match = trailingYear.find(name) ?: return null
+        val prefix = name.substring(0, match.range.first)
+        if (rawKey(prefix).isEmpty()) return null
+        return match.groupValues.getOrNull(1)?.toIntOrNull()
+    }
 
     suspend fun find(
         query: String,
@@ -144,8 +180,15 @@ internal object OtherSources {
                             val hits = withTimeoutOrNull(SEARCH_TIMEOUT_MS) {
                                 (repo.search(query, 1) as? Resource.Success)?.value?.items
                             } ?: return@withPermit
-                            val hit = selectBestHit(hits, rawNames, cleanNames, isMovie, current.type == TvType.NSFW)
-                                ?: return@withPermit
+                            val hit = selectBestHit(
+                                hits = hits,
+                                rawNames = rawNames,
+                                cleanNames = cleanNames,
+                                isMovie = isMovie,
+                                allowNsfw = current.type == TvType.NSFW,
+                                targetYear = current.year,
+                                targetType = current.type,
+                            ) ?: return@withPermit
                             val page = withTimeoutOrNull(LOAD_TIMEOUT_MS) {
                                 (repo.load(hit.url) as? Resource.Success)?.value
                             } ?: return@withPermit
@@ -153,14 +196,7 @@ internal object OtherSources {
                             if (current.year != null && page.year != null && kotlin.math.abs(current.year!! - page.year!!) > 1) {
                                 return@withPermit
                             }
-                            val data = when {
-                                isMovie && page is MovieLoadResponse -> page.dataUrl
-                                !isMovie && page is TvSeriesLoadResponse -> episodeData(page.episodes, episode.episode, episode.season)
-                                !isMovie && page is AnimeLoadResponse -> page.episodes.values.firstNotNullOfOrNull {
-                                    episodeData(it, episode.episode, episode.season)
-                                }
-                                else -> null
-                            } ?: return@withPermit
+                            val data = resolvePageData(page, isMovie, episode) ?: return@withPermit
                             withTimeoutOrNull(LINKS_TIMEOUT_MS) {
                                 repo.loadLinks(data, false, {}) { link ->
                                     if (isActive && link.url.isNotBlank()) deliver(api.name, link)
@@ -169,10 +205,14 @@ internal object OtherSources {
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
-                        android.util.Log.d("OtherSources", "${api.name}: ${e.javaClass.simpleName}")
+                    } catch (e: VirtualMachineError) {
+                        throw e
+                    } catch (t: Throwable) {
+                        android.util.Log.d("OtherSources", "${api.name}: ${t.javaClass.simpleName}")
                     } finally {
-                        onProgress(doneCount.incrementAndGet(), total)
+                        if (isActive) {
+                            onProgress(doneCount.incrementAndGet(), total)
+                        }
                     }
                 }
             }
@@ -185,12 +225,42 @@ internal object OtherSources {
         cleanNames: Set<String>,
         isMovie: Boolean,
         allowNsfw: Boolean = false,
+        targetYear: Int? = null,
+        targetType: TvType? = null,
     ): SearchResponse? {
-        val eligible = hits.filter { hit ->
-            (allowNsfw || hit.type != TvType.NSFW) &&
-                (hit.type == null || hit.type == TvType.Others || hit.type == TvType.Torrent || hit.type?.isMovieType() == isMovie) &&
-                matchesTitle(hit.name, rawNames, cleanNames)
+        var best: SearchResponse? = null
+        var bestRank = Int.MAX_VALUE
+        for (hit in hits) {
+            val type = hit.type
+            if (type != null && type in nonVideoOnlyTypes && !(allowNsfw && type == TvType.NSFW)) continue
+            val typeCompatible = type == null ||
+                type == TvType.Others ||
+                type == TvType.Torrent ||
+                type.isMovieType() == isMovie ||
+                (targetType == TvType.AnimeMovie && type == TvType.Anime)
+            if (!typeCompatible) continue
+            val raw = rawKey(hit.name)
+            val exact = raw.isNotEmpty() && raw in rawNames
+            if (!exact) {
+                val clean = cleanTitleKey(hit.name)
+                if (clean.isEmpty() || clean !in cleanNames) continue
+            }
+            val yearRank = if (targetYear != null) {
+                val y = extractHitYear(hit, exact)
+                when {
+                    y == targetYear -> 0
+                    y == null -> 2
+                    kotlin.math.abs(targetYear - y) <= 1 -> 1
+                    else -> continue
+                }
+            } else 0
+            val rank = yearRank * 2 + if (exact) 0 else 1
+            if (rank == 0) return hit
+            if (rank < bestRank) {
+                bestRank = rank
+                best = hit
+            }
         }
-        return eligible.firstOrNull { rawKey(it.name) in rawNames } ?: eligible.firstOrNull()
+        return best
     }
 }

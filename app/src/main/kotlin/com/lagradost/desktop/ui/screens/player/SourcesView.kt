@@ -117,7 +117,7 @@ internal fun SourcesBrowser(
                     StreamPing.Result.Unreachable -> Int.MAX_VALUE
                 }
             }
-            LastSource.Sort.Quality -> parsedBase.sortedByDescending { it.item.qualityValue }
+            LastSource.Sort.Quality -> parsedBase.sortedByDescending { SourceMetadata.effectiveQuality(it) }
             LastSource.Sort.Size -> parsedBase.sortedByDescending { it.item.sizeGb ?: -1.0 }
             LastSource.Sort.Seeders -> parsedBase.sortedByDescending { it.item.seeders ?: -1 }
         }
@@ -368,7 +368,7 @@ internal fun SourcesBrowser(
                     startingSource = s.startingSource,
                     canDownload = s.canDownloadSource(parsed.item),
                     onPlay = { target ->
-                        if (target == SourceLaunchTarget.BuiltIn && parsed.item.current && !s.startingSource && s.loadingText == null) return@StreamSourceCard
+                        if (target == SourceLaunchTarget.BuiltIn && parsed.item.current && !s.startingSource && s.loadingText == null && s.failure == null) return@StreamSourceCard
                         onCloseAfterPick()
                         s.launchSource(parsed.item, target)
                     },

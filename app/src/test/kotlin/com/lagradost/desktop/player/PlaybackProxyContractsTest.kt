@@ -689,6 +689,8 @@ class PlaybackProxyContractsTest {
             )
             try {
                 val ctx = com.lagradost.desktop.runtime.ContextImpl.create()
+                // A session releases its previous core before validating links for the next episode.
+                player.release()
                 player.loadPlayer(ctx, false, emptyPlaylist, null, null, emptySet(), null, false)
                 player.loadPlayer(ctx, false, privateItemPlaylist, null, null, emptySet(), null, false)
                 assertTrue(errorLatch.await(5, java.util.concurrent.TimeUnit.SECONDS), "Timed out waiting for ErrorEvent callbacks: $errors")

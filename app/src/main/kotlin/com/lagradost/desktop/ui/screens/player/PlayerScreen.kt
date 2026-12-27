@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.heightIn
 import com.lagradost.desktop.ui.fluent.TouchLazyColumn as LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -2714,7 +2715,8 @@ internal fun VolumeControl(s: PlayerSession) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(if (s.muted || s.volume == 0) Icons.Mute else Icons.Volume, { s.toggleMute() }, tooltip = "Mute (M) · wheel: volume", size = 40.dp, iconSize = 18.dp, tint = Color.White)
-        Box(Modifier.width(w).clipToBounds()) {
+        // Reveal a full-size control without remeasuring the slider and number at every animation step.
+        Box(Modifier.width(w).clipToBounds().wrapContentWidth(Alignment.Start, unbounded = true)) {
             Row(Modifier.width(108.dp), verticalAlignment = Alignment.CenterVertically) {
                 val value = if (s.muted) 0f else s.volume.toFloat()
                 Slider(

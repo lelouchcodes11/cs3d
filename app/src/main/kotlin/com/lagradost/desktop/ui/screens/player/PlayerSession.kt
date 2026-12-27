@@ -221,8 +221,17 @@ class PlayerSession(
      */
     var autoPlayAt by mutableStateOf(0L); private set
 
+    private var autoPlayJob: Job? = null
+    private var lastStartedInstance = -1
+
     /** The list of sources was opened: the user picks, nothing starts by itself */
-    fun holdAutoPlay() { if (!playerActive) autoPlayAt = -1L }
+    fun holdAutoPlay() {
+        if (!playerActive) {
+            autoPlayAt = -1L
+            autoPlayJob?.cancel()
+            autoPlayJob = null
+        }
+    }
 
     /** When the first playable source of this page came (0 = none yet) */
     private var firstUsableAt = 0L
@@ -233,7 +242,7 @@ class PlayerSession(
      * first source every time (8-9 s after Play, 10-15 s to the picture) although a 1080p source was there within 3 s.
      */
     private fun bestIsGoodEnough(): Boolean {
-        val top = vm.state.sortLinks(qualityProfile).firstOrNull { it.shouldUseLink }?.link?.first ?: return false
+        val top = firstUsableLink()?.link?.first ?: return false
         if (com.lagradost.desktop.net.LastSource.isPreferred(top)) return true
         if (TorrentEngine.isTorrent(top)) return false
         if (com.lagradost.desktop.ui.fluent.Appearance.smoothSources && com.lagradost.desktop.net.SourceWeight.heavy(top)) return false
@@ -241,16 +250,20 @@ class PlayerSession(
     }
 
     private fun planAutoPlay() {
-        if (autoPlayAt == -1L || playerActive || !canSkipLoading) return
+        if (autoPlayAt == -1L || playerActive || !canSkipLoading || failure != null) return
         val now = System.currentTimeMillis()
         if (firstUsableAt == 0L) firstUsableAt = now
         val at = firstUsableAt + if (bestIsGoodEnough()) QUICK_AUTO_PLAY_MS else AUTO_PLAY_MS
         // planned already, as soon or sooner
         if (autoPlayAt != 0L && autoPlayAt <= at) return
         autoPlayAt = at
-        scope.launch {
+        val instance = vm.state.instance
+        autoPlayJob?.cancel()
+        autoPlayJob = scope.launch {
             delay((at - System.currentTimeMillis()).coerceAtLeast(0L))
-            if (autoPlayAt == at && !playerActive && canSkipLoading) skipLoading()
+            if (!released && instance == vm.state.instance && autoPlayAt == at && !playerActive && canSkipLoading && failure == null) {
+                skipLoading()
+            }
         }
     }
 
@@ -400,8 +413,9 @@ class PlayerSession(
         vm.loadingLinks.watch { live ->
             if (live == null || live.instance != vm.state.instance) return@watch
             when (val loading = live.value) {
-                // nextEpisode() sets isNextEpisode right before loadLinksNext(), which posts Resource.Loading asynchronously: keep the flag for that load
-                is Resource.Loading -> releaseForReload(clearNextEpisode = false)
+                // nextEpisode() sets isNextEpisode right before loadLinksNext(), which posts Resource.Loading asynchronously: keep the flag for that load;
+                // skip if playback already started for this exact instance (e.g., AUTO_SKIP_PRIORITY beat the posted Loading event)
+                is Resource.Loading -> if (live.instance != lastStartedInstance) releaseForReload(clearNextEpisode = false)
                 is Resource.Success -> {
                     if (waitingForMore) {
                         waitingForMore = false
@@ -420,8 +434,8 @@ class PlayerSession(
         }
         vm.currentLinks.watch { live ->
             if (live == null || live.instance != vm.state.instance) return@watch
-            // the source that played last for this title is the first choice (net/LastSource)
-            vm.state.generatorState?.response?.let { com.lagradost.desktop.net.LastSource.titleKey = it.apiName + "|" + it.url }
+            // the source that played last for this title is the first choice (net/LastSource); clear on plain links so a previous title isn't overwritten
+            com.lagradost.desktop.net.LastSource.titleKey = vm.state.generatorState?.response?.let { it.apiName + "|" + it.url }
             val usable = vm.state.sortLinks(qualityProfile).count { it.shouldUseLink }
             linksFound = usable
             sourcesVersion++
@@ -432,7 +446,7 @@ class PlayerSession(
                 waitingForMore = false
                 loadLink(it.link, true, "Trying another source…")
             }
-            if (!playerActive && vm.state.links.any { link ->
+            if (!playerActive && autoPlayAt != -1L && failure == null && vm.state.links.any { link ->
                     getLinkPriority(qualityProfile, link.first) >=
                         QualityDataHelper.AUTO_SKIP_PRIORITY
                 }
@@ -618,7 +632,7 @@ class PlayerSession(
             stallRetries = 0
             // a source that never showed a picture is marked as failed: the next one after the last was "the first one not failed yet", so a title whose
             // links all refuse this PC (AniVortex's vkuser.net links are bound to the extension's server address) went round them every 14 s for ever
-            if (neverStarted) selectedLink?.let { bad -> vm.modifyState { addError(bad) } }
+            if (neverStarted) selectedLink?.let(::markLinkErrored)
             if (nextLink() != null) {
                 Toasts.show("This source is not responding, trying the next one", false)
                 nextMirror("That source is not responding. Trying the next one…")
@@ -631,12 +645,19 @@ class PlayerSession(
         }
     }
 
-    /** The source in use failed and there is no other one yet: sources are still being collected, one of them is started when it arrives */
-    /** The best source that has not failed (a source that arrived later may rank above the one that did) */
-    private fun firstUsableLink(): DisplayLink? = vm.state.sortLinks(qualityProfile).firstOrNull { it.shouldUseLink }
+    private fun markLinkErrored(link: VideoLink) {
+        vm.modifyState { addError(link) }
+        linksFound = vm.state.sortLinks(qualityProfile).count { it.shouldUseLink }
+        sourcesVersion++
+    }
 
+    /** The best source that has not failed (a source that arrived later may rank above the one that did) */
+    private fun firstUsableLink(): DisplayLink? =
+        pickFirstUsableLink(vm.state.sortLinks(qualityProfile), vm.state.erroredLinks)
+
+    /** The source in use failed and there is no other one yet: start one when it arrives. */
     private fun waitForMoreSources(text: String) {
-        selectedLink?.let { bad -> vm.modifyState { addError(bad) } }
+        selectedLink?.let(::markLinkErrored)
         waitingForMore = true
         sourceIndex = -1
         loadingText = text
@@ -661,7 +682,7 @@ class PlayerSession(
 
     private fun startPlayer() {
         if (playerActive || released) return
-        val first = vm.state.sortLinks(qualityProfile).firstOrNull { it.shouldUseLink }?.link
+        val first = firstUsableLink()?.link
         if (first == null) {
             noLinksFound()
             return
@@ -699,6 +720,9 @@ class PlayerSession(
         if (resumeAt != null) resumeMs = resumeAt
         else if (sameEpisode && playerActive && loadingText == null) player.getPosition()?.let { if (it > 0) resumeMs = it }
         playerActive = true
+        lastStartedInstance = vm.state.instance
+        autoPlayJob?.cancel()
+        autoPlayJob = null
         waitingForMore = false
         selectedLink = link
         audioApplied = false
@@ -712,6 +736,8 @@ class PlayerSession(
         val usable = vm.state.sortLinks(qualityProfile).filter { it.shouldUseLink }
         val at = usable.indexOfFirst { it.link == link }
         sourceIndex = at
+        linksFound = usable.size
+        sourcesVersion++
         sourceName = link.first?.name ?: link.second?.name
         resolution = null
         seekable = true
@@ -801,6 +827,7 @@ class PlayerSession(
                             // a source picked by hand: the video that was playing carries on
                             fallbackLink = null
                             selectedLink = back
+                            sourcesVersion++
                             loadingText = null
                             Toasts.show("Torrent streaming is off", false)
                         } else {
@@ -861,6 +888,7 @@ class PlayerSession(
     private fun torrentLine(p: com.lagradost.desktop.torrent.TorrentProgress): String = p.phase + if (p.percent > 0 && p.phase.startsWith("Buffer")) " · ${p.percent} %" else ""
 
     internal fun releaseForReload(clearNextEpisode: Boolean = true) {
+        otherSearchGen++
         otherSearch?.cancel()
         otherSearch = null
         otherProviders.clear()
@@ -868,10 +896,15 @@ class PlayerSession(
         searchedOthers = false
         otherSearchDone = 0
         otherSearchTotal = 0
-        pingJob?.cancel()
-        pingJob = null
+        pingGen++
+        pingGroup?.cancel()
+        pingGroup = null
+        pingInFlightKeys.clear()
+        activePingJobs = 0
         pingingSources = false
         sourcePings = emptyMap()
+        autoPlayJob?.cancel()
+        autoPlayJob = null
         stopThumbs()
         flushProgress()
         SubtitleSync.cancel()
@@ -921,6 +954,8 @@ class PlayerSession(
         selectedLink = null
         playerActive = false
         loadingText = "Looking for sources…"
+        linksFound = 0
+        sourcesVersion++
         canSkipLoading = false
         autoPlayAt = 0L
         firstUsableAt = 0L
@@ -940,14 +975,8 @@ class PlayerSession(
         vm.modifyState { setError(emptyList()) }
     }
 
-    private fun nextLink(): DisplayLink? {
-        val links = vm.state.sortLinks(qualityProfile)
-        val current = links.indexOfFirst { it.link == selectedLink }
-        // while a source the viewer picked is being tried, the one that was playing before is kept for last
-        return links.withIndex().firstOrNull { it.index > current && it.value.shouldUseLink && it.value.link != fallbackLink }?.value
-            // the list was sorted again (a host failed, its other links went last): what was not tried yet comes next, wherever it is
-            ?: links.firstOrNull { it.shouldUseLink && it.link != fallbackLink && it.link != selectedLink && it.link !in vm.state.erroredLinks }
-    }
+    private fun nextLink(): DisplayLink? =
+        pickNextLink(vm.state.sortLinks(qualityProfile), vm.state.erroredLinks, selectedLink, fallbackLink)
 
     val hasNextMirror: Boolean get() = nextLink() != null
 
@@ -958,7 +987,7 @@ class PlayerSession(
 
     /** "Try next source" on the loading screen: the one given up on counts as failed, or the list came round to it again after the last one */
     fun skipStartingSource() {
-        selectedLink?.let { skipped -> vm.modifyState { addError(skipped) } }
+        selectedLink?.let(::markLinkErrored)
         nextMirror()
     }
 
@@ -1004,7 +1033,7 @@ class PlayerSession(
             return
         }
         if (reloadIfStale()) return
-        vm.modifyState { addError(link) }
+        markLinkErrored(link)
         if (nextLink() != null) {
             Toasts.show("This source keeps stopping, trying the next one", false)
             nextMirror("That source keeps stopping. Trying the next one…")
@@ -1039,7 +1068,7 @@ class PlayerSession(
         // (the playing video stopped) because the old links counted as expired
         if (backToFallback("That source could not be played.")) return
         if (reloadIfStale()) return
-        selectedLink?.let { link -> vm.modifyState { addError(link) } }
+        selectedLink?.let(::markLinkErrored)
         android.util.Log.e("NativePlayer", "playerError ${selectedLink?.first?.name}: ${error.message}", error)
         val message = error.message ?: error.toString()
         if (nextLink() != null) {
@@ -1071,7 +1100,9 @@ class PlayerSession(
                     syncSeekable(player.isSeekable)
                     // how long this kind of source took to its first picture (a start, not a resume after buffering)
                     if (loadingText != null) com.lagradost.desktop.net.HostHealth.started(selectedLink?.first, player.firstFrameMs)
+                    val prevRemembered = com.lagradost.desktop.net.LastSource.remembered()
                     com.lagradost.desktop.net.LastSource.remember(selectedLink?.first)
+                    if (com.lagradost.desktop.net.LastSource.remembered() != prevRemembered) sourcesVersion++
                     if (playingTorrent) TorrentEngine.markPlayed()
                     (currentMeta as? ResultEpisode)?.let { com.lagradost.desktop.stats.ResumeExtras.setSource(it.parentId, selectedLink?.first?.name?.lineSequence()?.firstOrNull()?.trim()) }
                     restoreSpeed()
@@ -2138,7 +2169,8 @@ class PlayerSession(
     // ------------------------------------------------------------------ sources
 
     private var otherSearch: Job? = null
-    private val otherProviders = mutableMapOf<String, String>()
+    private var otherSearchGen = 0L
+    private val otherProviders = java.util.concurrent.ConcurrentHashMap<String, String>()
     var searchingOthers by mutableStateOf(false)
         private set
     var searchedOthers by mutableStateOf(false)
@@ -2148,13 +2180,17 @@ class PlayerSession(
     var otherSearchTotal by mutableStateOf(0)
         private set
 
-    private var pingJob: Job? = null
+    private var pingGen = 0L
+    private var pingGroup: Job? = null
+    private val pingInFlightKeys = HashSet<String>()
+    private var activePingJobs = 0
     var sourcePings by mutableStateOf<Map<String, com.lagradost.desktop.net.StreamPing.Result>>(emptyMap())
         private set
     var pingingSources by mutableStateOf(false)
         private set
 
     fun cancelOtherSources() {
+        otherSearchGen++
         otherSearch?.cancel()
         otherSearch = null
         searchingOthers = false
@@ -2165,9 +2201,11 @@ class PlayerSession(
         val episode = currentMeta as? ResultEpisode ?: return
         val trimmed = query.trim()
         if (trimmed.isBlank()) return
+        val gen = ++otherSearchGen
         otherSearch?.cancel()
         val instance = vm.state.instance
         searchingOthers = true
+        searchedOthers = false
         otherSearchDone = 0
         otherSearchTotal = 0
         otherSearch = scope.launch {
@@ -2178,7 +2216,7 @@ class PlayerSession(
             var flushJob: Job? = null
 
             fun flushBatch() {
-                if (released || instance != vm.state.instance) return
+                if (released || instance != vm.state.instance || gen != otherSearchGen) return
                 val batch = ArrayList<Pair<String, ExtractorLink>>()
                 while (true) {
                     val item = pending.poll() ?: break
@@ -2189,11 +2227,15 @@ class PlayerSession(
                     otherProviders[link.url] = provider
                 }
                 vm.modifyState {
-                    var state = this
-                    for ((_, link) in batch) {
-                        state = state.add(link to null)
+                    if (this.instance != instance) {
+                        this
+                    } else {
+                        var state = this
+                        for ((_, link) in batch) {
+                            state = state.add(link to null)
+                        }
+                        state
                     }
-                    state
                 }
             }
 
@@ -2204,8 +2246,8 @@ class PlayerSession(
                     episode = episode,
                     onProgress = { done, total ->
                         launch(Dispatchers.Main.immediate) {
-                            if (!released && instance == vm.state.instance) {
-                                otherSearchDone = done
+                            if (!released && instance == vm.state.instance && gen == otherSearchGen) {
+                                otherSearchDone = maxOf(otherSearchDone, done)
                                 otherSearchTotal = total
                             }
                         }
@@ -2226,12 +2268,15 @@ class PlayerSession(
                         }
                     }
                 }
-            } finally {
                 flushJob?.cancel()
                 flushBatch()
-                if (instance == vm.state.instance) {
-                    searchingOthers = false
+                if (!released && instance == vm.state.instance && gen == otherSearchGen) {
                     searchedOthers = true
+                }
+            } finally {
+                flushJob?.cancel()
+                if (!released && instance == vm.state.instance && gen == otherSearchGen) {
+                    searchingOthers = false
                 }
             }
         }
@@ -2239,32 +2284,67 @@ class PlayerSession(
 
     fun refreshSourcePings(forceRefresh: Boolean = false) {
         if (released) return
-        val urls = vm.state.links.mapNotNull { it.first?.url?.takeIf(String::isNotBlank) }
-        if (urls.isEmpty()) return
-        if (!forceRefresh) {
-            val cached = com.lagradost.desktop.net.StreamPing.snapshot(urls)
-            if (cached.isNotEmpty()) sourcePings = sourcePings + cached
-            val allKnown = urls.mapNotNull(com.lagradost.desktop.net.StreamPing::hostKey).all { it in cached }
-            if (allKnown) return
+        val links = vm.state.links
+        val urlByHost = LinkedHashMap<String, String>()
+        for (pair in links) {
+            val url = pair.first?.url?.takeIf(String::isNotBlank) ?: continue
+            val key = com.lagradost.desktop.net.StreamPing.hostKey(url) ?: continue
+            urlByHost.putIfAbsent(key, url)
         }
+        if (urlByHost.isEmpty()) return
+
+        val toProbe: Map<String, String>
+        if (forceRefresh) {
+            pingGen++
+            pingGroup?.cancel()
+            pingGroup = SupervisorJob(scope.coroutineContext[Job])
+            pingInFlightKeys.clear()
+            activePingJobs = 0
+            toProbe = urlByHost
+        } else {
+            val cached = com.lagradost.desktop.net.StreamPing.snapshot(urlByHost.values)
+            if (cached.isNotEmpty()) {
+                val merged = sourcePings + cached
+                if (merged != sourcePings) sourcePings = merged
+            }
+            toProbe = urlByHost.filterKeys { it !in cached && it !in pingInFlightKeys }
+            if (toProbe.isEmpty()) return
+            if (pingGroup?.isActive != true) {
+                pingGroup = SupervisorJob(scope.coroutineContext[Job])
+            }
+        }
+
         val instance = vm.state.instance
-        pingJob?.cancel()
+        val gen = pingGen
+        val group = pingGroup ?: return
+        val batchKeys = toProbe.keys
+        val batchUrls = toProbe.values.toList()
+        pingInFlightKeys.addAll(batchKeys)
+        activePingJobs++
         pingingSources = true
-        pingJob = scope.launch {
+        val pingScope = CoroutineScope(scope.coroutineContext + group)
+        pingScope.launch {
             try {
-                com.lagradost.desktop.net.StreamPing.probeAll(
-                    urls = urls,
+                val finalResults = com.lagradost.desktop.net.StreamPing.probeAll(
+                    urls = batchUrls,
                     forceRefresh = forceRefresh,
                 ) { updated ->
                     launch(Dispatchers.Main.immediate) {
-                        if (!released && instance == vm.state.instance) {
-                            sourcePings = sourcePings + updated
+                        if (!released && instance == vm.state.instance && gen == pingGen) {
+                            val merged = sourcePings + updated
+                            if (merged != sourcePings) sourcePings = merged
                         }
                     }
                 }
+                if (!released && instance == vm.state.instance && gen == pingGen && finalResults.isNotEmpty()) {
+                    val merged = sourcePings + finalResults
+                    if (merged != sourcePings) sourcePings = merged
+                }
             } finally {
-                if (instance == vm.state.instance) {
-                    pingingSources = false
+                if (!released && instance == vm.state.instance && gen == pingGen) {
+                    pingInFlightKeys.removeAll(batchKeys)
+                    activePingJobs = (activePingJobs - 1).coerceAtLeast(0)
+                    pingingSources = activePingJobs > 0
                 }
             }
         }
@@ -2293,7 +2373,7 @@ class PlayerSession(
             preferSmooth = com.lagradost.desktop.ui.fluent.Appearance.smoothSources,
         ) ?: return false
         val pingMs = (pick.hostKey?.let(sourcePings::get) as? com.lagradost.desktop.net.StreamPing.Result.Ok)?.ms
-        if (pick.item.link == selectedLink) {
+        if (pick.item.link == selectedLink && failure == null) {
             showHud(Icons.Video, "Already on best ${tier.label} source")
             return true
         }
@@ -2307,7 +2387,7 @@ class PlayerSession(
     class SourceItem(
         val link: VideoLink, val name: String, val quality: String, val usable: Boolean, val current: Boolean,
         val sizeGb: Double? = null, val seeders: Int? = null, val qualityValue: Int = 0, val lastUsed: Boolean = false,
-        val nonSeekable: Boolean = false, val otherProvider: String? = null,
+        val nonSeekable: Boolean = false, val otherProvider: String? = null, val errored: Boolean = false,
     )
 
     private fun syncSeekable(ok: Boolean) {
@@ -2327,18 +2407,22 @@ class PlayerSession(
         return vm.state.sortLinks(qualityProfile)
     }
 
-    fun sources(): List<SourceItem> = sortedLinksNow().map {
-        val l = it.link
-        val q0 = l.first?.quality?.let { q -> Qualities.getStringByInt(q) }.orEmpty()
-        val q = if (TorrentEngine.isTorrent(l.first)) (if (q0.isEmpty()) "Torrent" else "$q0 · Torrent") else q0
-        val isCurrent = l == selectedLink
-        val isNonSeekable = com.lagradost.desktop.net.SourceSeekability.isNonSeekable(l.first) || (isCurrent && !live && !seekable)
-        SourceItem(
-            l, l.first?.name ?: l.second?.name ?: "Source", q, it.shouldUseLink, isCurrent,
-            sizeGb = com.lagradost.desktop.net.SourceWeight.sizeGb(l.first), seeders = TorrentEngine.seeders(l.first),
-            qualityValue = l.first?.quality ?: 0, lastUsed = com.lagradost.desktop.net.LastSource.isPreferred(l.first),
-            nonSeekable = isNonSeekable, otherProvider = l.first?.url?.let(otherProviders::get),
-        )
+    fun sources(): List<SourceItem> {
+        val errored = vm.state.erroredLinks
+        return sortedLinksNow().map {
+            val l = it.link
+            val q0 = l.first?.quality?.let { q -> Qualities.getStringByInt(q) }.orEmpty()
+            val q = if (TorrentEngine.isTorrent(l.first)) (if (q0.isEmpty()) "Torrent" else "$q0 · Torrent") else q0
+            val isCurrent = l == selectedLink
+            val isNonSeekable = com.lagradost.desktop.net.SourceSeekability.isNonSeekable(l.first) || (isCurrent && !live && !seekable)
+            SourceItem(
+                l, l.first?.name ?: l.second?.name ?: "Source", q, it.shouldUseLink, isCurrent,
+                sizeGb = com.lagradost.desktop.net.SourceWeight.sizeGb(l.first), seeders = TorrentEngine.seeders(l.first),
+                qualityValue = l.first?.quality ?: 0, lastUsed = com.lagradost.desktop.net.LastSource.isPreferred(l.first),
+                nonSeekable = isNonSeekable, otherProvider = l.first?.url?.let(otherProviders::get),
+                errored = l in errored,
+            )
+        }
     }
 
     // the source that was playing before the user picked another one: when the new one does not work, the sources after it are tried
@@ -2346,17 +2430,17 @@ class PlayerSession(
     private var fallbackLink: VideoLink? = null
 
     fun selectSource(link: VideoLink) {
-        if (link == selectedLink) return
+        if (link == selectedLink && failure == null) return
         if (!playerActive) return startEpisode(link, byHand = true)
         // a pick made while an earlier pick is still being tried keeps the source that really played
-        if (loadingText == null) fallbackLink = selectedLink
+        if (loadingText == null && failure == null) fallbackLink = selectedLink
         loadLink(link, true, byHand = true)
     }
 
     /** A source that was picked failed: true when it was handled (the next source after it, else the one that was playing) */
     private fun backToFallback(why: String): Boolean {
         val back = fallbackLink ?: return false
-        selectedLink?.let { bad -> vm.modifyState { addError(bad) } }
+        selectedLink?.let(::markLinkErrored)
         val next = nextLink()
         if (next != null) {
             android.util.Log.i("PlayerSession", "$why trying the next source after it")
@@ -2499,6 +2583,9 @@ class PlayerSession(
     /** Reads live video/audio technical info off the UI thread (called only while the Sources panel is open). */
     internal suspend fun readLiveMediaStats(): LiveMediaStats? {
         if (!playerActive || loadingText != null || failure != null || released) return null
+        val currentUrl = selectedLink?.first?.url
+        val currentSourceName = sourceName?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() }
+        val currentResolution = resolution
         return withContext(Dispatchers.IO) {
             if (released) return@withContext null
             val w = player.getMpvPropertyString("width")?.toIntOrNull()
@@ -2530,13 +2617,12 @@ class PlayerSession(
             )
             val hwdec = player.getMpvPropertyString("hwdec-current")
                 ?.trim()?.takeIf { it.isNotBlank() && !it.equals("no", ignoreCase = true) }
-            val currentUrl = selectedLink?.first?.url
             val pingMs = (currentUrl?.let { com.lagradost.desktop.net.StreamPing.cached(it) } as? com.lagradost.desktop.net.StreamPing.Result.Ok)?.ms
             LiveMediaStats(
-                source = sourceName?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() },
+                source = currentSourceName,
                 pingMs = pingMs,
                 videoCodec = vCodec,
-                resolution = if (w != null && h != null && w > 0 && h > 0) "${w}×${h}" else resolution,
+                resolution = if (w != null && h != null && w > 0 && h > 0) "${w}×${h}" else currentResolution,
                 fps = fps,
                 bitrate = bitrate,
                 audioCodec = aCodec,
@@ -3130,6 +3216,25 @@ class PlayerSession(
 
         /** The position has come to a seek's place when the time behind the edge is within this of what it was to be */
         const val LIVE_LANDED_MS = 5_000L
+
+        internal fun pickFirstUsableLink(
+            links: List<DisplayLink>,
+            errored: Set<VideoLink>,
+        ): DisplayLink? = links.firstOrNull { it.shouldUseLink && it.link !in errored }
+
+        internal fun pickNextLink(
+            links: List<DisplayLink>,
+            errored: Set<VideoLink>,
+            selectedLink: VideoLink?,
+            fallbackLink: VideoLink?,
+        ): DisplayLink? {
+            val current = links.indexOfFirst { it.link == selectedLink }
+            return links.withIndex().firstOrNull {
+                it.index > current && it.value.shouldUseLink && it.value.link != fallbackLink && it.value.link !in errored
+            }?.value ?: links.firstOrNull {
+                it.shouldUseLink && it.link != fallbackLink && it.link != selectedLink && it.link !in errored
+            }
+        }
 
         internal fun shouldAllowSeekThumbsStart(
             seekPreviewsOn: Boolean,

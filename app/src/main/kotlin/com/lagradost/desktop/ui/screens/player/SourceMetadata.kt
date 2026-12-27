@@ -2,6 +2,7 @@ package com.lagradost.desktop.ui.screens.player
 
 import androidx.compose.runtime.Immutable
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.desktop.net.StreamPing
 import com.lagradost.desktop.torrent.TorrentEngine
 
@@ -60,6 +61,7 @@ internal data class ParsedSource(
     val estimatedBitrate: String?,
     val badges: List<SpecBadge>,
     val searchHaystack: String,
+    val languageHaystack: String = searchHaystack,
 )
 
 @Immutable
@@ -94,8 +96,8 @@ internal enum class SourceLaunchTarget(val label: String) {
 internal object SourceMetadata {
     private val rx4k = Regex("""(?<![a-z0-9])(2160p?|4k|uhd)(?![a-z0-9])""", RegexOption.IGNORE_CASE)
     private val rx1440 = Regex("""(?<![a-z0-9])(1440p?|2k|qhd)(?![a-z0-9])""", RegexOption.IGNORE_CASE)
-    private val rx1080 = Regex("""(?<![a-z0-9])(1080p?|fhd)(?![a-z0-9])""", RegexOption.IGNORE_CASE)
-    private val rx720 = Regex("""(?<![a-z0-9])(720p?|hd)(?![a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val rx1080 = Regex("""(?<![a-z0-9])(1080p?|fhd|full[\s.-]?hd)(?![a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val rx720 = Regex("""(?<![a-z0-9])(720p?|(?<!dts[\s.-])(?<!-)hd(?!-))(?![a-z0-9])""", RegexOption.IGNORE_CASE)
     private val rxSd = Regex("""(?<![a-z0-9])(480p?|360p?|576p?|sd)(?![a-z0-9])""", RegexOption.IGNORE_CASE)
 
     private val rxRemux = Regex("""\bremux\b""", RegexOption.IGNORE_CASE)
@@ -237,13 +239,17 @@ internal object SourceMetadata {
             }
         }
 
-        val haystack = buildString {
+        val languageHaystack = buildString {
             append(item.name).append(' ')
             append(item.quality).append(' ')
             append(link?.source.orEmpty()).append(' ')
+            matchedLanguages.forEach { append(it).append(' ') }
+        }.lowercase()
+
+        val haystack = buildString {
+            append(languageHaystack)
             append(link?.url.orEmpty()).append(' ')
             append(extension.orEmpty()).append(' ')
-            matchedLanguages.forEach { append(it).append(' ') }
             badges.forEach { append(it.label).append(' ') }
             if (item.nonSeekable) append("not seekable non-seekable ")
         }.lowercase()
@@ -260,6 +266,7 @@ internal object SourceMetadata {
             estimatedBitrate = estimatedBitrate,
             badges = badges,
             searchHaystack = haystack,
+            languageHaystack = languageHaystack,
         )
     }
 
@@ -288,11 +295,13 @@ internal object SourceMetadata {
     }
 
     fun detectResolution(qualityValue: Int, text: String): ResolutionTier? {
-        if (qualityValue >= 2000) return ResolutionTier.Uhd4K
-        if (qualityValue in 1300..1999) return ResolutionTier.Qhd1440
-        if (qualityValue in 950..1299) return ResolutionTier.Fhd1080
-        if (qualityValue in 650..949) return ResolutionTier.Hd720
-        if (qualityValue in 1..649) return ResolutionTier.Sd
+        if (qualityValue != Qualities.Unknown.value) {
+            if (qualityValue >= 2000) return ResolutionTier.Uhd4K
+            if (qualityValue in 1300..1999) return ResolutionTier.Qhd1440
+            if (qualityValue in 950..1299) return ResolutionTier.Fhd1080
+            if (qualityValue in 650..949) return ResolutionTier.Hd720
+            if (qualityValue in 1..649) return ResolutionTier.Sd
+        }
         return when {
             rx4k.containsMatchIn(text) -> ResolutionTier.Uhd4K
             rx1440.containsMatchIn(text) -> ResolutionTier.Qhd1440
@@ -300,6 +309,19 @@ internal object SourceMetadata {
             rx720.containsMatchIn(text) -> ResolutionTier.Hd720
             rxSd.containsMatchIn(text) -> ResolutionTier.Sd
             else -> null
+        }
+    }
+
+    fun effectiveQuality(parsed: ParsedSource): Int {
+        val q = parsed.item.qualityValue
+        if (q > 0 && q != Qualities.Unknown.value) return q
+        return when (parsed.resolution) {
+            ResolutionTier.Uhd4K -> 2160
+            ResolutionTier.Qhd1440 -> 1440
+            ResolutionTier.Fhd1080 -> 1080
+            ResolutionTier.Hd720 -> 720
+            ResolutionTier.Sd -> 480
+            null -> 0
         }
     }
 
@@ -379,6 +401,6 @@ internal object SourceMetadata {
 
     fun formatSampleRate(hz: Int?): String? {
         val v = hz?.takeIf { it > 0 } ?: return null
-        return if (v % 1000 == 0) "${v / 1000} kHz" else "%.1f kHz".format(v / 1000.0)
+        return if (v % 1000 == 0) "${v / 1000} kHz" else String.format(java.util.Locale.US, "%.1f kHz", v / 1000.0)
     }
 }

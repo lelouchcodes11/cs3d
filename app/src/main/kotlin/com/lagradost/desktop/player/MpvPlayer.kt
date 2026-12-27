@@ -1968,6 +1968,19 @@ open class MpvPlayer internal constructor(
         this.timeStamps = timeStamps
     }
 
+    // Between sources release() has stopped the old core. Validation of the next link happens
+    // before a new core exists, so its failure must still reach the session and trigger fallback.
+    private fun rejectLoad(message: String) {
+        val generation = loadGeneration.get()
+        mainHandler.post {
+            if (generation == loadGeneration.get()) {
+                eventHandler?.invoke(ErrorEvent(androidx.media3.common.PlaybackException(
+                    message, null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                )))
+            }
+        }
+    }
+
     override fun loadPlayer(
         context: Context,
         sameEpisode: Boolean,
@@ -2003,17 +2016,17 @@ open class MpvPlayer internal constructor(
             // a request): mpv would take the page for a file name and sit there for 30 s, so the player says what happened at once
             if (link !is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList && link.url.trimStart().let { it.startsWith("<") || it.contains('\n') }) {
                 Log.w(TAG, "the source gave a web page instead of a video address (${link.name}): ${link.url.take(80).replace('\n', ' ')}")
-                postEvent(ErrorEvent(androidx.media3.common.PlaybackException("The source returned a web page instead of a video address", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+                rejectLoad("The source returned a web page instead of a video address")
                 return
             }
             if (!VideoProxyRouter.isAllowedLink(link)) {
                 Log.w(TAG, "refused disallowed playback URL (${link.name}): ${link.url.take(120).replace('\n', ' ').replace('\r', ' ')}")
-                postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Blocked disallowed playback URL", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+                rejectLoad("Blocked disallowed playback URL")
                 return
             }
             if (link.audioTracks.any { !com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(it.url) }) {
                 Log.w(TAG, "refused disallowed audio track URL (${link.name})")
-                postEvent(ErrorEvent(androidx.media3.common.PlaybackException("Blocked disallowed audio track URL", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+                rejectLoad("Blocked disallowed audio track URL")
                 return
             }
         }

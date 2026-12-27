@@ -20,38 +20,46 @@ internal data class QualityTierOption(
  * preferred audio language, preferred source keywords, host ping latency, and seekability.
  */
 internal object SourceSelector {
-    private val langAliases: Map<String, Set<String>> = mapOf(
-        "en" to setOf("english", "eng"),
-        "eng" to setOf("english", "eng"),
-        "hi" to setOf("hindi", "hin"),
-        "hin" to setOf("hindi", "hin"),
-        "ja" to setOf("japanese", "jpn", "jap"),
-        "jpn" to setOf("japanese", "jpn", "jap"),
-        "ta" to setOf("tamil", "tam"),
-        "tam" to setOf("tamil", "tam"),
-        "te" to setOf("telugu", "tel"),
-        "tel" to setOf("telugu", "tel"),
-        "ko" to setOf("korean", "kor"),
-        "kor" to setOf("korean", "kor"),
-        "es" to setOf("spanish", "esp", "latino", "castellano"),
-        "spa" to setOf("spanish", "esp", "latino", "castellano"),
-        "fr" to setOf("french", "fra", "fre", "vff", "vfq"),
-        "fra" to setOf("french", "fra", "fre", "vff", "vfq"),
-        "fre" to setOf("french", "fra", "fre", "vff", "vfq"),
-        "de" to setOf("german", "ger", "deu"),
-        "deu" to setOf("german", "ger", "deu"),
-        "ger" to setOf("german", "ger", "deu"),
-        "ar" to setOf("arabic", "ara"),
-        "ara" to setOf("arabic", "ara"),
-        "tr" to setOf("turkish", "tur"),
-        "tur" to setOf("turkish", "tur"),
-        "pt" to setOf("portuguese", "por", "ptbr", "dublado"),
-        "por" to setOf("portuguese", "por", "ptbr", "dublado"),
-        "ru" to setOf("russian", "rus"),
-        "rus" to setOf("russian", "rus"),
-        "id" to setOf("indonesian", "ind", "indo"),
-        "ind" to setOf("indonesian", "ind", "indo"),
+    private val langGroups: List<Pair<Set<String>, Set<String>>> = listOf(
+        setOf("en", "eng", "english") to setOf("english", "eng"),
+        setOf("hi", "hin", "hindi") to setOf("hindi", "hin"),
+        setOf("ja", "jpn", "jap", "japanese") to setOf("japanese", "jpn", "jap"),
+        setOf("ta", "tam", "tamil") to setOf("tamil", "tam"),
+        setOf("te", "tel", "telugu") to setOf("telugu", "tel"),
+        setOf("ko", "kor", "korean") to setOf("korean", "kor"),
+        setOf("es", "spa", "spanish") to setOf("spanish", "esp", "latino", "castellano"),
+        setOf("fr", "fra", "fre", "french") to setOf("french", "fra", "fre", "vff", "vfq"),
+        setOf("de", "deu", "ger", "german") to setOf("german", "ger", "deu"),
+        setOf("ar", "ara", "arabic") to setOf("arabic", "ara"),
+        setOf("tr", "tur", "turkish") to setOf("turkish", "tur"),
+        setOf("pt", "por", "portuguese") to setOf("portuguese", "por", "ptbr", "pt-br", "dublado"),
+        setOf("ru", "rus", "russian") to setOf("russian", "rus"),
+        setOf("id", "ind", "indonesian") to setOf("indonesian", "ind", "indo"),
+        setOf("it", "ita", "italian") to setOf("italian", "ita"),
+        setOf("zh", "zho", "chi", "chinese") to setOf("chinese", "mandarin", "cantonese", "zho", "chi"),
+        setOf("pl", "pol", "polish") to setOf("polish", "pol"),
+        setOf("nl", "nld", "dut", "dutch") to setOf("dutch", "nld"),
+        setOf("vi", "vie", "vietnamese") to setOf("vietnamese", "vie"),
+        setOf("th", "tha", "thai") to setOf("thai", "tha"),
+        setOf("uk", "ukr", "ukrainian") to setOf("ukrainian", "ukr"),
+        setOf("fa", "fas", "per", "persian", "farsi") to setOf("persian", "farsi", "fas"),
+        setOf("he", "heb", "iw", "hebrew") to setOf("hebrew", "heb"),
+        setOf("no", "nor", "nb", "nn", "norwegian") to setOf("norwegian", "nor"),
+        setOf("sv", "swe", "swedish") to setOf("swedish", "swe"),
+        setOf("da", "dan", "danish") to setOf("danish", "dan"),
+        setOf("fi", "fin", "finnish") to setOf("finnish", "fin"),
+        setOf("cs", "ces", "cze", "czech") to setOf("czech", "ces", "cze"),
+        setOf("hu", "hun", "hungarian") to setOf("hungarian", "hun"),
+        setOf("ro", "ron", "rum", "romanian") to setOf("romanian", "ron"),
+        setOf("el", "ell", "gre", "greek") to setOf("greek", "ell", "gre"),
+        setOf("ms", "msa", "may", "malay") to setOf("malay", "msa"),
     )
+
+    private val langAliases: Map<String, Set<String>> = buildMap {
+        for ((keys, tokens) in langGroups) {
+            for (k in keys) put(k, tokens)
+        }
+    }
 
     private val multiAudioTokens = setOf("multi", "dual")
     private val tokenRegexCache = ConcurrentHashMap<String, Regex>()
@@ -78,7 +86,7 @@ internal object SourceSelector {
         for (lang in parsed.languages) {
             if (lang.lowercase() in tokens) return 2
         }
-        val haystack = parsed.searchHaystack
+        val haystack = parsed.languageHaystack
         for (token in tokens) {
             if (token in haystack && wordRegex(token).containsMatchIn(haystack)) return 2
         }
@@ -88,20 +96,29 @@ internal object SourceSelector {
         return 0
     }
 
+    private fun normalizeKeywords(preferredWords: List<String>): List<String> =
+        preferredWords.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+            .toList()
+
     internal fun keywordMatchScore(parsed: ParsedSource, preferredWords: List<String>): Int {
-        if (preferredWords.isEmpty()) return 0
+        val clean = normalizeKeywords(preferredWords)
+        if (clean.isEmpty()) return 0
         var count = 0
         val haystack = parsed.searchHaystack
-        for (w in preferredWords) {
-            if (w.isNotEmpty() && haystack.contains(w, ignoreCase = true)) count++
+        for (w in clean) {
+            if (haystack.contains(w, ignoreCase = true)) count++
         }
         return count
     }
 
     private fun isBetter(
-        aUnreachable: Int, aLang: Int, aKw: Int, aPing: Int, aTorrent: Int, aNonSeekable: Int, aHeavy: Int, aIdx: Int,
-        bUnreachable: Int, bLang: Int, bKw: Int, bPing: Int, bTorrent: Int, bNonSeekable: Int, bHeavy: Int, bIdx: Int,
+        aErrored: Int, aUnreachable: Int, aLang: Int, aKw: Int, aPing: Int, aTorrent: Int, aNonSeekable: Int, aHeavy: Int, aIdx: Int,
+        bErrored: Int, bUnreachable: Int, bLang: Int, bKw: Int, bPing: Int, bTorrent: Int, bNonSeekable: Int, bHeavy: Int, bIdx: Int,
     ): Boolean {
+        if (aErrored != bErrored) return aErrored < bErrored
         if (aUnreachable != bUnreachable) return aUnreachable < bUnreachable
         if (aLang != bLang) return aLang > bLang
         if (aKw != bKw) return aKw > bKw
@@ -122,7 +139,7 @@ internal object SourceSelector {
         preferSmooth: Boolean = false,
     ): ParsedSource? {
         val tokens = languageTokens(preferredLang)
-        val cleanWords = preferredWords.filter { it.isNotBlank() }
+        val cleanWords = normalizeKeywords(preferredWords)
         return pickBestInGroup(sources, tier, pings, tokens, cleanWords, preferSmooth)?.first
     }
 
@@ -135,6 +152,7 @@ internal object SourceSelector {
         preferSmooth: Boolean,
     ): Pair<ParsedSource, Int>? {
         var best: ParsedSource? = null
+        var bestErrored = 0
         var bestUnreachable = 0
         var bestLang = 0
         var bestKw = 0
@@ -149,10 +167,17 @@ internal object SourceSelector {
             if (!src.item.usable) continue
             if (requiredTier != null && src.resolution != requiredTier) continue
 
+            val errored = if (src.item.errored) 1 else 0
             val pingResult = src.hostKey?.let(pings::get)
             val unreachable = if (pingResult is StreamPing.Result.Unreachable) 1 else 0
             val lang = languageMatchScore(src, tokens)
-            val kw = keywordMatchScore(src, cleanWords)
+            var kw = 0
+            if (cleanWords.isNotEmpty()) {
+                val haystack = src.searchHaystack
+                for (w in cleanWords) {
+                    if (haystack.contains(w, ignoreCase = true)) kw++
+                }
+            }
             val ping = when (pingResult) {
                 is StreamPing.Result.Ok -> pingResult.ms
                 null -> 450
@@ -164,11 +189,12 @@ internal object SourceSelector {
             val heavy = if (preferSmooth && SourceWeight.heavy(link)) 1 else 0
 
             if (best == null || isBetter(
-                    unreachable, lang, kw, ping, torrent, nonSeekable, heavy, idx,
-                    bestUnreachable, bestLang, bestKw, bestPing, bestTorrent, bestNonSeekable, bestHeavy, bestIdx,
+                    errored, unreachable, lang, kw, ping, torrent, nonSeekable, heavy, idx,
+                    bestErrored, bestUnreachable, bestLang, bestKw, bestPing, bestTorrent, bestNonSeekable, bestHeavy, bestIdx,
                 )
             ) {
                 best = src
+                bestErrored = errored
                 bestUnreachable = unreachable
                 bestLang = lang
                 bestKw = kw
@@ -190,7 +216,7 @@ internal object SourceSelector {
         preferSmooth: Boolean = false,
     ): List<QualityTierOption> {
         val tokens = languageTokens(preferredLang)
-        val cleanWords = preferredWords.filter { it.isNotBlank() }
+        val cleanWords = normalizeKeywords(preferredWords)
         val byTier = HashMap<ResolutionTier, MutableList<ParsedSource>>()
         for (src in sources) {
             val tier = src.resolution

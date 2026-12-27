@@ -2,6 +2,8 @@ package com.lagradost.desktop.ui.screens.player
 
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import java.util.Locale
 import kotlin.test.*
 
 class SourceMetadataTest {
@@ -95,6 +97,47 @@ class SourceMetadataTest {
         assertEquals("60 fps", SourceMetadata.formatFps(59.99))
         assertEquals("5.1", SourceMetadata.formatChannels(6))
         assertEquals("48 kHz", SourceMetadata.formatSampleRate(48000))
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("44.1 kHz", SourceMetadata.formatSampleRate(44100))
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
         assertEquals("519 MB", SourceMetadata.formatSize(519.0 / 1024.0))
+    }
+
+    @Test fun unknownQualityFallsThroughToTextAndAvoidsFalseSdOrDtsHd720p() {
+        val uhdUnknown = SourceMetadata.parse(
+            PlayerSession.SourceItem(
+                link = fakeLink("Torrentio 4K 2160p Remux", quality = Qualities.Unknown.value) to null,
+                name = "Torrentio 4K 2160p Remux",
+                quality = "",
+                usable = true,
+                current = false,
+                qualityValue = Qualities.Unknown.value,
+            ),
+            defaultExtension = "Torrentio",
+        )
+        assertEquals(ResolutionTier.Uhd4K, uhdUnknown.resolution)
+        assertEquals(2160, SourceMetadata.effectiveQuality(uhdUnknown))
+
+        val autoUnknown = SourceMetadata.parse(
+            PlayerSession.SourceItem(
+                link = fakeLink("VidSrc Auto DTS-HD 5.1", quality = Qualities.Unknown.value) to null,
+                name = "VidSrc Auto DTS-HD 5.1",
+                quality = "",
+                usable = true,
+                current = false,
+                qualityValue = Qualities.Unknown.value,
+            ),
+            defaultExtension = "VidSrc",
+        )
+        assertNull(autoUnknown.resolution)
+        assertEquals(0, SourceMetadata.effectiveQuality(autoUnknown))
+
+        assertEquals(ResolutionTier.Fhd1080, SourceMetadata.detectResolution(Qualities.Unknown.value, "Server Full-HD"))
+        assertEquals(ResolutionTier.Hd720, SourceMetadata.detectResolution(Qualities.Unknown.value, "Server HD"))
+        assertEquals(ResolutionTier.Sd, SourceMetadata.detectResolution(Qualities.P480.value, "Server"))
     }
 }
