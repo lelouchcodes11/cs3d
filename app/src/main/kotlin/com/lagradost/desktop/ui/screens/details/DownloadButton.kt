@@ -71,9 +71,13 @@ internal fun rememberDownloadState(id: Int): MutableState<DlState> {
     LaunchedEffect(id) {
         if (state.value.kind != DlKind.None) return@LaunchedEffect
         val info = withContext(Dispatchers.IO) { runCatching { VideoDownloadManager.getDownloadFileInfo(ctx, id) }.getOrNull() }
-        // a file cut off by a failed download is not "Downloaded": the same test the download queue uses to resume it (98 % of the size)
+        // a file cut off by a failed download is not "Downloaded": match upstream's 1 KB padding / 98% completion test
         if (info != null && state.value.kind == DlKind.None) {
-            val whole = info.totalBytes <= 0 || info.fileLength.toFloat() / info.totalBytes.toFloat() > 0.98f
+            val whole = info.fileLength > 1024L && (
+                info.totalBytes <= 0L ||
+                    info.fileLength + 1024L >= info.totalBytes ||
+                    info.fileLength * 100L >= info.totalBytes * 98L
+                )
             state.value = DlState(if (whole) DlKind.Done else DlKind.Failed)
         }
     }

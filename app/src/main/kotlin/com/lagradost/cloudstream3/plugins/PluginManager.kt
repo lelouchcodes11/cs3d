@@ -361,7 +361,7 @@ object PluginManager {
         }
 
     var loadedOnlinePlugins = false
-        private set(value) {
+        internal set(value) {
             field = value
             if (value) onlinePluginsReady.complete(Unit)
         }
