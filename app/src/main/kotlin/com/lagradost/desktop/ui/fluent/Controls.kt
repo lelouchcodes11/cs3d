@@ -214,7 +214,8 @@ fun FText(
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Ellipsis,
 ) {
-    BasicText(text, modifier, style = style.copy(color = color), maxLines = maxLines, overflow = overflow)
+    val resolvedStyle = remember(style, color) { style.copy(color = color) }
+    BasicText(text, modifier, style = resolvedStyle, maxLines = maxLines, overflow = overflow)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -749,6 +750,8 @@ fun Slider(
     enabled: Boolean = true,
 ) {
     val c = Fluent.colors
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val thumbHalfPx = with(density) { 8.dp.toPx() }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     var width by remember { mutableStateOf(1f) }
@@ -766,7 +769,9 @@ fun Slider(
     val rtlNow by androidx.compose.runtime.rememberUpdatedState(rtl)
     val valueNow by androidx.compose.runtime.rememberUpdatedState(value)
     fun setFromX(x: Float) {
-        var v = valueRange.start + ((if (rtlNow) width - x else x) / width).coerceIn(0f, 1f) * span
+        val travel = (width - 2f * thumbHalfPx).coerceAtLeast(1f)
+        val local = (if (rtlNow) width - x else x) - thumbHalfPx
+        var v = valueRange.start + (local / travel).coerceIn(0f, 1f) * span
         val st = stepNow
         if (st != null && st > 0f) v = (v / st).roundToInt() * st
         onChange(v.coerceIn(valueRange.start, valueRange.endInclusive))
@@ -839,16 +844,43 @@ fun Slider(
             },
         contentAlignment = Alignment.CenterStart,
     ) {
-        Box(Modifier.fillMaxWidth().height(4.dp).background(c.strokeStrong.copy(alpha = 0.4f), RoundedCornerShape(2.dp)))
-        Box(Modifier.fillMaxWidth(fraction).height(4.dp).background(if (enabled) c.accent else c.textDisabled, RoundedCornerShape(2.dp)))
+        val trackInactive = c.strokeStrong.copy(alpha = 0.4f)
+        val trackActive = if (enabled) c.accent else c.textDisabled
         Box(
-            Modifier.fillMaxWidth().height(20.dp),
+            Modifier
+                .fillMaxWidth()
+                .height(16.dp)
+                .drawBehind {
+                    val h = 4.dp.toPx()
+                    val y = (size.height - h) / 2f
+                    val r = androidx.compose.ui.geometry.CornerRadius(h / 2f, h / 2f)
+                    // Inset track ends inside the thumb's min radius (7 dp) so neither the inactive nor
+                    // active track ever pokes out past the left edge at 0% or the right edge at 100%.
+                    val inset = 2.dp.toPx()
+                    val half = 8.dp.toPx()
+                    val trackW = (size.width - 2f * inset).coerceAtLeast(0f)
+                    if (trackW > 0f) {
+                        drawRoundRect(trackInactive, Offset(inset, y), Size(trackW, h), r)
+                    }
+                    if (fraction > 0f && size.width > 2f * half) {
+                        val travel = (size.width - 2f * half).coerceAtLeast(0f)
+                        if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
+                            val cx = size.width - half - fraction * travel
+                            val activeW = (size.width - inset - cx).coerceAtLeast(0f)
+                            if (activeW > 0f) drawRoundRect(trackActive, Offset(cx, y), Size(activeW, h), r)
+                        } else {
+                            val cx = half + fraction * travel
+                            val activeW = (cx - inset).coerceAtLeast(0f)
+                            if (activeW > 0f) drawRoundRect(trackActive, Offset(inset, y), Size(activeW, h), r)
+                        }
+                    }
+                },
             contentAlignment = Alignment.CenterStart,
         ) {
             Box(
                 Modifier
-                    .offset { androidx.compose.ui.unit.IntOffset((fraction * (width - 20.dp.toPx())).roundToInt(), 0) }
-                    .size(20.dp),
+                    .offset { androidx.compose.ui.unit.IntOffset((fraction * (width - 16.dp.toPx()).coerceAtLeast(0f)).roundToInt(), 0) }
+                    .size(16.dp),
                 contentAlignment = Alignment.Center,
             ) { Box(Modifier.size(thumb).background(if (enabled) Color.White else c.textDisabled, CircleShape).hairBorder(if (c.dark) Color(0x33000000) else c.strokeStrong, CircleShape)) }
         }

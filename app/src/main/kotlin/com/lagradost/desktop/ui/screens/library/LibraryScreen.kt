@@ -59,6 +59,8 @@ import com.lagradost.desktop.ui.shell.TopBarHeight
 /** What the library shows: everything, or only films, only series, or only anime (the filter button in the toolbar) */
 internal enum class Kind(val label: String, val glyph: String) { All("All titles", Icons.Library), Movies("Movies", Icons.Video), Shows("TV shows", Icons.List), Anime("Anime", Icons.Star) }
 
+private val WeeklyGoalOptions = listOf(0, 1, 3, 5, 7, 10, 14, 21)
+
 @Composable
 private fun LibraryPlanner(tags: List<String>, tag: String?, onTag: (String?) -> Unit) {
     val prefs = remember { PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context) }
@@ -69,16 +71,17 @@ private fun LibraryPlanner(tags: List<String>, tag: String?, onTag: (String?) ->
             com.lagradost.desktop.stats.WatchLog.episodesThisWeek()
         }
     }
+    val tagOptions = remember(tags) { if (tags.isEmpty()) emptyList() else listOf("") + tags }
     androidx.compose.foundation.layout.FlowRow(
         Modifier.fillMaxWidth().padding(top = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        ComboBox(listOf(0, 1, 3, 5, 7, 10, 14, 21), goal,
+        ComboBox(WeeklyGoalOptions, goal,
             { if (it == 0) "Weekly goal" else com.lagradost.desktop.i18n.Tr.f("{0} episodes per week", it) },
             { goal = it; prefs.edit().putInt("weekly_episode_goal", it).apply() }, minWidth = 140.dp)
         if (goal > 0) FText(com.lagradost.desktop.i18n.Tr.f("{0} of {1} this week", done, goal),
             Modifier.padding(top = 8.dp), color = Fluent.colors.textSecondary)
-        if (tags.isNotEmpty()) ComboBox(listOf("") + tags, tag.orEmpty(), { it.ifEmpty { "All tags" } },
+        if (tagOptions.isNotEmpty()) ComboBox(tagOptions, tag.orEmpty(), { it.ifEmpty { "All tags" } },
             { onTag(it.ifEmpty { null }) }, minWidth = 120.dp)
         Button("Schedule", { Navigator.go(com.lagradost.desktop.core.Route.Schedule) }, kind = ButtonKind.Standard)
     }
@@ -200,11 +203,11 @@ fun LibraryScreen() {
     val tabCounts = remember(titles, kind) {
         if (kind == Kind.All) titles.orEmpty().map { it.items.size } else counts.value.perTab(kind)
     }
-    val kindTotal = tabCounts.sum()
-    // the page opened on Watching, empty ("Nothing here yet"), with every title under Plan to Watch: once per visit, when the list comes in, an empty
+    val kindTotal = remember(tabCounts) { tabCounts.sum() }
+    // the page opened on Watching, empty ("Nothing here yet"), with every title under Plan to Watch: once per provider visit, when the list comes in, an empty
     // tab gives way to the first one with titles (a tab picked by hand later stays picked, even when empty)
-    var autoPicked by remember { mutableStateOf(false) }
-    LaunchedEffect(titles) {
+    var autoPicked by remember(apiName) { mutableStateOf(false) }
+    LaunchedEffect(apiName, titles) {
         if (autoPicked || titles.isNullOrEmpty()) return@LaunchedEffect
         autoPicked = true
         if (items.isEmpty()) tabCounts.indexOfFirst { it > 0 }.takeIf { it >= 0 }?.let { vm.switchPage(it) }
@@ -249,7 +252,7 @@ fun LibraryScreen() {
                     }
                 },
                 header = {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "library-header", span = { GridItemSpan(maxLineSpan) }) {
                         Column(Modifier.padding(bottom = 0.dp)) {
                             // the service said it is down (AniList was switched off, MyAnimeList in maintenance): the list below is the one saved by the last good answer
                             apiName?.let { n -> com.lagradost.desktop.net.ServiceOutage.notes[n] }?.let { note ->

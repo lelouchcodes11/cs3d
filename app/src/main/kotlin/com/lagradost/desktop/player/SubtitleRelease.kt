@@ -16,15 +16,19 @@ object SubtitleRelease {
     private val cuts = setOf("imax", "extended", "unrated", "directors", "remastered", "theatrical")
     private val notGroups = setOf("x264", "x265", "h264", "h265", "hevc", "avc", "aac", "ac3", "dts", "mkv", "mp4", "srt", "vtt", "1080p", "720p", "2160p", "480p", "web", "dl")
 
+    private val nonAlnumRx = Regex("[^a-z0-9]+")
+    private val mediaExtRx = Regex("""\.(mkv|mp4|avi|ts|m3u8|mpd|webm|mov|srt|vtt|ass|ssa|sub)$""", RegexOption.IGNORE_CASE)
+    private val groupRx = Regex("""-([A-Za-z0-9]{3,15})\s*(?:\[[^\]]*\])?\s*$""")
+
     private fun tokens(text: String): List<String> =
-        text.lowercase().replace("web-dl", "webdl").split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        text.lowercase().replace("web-dl", "webdl").split(nonAlnumRx).filter { it.isNotEmpty() }
 
     private fun kindOf(t: List<String>): String? = kinds.firstOrNull { (_, words) -> t.any { it in words } }?.first
 
     /** The release group: the word after the last "-" of a scene name ("...x264-SPARKS" -> sparks), null when there is none */
     internal fun groupOf(text: String): String? {
-        val base = text.substringAfterLast('/').substringBefore('?').trim().replace(Regex("""\.(mkv|mp4|avi|ts|m3u8|mpd|webm|mov|srt|vtt|ass|ssa|sub)$""", RegexOption.IGNORE_CASE), "")
-        val g = Regex("""-([A-Za-z0-9]{3,15})\s*(?:\[[^\]]*\])?\s*$""").find(base)?.groupValues?.get(1)?.lowercase() ?: return null
+        val base = text.substringAfterLast('/').substringBefore('?').trim().replace(mediaExtRx, "")
+        val g = groupRx.find(base)?.groupValues?.get(1)?.lowercase() ?: return null
         return g.takeIf { it !in notGroups }
     }
 

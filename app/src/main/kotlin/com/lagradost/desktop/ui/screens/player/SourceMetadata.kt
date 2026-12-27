@@ -2,6 +2,7 @@ package com.lagradost.desktop.ui.screens.player
 
 import androidx.compose.runtime.Immutable
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.desktop.net.StreamPing
 import com.lagradost.desktop.torrent.TorrentEngine
 
 internal enum class ResolutionTier(val label: String, val rank: Int) {
@@ -32,6 +33,10 @@ internal enum class SpecBadgeKind {
     Extension,
     Size,
     Seeders,
+    Speed,
+    PingGood,
+    PingFair,
+    PingSlow,
     Caution,
 }
 
@@ -47,9 +52,12 @@ internal data class ParsedSource(
     val item: PlayerSession.SourceItem,
     val title: String,
     val host: String?,
+    val hostKey: String?,
     val extension: String?,
     val resolution: ResolutionTier?,
     val release: ReleaseType?,
+    val languages: List<String>,
+    val estimatedBitrate: String?,
     val badges: List<SpecBadge>,
     val searchHaystack: String,
 )
@@ -57,6 +65,7 @@ internal data class ParsedSource(
 @Immutable
 internal data class LiveMediaStats(
     val source: String? = null,
+    val pingMs: Int? = null,
     val videoCodec: String? = null,
     val resolution: String? = null,
     val fps: String? = null,
@@ -136,7 +145,7 @@ internal object SourceMetadata {
 
     private val whitespace = Regex("""\s+""")
 
-    fun parse(item: PlayerSession.SourceItem, defaultExtension: String?): ParsedSource {
+    fun parse(item: PlayerSession.SourceItem, defaultExtension: String?, durationMs: Long = 0L): ParsedSource {
         val link = item.link.first
         val text = buildString {
             append(item.name)
@@ -145,59 +154,64 @@ internal object SourceMetadata {
         }
         val title = item.name.lineSequence().firstOrNull()?.trim()?.ifBlank { null } ?: item.name.trim().ifBlank { "Source" }
         val host = link?.source?.trim()?.takeIf { it.isNotBlank() && !title.contains(it, ignoreCase = true) }
+        val hostKey = StreamPing.hostKey(link?.url)
         val extension = item.otherProvider ?: defaultExtension?.takeIf { it.isNotBlank() }
 
         val resolution = detectResolution(item.qualityValue, text)
-        val release = detectRelease(text)
+        val lower = text.lowercase()
+        val release = detectRelease(lower)
+        val matchedLanguages = ArrayList<String>(4)
+        val estimatedBitrate = formatEstimatedBitrate(item.sizeGb, durationMs)
 
         val badges = buildList {
             if (resolution != null) add(SpecBadge(resolution.label, SpecBadgeKind.Resolution))
             if (release != null) add(SpecBadge(release.label, SpecBadgeKind.Release))
 
-            // HDR
+            // HDR (fast substring guards skip regexes on the 90% SDR streams)
             when {
-                rxDv.containsMatchIn(text) -> add(SpecBadge("DV", SpecBadgeKind.Hdr))
-                rxHdr10Plus.containsMatchIn(text) -> add(SpecBadge("HDR10+", SpecBadgeKind.Hdr))
-                rxHdr.containsMatchIn(text) -> add(SpecBadge("HDR", SpecBadgeKind.Hdr))
+                ("dv" in lower || "dovi" in lower || "dolby" in lower) && rxDv.containsMatchIn(lower) -> add(SpecBadge("DV", SpecBadgeKind.Hdr))
+                "hdr10" in lower && rxHdr10Plus.containsMatchIn(lower) -> add(SpecBadge("HDR10+", SpecBadgeKind.Hdr))
+                "hdr" in lower && rxHdr.containsMatchIn(lower) -> add(SpecBadge("HDR", SpecBadgeKind.Hdr))
             }
 
             // Video codec
             when {
-                rxAv1.containsMatchIn(text) -> add(SpecBadge("AV1", SpecBadgeKind.Codec))
-                rxHevc.containsMatchIn(text) -> add(SpecBadge("HEVC", SpecBadgeKind.Codec))
-                rxAvc.containsMatchIn(text) -> add(SpecBadge("AVC", SpecBadgeKind.Codec))
+                "av1" in lower && rxAv1.containsMatchIn(lower) -> add(SpecBadge("AV1", SpecBadgeKind.Codec))
+                ("hevc" in lower || "265" in lower) && rxHevc.containsMatchIn(lower) -> add(SpecBadge("HEVC", SpecBadgeKind.Codec))
+                ("avc" in lower || "264" in lower) && rxAvc.containsMatchIn(lower) -> add(SpecBadge("AVC", SpecBadgeKind.Codec))
             }
-            if (rx10Bit.containsMatchIn(text)) add(SpecBadge("10-bit", SpecBadgeKind.Codec))
+            if ("10" in lower && "bit" in lower && rx10Bit.containsMatchIn(lower)) add(SpecBadge("10-bit", SpecBadgeKind.Codec))
 
             // Audio codec + channels
             when {
-                rxAtmos.containsMatchIn(text) -> add(SpecBadge("Atmos", SpecBadgeKind.Audio))
-                rxTrueHd.containsMatchIn(text) -> add(SpecBadge("TrueHD", SpecBadgeKind.Audio))
-                rxDtsHd.containsMatchIn(text) -> add(SpecBadge("DTS-HD", SpecBadgeKind.Audio))
-                rxDts.containsMatchIn(text) -> add(SpecBadge("DTS", SpecBadgeKind.Audio))
-                rxDdp.containsMatchIn(text) -> add(SpecBadge("DDP", SpecBadgeKind.Audio))
-                rxAc3.containsMatchIn(text) -> add(SpecBadge("AC3", SpecBadgeKind.Audio))
-                rxFlac.containsMatchIn(text) -> add(SpecBadge("FLAC", SpecBadgeKind.Audio))
-                rxOpus.containsMatchIn(text) -> add(SpecBadge("Opus", SpecBadgeKind.Audio))
-                rxAac.containsMatchIn(text) -> add(SpecBadge("AAC", SpecBadgeKind.Audio))
+                "atmos" in lower && rxAtmos.containsMatchIn(lower) -> add(SpecBadge("Atmos", SpecBadgeKind.Audio))
+                "truehd" in lower && rxTrueHd.containsMatchIn(lower) -> add(SpecBadge("TrueHD", SpecBadgeKind.Audio))
+                "dts" in lower && rxDtsHd.containsMatchIn(lower) -> add(SpecBadge("DTS-HD", SpecBadgeKind.Audio))
+                "dts" in lower && rxDts.containsMatchIn(lower) -> add(SpecBadge("DTS", SpecBadgeKind.Audio))
+                ("dd" in lower || "ac" in lower) && rxDdp.containsMatchIn(lower) -> add(SpecBadge("DDP", SpecBadgeKind.Audio))
+                ("ac" in lower || "dd5" in lower) && rxAc3.containsMatchIn(lower) -> add(SpecBadge("AC3", SpecBadgeKind.Audio))
+                "flac" in lower && rxFlac.containsMatchIn(lower) -> add(SpecBadge("FLAC", SpecBadgeKind.Audio))
+                "opus" in lower && rxOpus.containsMatchIn(lower) -> add(SpecBadge("Opus", SpecBadgeKind.Audio))
+                "aac" in lower && rxAac.containsMatchIn(lower) -> add(SpecBadge("AAC", SpecBadgeKind.Audio))
             }
             when {
-                rx71.containsMatchIn(text) -> add(SpecBadge("7.1", SpecBadgeKind.Audio))
-                rx51.containsMatchIn(text) -> add(SpecBadge("5.1", SpecBadgeKind.Audio))
+                "7.1" in lower && rx71.containsMatchIn(lower) -> add(SpecBadge("7.1", SpecBadgeKind.Audio))
+                "5.1" in lower && rx51.containsMatchIn(lower) -> add(SpecBadge("5.1", SpecBadgeKind.Audio))
             }
 
-            // Languages (capped at 3 so cards remain compact)
-            var langCount = 0
+            // Languages (all tracked for smart selector; badges capped at 3 so cards remain compact)
             for ((rx, label) in languagePatterns) {
-                if (langCount >= 3) break
-                if (rx.containsMatchIn(text)) {
-                    add(SpecBadge(label, SpecBadgeKind.Language))
-                    langCount++
+                if (rx.containsMatchIn(lower)) {
+                    matchedLanguages.add(label)
+                    if (matchedLanguages.size <= 3) add(SpecBadge(label, SpecBadgeKind.Language))
                 }
             }
 
-            // Size & seeders
+            // Size, estimated bitrate & seeders
             item.sizeGb?.let { add(SpecBadge(formatSize(it), SpecBadgeKind.Size)) }
+            estimatedBitrate?.let {
+                add(SpecBadge(it, SpecBadgeKind.Speed, tooltip = "Estimated bitrate from file size and runtime"))
+            }
             item.seeders?.let { add(SpecBadge("$it seeds", SpecBadgeKind.Seeders)) }
 
             // Transport / container
@@ -229,6 +243,7 @@ internal object SourceMetadata {
             append(link?.source.orEmpty()).append(' ')
             append(link?.url.orEmpty()).append(' ')
             append(extension.orEmpty()).append(' ')
+            matchedLanguages.forEach { append(it).append(' ') }
             badges.forEach { append(it.label).append(' ') }
             if (item.nonSeekable) append("not seekable non-seekable ")
         }.lowercase()
@@ -237,12 +252,39 @@ internal object SourceMetadata {
             item = item,
             title = title,
             host = host,
+            hostKey = hostKey,
             extension = extension,
             resolution = resolution,
             release = release,
+            languages = matchedLanguages,
+            estimatedBitrate = estimatedBitrate,
             badges = badges,
             searchHaystack = haystack,
         )
+    }
+
+    fun pingBadge(result: StreamPing.Result?): SpecBadge? = when (result) {
+        null -> null
+        is StreamPing.Result.Ok -> {
+            val kind = when (StreamPing.tierOf(result)) {
+                StreamPing.SpeedTier.Good -> SpecBadgeKind.PingGood
+                StreamPing.SpeedTier.Fair -> SpecBadgeKind.PingFair
+                StreamPing.SpeedTier.Slow, StreamPing.SpeedTier.Unreachable -> SpecBadgeKind.PingSlow
+            }
+            SpecBadge(StreamPing.format(result), kind, tooltip = "Server TCP connect latency")
+        }
+        StreamPing.Result.Unreachable -> SpecBadge(
+            StreamPing.format(result),
+            SpecBadgeKind.PingSlow,
+            tooltip = "Server did not answer TCP ping within timeout",
+        )
+    }
+
+    fun formatEstimatedBitrate(sizeGb: Double?, durationMs: Long): String? {
+        val gb = sizeGb?.takeIf { it > 0.0 } ?: return null
+        if (durationMs < 60_000L) return null
+        val bps = (gb * 8.0 * 1_073_741_824.0) / (durationMs / 1000.0)
+        return formatBitrate(bps)?.let { "~$it" }
     }
 
     fun detectResolution(qualityValue: Int, text: String): ResolutionTier? {
@@ -261,14 +303,17 @@ internal object SourceMetadata {
         }
     }
 
-    fun detectRelease(text: String): ReleaseType? = when {
-        rxRemux.containsMatchIn(text) -> ReleaseType.Remux
-        rxBluRay.containsMatchIn(text) -> ReleaseType.BluRay
-        rxWebDl.containsMatchIn(text) -> ReleaseType.WebDl
-        rxWebRip.containsMatchIn(text) -> ReleaseType.WebRip
-        rxHdtv.containsMatchIn(text) -> ReleaseType.Hdtv
-        rxCam.containsMatchIn(text) -> ReleaseType.Cam
-        else -> null
+    fun detectRelease(text: String): ReleaseType? {
+        val low = text.lowercase()
+        return when {
+            "remux" in low && rxRemux.containsMatchIn(low) -> ReleaseType.Remux
+            ("blu" in low || "bdrip" in low || "brrip" in low || "bdremux" in low) && rxBluRay.containsMatchIn(low) -> ReleaseType.BluRay
+            "web" in low && rxWebDl.containsMatchIn(low) -> ReleaseType.WebDl
+            "web" in low && rxWebRip.containsMatchIn(low) -> ReleaseType.WebRip
+            "hdtv" in low && rxHdtv.containsMatchIn(low) -> ReleaseType.Hdtv
+            ("cam" in low || "ts" in low || "telesync" in low) && rxCam.containsMatchIn(low) -> ReleaseType.Cam
+            else -> null
+        }
     }
 
     fun filter(

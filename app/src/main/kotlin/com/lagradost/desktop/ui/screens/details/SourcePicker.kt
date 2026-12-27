@@ -208,6 +208,13 @@ private fun SourcePickerBody(links: List<ExtractorLink>, onPick: (Int) -> Unit) 
                 { if (TorrentEngine.isTorrent(it.link)) 1 else 0 }, { -TorrentEngine.seedTier(it.link) },
                 { if (smoothSources && it.heavy) 1 else 0 }, { -it.link.quality }, { -(it.seeders ?: 0) },
             ))
+            LastSource.Sort.Ping -> rows.sortedBy {
+                when (val p = com.lagradost.desktop.net.StreamPing.cached(it.link.url)) {
+                    is com.lagradost.desktop.net.StreamPing.Result.Ok -> p.ms
+                    null -> Int.MAX_VALUE - 1
+                    com.lagradost.desktop.net.StreamPing.Result.Unreachable -> Int.MAX_VALUE
+                }
+            }
             LastSource.Sort.Quality -> rows.sortedByDescending { it.link.quality }
             LastSource.Sort.Size -> rows.sortedByDescending { it.sizeGb ?: -1.0 }
             LastSource.Sort.Seeders -> rows.sortedByDescending { it.seeders ?: -1 }
@@ -223,6 +230,7 @@ private fun SourcePickerBody(links: List<ExtractorLink>, onPick: (Int) -> Unit) 
         )
         Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             LastSource.Sort.entries.forEach { m ->
+                if (m == LastSource.Sort.Ping) return@forEach
                 if (m == LastSource.Sort.Size && !hasSizes) return@forEach
                 if (m == LastSource.Sort.Seeders && !hasSeeders) return@forEach
                 Chip(m.label, sort == m, { sort = m; LastSource.sort = m })

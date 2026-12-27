@@ -39,15 +39,22 @@ object StremioStreams {
         (trackers + com.lagradost.desktop.torrent.TorrentEngine.trackers).distinct().forEach { append("&tr=").append(StremioClient.enc(it)) }
     }
 
+    private val rx2160 = Regex("""2160p|\b4k\b|\buhd\b""")
+    private val rx1440 = Regex("""1440p|\b2k\b""")
+    private val rx1080 = Regex("""1080p|\bfhd\b|full ?hd""")
+    private val rx720 = Regex("""720p|\bhd\b""")
+    private val rx480 = Regex("""480p|\bsd\b""")
+    private val rx360 = Regex("""360p""")
+
     fun qualityOf(text: String): Int {
         val t = text.lowercase()
         return when {
-            Regex("2160p|\\b4k\\b|\\buhd\\b").containsMatchIn(t) -> 2160
-            Regex("1440p|\\b2k\\b").containsMatchIn(t) -> 1440
-            Regex("1080p|\\bfhd\\b|full ?hd").containsMatchIn(t) -> 1080
-            Regex("720p|\\bhd\\b").containsMatchIn(t) -> 720
-            Regex("480p|\\bsd\\b").containsMatchIn(t) -> 480
-            Regex("360p").containsMatchIn(t) -> 360
+            rx2160.containsMatchIn(t) -> 2160
+            rx1440.containsMatchIn(t) -> 1440
+            rx1080.containsMatchIn(t) -> 1080
+            rx720.containsMatchIn(t) -> 720
+            rx480.containsMatchIn(t) -> 480
+            rx360.containsMatchIn(t) -> 360
             else -> 0
         }
     }

@@ -153,6 +153,19 @@ private val blankCursor = PointerIcon(
     Toolkit.getDefaultToolkit().createCustomCursor(BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB), Point(0, 0), "blank"),
 )
 
+private val PipBottomScrim = Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000)))
+private val PipTopScrim = Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))
+private val PlayerTopScrimModern = Brush.verticalGradient(
+    0f to Color(0xB8000000), 0.3f to Color(0x85000000), 0.62f to Color(0x33000000), 0.85f to Color(0x0F000000), 1f to Color.Transparent,
+)
+private val PlayerTopScrimClassic = Brush.verticalGradient(
+    0f to Color(0xE6000000), 0.3f to Color(0xC0000000), 0.62f to Color(0x66000000), 0.85f to Color(0x1A000000), 1f to Color.Transparent,
+)
+private val PlayerBottomScrimModern = Brush.verticalGradient(
+    0f to Color.Transparent, 0.15f to Color(0x0F000000), 0.38f to Color(0x4D000000), 0.7f to Color(0x9E000000), 1f to Color(0xE0000000),
+)
+private val PlayerBottomScrimClassic = Brush.verticalGradient(listOf(Color(0xE6000000), Color(0xE6000000)))
+
 internal fun hasPlayerModalDialog(): Boolean =
     com.lagradost.desktop.ui.fluent.Overlays.dialogs.isNotEmpty() ||
         com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty() ||
@@ -1438,7 +1451,7 @@ internal fun PipControlsOverlay(
         Box(Modifier.fillMaxSize()) {
             PipHeaderBar(titleText, bar, onBackToApp, onClose, Modifier.align(Alignment.TopStart), onHeaderCompose)
             PipTransportRow(showsPause, onSeekBy, onTogglePlay, Modifier.align(Alignment.Center), onTransportCompose)
-            Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000)))).padding(horizontal = 12.dp, vertical = 6.dp)) {
+            Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().background(PipBottomScrim).padding(horizontal = 12.dp, vertical = 6.dp)) {
                 PipProgressBar(positionMs, durationMs, Modifier.fillMaxWidth(), onProgressCompose, onProgressDraw)
                 PipTimeText(stateKey, positionMs, durationMs, onTimeCompose)
             }
@@ -1458,7 +1471,7 @@ private fun PipHeaderBar(
     if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     Row(
         modifier.fillMaxWidth().height(bar + 10.dp)
-            .background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))).padding(start = 12.dp, top = 2.dp),
+            .background(PipTopScrim).padding(start = 12.dp, top = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FText(titleText, Modifier.weight(1f), style = Fluent.type.caption, color = Color(0xE6FFFFFF), maxLines = 1)
@@ -2230,7 +2243,7 @@ private fun PlayerChrome(
         // top: back, title, what plays
         Box(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
-                .background(Brush.verticalGradient(0f to Color(if (modern) 0xB8000000 else 0xE6000000), 0.3f to Color(if (modern) 0x85000000 else 0xC0000000), 0.62f to Color(if (modern) 0x33000000 else 0x66000000), 0.85f to Color(if (modern) 0x0F000000 else 0x1A000000), 1f to Color.Transparent))
+                .background(if (modern) PlayerTopScrimModern else PlayerTopScrimClassic)
                 .padding(start = 20.dp, end = 20.dp + com.lagradost.desktop.ui.shell.captionInset, top = 16.dp, bottom = 64.dp),
         ) {
             Row(Modifier.fillMaxWidth().consumeOverlayPointer().onGloballyPositioned { onTop(it.boundsInRoot()) }, verticalAlignment = Alignment.CenterVertically) {
@@ -2258,7 +2271,7 @@ private fun PlayerChrome(
         // bottom: seek bar and buttons
         Box(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .background(if (modern) Brush.verticalGradient(0f to Color.Transparent, 0.15f to Color(0x0F000000), 0.38f to Color(0x4D000000), 0.7f to Color(0x9E000000), 1f to Color(0xE0000000)) else Brush.verticalGradient(listOf(Color(0xE6000000), Color(0xE6000000))))
+                .background(if (modern) PlayerBottomScrimModern else PlayerBottomScrimClassic)
                 .padding(top = if (modern) 110.dp else 0.dp),
             contentAlignment = Alignment.BottomCenter,
         ) {
@@ -2692,7 +2705,7 @@ internal fun VolumeControl(s: PlayerSession) {
     var dragging by remember { mutableStateOf(false) }
     var focused by remember { mutableStateOf(false) }
     val open = hovered || dragging || (focused && InputMode.keyboard)
-    val w by androidx.compose.animation.core.animateDpAsState(if (open) 104.dp else 0.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(180))
+    val w by androidx.compose.animation.core.animateDpAsState(if (open) 108.dp else 0.dp, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(180))
     Row(
         Modifier.hoverable(source)
             .onFocusChanged { focused = it.hasFocus }
@@ -2702,7 +2715,7 @@ internal fun VolumeControl(s: PlayerSession) {
     ) {
         IconButton(if (s.muted || s.volume == 0) Icons.Mute else Icons.Volume, { s.toggleMute() }, tooltip = "Mute (M) · wheel: volume", size = 40.dp, iconSize = 18.dp, tint = Color.White)
         Box(Modifier.width(w).clipToBounds()) {
-            Row(Modifier.width(104.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.width(108.dp), verticalAlignment = Alignment.CenterVertically) {
                 val value = if (s.muted) 0f else s.volume.toFloat()
                 Slider(
                     value = value, onValueChange = { dragging = true; s.changeVolume(it.toInt()) },

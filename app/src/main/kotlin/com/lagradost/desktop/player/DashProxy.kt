@@ -92,19 +92,23 @@ object DashProxy {
         return resolved.substring(0, lastSlash + 1) to resolved.substring(lastSlash + 1)
     }
 
+    private val PERIOD_OPEN = Regex("<Period\\b")
+    private val URL_SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+    private val SAFE_NAME_CHARS = Regex("[^A-Za-z0-9._-]")
+
     private fun normalize(entry: Entry, bytes: ByteArray): ByteArray {
         val raw = String(bytes, Charsets.UTF_8)
         // a live manifest split by ad markers into several Periods: ffmpeg reads only the first one (the same piece played again and again)
         val text = DashPeriods.merge(raw)
         if (text !== raw && !entry.periodsMerged) {
             entry.periodsMerged = true
-            Log.i(TAG, "live manifest: ${Regex("<Period\\b").findAll(raw).count()} periods (ad markers) given to the player as one")
+            Log.i(TAG, "live manifest: ${PERIOD_OPEN.findAll(raw).count()} periods (ad markers) given to the player as one")
         }
         // Validate every <BaseURL> and absolute <SegmentTemplate> URL in the manifest before handing it to the player or routing through this proxy
         for (b in BASE_URL.findAll(text)) {
             val rawBase = b.groupValues[2].trim().replace("&amp;", "&")
             if (rawBase.isEmpty()) continue
-            val resolved = if (rawBase.startsWith("//") || !Regex("^[A-Za-z][A-Za-z0-9+.-]*:").containsMatchIn(rawBase)) {
+            val resolved = if (rawBase.startsWith("//") || !URL_SCHEME.containsMatchIn(rawBase)) {
                 entry.baseDir.toHttpUrlOrNull()?.resolve(rawBase)?.toString() ?: rawBase
             } else rawBase
             PrivateNetworkHttp.requireAllowedHttpUrl(resolved)
@@ -1217,7 +1221,7 @@ object DashProxy {
         syncResourceBudget()
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
-        val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "manifest.mpd" }
+        val name = url.substringBefore('?').substringAfterLast('/').replace(SAFE_NAME_CHARS, "_").takeLast(80).ifEmpty { "manifest.mpd" }
         val keyMap = buildMap<String, ByteArray> {
             for ((kid, keyHex) in clearKeys) {
                 val keyBytes = CencDecryptor.hexToBytes(keyHex) ?: continue

@@ -309,18 +309,68 @@ private fun MenuChip(text: String, selected: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun QualityPage(s: PlayerSession) {
-    val video = s.videoTracks().sortedByDescending { it.height ?: 0 }
+    LaunchedEffect(s.sourcesVersion) { s.refreshSourcePings(forceRefresh = false) }
+    val video = remember(s.listsVersion) { s.videoTracks().sortedByDescending { it.height ?: 0 } }
     // keyed on what plays: a quality changed by the player (one step down while buffering) moves the check mark, and the old row can be picked again
     var pick by remember(s.currentVideo()?.id, video.size) { mutableStateOf(video.indexOfFirst { it.id == s.currentVideo()?.id }) }
-    if (video.isEmpty()) { Note(s.resolution?.let { "$it, the only quality of this source" } ?: "The only quality of this source"); return }
-    ChoicePage(video.mapIndexed { i, t -> tier(t.width, t.height) ?: t.label ?: "${i + 1}" }, pick, details = video.map { t -> if (t.width != null && t.height != null) "${t.width}×${t.height}" else null }) {
-        if (it != pick) { pick = it; s.selectVideo(video[it]) }
+    val smartTiers = rememberSmartQualityOptions(s)
+    val currentTier = remember(s.sourcesVersion) {
+        s.sources().firstOrNull { it.current }?.let { SourceMetadata.parse(it, s.titleResponse?.apiName).resolution }
+    }
+    Column(Modifier.verticalScrollIfNeeded()) {
+        if (video.isNotEmpty()) {
+            SectionLabel("Current stream")
+            video.forEachIndexed { i, t ->
+                CheckRow(
+                    tier(t.width, t.height) ?: t.label ?: "${i + 1}",
+                    i == pick,
+                    detail = if (t.width != null && t.height != null) "${t.width}×${t.height}" else null,
+                ) { if (i != pick) { pick = i; s.selectVideo(t) } }
+            }
+        }
+        if (smartTiers.size > 1 || (video.isEmpty() && smartTiers.isNotEmpty())) {
+            SectionLabel("Switch server quality")
+            smartTiers.forEach { opt ->
+                val detail = buildSmartTierDetail(opt)
+                CheckRow(opt.tier.label, opt.tier == currentTier, detail = detail) {
+                    s.switchToBestQuality(opt.tier)
+                }
+            }
+            Note("Picks the fastest matching server in your preferred language.")
+        } else if (video.isEmpty()) {
+            Note(s.resolution?.let { "$it, the only quality of this source" } ?: "The only quality of this source")
+        }
     }
 }
 
 @Composable
+private fun rememberSmartQualityOptions(s: PlayerSession): List<QualityTierOption> {
+    val pings = s.sourcePings
+    val sources = remember(s.sourcesVersion) { s.sources() }
+    val defaultExt = s.titleResponse?.apiName
+    val parsed = remember(sources, defaultExt) { sources.map { SourceMetadata.parse(it, defaultExt) } }
+    val preferredLang = s.preferredStreamLanguage()
+    val preferredWords = remember {
+        com.lagradost.desktop.net.LastSource.preferredWords
+            .split(',', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+    val smooth = Appearance.smoothSources
+    return remember(parsed, pings, preferredLang, preferredWords, smooth) {
+        SourceSelector.qualityOptions(parsed, pings, preferredLang, preferredWords, smooth)
+    }
+}
+
+private fun buildSmartTierDetail(opt: QualityTierOption): String = listOfNotNull(
+    "${opt.count} ${if (opt.count == 1) "source" else "sources"}",
+    opt.bestPingMs?.let { "$it ms" },
+    if (opt.matchesPreferredLanguage) "Preferred language" else null,
+).joinToString(" · ")
+
+@Composable
 private fun AudioPage(s: PlayerSession) {
-    val audio = s.audioTracks()
+    val audio = remember(s.listsVersion) { s.audioTracks() }
     var pick by remember(s.currentAudio()?.id, audio.size) { mutableStateOf(audio.indexOfFirst { it.id == s.currentAudio()?.id }) }
     if (audio.isEmpty()) { Note("No audio track"); return }
     ChoicePage(audio.mapIndexed { i, t -> audioLabel(t, i, audio) }, pick) { if (it != pick) { pick = it; s.selectAudio(audio[it]) } }
@@ -329,15 +379,28 @@ private fun AudioPage(s: PlayerSession) {
 /** The audio tracks and the picture qualities of the video in one page: what a viewer means by "tracks" */
 @Composable
 private fun TracksPage(s: PlayerSession) {
-    val audio = s.audioTracks()
+    LaunchedEffect(s.sourcesVersion) { s.refreshSourcePings(forceRefresh = false) }
+    val audio = remember(s.listsVersion) { s.audioTracks() }
     var audioPick by remember(s.currentAudio()?.id, audio.size) { mutableStateOf(audio.indexOfFirst { it.id == s.currentAudio()?.id }) }
-    val video = s.videoTracks().sortedByDescending { it.height ?: 0 }
+    val video = remember(s.listsVersion) { s.videoTracks().sortedByDescending { it.height ?: 0 } }
     var videoPick by remember(s.currentVideo()?.id, video.size) { mutableStateOf(video.indexOfFirst { it.id == s.currentVideo()?.id }) }
+    val smartTiers = rememberSmartQualityOptions(s)
+    val currentTier = remember(s.sourcesVersion) {
+        s.sources().firstOrNull { it.current }?.let { SourceMetadata.parse(it, s.titleResponse?.apiName).resolution }
+    }
     Column(Modifier.verticalScrollIfNeeded()) {
         SectionLabel("Video")
-        if (video.isEmpty()) Note(s.resolution?.let { "$it, the only quality of this source" } ?: "The only quality of this source")
+        if (video.isEmpty() && smartTiers.isEmpty()) Note(s.resolution?.let { "$it, the only quality of this source" } ?: "The only quality of this source")
         video.forEachIndexed { i, t ->
             CheckRow(tier(t.width, t.height) ?: t.label ?: "${i + 1}", i == videoPick, detail = if (t.width != null && t.height != null) "${t.width}×${t.height}" else null) { if (i != videoPick) { videoPick = i; s.selectVideo(t) } }
+        }
+        if (smartTiers.size > 1 || (video.isEmpty() && smartTiers.isNotEmpty())) {
+            SectionLabel("Switch server quality")
+            smartTiers.forEach { opt ->
+                CheckRow(opt.tier.label, opt.tier == currentTier, detail = buildSmartTierDetail(opt)) {
+                    s.switchToBestQuality(opt.tier)
+                }
+            }
         }
         SectionLabel("Audio")
         if (audio.isEmpty()) Note("No audio track")

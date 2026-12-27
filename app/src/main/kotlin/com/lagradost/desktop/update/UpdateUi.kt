@@ -57,7 +57,7 @@ import com.lagradost.desktop.ui.fluent.tabletVerticalScroll as verticalScroll
  * ready, a failed download with its retry), and the window with a release's notes. The Settings > Updates page has its own cards ([updateCards]).
  */
 object UpdateUi {
-    private fun megabytes(bytes: Long) = "%.0f MB".format(bytes / 1_048_576.0)
+    private fun formatSize(bytes: Long) = UpdateCheck.formatSize(bytes)
 
     /** The release the banner is about, or null when there is nothing to say */
     private fun bannerRelease(): UpdateCheck.Release? {
@@ -103,7 +103,9 @@ object UpdateUi {
         val status = UpdateCheck.status
         val shape = RoundedCornerShape(FluentShapes.card)
         val downloading = status as? UpdateCheck.Status.Downloading
-        val ready = status is UpdateCheck.Status.Ready
+        val readyStatus = status as? UpdateCheck.Status.Ready
+        val ready = readyStatus != null
+        val isPatch = downloading?.isPatch ?: readyStatus?.isPatch ?: UpdateCheck.canPatch(release)
         val error = UpdateCheck.downloadError.takeIf { status is UpdateCheck.Status.Available }
         val progress = downloading?.takeIf { it.total > 0 }?.let { (it.done.toFloat() / it.total).coerceIn(0f, 1f) }
         val accent = c.accent
@@ -127,15 +129,23 @@ object UpdateUi {
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 FText(
-                    "CloudStream ${release.label}" + (if (release.prerelease) " (pre-release)" else "") + (size?.let { " · ${megabytes(it)}" } ?: ""),
+                    "CloudStream ${release.label}" +
+                        (if (release.prerelease) " (pre-release)" else "") +
+                        (if (isPatch) " · Quick patch" else "") +
+                        (size?.let { " · ${formatSize(it)}" } ?: ""),
                     style = Fluent.type.bodyStrong, maxLines = 1,
                 )
                 FText(
                     when {
                         error != null -> "Could not download: $error"
-                        downloading != null -> if (progress != null) "Downloading… ${(progress * 100).toInt()} %" else "Downloading… ${megabytes(downloading.done)}"
-                        ready -> "Downloaded and checked. Restart to finish: your settings, accounts and extensions stay."
-                        canInstall -> "A new version is available. You have ${UpdateCheck.currentVersion}."
+                        downloading != null -> {
+                            val verb = if (downloading.resumed) "Resuming" else if (downloading.isPatch) "Downloading patch" else "Downloading"
+                            if (progress != null) "$verb… ${(progress * 100).toInt()} %" else "$verb… ${formatSize(downloading.done)}"
+                        }
+                        ready -> if (isPatch) "Quick patch downloaded and verified. Restart to apply in seconds: your data stays."
+                        else "Downloaded and checked. Restart to finish: your settings, accounts and extensions stay."
+                        canInstall -> if (isPatch) "A lightweight patch is ready to install. You have ${UpdateCheck.currentVersion}."
+                        else "A new version is available. You have ${UpdateCheck.currentVersion}."
                         else -> "A new version is available. Get it from the release page."
                     },
                     style = Fluent.type.caption, color = if (error != null) c.critical else c.textSecondary, maxLines = 2,
@@ -144,7 +154,7 @@ object UpdateUi {
             if (release.notes.isNotBlank()) IconButton(Icons.Info, { showNotes(release) }, tooltip = "Release notes", size = 36.dp, iconSize = 16.dp)
             when {
                 downloading != null -> Button("Cancel", { UpdateCheck.cancelDownload() }, kind = ButtonKind.Subtle)
-                ready -> Button("Restart & update", { (UpdateCheck.status as? UpdateCheck.Status.Ready)?.let { UpdateCheck.install(it.release, it.file) } }, kind = ButtonKind.Accent)
+                readyStatus != null -> Button("Restart & update", { UpdateCheck.install(readyStatus.release, readyStatus.file, readyStatus.isPatch) }, kind = ButtonKind.Accent)
                 error != null -> Button("Retry", { UpdateCheck.startUpdate(release) }, kind = ButtonKind.Accent)
                 canInstall -> Button("Update", { UpdateCheck.startUpdate(release) }, kind = ButtonKind.Accent)
                 else -> Button("Download", { UpdateCheck.downloadInBrowser(release) }, kind = ButtonKind.Accent)

@@ -188,9 +188,11 @@ object Tr {
 
         internal fun cacheSize(): Int = synchronized(cache) { cache.size }
 
-        internal fun isCached(key: String): Boolean = synchronized(cache) { cache.containsKey(key) }
+        internal fun isCached(key: String): Boolean = exact.containsKey(key) || synchronized(cache) { cache.containsKey(key) }
 
         fun translate(text: String): String {
+            // Exact static dictionary hits are immutable after load: avoid synchronized LRU lock on ~90% of UI labels
+            exact[text]?.let { return it }
             cacheGet(text)?.let { return it }
             val out = lookup(text, 0, 0)
             cachePut(text, out)
@@ -296,7 +298,9 @@ object Tr {
             /** The catalog of [language] from `i18n/strings.tsv` (null: that language has no column) */
             fun load(language: String): Catalog? {
                 val stream = Tr::class.java.classLoader.getResourceAsStream("i18n/strings.tsv") ?: return null
-                val catalog = stream.use { parse(language, it.readBytes().toString(Charsets.UTF_8)) }
+                val catalog = stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    parseLines(language, reader.lineSequence())
+                }
                 return catalog.takeIf { it.exact.isNotEmpty() || it.templates.isNotEmpty() }
             }
 
@@ -304,12 +308,14 @@ object Tr {
              * The table of all languages: the first line is `en`, a tab and the language codes ("en	ar	tr"), every other line the English text and its
              * translation in each language (a tab between, an empty cell = not translated yet); `#` starts a comment; `\n`, `\t` and `\\` are escapes
              */
-            fun parse(language: String, text: String): Catalog {
-                val exact = HashMap<String, String>()
-                val rawTemplates = ArrayList<Template>()
-                val values = HashMap<String, List<Part>>()
+            fun parse(language: String, text: String): Catalog = parseLines(language, text.lineSequence())
+
+            private fun parseLines(language: String, lines: Sequence<String>): Catalog {
+                val exact = HashMap<String, String>(2048)
+                val rawTemplates = ArrayList<Template>(128)
+                val values = HashMap<String, List<Part>>(128)
                 var column = -1
-                for (raw in text.lineSequence()) {
+                for (raw in lines) {
                     val line = raw.trimEnd('\r')
                     if (line.isBlank() || line.startsWith("#")) continue
                     if (column < 0) {

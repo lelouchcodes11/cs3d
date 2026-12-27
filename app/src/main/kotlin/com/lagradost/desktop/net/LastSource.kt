@@ -31,7 +31,7 @@ object LastSource {
         get() = runCatching { prefs.getBoolean(KEY_ENABLED, true) }.getOrDefault(true)
         set(v) { runCatching { prefs.edit().putBoolean(KEY_ENABLED, v).apply() } }
 
-    enum class Sort(val label: String) { Best("Best"), Quality("Quality"), Size("Size"), Seeders("Seeders") }
+    enum class Sort(val label: String) { Best("Best"), Ping("Ping"), Quality("Quality"), Size("Size"), Seeders("Seeders") }
 
     /** How the sources list is ordered (the automatic choice always uses the profile order) */
     var sort: Sort
@@ -39,11 +39,12 @@ object LastSource {
         set(v) { runCatching { prefs.edit().putString("desktop_source_sort", v.name).apply() } }
 
     private val noise = Regex("""(\d+(?:[.,]\d+)?\s*(?:gb|mb)|s\d{1,2}\s*e\d{1,3}|\be\d{1,3}\b|episode\s*\d+|\d{3,4}p|[\[\](){}|•·:_-])""", RegexOption.IGNORE_CASE)
+    private val multiSpace = Regex("""\s+""")
 
     /** The same for the same kind of source in every episode */
     fun key(link: ExtractorLink?): String {
         link ?: return ""
-        val name = noise.replace(link.name, " ").lowercase().replace(Regex("""\s+"""), " ").trim()
+        val name = multiSpace.replace(noise.replace(link.name, " ").lowercase(), " ").trim()
         return link.source.lowercase().trim() + "|" + name
     }
 

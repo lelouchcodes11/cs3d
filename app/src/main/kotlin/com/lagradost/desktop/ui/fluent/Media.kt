@@ -125,6 +125,9 @@ fun SearchResponse.watchedFraction(): Float? {
 
 private val CardInfoScrim = Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color(0xB3000000))
 private val OverlayBadgeShape = RoundedCornerShape(8.dp)
+private val OverlayBadgeBg = Color(0x99000000)
+private val CardEdgeNormal = Color(0x1AFFFFFF)
+private val CardEdgeHover = Color(0x47FFFFFF)
 private val StaticZeroFloat: State<Float> = androidx.compose.runtime.mutableFloatStateOf(0f)
 private val StaticOneFloat: State<Float> = androidx.compose.runtime.mutableFloatStateOf(1f)
 
@@ -181,8 +184,14 @@ private fun PosterArtwork(item: SearchResponse, modifier: Modifier, scale: Conte
             }
         }
         val shown = if (failed) stand else item.posterUrl
+        val handleSize = remember(item.posterUrl) {
+            { w: Int, h: Int -> loaded = true; if (h > 0) picRatio = w.toFloat() / h }
+        }
+        val handleError = remember(item.posterUrl) {
+            { if (!failed) failed = true }
+        }
         if (shown != null) RemoteImage(shown, if (failed) null else item.posterHeaders, item.name, Modifier.fillMaxSize(), if (whole) ContentScale.Fit else scale,
-            onSize = { w, h -> loaded = true; if (h > 0) picRatio = w.toFloat() / h }, onError = { if (!failed) failed = true })
+            onSize = handleSize, onError = handleError)
     }
 }
 
@@ -218,7 +227,8 @@ fun PosterCard(
     val shadowsAllowed = !Appearance.light && fluentShadowsAllowed()
     val hasLightShadow = !c.dark && shadowsAllowed
     // a flat hairline gives the poster an edge on the black page (brighter under the pointer)
-    val edge = Color.White.copy(alpha = if (hovered) 0.28f else 0.1f)
+    val edge = if (hovered) CardEdgeHover else CardEdgeNormal
+    val watched = item.watchedFraction()
     // the list a title is on is read only while the pointer is on it (a database read per card otherwise)
     // only a title of an extension can be put on the library here (an AniList entry is already on a list, a TMDB title belongs to no extension)
     val owned = (hovered || showInfo) && remember(item.apiName, item.url, item is com.lagradost.desktop.tmdb.TmdbCard) {
@@ -286,9 +296,9 @@ fun PosterCard(
                 }
                 episodeCount(item)?.let { n ->
                     // it fades as the play / add buttons come up in the same corner (half of "6 eps" showed beside the play button)
-                    if (!flat || !hovered) Box(Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (item.watchedFraction() != null) 10.dp else 6.dp)
+                    if (!flat || !hovered) Box(Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (watched != null) 10.dp else 6.dp)
                         .then(if (animating) Modifier.graphicsLayer { alpha = 1f - infoState.value } else Modifier)) {
-                        Overlay(if (n == 1) "1 ep" else "$n eps")
+                        Overlay(if (n == 1) "1 ep" else "$n eps", translate = true)
                     }
                 }
                 if (showInfo) {
@@ -304,7 +314,7 @@ fun PosterCard(
                         }
                     }
                 }
-                item.watchedFraction()?.let { f ->
+                watched?.let { f ->
                     Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()) {
                         ProgressBar(f, height = 3.dp, color = c.text)
                     }
@@ -358,18 +368,17 @@ internal fun PosterBadges(quality: String?, audio: String?, rating: String?) {
 }
 
 @Composable
-private fun Overlay(text: String) {
-    Box(Modifier.background(Color(0x99000000), OverlayBadgeShape).padding(horizontal = 7.dp, vertical = 2.dp)) {
-        FText(text, style = Fluent.type.caption, color = Color.White, maxLines = 1, softWrap = false)
+private fun Overlay(text: String, translate: Boolean = false) {
+    Box(Modifier.background(OverlayBadgeBg, OverlayBadgeShape).padding(horizontal = 7.dp, vertical = 2.dp)) {
+        FText(text, style = Fluent.type.caption, color = Color.White, maxLines = 1, softWrap = false, translate = translate)
     }
 }
 
 /** "DUB", "SUB" or "SUB · DUB" for an anime card whose extension says which it has */
 private fun dubLabel(item: SearchResponse): String? {
-    val a = item as? com.lagradost.cloudstream3.AnimeSearchResponse ?: return null
-    val set = a.dubStatus?.filter { it != com.lagradost.cloudstream3.DubStatus.None }?.toSet().orEmpty()
-    val dub = com.lagradost.cloudstream3.DubStatus.Dubbed in set
-    val sub = com.lagradost.cloudstream3.DubStatus.Subbed in set
+    val ds = (item as? com.lagradost.cloudstream3.AnimeSearchResponse)?.dubStatus ?: return null
+    val dub = com.lagradost.cloudstream3.DubStatus.Dubbed in ds
+    val sub = com.lagradost.cloudstream3.DubStatus.Subbed in ds
     return when { dub && sub -> "SUB · DUB"; dub -> "DUB"; sub -> "SUB"; else -> null }
 }
 

@@ -81,7 +81,7 @@ fun SkinPosterCard(
     val hovered = source.hovered
     val flat = Appearance.motion == Motion.Off
     val motion = rememberPosterMotion(hovered, !flat && source.pressed, skin = true)
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     val showInfo = motion?.showing ?: (flat && hovered)
     val fadeTitle = if (motion != null) Modifier.graphicsLayer { alpha = 1f - motion.info.value }
         else if (showInfo) Modifier.graphicsLayer { alpha = 0f } else Modifier
@@ -101,7 +101,7 @@ fun SkinPosterCard(
             modifier
                 .let { if (width != null) it.width(width) else it.fillMaxWidth() }
                 // the one under the pointer is drawn above its neighbours: it grows over them
-                .zIndex(if (hovered) 2f else 0f)
+                .let { if (hovered) it.zIndex(2f) else it }
                 .fluentClickable(source, true, shape, Role.Button, onClick),
         ) {
             val shadowsAllowed = fluentShadowsAllowed()

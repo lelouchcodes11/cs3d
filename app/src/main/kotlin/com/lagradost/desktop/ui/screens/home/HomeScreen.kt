@@ -542,26 +542,32 @@ private fun SkeletonRow(cardWidth: Dp) {
 // Hero
 // -------------------------------------------------------------------------------------------
 
+private val HeroTopScrim = Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))
+
 @Composable
 private fun HeroSkeleton(height: Dp, pending: SearchResponse?) {
     // Soft full-bleed atmospheric backdrop while Home rows / hero details are loading — never a half-screen vertical poster.
-    val fadeStart = if (Fluent.colors.dark) 0.6f else 0.79f
+    val c = Fluent.colors
+    val fadeStart = if (c.dark) 0.6f else 0.79f
+    val hScrim = remember(c.artScrim) {
+        Brush.horizontalGradient(
+            0f to c.artScrim.copy(alpha = 0.95f),
+            0.38f to c.artScrim.copy(alpha = 0.7f),
+            0.7f to c.artScrim.copy(alpha = 0.2f),
+            1f to Color.Transparent,
+        )
+    }
     Box(Modifier.fillMaxWidth().height(height)) {
         Box(Modifier.fillMaxSize().fadeIntoPage(fadeStart)) {
-            Box(Modifier.fillMaxSize().background(Fluent.colors.card.copy(alpha = 0.4f)))
+            Box(Modifier.fillMaxSize().background(c.card.copy(alpha = 0.4f)))
             if (pending != null && !pending.posterUrl.isNullOrBlank()) {
                 com.lagradost.desktop.ui.components.SoftImage(
                     pending.posterUrl, pending.posterHeaders,
                     Modifier.fillMaxSize(), alpha = 0.55f,
                 )
             }
-            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
-                0f to Fluent.colors.artScrim.copy(alpha = 0.95f),
-                0.38f to Fluent.colors.artScrim.copy(alpha = 0.7f),
-                0.7f to Fluent.colors.artScrim.copy(alpha = 0.2f),
-                1f to Color.Transparent,
-            )))
-            Box(Modifier.fillMaxWidth().height(120.dp).background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))))
+            Box(Modifier.fillMaxSize().background(hScrim))
+            Box(Modifier.fillMaxWidth().height(120.dp).background(HeroTopScrim))
         }
         Column(Modifier.align(Alignment.BottomStart).padding(start = gutter, bottom = 80.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Box(Modifier.size(90.dp, 22.dp).clip(RoundedCornerShape(50)).shimmer())
@@ -812,23 +818,33 @@ internal fun HeroBackdrop(
             val zoneStart = maxOf(full * 0.5f, gutter + 500.dp)
             val zone = full - 96.dp - zoneStart
             if (zone >= 200.dp) Box(Modifier.fillMaxSize().padding(start = zoneStart, end = 96.dp, top = 84.dp, bottom = 150.dp), contentAlignment = Alignment.CenterEnd) {
-                val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
+                val shape = com.lagradost.desktop.ui.fluent.FluentShapes.cardShape
                 // a landscape poster (a live event, a wide key art) stays landscape; only a portrait one is shown tall (cropping it to 2:3 cut its text off)
                 var ratio by remember(item.posterUrl) { mutableStateOf<Float?>(null) }
                 val landscape = (ratio ?: 0f) > 1.15f
+                val onPosterSize = remember(item.posterUrl) { { w: Int, h: Int -> if (h > 0) ratio = w.toFloat() / h } }
                 RemoteImage(
                     item.posterUrl, item.posterHeaders, null,
                     if (landscape) Modifier.widthIn(max = (full - 96.dp) * 0.46f).fillMaxWidth().aspectRatio((ratio ?: 1.78f).coerceIn(1.15f, 2.4f)).clip(shape)
                     else Modifier.fillMaxHeight().aspectRatio(2f / 3f, matchHeightConstraintsFirst = true).clip(shape),
                     if (landscape) ContentScale.Fit else ContentScale.Crop,
-                    onSize = { w, h -> if (h > 0) ratio = w.toFloat() / h },
+                    onSize = onPosterSize,
                 )
             }
         }
         // scrims: left for the text, top for the title bar
         if (scrims) {
-            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Fluent.colors.artScrim.copy(alpha = 0.95f), 0.38f to Fluent.colors.artScrim.copy(alpha = 0.7f), 0.7f to Fluent.colors.artScrim.copy(alpha = 0.2f), 1f to Color.Transparent)))
-            Box(Modifier.fillMaxWidth().height(120.dp).background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))))
+            val artScrim = Fluent.colors.artScrim
+            val hScrim = remember(artScrim) {
+                Brush.horizontalGradient(
+                    0f to artScrim.copy(alpha = 0.95f),
+                    0.38f to artScrim.copy(alpha = 0.7f),
+                    0.7f to artScrim.copy(alpha = 0.2f),
+                    1f to Color.Transparent,
+                )
+            }
+            Box(Modifier.fillMaxSize().background(hScrim))
+            Box(Modifier.fillMaxWidth().height(120.dp).background(HeroTopScrim))
         }
     }
 }

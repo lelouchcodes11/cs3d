@@ -1743,6 +1743,28 @@ tasks.register("installerMsi") {
     }
 }
 
+// Lightweight incremental code patch:
+// ./gradlew :app:buildPatch -PbaseImage=<dir or previous portable.zip> -PfromVersion=1.5.0
+// -> dist/release/CloudStream-<desktopVersion>-from-<fromVersion>-patch.zip (typically 1-3 MB)
+tasks.register<JavaExec>("buildPatch") {
+    group = "distribution"
+    description = "Builds a lightweight incremental delta patch zip between a base release image and the current app image"
+    dependsOn("installerImage")
+    mainClass.set("com.lagradost.desktop.update.PatchEngine")
+    classpath = sourceSets.main.get().runtimeClasspath
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    doFirst {
+        val basePath = (project.findProperty("baseImage") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw GradleException("Pass -PbaseImage=<previous CloudStream folder or portable zip>")
+        val fromVer = (project.findProperty("fromVersion") as String?)?.trim()?.trimStart('v', 'V')?.takeIf { it.isNotEmpty() }
+            ?: throw GradleException("Pass -PfromVersion=<previous version, e.g. 1.5.0>")
+        val targetImage = layout.buildDirectory.dir("installer/CloudStream").get().asFile
+        val outDir = rootProject.layout.projectDirectory.dir("dist/release").asFile.apply { mkdirs() }
+        val outZip = File(outDir, "CloudStream-$desktopVersion-from-$fromVer-patch.zip")
+        args = listOf(basePath, targetImage.absolutePath, outZip.absolutePath, fromVer, desktopVersion)
+    }
+}
+
 tasks.register("printRuntimeClasspath") {
     val cp = configurations.named("runtimeClasspath")
     doLast { cp.get().resolve().forEach { println("CP:" + it.absolutePath) } }

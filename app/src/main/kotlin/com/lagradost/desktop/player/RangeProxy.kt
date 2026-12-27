@@ -138,6 +138,8 @@ object RangeProxy {
     fun detectedType(address: String?): ExtractorLinkType? =
         address?.substringAfter("/m/", "")?.substringBefore("/")?.let { entries[it]?.detectedType }
 
+    private val SAFE_NAME_CHARS = Regex("[^A-Za-z0-9._-]")
+
     /** Address to give the player instead of [url]; the file name (and with it the extension) is kept, players guess the format from it */
     fun wrap(
         url: String,
@@ -149,7 +151,7 @@ object RangeProxy {
         require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
-        val name = url.substringBefore('?').substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(80).ifEmpty { "video" }
+        val name = url.substringBefore('?').substringAfterLast('/').replace(SAFE_NAME_CHARS, "_").takeLast(80).ifEmpty { "video" }
         val validatedResources = allowedResources.mapNotNull { res ->
             runCatching { PrivateNetworkHttp.requireAllowedHttpUrl(res).toString() }.getOrNull()
         }.toSet()

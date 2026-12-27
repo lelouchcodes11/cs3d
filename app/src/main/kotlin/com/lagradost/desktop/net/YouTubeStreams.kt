@@ -220,6 +220,9 @@ object YouTubeStreams {
         }
     }
 
+    private val nonWordSpaceRx = Regex("""[^\p{L}\p{N}\s]""")
+    private val whitespaceSplitRx = Regex("""\s+""")
+
     internal fun pickBestSearchHit(
         candidates: List<TrailerSearchHit>,
         title: String,
@@ -227,8 +230,8 @@ object YouTubeStreams {
         languageName: String?,
     ): TrailerSearchHit? {
         val titleTokens = title.lowercase(Locale.ROOT)
-            .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
-            .split(Regex("""\s+"""))
+            .replace(nonWordSpaceRx, " ")
+            .split(whitespaceSplitRx)
             .filter { it.length >= 2 }
             .distinct()
         if (titleTokens.isEmpty()) return null

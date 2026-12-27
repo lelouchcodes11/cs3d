@@ -998,8 +998,12 @@ internal fun PauseInfo(s: PlayerSession, show: Boolean) {
 
 @Composable
 private fun PausePositionText(s: PlayerSession, modifier: Modifier) {
+    // Coalesce 4 Hz position ticks to 1 Hz whole-second updates
+    val posSec by remember(s) { derivedStateOf { (s.positionMs / 1000L).coerceAtLeast(0L) } }
+    val durMs = s.durationMs
+    val posMs = posSec * 1000L
     FText(
-        "${fmt(s.positionMs)} of ${fmt(s.durationMs)}   ·   ${fmt((s.durationMs - s.positionMs).coerceAtLeast(0))} left",
+        "${fmt(posMs)} of ${fmt(durMs)}   ·   ${fmt((durMs - posMs).coerceAtLeast(0))} left",
         modifier,
         style = Fluent.type.caption, color = Color(0x99FFFFFF), maxLines = 1, translate = false,
     )

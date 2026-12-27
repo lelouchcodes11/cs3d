@@ -83,7 +83,7 @@ internal fun LazyListScope.compactCollection(filters: ExploreFilters, rows: List
     }
     val columns = page.columns
     val count = cards?.size ?: (columns * 4)
-    items((count + columns - 1) / columns, contentType = { "compact-titles" }) { line ->
+    items((count + columns - 1) / columns, key = { line -> "compact-$columns-$line" }, contentType = { "compact-titles" }) { line ->
         Row(Modifier.fillMaxWidth().padding(horizontal = 36.dp).padding(bottom = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             repeat(columns) { column ->

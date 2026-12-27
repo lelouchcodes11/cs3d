@@ -114,12 +114,18 @@ private fun OfferCard() {
         else -> return
     }
     val canInstall = UpdateCheck.canInstall(release)
+    val isPatch = (status as? UpdateCheck.Status.Downloading)?.isPatch
+        ?: (status as? UpdateCheck.Status.Ready)?.isPatch
+        ?: UpdateCheck.canPatch(release)
     val size = UpdateCheck.sizeOf(release)
     val error = UpdateCheck.downloadError.takeIf { status is UpdateCheck.Status.Available }
     Panel {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             FText(
-                "Version ${release.label}" + (if (release.prerelease) " (pre-release)" else "") + (size?.let { " · %.0f MB".format(it / 1_048_576.0) } ?: ""),
+                "Version ${release.label}" +
+                    (if (release.prerelease) " (pre-release)" else "") +
+                    (if (isPatch) " · Quick patch" else "") +
+                    (size?.let { " · ${UpdateCheck.formatSize(it)}" } ?: ""),
                 style = Fluent.type.bodyStrong, modifier = Modifier.weight(1f),
             )
             if (UpdateCheck.skipped == release.tag) FText("Skipped", style = Fluent.type.caption, color = c.textSecondary)
@@ -132,8 +138,10 @@ private fun OfferCard() {
         if (status is UpdateCheck.Status.Downloading) {
             val progress = status.takeIf { it.total > 0 }?.let { (it.done.toFloat() / it.total).coerceIn(0f, 1f) }
             ProgressBar(progress)
+            val prefix = if (status.resumed) "Resuming · " else if (status.isPatch) "Quick patch · " else ""
             FText(
-                if (status.total > 0) "%.1f of %.1f MB".format(status.done / 1_048_576.0, status.total / 1_048_576.0) else "%.1f MB".format(status.done / 1_048_576.0),
+                if (status.total > 0) "$prefix${UpdateCheck.formatSize(status.done)} of ${UpdateCheck.formatSize(status.total)}"
+                else "$prefix${UpdateCheck.formatSize(status.done)}",
                 style = Fluent.type.caption, color = c.textSecondary,
             )
         }
@@ -142,7 +150,7 @@ private fun OfferCard() {
             when (status) {
                 is UpdateCheck.Status.Downloading -> Button("Cancel", { UpdateCheck.cancelDownload() })
                 is UpdateCheck.Status.Ready -> {
-                    Button("Restart and update", { UpdateCheck.install(status.release, status.file) }, kind = ButtonKind.Accent)
+                    Button("Restart and update", { UpdateCheck.install(status.release, status.file, status.isPatch) }, kind = ButtonKind.Accent)
                     Button("Download in browser", { UpdateCheck.downloadInBrowser(release) })
                 }
                 else -> {

@@ -138,19 +138,31 @@ object HlsProxy {
      * Returns the rendition lines to change: null = left out, else the line as given. Only a single audio group whose renditions all have their own
      * playlist (`-Dcloudstream.audiotrim=off`: all of them).
      */
+    private val attrGroupIdRx = Regex("""[:,]GROUP-ID="([^"]*)"""")
+    private val attrUriColonRx = Regex("""[:,]URI="([^"]*)"""")
+    private val attrNameColonRx = Regex("""[:,]NAME="([^"]*)"""")
+    private val attrLangColonRx = Regex("""[:,]LANGUAGE="([^"]*)"""")
+    private val attrDefaultYesRx = Regex("""[:,]DEFAULT=YES""")
+    private val attrUriRx = Regex("""URI="([^"]*)"""")
+    private val attrNameRx = Regex("""NAME="([^"]*)"""")
+    private val attrLangRx = Regex("""LANGUAGE="([^"]*)"""")
+    private val leadingLangCodeRx = Regex("""^[A-Za-z]{2,3}""")
+    private val streamInfResolutionRx = Regex("""RESOLUTION=(\d+)x(\d+)""")
+    private val streamInfBandwidthRx = Regex("""[^-]BANDWIDTH=(\d+)""")
+    private val subtitleSegmentExtRx = Regex("""\.(vtt|webvtt|srt|ttml|dfxp)$""", RegexOption.IGNORE_CASE)
+
     private fun oneAudio(text: String, playlistUrl: String, id: String): Map<String, String?> {
         if (System.getProperty("cloudstream.audiotrim") == "off") return emptyMap()
         val lines = text.lineSequence().map { it.trim() }.filter { it.startsWith("#EXT-X-MEDIA") && it.contains("TYPE=AUDIO") }.toList()
         if (lines.size < 2) return emptyMap()
-        fun attr(line: String, name: String) = Regex("""[:,]$name="([^"]*)"""").find(line)?.groupValues?.get(1)
-        if (lines.map { attr(it, "GROUP-ID") }.distinct().size != 1 || lines.any { attr(it, "URI") == null }) return emptyMap()
-        val list = lines.map { Rendition(attr(it, "NAME"), attr(it, "LANGUAGE")) }
+        if (lines.map { attrGroupIdRx.find(it)?.groupValues?.get(1) }.distinct().size != 1 || lines.any { attrUriColonRx.find(it) == null }) return emptyMap()
+        val list = lines.map { Rendition(attrNameColonRx.find(it)?.groupValues?.get(1), attrLangColonRx.find(it)?.groupValues?.get(1)) }
         val key = playlistUrl.substringBefore('?')
         val wanted = langKey(audioWantedById[id])
         // a pick in the menu is for the open it starts (the language it saved as the choice applies after that)
         val pick = chosenAudioByMaster.remove(key)?.takeIf { it in lines.indices }
             ?: wanted?.let { w -> list.indexOfFirst { langKey(it.language) == w }.takeIf { it >= 0 } }
-            ?: lines.indexOfFirst { Regex("""[:,]DEFAULT=YES""").containsMatchIn(it) }.takeIf { it >= 0 }
+            ?: lines.indexOfFirst { attrDefaultYesRx.containsMatchIn(it) }.takeIf { it >= 0 }
             ?: 0
         audioById[id] = list
         audioPickById[id] = pick
@@ -1543,12 +1555,11 @@ object HlsProxy {
         // subtitle renditions that are one whole file: left out of the master, the player adds them as subtitle files (streamSubtitles)
         val wholeFile = HashMap<String, StreamSubtitle>()
         if (master) {
-            val attr = { line: String, name: String -> Regex("""$name="([^"]*)"""").find(line)?.groupValues?.get(1) }
             val subtitleLines = text.lineSequence().map { it.trim() }.filter { it.startsWith("#EXT-X-MEDIA") && it.contains("TYPE=SUBTITLES") }.toList()
             // (the copies of the playlists that stay in the master are kept for the player, see singleSubtitleFile)
             val checks = subtitleLines
                 .mapNotNull { line ->
-                    attr(line, "URI")?.let { uri ->
+                    attrUriRx.find(line)?.groupValues?.get(1)?.let { uri ->
                         val resolved = checkedAddress(uri)
                         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
                         val activeCall = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
@@ -1588,8 +1599,9 @@ object HlsProxy {
                         null
                     } ?: continue
                     // the language as a plain code (Prime Video writes "en-us.[CC]"): the automatic choice compares codes
-                    val language = attr(line, "LANGUAGE")?.let { Regex("""^[A-Za-z]{2,3}""").find(it.trim())?.value?.lowercase() }
-                    wholeFile[line] = StreamSubtitle(file, attr(line, "NAME") ?: attr(line, "LANGUAGE") ?: "Subtitles", language)
+                    val langAttr = attrLangRx.find(line)?.groupValues?.get(1)
+                    val language = langAttr?.let { leadingLangCodeRx.find(it.trim())?.value?.lowercase() }
+                    wholeFile[line] = StreamSubtitle(file, attrNameRx.find(line)?.groupValues?.get(1) ?: langAttr ?: "Subtitles", language)
                 }
             } finally {
                 for ((_, check, cancel) in checks) {
@@ -1603,8 +1615,8 @@ object HlsProxy {
         }
         if (master) {
             variantsById[id] = text.lineSequence().filter { it.startsWith("#EXT-X-STREAM-INF") }.map { line ->
-                val res = Regex("""RESOLUTION=(\d+)x(\d+)""").find(line)
-                Variant(res?.groupValues?.get(1)?.toIntOrNull(), res?.groupValues?.get(2)?.toIntOrNull(), Regex("""[^-]BANDWIDTH=(\d+)""").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L)
+                val res = streamInfResolutionRx.find(line)
+                Variant(res?.groupValues?.get(1)?.toIntOrNull(), res?.groupValues?.get(2)?.toIntOrNull(), streamInfBandwidthRx.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L)
             }.toList()
         }
         // audio languages the player is not given (see oneAudio)
@@ -1618,7 +1630,7 @@ object HlsProxy {
         // (not a subtitle playlist: the player reads those only when that language is turned on, and a service with dozens of languages
         // fetched dozens of files next to the first picture)
         val subtitleSegments = text.lineSequence().firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim()?.substringBefore('?')
-            ?.let { Regex("""\.(vtt|webvtt|srt|ttml|dfxp)$""", RegexOption.IGNORE_CASE).containsMatchIn(it) } == true
+            ?.let { subtitleSegmentExtRx.containsMatchIn(it) } == true
         var prefetchFirst = System.getProperty("cloudstream.noprefetch") == null && !master && !subtitleSegments && text.contains("#EXT-X-ENDLIST") && text.contains("#EXTINF") && !text.contains("#EXT-X-BYTERANGE") &&
             // a film listed as one long segment is not held in memory (the prefetched segment is kept whole: 1.5 GB ran out of memory)
             (extInf.find(text)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0) <= 60.0

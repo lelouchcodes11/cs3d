@@ -48,6 +48,27 @@ class UpdateCheckTest {
     }
 
     @Test
+    fun patchAssetPrefersExactDeltaThenUniversalPatch() {
+        val r = UpdateCheck.Release(
+            tag = "v1.5.1",
+            version = UpdateCheck.parseVersion("v1.5.1")!!,
+            prerelease = false,
+            notes = "",
+            pageUrl = "https://example.org/r",
+            assets = listOf(
+                UpdateCheck.Asset("CloudStream-1.5.1-windows-x64-setup.exe", "https://example.org/setup.exe", 200_000_000, null),
+                UpdateCheck.Asset("CloudStream-1.5.1-windows-x64-patch.zip", "https://example.org/univ-patch.zip", 35_000_000, null),
+                UpdateCheck.Asset("CloudStream-1.5.1-from-1.5.0-patch.zip", "https://example.org/delta.zip", 1_400_000, null),
+            ),
+        )
+        assertEquals("CloudStream-1.5.1-from-1.5.0-patch.zip", r.patchFor("1.5.0")?.name)
+        assertEquals("CloudStream-1.5.1-windows-x64-patch.zip", r.patchFor("1.4.0")?.name)
+        assertEquals("512 KB", UpdateCheck.formatSize(512 * 1024L))
+        assertEquals("1.4 MB", UpdateCheck.formatSize((1.4 * 1_048_576).toLong()))
+        assertEquals("185 MB", UpdateCheck.formatSize(185L * 1_048_576L))
+    }
+
+    @Test
     fun aMissingFileIsNotReplacedByAnother() {
         // an MSI must not update a copy installed with the setup program (two installations), nor the other way round
         val onlyMsi = release("CloudStream-1.0.3-windows-x64.msi")

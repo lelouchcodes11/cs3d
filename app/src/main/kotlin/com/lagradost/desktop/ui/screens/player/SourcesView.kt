@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.net.LastSource
+import com.lagradost.desktop.net.StreamPing
 import com.lagradost.desktop.player.ExternalPlayers
 import com.lagradost.desktop.ui.Toasts
 import com.lagradost.desktop.ui.fluent.FText
@@ -78,6 +79,12 @@ internal fun SourcesBrowser(
     val usable = remember(all) { all.filter { it.usable || it.current } }
     val hidden = all.size - usable.size
     val defaultExt = s.titleResponse?.apiName
+    val pings = s.sourcePings
+    val durationMinutes = s.effectiveDurationMs() / 60_000L
+
+    LaunchedEffect(s.sourcesVersion) {
+        s.refreshSourcePings(forceRefresh = false)
+    }
 
     var sort by remember { mutableStateOf(LastSource.sort) }
     var lastFirst by remember { mutableStateOf(LastSource.enabled) }
@@ -88,21 +95,33 @@ internal fun SourcesBrowser(
     var selectedRel by remember { mutableStateOf<ReleaseType?>(null) }
     var query by remember { mutableStateOf("") }
 
-    val hasSizes = remember(usable) { usable.any { it.sizeGb != null } }
-    val hasSeeders = remember(usable) { usable.any { it.seeders != null } }
-
-    val ordered = remember(usable, sort, lastFirst) {
-        val base = when (sort) {
-            LastSource.Sort.Best -> usable
-            LastSource.Sort.Quality -> usable.sortedByDescending { it.qualityValue }
-            LastSource.Sort.Size -> usable.sortedByDescending { it.sizeGb ?: -1.0 }
-            LastSource.Sort.Seeders -> usable.sortedByDescending { it.seeders ?: -1 }
-        }
-        if (lastFirst) base.sortedBy { if (it.lastUsed) 0 else 1 } else base
+    // Parse source metadata ONCE per source list/runtime-minute change (never re-run regexes when pings or sort change)
+    val parsedBase = remember(usable, defaultExt, durationMinutes) {
+        val durMs = durationMinutes * 60_000L
+        usable.map { SourceMetadata.parse(it, defaultExt, durMs) }
     }
 
-    val parsedAll = remember(ordered, defaultExt) {
-        ordered.map { SourceMetadata.parse(it, defaultExt) }
+    val hasSizes = remember(usable) { usable.any { it.sizeGb != null } }
+    val hasSeeders = remember(usable) { usable.any { it.seeders != null } }
+    val hasPings = remember(parsedBase, pings) { parsedBase.any { it.hostKey?.let(pings::get) != null } }
+
+    // Only re-sort on ping updates when sorting by Ping
+    val pingSortKey = if (sort == LastSource.Sort.Ping) pings else null
+    val parsedAll = remember(parsedBase, sort, lastFirst, pingSortKey) {
+        val base = when (sort) {
+            LastSource.Sort.Best -> parsedBase
+            LastSource.Sort.Ping -> parsedBase.sortedBy { src ->
+                when (val p = src.hostKey?.let(pings::get)) {
+                    is StreamPing.Result.Ok -> p.ms
+                    null -> Int.MAX_VALUE - 1
+                    StreamPing.Result.Unreachable -> Int.MAX_VALUE
+                }
+            }
+            LastSource.Sort.Quality -> parsedBase.sortedByDescending { it.item.qualityValue }
+            LastSource.Sort.Size -> parsedBase.sortedByDescending { it.item.sizeGb ?: -1.0 }
+            LastSource.Sort.Seeders -> parsedBase.sortedByDescending { it.item.seeders ?: -1 }
+        }
+        if (lastFirst) base.sortedBy { if (it.item.lastUsed) 0 else 1 } else base
     }
 
     // Available filter chips derived from what was actually found (never show empty noise)
@@ -178,8 +197,13 @@ internal fun SourcesBrowser(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp),
         )
 
-        // 3. Search other extensions + filter search input
+        // 3. Search all extensions simultaneously + filter search input
         if (canFind) {
+            val searchProgressLabel = if (s.otherSearchTotal > 0) {
+                "Searching extensions (${s.otherSearchDone}/${s.otherSearchTotal})…"
+            } else {
+                "Searching all extensions…"
+            }
             if (!findOpen) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
@@ -187,30 +211,52 @@ internal fun SourcesBrowser(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SourcePillChip(
-                        text = if (s.searchingOthers) "Searching other extensions…" else "Search other extensions",
+                        text = if (s.searchingOthers) searchProgressLabel else "Search all extensions",
                         selected = s.searchingOthers,
                         icon = if (s.searchingOthers) null else Icons.Search,
-                    ) { findOpen = true }
-                    if (s.searchingOthers) ProgressRing(size = 14.dp, color = Color.White)
+                    ) {
+                        findOpen = true
+                        if (!s.searchingOthers && titleQuery.isNotBlank()) {
+                            s.searchOtherSources(titleQuery)
+                        }
+                    }
+                    if (s.searchingOthers) {
+                        ProgressRing(size = 14.dp, color = Color.White)
+                        SourcePillChip("Stop", false) { s.cancelOtherSources() }
+                    }
                 }
             } else {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextBox(
-                        titleQuery,
-                        { titleQuery = it },
-                        Modifier.weight(1f),
-                        placeholder = "Title to search in other extensions",
-                        onFocusChange = { boxFocused = it; s.typing = it },
-                        height = 30.dp,
-                        pill = true,
-                        onSubmit = { s.searchOtherSources(titleQuery) },
-                    )
-                    if (s.searchingOthers) ProgressRing(size = 16.dp, color = Color.White)
-                    else SourcePillChip("Search", false) { s.searchOtherSources(titleQuery) }
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextBox(
+                            titleQuery,
+                            { titleQuery = it },
+                            Modifier.weight(1f),
+                            placeholder = "Title to search across all extensions",
+                            onFocusChange = { boxFocused = it; s.typing = it },
+                            height = 30.dp,
+                            pill = true,
+                            onSubmit = { s.searchOtherSources(titleQuery) },
+                        )
+                        if (s.searchingOthers) {
+                            ProgressRing(size = 16.dp, color = Color.White)
+                            SourcePillChip("Stop", false) { s.cancelOtherSources() }
+                        } else {
+                            SourcePillChip("Search", false) { s.searchOtherSources(titleQuery) }
+                        }
+                    }
+                    if (s.searchingOthers) {
+                        FText(
+                            searchProgressLabel,
+                            style = Fluent.type.caption,
+                            color = Color(0x99FFFFFF),
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -262,6 +308,11 @@ internal fun SourcesBrowser(
                         }
                     }
                 }
+                selectedRes?.let { tier ->
+                    SourcePillChip("Play best ${tier.label}", false, icon = Icons.Play) {
+                        if (s.switchToBestQuality(tier)) onCloseAfterPick()
+                    }
+                }
                 if (showRelFilter) {
                     availableReleases.forEach { rel ->
                         SourcePillChip(rel.label, selectedRel == rel) {
@@ -272,7 +323,7 @@ internal fun SourcesBrowser(
             }
         }
 
-        // 5. Sort bar + Last used first
+        // 5. Sort bar + Last used first + Refresh ping
         Row(
             Modifier.fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
@@ -281,11 +332,18 @@ internal fun SourcesBrowser(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             LastSource.Sort.entries.forEach { m ->
+                if (m == LastSource.Sort.Ping && !hasPings && !s.pingingSources) return@forEach
                 if (m == LastSource.Sort.Size && !hasSizes) return@forEach
                 if (m == LastSource.Sort.Seeders && !hasSeeders) return@forEach
                 SourcePillChip(m.label, sort == m) { sort = m; LastSource.sort = m }
             }
             SourcePillChip("Last used first", lastFirst) { lastFirst = !lastFirst; LastSource.enabled = lastFirst }
+            SourcePillChip(
+                text = if (s.pingingSources) "Pinging…" else "Test ping",
+                selected = s.pingingSources,
+            ) {
+                s.refreshSourcePings(forceRefresh = true)
+            }
         }
 
         // 6. Structured stream cards
@@ -305,6 +363,7 @@ internal fun SourcesBrowser(
                 }
                 StreamSourceCard(
                     parsed = parsed,
+                    ping = parsed.hostKey?.let(pings::get),
                     launchTarget = launchTarget,
                     startingSource = s.startingSource,
                     canDownload = s.canDownloadSource(parsed.item),
@@ -375,6 +434,9 @@ private fun LiveMediaStatsCard(stats: LiveMediaStats, modifier: Modifier = Modif
                     translate = false,
                 )
             } ?: Box(Modifier.weight(1f))
+            stats.pingMs?.let { ms ->
+                SourceMetadata.pingBadge(StreamPing.Result.Ok(ms))?.let { SpecBadgePill(it) }
+            }
             stats.hwdec?.let { hw ->
                 SpecBadgePill(SpecBadge(hw.uppercase(), SpecBadgeKind.Codec))
             }
@@ -436,6 +498,7 @@ private fun PlayerTargetBar(
 @Composable
 private fun StreamSourceCard(
     parsed: ParsedSource,
+    ping: StreamPing.Result?,
     launchTarget: SourceLaunchTarget,
     startingSource: Boolean,
     canDownload: Boolean,
@@ -554,12 +617,14 @@ private fun StreamSourceCard(
             }
         }
 
-        // Metadata spec badges
-        if (parsed.badges.isNotEmpty()) {
+        // Metadata spec badges + safe TCP ping badge
+        val pingBadge = SourceMetadata.pingBadge(ping)
+        if (parsed.badges.isNotEmpty() || pingBadge != null) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                pingBadge?.let { SpecBadgePill(it) }
                 parsed.badges.forEach { badge ->
                     SpecBadgePill(badge)
                 }
@@ -622,6 +687,10 @@ private fun SpecBadgePill(badge: SpecBadge) {
         SpecBadgeKind.Caution -> Color(0x28F59E0B) to Color(0xFFFCD34D)
         SpecBadgeKind.Codec, SpecBadgeKind.Audio, SpecBadgeKind.Transport -> Color(0x1AFFFFFF) to Color(0xFFE5E7EB)
         SpecBadgeKind.Size, SpecBadgeKind.Seeders -> Color(0x14FFFFFF) to Color(0xFFD1D5DB)
+        SpecBadgeKind.Speed -> Color(0x2438BDF8) to Color(0xFFBAE6FD)
+        SpecBadgeKind.PingGood -> Color(0x2822C55E) to Color(0xFF86EFAC)
+        SpecBadgeKind.PingFair -> Color(0x28F59E0B) to Color(0xFFFCD34D)
+        SpecBadgeKind.PingSlow -> Color(0x28EF4444) to Color(0xFFFCA5A5)
     }
     val shape = RoundedCornerShape(6.dp)
     val content: @Composable () -> Unit = {

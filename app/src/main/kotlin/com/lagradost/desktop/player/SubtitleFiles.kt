@@ -339,7 +339,10 @@ object SubtitleFiles {
         }
     }.getOrDefault(emptyList())
 
-    private fun nameTokens(name: String): List<String> = name.lowercase().split(Regex("""[^\p{L}]+""")).filter { it.isNotEmpty() }
+    private val nonLetterRx = Regex("""[^\p{L}]+""")
+    private val tradChineseRx = Regex("tw|hk|hant|traditional|taiwan|hong ?kong|cantonese")
+
+    private fun nameTokens(name: String): List<String> = name.lowercase().split(nonLetterRx).filter { it.isNotEmpty() }
 
     /** How a file of [language] ("en", "pt-BR", "English") may be marked in its name: the code, the three-letter code, the English name */
     private fun languageTokens(language: String?): Set<String> {
@@ -448,7 +451,7 @@ object SubtitleFiles {
             // its names: "Chinese (traditional)"; other sites: "Chinese (Taiwan)", "Cantonese"
             code in setOf("zht", "zt", "yue") -> "Big5"
             code in setOf("zh", "chi", "zho", "zhe", "ze") || has("chinese", "cantonese", "mandarin") ->
-                if (Regex("tw|hk|hant|traditional|taiwan|hong ?kong|cantonese").containsMatchIn(l)) "Big5" else "GBK"
+                if (tradChineseRx.containsMatchIn(l)) "Big5" else "GBK"
             else -> "windows-1252"
         }
         return runCatching { Charset.forName(name) }.getOrDefault(Charset.forName("windows-1252"))

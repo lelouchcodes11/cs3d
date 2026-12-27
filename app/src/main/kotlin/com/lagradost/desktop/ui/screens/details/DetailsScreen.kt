@@ -144,6 +144,10 @@ import com.lagradost.desktop.ui.shell.TopBarOverlay
 private val gutter: androidx.compose.ui.unit.Dp
     @Composable get() = 36.dp + com.lagradost.desktop.ui.shell.LocalDockStart.current
 
+private val DetailsTopScrim = Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))
+private val SourceBadgeShape = RoundedCornerShape(12.dp)
+private val SourceBadgeShadow = androidx.compose.ui.graphics.Shadow(Color(0xB3000000), Offset(0f, 1f), 10f)
+
 private fun UiText?.str(): String? = this?.let { runCatching { it.asStringNull(DesktopBootstrap.activity) }.getOrNull() }
 
 @Composable
@@ -257,13 +261,14 @@ private fun LoadingPage(route: Route.Details, retry: () -> Unit) {
     // used to stand at the bottom left, where the finished page keeps its title, were easy to miss)
     val appear = remember { androidx.compose.animation.core.Animatable(0f) }
     LaunchedEffect(Unit) { appear.animateTo(1f, androidx.compose.animation.core.tween(FluentMotion.ms(300))) }
+    val backdropScrim = remember(c.dark, c.bg) {
+        if (c.dark) Brush.verticalGradient(0f to Color(0x59000000), 0.5f to Color(0x99000000), 1f to c.bg)
+        else Brush.verticalGradient(0f to c.bg.copy(alpha = 0.55f), 0.5f to c.bg.copy(alpha = 0.82f), 1f to c.bg)
+    }
     Box(Modifier.fillMaxSize()) {
         com.lagradost.desktop.ui.components.SoftImage(route.poster, null, Modifier.fillMaxSize().graphicsLayer { alpha = appear.value }, alpha = 0.5f)
         // the page's own colour over the picture (it was black: in Light mode the dark grey words then stood on mid grey and could hardly be read)
-        Box(Modifier.fillMaxSize().background(
-            if (c.dark) Brush.verticalGradient(0f to Color(0x59000000), 0.5f to Color(0x99000000), 1f to c.bg)
-            else Brush.verticalGradient(0f to c.bg.copy(alpha = 0.55f), 0.5f to c.bg.copy(alpha = 0.82f), 1f to c.bg),
-        ))
+        Box(Modifier.fillMaxSize().background(backdropScrim))
         Column(
             Modifier.align(Alignment.Center).padding(horizontal = gutter, vertical = 40.dp).widthIn(max = 640.dp)
                 .graphicsLayer { alpha = appear.value; translationY = (1f - appear.value) * 14.dp.toPx() },
@@ -292,13 +297,14 @@ private fun LoadingPage(route: Route.Details, retry: () -> Unit) {
 private fun FailurePage(route: Route.Details, message: String, retry: () -> Unit) {
     val c = Fluent.colors
     // the poster the page was opened with, soft, behind the words (the same picture the loading page had); the words and the buttons stand in the middle
+    val backdropScrim = remember(c.dark, c.bg) {
+        if (c.dark) Brush.verticalGradient(0f to Color(0x59000000), 0.5f to Color(0x99000000), 1f to c.bg)
+        else Brush.verticalGradient(0f to c.bg.copy(alpha = 0.55f), 0.5f to c.bg.copy(alpha = 0.82f), 1f to c.bg)
+    }
     Box(Modifier.fillMaxSize()) {
         com.lagradost.desktop.ui.components.SoftImage(route.poster, null, Modifier.fillMaxSize(), alpha = 0.4f)
         // the page's own colour over the picture (it was black: in Light mode the dark grey words then stood on mid grey and could hardly be read)
-        Box(Modifier.fillMaxSize().background(
-            if (c.dark) Brush.verticalGradient(0f to Color(0x59000000), 0.5f to Color(0x99000000), 1f to c.bg)
-            else Brush.verticalGradient(0f to c.bg.copy(alpha = 0.55f), 0.5f to c.bg.copy(alpha = 0.82f), 1f to c.bg),
-        ))
+        Box(Modifier.fillMaxSize().background(backdropScrim))
         Column(
             Modifier.align(Alignment.Center).padding(horizontal = gutter, vertical = 40.dp).widthIn(max = 640.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1103,29 +1109,38 @@ private fun Header(
             if (backdrop == null && poster != null && wide) {
                 // the card takes the picture's own shape: a wide poster (live events, channels) was cut to a tall 2:3 card
                 var posterRatio by remember(poster) { mutableStateOf(2f / 3f) }
+                val onPosterSize = remember(poster) { { w: Int, h: Int -> if (w > 0 && h > 0) posterRatio = (w.toFloat() / h).coerceIn(0.5f, 2.4f) } }
                 Box(Modifier.fillMaxSize().padding(end = 96.dp, top = 84.dp, bottom = 120.dp), contentAlignment = Alignment.CenterEnd) {
                     val shape = if (posterRatio > 1f) Modifier.fillMaxWidth(0.42f).aspectRatio(posterRatio) else Modifier.fillMaxHeight().aspectRatio(posterRatio)
                     RemoteImage(
-                        poster, d.posterHeaders, d.title, shape.clip(RoundedCornerShape(FluentShapes.card)), ContentScale.Crop,
-                        onSize = { w, h -> if (w > 0 && h > 0) posterRatio = (w.toFloat() / h).coerceIn(0.5f, 2.4f) },
+                        poster, d.posterHeaders, d.title, shape.clip(FluentShapes.cardShape), ContentScale.Crop,
+                        onSize = onPosterSize,
                     )
                 }
             }
             trailerPlayer?.takeIf { !it.failed }?.let { tp ->
                 HeaderTrailerVideoLayer(tp, Modifier.fillMaxSize())
             }
-            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Fluent.colors.artScrim.copy(alpha = 0.94f), 0.45f to Fluent.colors.artScrim.copy(alpha = 0.55f), 0.8f to Fluent.colors.artScrim.copy(alpha = 0.1f), 1f to Color.Transparent)))
-            Box(Modifier.fillMaxWidth().height(120.dp).background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))))
+            val artScrim = Fluent.colors.artScrim
+            val hScrim = remember(artScrim) {
+                Brush.horizontalGradient(
+                    0f to artScrim.copy(alpha = 0.94f),
+                    0.45f to artScrim.copy(alpha = 0.55f),
+                    0.8f to artScrim.copy(alpha = 0.1f),
+                    1f to Color.Transparent,
+                )
+            }
+            Box(Modifier.fillMaxSize().background(hScrim))
+            Box(Modifier.fillMaxWidth().height(120.dp).background(DetailsTopScrim))
         }
 
         // which extension this page comes from (it decides the sources), small, at the right
         d.apiName.str()?.takeIf { it.isNotBlank() }?.let { api ->
             // on a dark backing: over bright artwork (blond hair, snow) the white name was hard to read even with its shadow
             Column(Modifier.align(Alignment.TopEnd).padding(top = com.lagradost.desktop.ui.shell.TopBarHeight + 14.dp, end = 30.dp)
-                .background(Color(0x8C000000), RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 6.dp), horizontalAlignment = Alignment.End) {
-                val shade = androidx.compose.ui.graphics.Shadow(Color(0xB3000000), androidx.compose.ui.geometry.Offset(0f, 1f), 10f)
-                FText("SOURCE", style = Fluent.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, letterSpacing = 1.4.sp, shadow = shade), color = Color(0xB3FFFFFF), maxLines = 1)
-                FText(api, style = Fluent.type.bodyStrong.copy(shadow = shade), color = Color.White, maxLines = 1, translate = false)
+                .background(Color(0x8C000000), SourceBadgeShape).padding(horizontal = 12.dp, vertical = 6.dp), horizontalAlignment = Alignment.End) {
+                FText("SOURCE", style = Fluent.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, letterSpacing = 1.4.sp, shadow = SourceBadgeShadow), color = Color(0xB3FFFFFF), maxLines = 1)
+                FText(api, style = Fluent.type.bodyStrong.copy(shadow = SourceBadgeShadow), color = Color.White, maxLines = 1, translate = false)
             }
         }
 

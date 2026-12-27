@@ -369,12 +369,14 @@ object TorrentEngine {
     fun cancelInstall() { installJob?.cancel() }
 
     private class Release(val tag: String, val url: String, val sha256: String)
+    private val SHA256_HEX = Regex("[0-9a-f]{64}")
 
     /** The newest MatriX release with a Windows engine and a published checksum, or null when GitHub did not answer */
-    private suspend fun newestRelease(): Release? = runCatching {
+    private suspend fun newestRelease(): Release? = try {
         val list = org.json.JSONArray(app.get(RELEASES, timeout = 15, headers = mapOf("Accept" to "application/vnd.github+json")).text)
         // newest first; pre-releases and drafts are left out
-        for (r in 0 until list.length()) {
+        var foundRelease: Release? = null
+        outer@ for (r in 0 until list.length()) {
             val j = list.getJSONObject(r)
             val tag = j.optString("tag_name")
             if (!compatible(tag) || j.optBoolean("prerelease") || j.optBoolean("draft")) continue
@@ -383,13 +385,20 @@ object TorrentEngine {
                 val a = assets.getJSONObject(i)
                 if (!a.optString("name").equals(ASSET, true)) continue
                 val found = a.optString("browser_download_url")
-                val digest = a.optString("digest").removePrefix("sha256:").lowercase().takeIf { Regex("[0-9a-f]{64}").matches(it) }
+                val digest = a.optString("digest").removePrefix("sha256:").lowercase().takeIf { SHA256_HEX.matches(it) }
                 // only this program's own release files, and only with a checksum to compare with
-                if (found.startsWith(DOWNLOAD_PREFIX) && digest != null) return@runCatching Release(tag, found, digest)
+                if (found.startsWith(DOWNLOAD_PREFIX) && digest != null) {
+                    foundRelease = Release(tag, found, digest)
+                    break@outer
+                }
             }
         }
+        foundRelease
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Throwable) {
         null
-    }.getOrNull()
+    }
 
     /** The newest release of the engine this app can use (its tag), or null when GitHub did not answer */
     suspend fun latestTag(): String? = withContext(Dispatchers.IO) { newestRelease()?.tag }

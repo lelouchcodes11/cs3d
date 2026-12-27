@@ -145,10 +145,24 @@ object Tmdb {
         private fun dir() = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache/tmdb")
 
         private val API_KEY_REGEX = Regex("api_key=[^&]+&?")
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+        private val sha1Local = ThreadLocal.withInitial { java.security.MessageDigest.getInstance("SHA-1") }
+
+        private fun hex(bytes: ByteArray): String {
+            val out = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                out[i * 2] = HEX_CHARS[v ushr 4]
+                out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(out)
+        }
 
         private fun file(url: String): java.io.File {
             val noKey = url.replace(API_KEY_REGEX, "")
-            val hash = java.security.MessageDigest.getInstance("SHA-1").digest(noKey.toByteArray()).joinToString("") { "%02x".format(it) }
+            val md = sha1Local.get()
+            md.reset()
+            val hash = hex(md.digest(noKey.toByteArray()))
             return java.io.File(dir(), "$hash.json")
         }
 

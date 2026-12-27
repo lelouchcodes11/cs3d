@@ -77,7 +77,7 @@ object UpdateCheck {
     private const val KEY_LAST_VERSION = "desktop_update_last_version"
     private const val CHECK_EVERY_MS = 6L * 60 * 60 * 1000
     private val CHECK_RETRY_DELAYS_MS = listOf(1_500L)
-    private val DOWNLOAD_RETRY_DELAYS_MS = listOf(1_500L, 3_000L, 5_000L)
+    private val DOWNLOAD_RETRY_DELAYS_MS = listOf(1_500L, 3_000L, 5_000L, 8_000L)
 
     /** GitHub Releases API client: bounded per-attempt timeouts with retry, inheriting app DNS/TLS/proxy */
     private fun apiClient(): OkHttpClient = app.baseClient.newBuilder()
@@ -293,6 +293,22 @@ object UpdateCheck {
             InstallKind.Portable -> assets.firstOrNull { it.name.contains("portable", ignoreCase = true) && it.name.endsWith(".zip", ignoreCase = true) }
             InstallKind.Other -> null
         }
+
+        /**
+         * Lightweight incremental code patch for updating from [fromVersion] to this release without
+         * re-downloading the bundled JRE or native libraries. Prefers an exact delta patch
+         * (`CloudStream-<to>-from-<from>-patch.zip`), then a universal code patch (`*-windows-x64-patch.zip`).
+         */
+        fun patchFor(fromVersion: String): Asset? {
+            val from = fromVersion.trimStart('v', 'V').trim()
+            if (from.isEmpty()) return null
+            val exactName = "CloudStream-$label-from-$from-patch.zip"
+            assets.firstOrNull { it.name.equals(exactName, ignoreCase = true) }?.let { return it }
+            return assets.firstOrNull {
+                it.name.endsWith("-windows-x64-patch.zip", ignoreCase = true) ||
+                    it.name.equals("CloudStream-$label-patch.zip", ignoreCase = true)
+            }
+        }
     }
 
     /** Markdown of the release notes as plain text for the dialog */
@@ -328,9 +344,15 @@ object UpdateCheck {
         class UpToDate(val at: Long) : Status
         class Available(val release: Release) : Status
         class Failed(val reason: String) : Status
-        class Downloading(val release: Release, val done: Long, val total: Long) : Status
+        class Downloading(
+            val release: Release,
+            val done: Long,
+            val total: Long,
+            val isPatch: Boolean = false,
+            val resumed: Boolean = false,
+        ) : Status
         /** Downloaded and checked: the next step is the click that closes the app and installs it */
-        class Ready(val release: Release, val file: File) : Status
+        class Ready(val release: Release, val file: File, val isPatch: Boolean = false) : Status
         object Installing : Status
     }
 
@@ -394,11 +416,35 @@ object UpdateCheck {
         if (!busy) { status = Status.Idle; checkNow(quiet = true) }
     }
 
+    private val installDirPatchable: Boolean by lazy { PatchEngine.isInstallDirPatchable(launcherDir) }
+
+    /** True when a lightweight incremental patch is published for this release and the current install directory is writable */
+    fun canPatch(release: Release): Boolean =
+        DesktopPlatform.isWindows && installKind != InstallKind.Other && installDirPatchable && release.patchFor(currentVersion) != null
+
+    /** The preferred downloadable asset for [release]: lightweight patch when available, otherwise the full installer */
+    internal fun preferredAsset(release: Release): Pair<Asset, Boolean>? {
+        if (canPatch(release)) {
+            release.patchFor(currentVersion)?.let { return it to true }
+        }
+        return release.installerFor(installKind)?.let { it to false }
+    }
+
+    /** Formats a download byte count cleanly (KB for sub-MB patches, 1 decimal for 1-10 MB patches, whole MB above) */
+    fun formatSize(bytes: Long): String {
+        val mb = bytes / 1_048_576.0
+        return when {
+            bytes < 1_048_576L -> "%d KB".format((bytes / 1024.0).toInt().coerceAtLeast(1))
+            mb < 10.0 -> String.format(java.util.Locale.US, "%.1f MB", mb)
+            else -> String.format(java.util.Locale.US, "%.0f MB", mb)
+        }
+    }
+
     /** The size of the file this copy would download for [release] (null when it has none) */
-    fun sizeOf(release: Release): Long? = release.installerFor(installKind)?.size?.takeIf { it > 0 }
+    fun sizeOf(release: Release): Long? = preferredAsset(release)?.first?.size?.takeIf { it > 0 }
 
     /** True when "Update now" can do the whole job for this copy of the app and this release */
-    fun canInstall(release: Release): Boolean = release.installerFor(installKind) != null && DesktopPlatform.isWindows && installKind != InstallKind.Other
+    fun canInstall(release: Release): Boolean = preferredAsset(release) != null && DesktopPlatform.isWindows && installKind != InstallKind.Other
 
     // ---------------------------------------------------------------------------------------------
     // Checking
@@ -502,16 +548,19 @@ object UpdateCheck {
         DesktopPlatform.openExternalBrowser(asset?.url ?: release.pageUrl)
     }
 
-    fun showReadyDialog(release: Release, file: File) {
+    fun showReadyDialog(release: Release, file: File, isPatch: Boolean = false) {
         Overlays.show(
             Overlays.Dialog(
                 title = "Update ready",
-                primary = "Restart and update", onPrimary = { install(release, file) },
+                primary = "Restart and update", onPrimary = { install(release, file, isPatch) },
                 secondary = "Download in browser", onSecondary = { downloadInBrowser(release) },
                 close = "Later", width = 480.dp,
             ) {
                 FText(
-                    "CloudStream ${release.label} is downloaded and checked. The app closes now, installs it and opens again in a moment. Your settings, accounts and extensions stay.",
+                    if (isPatch)
+                        "Quick patch for CloudStream ${release.label} is downloaded and checked. The app closes now, applies the patch in a second and opens again. Your settings, accounts and extensions stay."
+                    else
+                        "CloudStream ${release.label} is downloaded and checked. The app closes now, installs it and opens again in a moment. Your settings, accounts and extensions stay.",
                     color = Fluent.colors.textSecondary,
                 )
             },
@@ -566,10 +615,10 @@ object UpdateCheck {
         downloadJob?.cancel()
     }
 
-    /** "Update now": downloads the installer (the dialog can be hidden), checks it, then asks for the restart */
+    /** "Update now": downloads the lightweight patch (or full installer), checks it, then asks for the restart */
     fun startUpdate(release: Release) {
-        val asset = release.installerFor(installKind)
-        if (asset == null || !trusted(asset.url)) {
+        val chosen = preferredAsset(release)
+        if (chosen == null || !trusted(chosen.first.url)) {
             DesktopPlatform.openExternalBrowser(release.pageUrl)
             return
         }
@@ -579,9 +628,26 @@ object UpdateCheck {
         dismissedTag = null
         downloadJob = scope.launch {
             try {
-                status = Status.Downloading(release, 0, asset.size)
-                val file = download(release, asset)
-                status = Status.Ready(release, file)
+                val (asset, isPatch) = chosen
+                status = Status.Downloading(release, 0, asset.size, isPatch = isPatch)
+                val file = download(release, asset, isPatch)
+                if (isPatch) {
+                    val dir = launcherDir
+                    val preflightErr = if (dir != null) PatchEngine.preflight(file, dir) else "install folder unavailable"
+                    if (preflightErr == null) {
+                        status = Status.Ready(release, file, isPatch = true)
+                    } else {
+                        Log.w(TAG, "patch preflight failed ($preflightErr), falling back to full installer")
+                        file.delete()
+                        val full = release.installerFor(installKind)?.takeIf { trusted(it.url) }
+                            ?: error("Incremental patch is not compatible with this copy ($preflightErr)")
+                        status = Status.Downloading(release, 0, full.size, isPatch = false)
+                        val fullFile = download(release, full, isPatch = false)
+                        status = Status.Ready(release, fullFile, isPatch = false)
+                    }
+                } else {
+                    status = Status.Ready(release, file, isPatch = false)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 status = Status.Available(release)
                 throw e
@@ -594,13 +660,21 @@ object UpdateCheck {
     }
 
     /** To the temp folder, resumed via HTTP Range on drops/timeouts, and checked against size and SHA-256 */
-    private suspend fun download(release: Release, asset: Asset): File = downloadAsset(
-        asset = asset,
-        dir = updateDir(),
-        client = downloadClient(),
-        requireChecksum = apiOverride == null,
-        onProgress = { done, total -> status = Status.Downloading(release, done, total) },
-    )
+    private suspend fun download(release: Release, asset: Asset, isPatch: Boolean = false): File {
+        var resumedFromPart = false
+        return downloadAsset(
+            asset = asset,
+            dir = updateDir(),
+            client = downloadClient(),
+            requireChecksum = apiOverride == null,
+            onProgress = { done, total ->
+                if (!resumedFromPart && done > 0L && status.let { it is Status.Downloading && it.done == 0L } && done > 256 * 1024L) {
+                    resumedFromPart = true
+                }
+                status = Status.Downloading(release, done, total, isPatch = isPatch, resumed = resumedFromPart)
+            },
+        )
+    }
 
     internal suspend fun downloadAsset(
         asset: Asset,
@@ -759,7 +833,7 @@ object UpdateCheck {
      * process to end, runs the installer, and starts the app again whatever the installer did. The app closes the normal way (its data is
      * written first); should it hang, it is ended after ten seconds.
      */
-    fun install(release: Release, file: File) {
+    fun install(release: Release, file: File, isPatch: Boolean = false) {
         val kind = installKind
         val launcher = launcherDir?.let { File(it, "CloudStream.exe") }
         val launcherPath = System.getProperty("jpackage.app-path")?.takeIf { File(it).isFile }
@@ -781,7 +855,17 @@ object UpdateCheck {
         script.append("if errorlevel 1 goto go\r\nset /a CS_N+=1\r\nif %CS_N% GEQ 60 goto go\r\nping -n 2 127.0.0.1 >NUL\r\ngoto wait\r\n:go\r\n")
         // a moment for the files of the old process to be released
         script.append("ping -n 2 127.0.0.1 >NUL\r\n")
-        when (kind) {
+        if (isPatch) {
+            val target = launcher?.parentFile ?: run { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
+            val javaw = File(target, "runtime/bin/javaw.exe")
+            if (!javaw.isFile) { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
+            val patcherDir = runCatching { PatchEngine.extractStandaloneApplier(File(dir, "patcher").apply { deleteRecursively(); mkdirs() }) }.getOrNull()
+                ?: run { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
+            val patchLog = File(dir, "patch.log")
+            script.append(
+                "\"${cmdPath(javaw.absolutePath)}\" -cp \"${cmdPath(patcherDir.absolutePath)}\" com.lagradost.desktop.update.PatchApplier \"${cmdPath(file.absolutePath)}\" \"${cmdPath(target.absolutePath)}\" \"${cmdPath(patchLog.absolutePath)}\"\r\n",
+            )
+        } else when (kind) {
             InstallKind.Setup -> script.append(
                 "start \"\" /wait \"${cmdPath(file.absolutePath)}\" /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /NOCANCEL /LOG=\"${cmdPath(File(dir, "setup.log").absolutePath)}\"\r\n",
             )
@@ -814,7 +898,7 @@ object UpdateCheck {
 
         status = Status.Installing
         if (!startHidden(scriptFile, dir)) {
-            status = Status.Ready(release, file)
+            status = Status.Ready(release, file, isPatch = isPatch)
             Toasts.show("The update could not be started. Open the release page to install it by hand.", true)
             DesktopPlatform.openExternalBrowser(release.pageUrl)
             return

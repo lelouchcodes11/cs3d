@@ -866,6 +866,12 @@ class PlayerSession(
         otherProviders.clear()
         searchingOthers = false
         searchedOthers = false
+        otherSearchDone = 0
+        otherSearchTotal = 0
+        pingJob?.cancel()
+        pingJob = null
+        pingingSources = false
+        sourcePings = emptyMap()
         stopThumbs()
         flushProgress()
         SubtitleSync.cancel()
@@ -1188,17 +1194,26 @@ class PlayerSession(
 
     private var logLastPos = -1L
     private var logKey: String? = null
+    private var logResponseRef: com.lagradost.cloudstream3.LoadResponse? = null
     private var logEpisodeId = -1
     private var rewatchNoted = false
     private var statusStartedSent = false
     private var statusFinishedSent = false
     private var statusKey: String? = null
     private var logMetaCache: com.lagradost.desktop.stats.WatchLog.Meta? = null
+    private var logMetaVersion = -1
 
     private fun logMeta(response: com.lagradost.cloudstream3.LoadResponse, key: String): com.lagradost.desktop.stats.WatchLog.Meta {
+        val ver = listsVersion
+        logMetaCache?.let { if (it.key == key && logMetaVersion == ver) return it }
         val sub = runCatching { currentSubtitle()?.languageCode }.getOrNull()?.takeIf { it.isNotBlank() }
         val audio = runCatching { currentAudio()?.language }.getOrNull()?.takeIf { it.isNotBlank() }
-        logMetaCache?.let { if (it.key == key && it.subLang == sub && it.audioLang == audio) return it }
+        logMetaCache?.let {
+            if (it.key == key && it.subLang == sub && it.audioLang == audio) {
+                logMetaVersion = ver
+                return it
+            }
+        }
         val m = com.lagradost.desktop.stats.WatchLog.Meta(
             key, response.name, response.type.name, response.apiName, response.posterUrl,
             genres = response.tags.orEmpty().take(8),
@@ -1206,6 +1221,7 @@ class PlayerSession(
             subLang = sub, audioLang = audio,
         )
         logMetaCache = m
+        logMetaVersion = ver
         return m
     }
 
@@ -1213,12 +1229,12 @@ class PlayerSession(
     private fun logWatch(position: Long, duration: Long, meta: ResultEpisode?) {
         val response = vm.state.generatorState?.response ?: return
         if (response.type == TvType.NSFW) return
-        val key = response.apiName + "|" + response.url
+        val key = if (response === logResponseRef && logKey != null) logKey!! else response.apiName + "|" + response.url
         val episodeId = meta?.id ?: vm.state.generatorState?.id ?: 0
         if (key != logKey || episodeId != logEpisodeId) {
             if (key != statusKey) { statusKey = key; statusStartedSent = false }
             statusFinishedSent = false
-            logKey = key; logEpisodeId = episodeId; logLastPos = -1L; rewatchNoted = false
+            logKey = key; logResponseRef = response; logEpisodeId = episodeId; logLastPos = -1L; rewatchNoted = false
             val m = logMeta(response, key)
             com.lagradost.desktop.stats.WatchLog.started(m)
             // the stills Continue watching shows for this episode and for the one that follows it
@@ -1296,8 +1312,9 @@ class PlayerSession(
         // the tracker's list status: Watching when the title starts, Completed when its last episode is done
         val watched = meta != null && percentage >= UPDATE_SYNC_PROGRESS_PERCENTAGE && watchedEnough(duration, meta)
         val movie = meta?.tvType?.isMovieType() == true
-        // counted over the page's episodes: only when a tracker is to be told
-        val place by lazy { meta?.let { seasonPlace(it) } ?: (null to null) }
+        // counted over the page's episodes: only computed on the rare tick when a tracker is to be told (zero per-tick allocation)
+        var cachedPlace: Pair<Int?, Int?>? = null
+        fun place(): Pair<Int?, Int?> = cachedPlace ?: (meta?.let { seasonPlace(it) } ?: (null to null)).also { cachedPlace = it }
         val needsStatusSync = meta != null && ((!statusStartedSent && position > 20_000L) || (!statusFinishedSent && watched))
         if (needsStatusSync && prefs.getBoolean(ctx.getString(R.string.auto_status_sync_key), true)) {
             val everyTitle = prefs.getBoolean(ctx.getString(R.string.auto_status_sync_all_key), false)
@@ -1307,7 +1324,8 @@ class PlayerSession(
             }
             if (!statusFinishedSent && watched) {
                 statusFinishedSent = true
-                sync.autoFinished(meta.totalEpisodeIndex ?: meta.episode, everyTitle, movie, place.first, place.second)
+                val p = place()
+                sync.autoFinished(meta.totalEpisodeIndex ?: meta.episode, everyTitle, movie, p.first, p.second)
             }
         }
         // the number the tracker gets is the one remembered: remembering the episode of the season (12) and sending the count over all seasons
@@ -1316,8 +1334,9 @@ class PlayerSession(
         if (meta != null && syncEpisode != null && watched && (maxEpisodeSet ?: -1) < syncEpisode) {
             if (prefs.getBoolean(ctx.getString(R.string.episode_sync_enabled_key), true)) {
                 maxEpisodeSet = syncEpisode
+                val p = place()
                 sync.modifyMaxEpisode(syncEpisode, includeUnlisted = prefs.getBoolean(ctx.getString(R.string.auto_status_sync_key), true) && prefs.getBoolean(ctx.getString(R.string.auto_status_sync_all_key), false),
-                    seasonEpisode = place.first, seasonLength = place.second)
+                    seasonEpisode = p.first, seasonLength = p.second)
             }
         }
         if (percentage >= PRELOAD_NEXT_EPISODE_PERCENTAGE) vm.preLoadNextLinks()
@@ -2124,29 +2143,164 @@ class PlayerSession(
         private set
     var searchedOthers by mutableStateOf(false)
         private set
+    var otherSearchDone by mutableStateOf(0)
+        private set
+    var otherSearchTotal by mutableStateOf(0)
+        private set
+
+    private var pingJob: Job? = null
+    var sourcePings by mutableStateOf<Map<String, com.lagradost.desktop.net.StreamPing.Result>>(emptyMap())
+        private set
+    var pingingSources by mutableStateOf(false)
+        private set
+
+    fun cancelOtherSources() {
+        otherSearch?.cancel()
+        otherSearch = null
+        searchingOthers = false
+    }
 
     fun searchOtherSources(query: String) {
         val page = titleResponse ?: return
         val episode = currentMeta as? ResultEpisode ?: return
-        if (query.isBlank() || searchingOthers) return
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
+        otherSearch?.cancel()
         val instance = vm.state.instance
         searchingOthers = true
+        otherSearchDone = 0
+        otherSearchTotal = 0
         otherSearch = scope.launch {
+            val seenUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply {
+                vm.state.links.forEach { it.first?.url?.let(::add) }
+            }
+            val pending = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, ExtractorLink>>()
+            var flushJob: Job? = null
+
+            fun flushBatch() {
+                if (released || instance != vm.state.instance) return
+                val batch = ArrayList<Pair<String, ExtractorLink>>()
+                while (true) {
+                    val item = pending.poll() ?: break
+                    batch.add(item)
+                }
+                if (batch.isEmpty()) return
+                for ((provider, link) in batch) {
+                    otherProviders[link.url] = provider
+                }
+                vm.modifyState {
+                    var state = this
+                    for ((_, link) in batch) {
+                        state = state.add(link to null)
+                    }
+                    state
+                }
+            }
+
             try {
-                OtherSources.find(query.trim(), page, episode) { provider, link ->
-                    launch(Dispatchers.Main.immediate) deliver@{
-                        if (released || instance != vm.state.instance || vm.state.links.any { it.first?.url == link.url }) return@deliver
-                        otherProviders[link.url] = provider
-                        vm.modifyState { add(link to null) }
+                OtherSources.find(
+                    query = trimmed,
+                    current = page,
+                    episode = episode,
+                    onProgress = { done, total ->
+                        launch(Dispatchers.Main.immediate) {
+                            if (!released && instance == vm.state.instance) {
+                                otherSearchDone = done
+                                otherSearchTotal = total
+                            }
+                        }
+                    },
+                ) { provider, link ->
+                    if (!seenUrls.add(link.url)) return@find
+                    pending.add(provider to link)
+                    if (pending.size >= 8) {
+                        launch(Dispatchers.Main.immediate) { flushBatch() }
+                    } else {
+                        launch(Dispatchers.Main.immediate) {
+                            if (flushJob?.isActive != true) {
+                                flushJob = launch {
+                                    delay(150L)
+                                    flushBatch()
+                                }
+                            }
+                        }
                     }
                 }
             } finally {
+                flushJob?.cancel()
+                flushBatch()
                 if (instance == vm.state.instance) {
                     searchingOthers = false
                     searchedOthers = true
                 }
             }
         }
+    }
+
+    fun refreshSourcePings(forceRefresh: Boolean = false) {
+        if (released) return
+        val urls = vm.state.links.mapNotNull { it.first?.url?.takeIf(String::isNotBlank) }
+        if (urls.isEmpty()) return
+        if (!forceRefresh) {
+            val cached = com.lagradost.desktop.net.StreamPing.snapshot(urls)
+            if (cached.isNotEmpty()) sourcePings = sourcePings + cached
+            val allKnown = urls.mapNotNull(com.lagradost.desktop.net.StreamPing::hostKey).all { it in cached }
+            if (allKnown) return
+        }
+        val instance = vm.state.instance
+        pingJob?.cancel()
+        pingingSources = true
+        pingJob = scope.launch {
+            try {
+                com.lagradost.desktop.net.StreamPing.probeAll(
+                    urls = urls,
+                    forceRefresh = forceRefresh,
+                ) { updated ->
+                    launch(Dispatchers.Main.immediate) {
+                        if (!released && instance == vm.state.instance) {
+                            sourcePings = sourcePings + updated
+                        }
+                    }
+                }
+            } finally {
+                if (instance == vm.state.instance) {
+                    pingingSources = false
+                }
+            }
+        }
+    }
+
+    internal fun preferredStreamLanguage(): String? =
+        CS3IPlayer.preferredAudioTrackLanguage ?: prefs.getString(AUDIO_LANG_KEY, null)
+
+    internal fun effectiveDurationMs(): Long =
+        durationMs.takeIf { it > 0L } ?: (titleResponse?.duration?.takeIf { it > 0 }?.toLong()?.times(60_000L) ?: 0L)
+
+    internal fun switchToBestQuality(tier: ResolutionTier): Boolean {
+        val defaultExt = titleResponse?.apiName
+        val dur = effectiveDurationMs()
+        val parsed = sources().map { SourceMetadata.parse(it, defaultExt, dur) }
+        val words = com.lagradost.desktop.net.LastSource.preferredWords
+            .split(',', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val pick = SourceSelector.pickBestForQuality(
+            tier = tier,
+            sources = parsed,
+            pings = sourcePings,
+            preferredLang = preferredStreamLanguage(),
+            preferredWords = words,
+            preferSmooth = com.lagradost.desktop.ui.fluent.Appearance.smoothSources,
+        ) ?: return false
+        val pingMs = (pick.hostKey?.let(sourcePings::get) as? com.lagradost.desktop.net.StreamPing.Result.Ok)?.ms
+        if (pick.item.link == selectedLink) {
+            showHud(Icons.Video, "Already on best ${tier.label} source")
+            return true
+        }
+        selectSource(pick.item.link)
+        val suffix = pingMs?.let { " · $it ms" }.orEmpty()
+        showHud(Icons.Video, "Switching to ${tier.label}$suffix")
+        return true
     }
 
     @androidx.compose.runtime.Immutable
@@ -2376,8 +2530,11 @@ class PlayerSession(
             )
             val hwdec = player.getMpvPropertyString("hwdec-current")
                 ?.trim()?.takeIf { it.isNotBlank() && !it.equals("no", ignoreCase = true) }
+            val currentUrl = selectedLink?.first?.url
+            val pingMs = (currentUrl?.let { com.lagradost.desktop.net.StreamPing.cached(it) } as? com.lagradost.desktop.net.StreamPing.Result.Ok)?.ms
             LiveMediaStats(
                 source = sourceName?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() },
+                pingMs = pingMs,
                 videoCodec = vCodec,
                 resolution = if (w != null && h != null && w > 0 && h > 0) "${w}×${h}" else resolution,
                 fps = fps,
