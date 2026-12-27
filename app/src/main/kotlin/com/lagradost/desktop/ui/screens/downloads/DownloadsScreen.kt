@@ -81,6 +81,36 @@ import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.shell.TopBarHeight
 
+private val DownloadPosterShape = RoundedCornerShape(6.dp)
+
+private fun openDownloadsFolder(ctx: android.content.Context) {
+    com.lagradost.desktop.core.ioTask {
+        val configured = runCatching {
+            val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+            val key = ctx.getString(com.lagradost.cloudstream3.R.string.download_path_key)
+            com.lagradost.desktop.DesktopPlatform.resolveUriToFile(prefs.getString(key, null))
+        }.getOrNull()
+        val dir = configured?.takeIf { it.isDirectory || it.mkdirs() }
+            ?: com.lagradost.desktop.DesktopPlatform.downloadsDir().apply { mkdirs() }
+        com.lagradost.desktop.DesktopPlatform.openFile(dir)
+    }
+}
+
+private fun revealEpisodeFile(ctx: android.content.Context, episodeId: Int) {
+    com.lagradost.desktop.core.ioTask {
+        val file = runCatching {
+            val info = VideoDownloadManager.getDownloadFileInfo(ctx, episodeId)
+            com.lagradost.desktop.DesktopPlatform.resolveUriToFile(info?.path?.toString())
+        }.getOrNull()
+        val opened = file?.takeIf { it.exists() }?.let { com.lagradost.desktop.DesktopPlatform.revealInFileManager(it) } == true
+        if (!opened) {
+            java.awt.EventQueue.invokeLater {
+                com.lagradost.desktop.ui.Toasts.show("File not found on disk", true)
+            }
+        }
+    }
+}
+
 private fun size(bytes: Long): String = when {
     bytes <= 0 -> "0 MB"
     bytes < 1_000_000_000L -> "%.0f MB".format(bytes / 1_000_000.0)
@@ -207,6 +237,7 @@ fun DownloadsScreen() {
                     val paused = states.filterValues { it == VideoDownloadManager.DownloadType.IsPaused }.keys
                     if (running.isNotEmpty()) IconButton(Icons.Pause, { running.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Pause) }; statusVersion.value++ }, tooltip = "Pause all downloads", kind = ButtonKind.Standard, size = 36.dp)
                     else if (paused.isNotEmpty()) IconButton(Icons.Play, { paused.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Resume) }; statusVersion.value++ }, tooltip = "Resume all downloads", kind = ButtonKind.Standard, size = 36.dp)
+                    IconButton(Icons.Folder, { openDownloadsFolder(ctx) }, tooltip = "Open downloads folder", kind = ButtonKind.Standard, size = 36.dp)
                     IconButton(Icons.Refresh, { statusVersion.value++; vm.updateHeaderList(ctx) }, tooltip = "Refresh", kind = ButtonKind.Standard, size = 36.dp)
                 }
             }
@@ -245,9 +276,10 @@ fun DownloadsScreen() {
 @Composable
 private fun DownloadRow(item: VisualDownloadCached, onOpenFolder: (VisualDownloadCached) -> Unit) {
     val c = Fluent.colors
+    val ctx = DesktopBootstrap.activity
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(FluentShapes.card)
+    val shape = FluentShapes.cardShape
     val (title, poster, subtitle) = when (item) {
         is VisualDownloadCached.Header -> Triple(
             item.data.name, item.data.poster,
@@ -278,6 +310,7 @@ private fun DownloadRow(item: VisualDownloadCached, onOpenFolder: (VisualDownloa
                 add(if (live.paused) MenuItem("Resume", Icons.Play) { resumeAll(running) } else MenuItem("Pause", Icons.Pause) { pauseAll(running) })
                 add(MenuItem("Cancel the download", Icons.Close, destructive = true) { askCancel(title, running) })
             } else if (episode != null) {
+                add(MenuItem("Show in folder", Icons.Folder) { revealEpisodeFile(ctx, episode.id) })
                 add(MenuItem("Delete", Icons.Delete, destructive = true) { DownloadButtonSetup.handleDownloadClick(DownloadClickEvent(DOWNLOAD_ACTION_DELETE_FILE, episode)) })
             } else if (episodes.isNotEmpty()) {
                 // a series row stands for no single episode: it had no Delete at all (failed episodes without a file could not be removed)
@@ -291,7 +324,7 @@ private fun DownloadRow(item: VisualDownloadCached, onOpenFolder: (VisualDownloa
                 .fluentClickable(source, true, shape, Role.Button) { open() }.padding(10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(Modifier.size(56.dp, 84.dp).clip(RoundedCornerShape(6.dp)).background(c.control)) {
+            Box(Modifier.size(56.dp, 84.dp).clip(DownloadPosterShape).background(c.control)) {
                 RemoteImage(poster, null, title, Modifier.fillMaxSize(), ContentScale.Crop)
             }
             Column(Modifier.weight(1f).padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -313,7 +346,8 @@ private fun DownloadRow(item: VisualDownloadCached, onOpenFolder: (VisualDownloa
                 if (live.failed > 0 && running.isEmpty()) {
                     // why it failed, in plain words (the downloader's reason; it only said "failed")
                     val why = episodes.firstNotNullOfOrNull { e ->
-                        if (VideoDownloadManager.downloadStatus[e.id] == VideoDownloadManager.DownloadType.IsFailed) VideoDownloadManager.failureReasons[e.id] else null
+                        val failed = runCatching { VideoDownloadManager.downloadStatus[e.id] == VideoDownloadManager.DownloadType.IsFailed }.getOrDefault(false)
+                        if (failed) VideoDownloadManager.failureReasons[e.id] else null
                     }
                     val head = if (episodes.size > 1) "${live.failed} failed" else "Failed"
                     FText(head + (why?.let { ": $it" } ?: "") + (if (why?.contains("by itself") == true) "" else "  ·  press try again"), style = Fluent.type.caption, color = c.critical, maxLines = 2)

@@ -110,6 +110,47 @@ object DesktopPlatform {
         }
     }
 
+    /** Reveals [file] highlighted in the OS file manager (Explorer / Finder), or opens its parent folder. */
+    fun revealInFileManager(file: File): Boolean {
+        if (file.isDirectory) return openFile(file)
+        if (file.isFile) {
+            return try {
+                when {
+                    isWindows -> {
+                        ProcessBuilder("explorer.exe", "/select,${file.absolutePath}").start()
+                        true
+                    }
+                    isMac -> {
+                        ProcessBuilder("open", "-R", file.absolutePath).start()
+                        true
+                    }
+                    else -> openFile(file.parentFile ?: file)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "revealInFileManager failed for $file: $t")
+                file.parentFile?.takeIf { it.isDirectory }?.let(::openFile) ?: false
+            }
+        }
+        return file.parentFile?.takeIf { it.isDirectory }?.let(::openFile) ?: false
+    }
+
+    /** Copies plain [text] to the system clipboard, returning false on headless or unavailable clipboards. */
+    fun copyToClipboard(text: String): Boolean = runCatching {
+        val clipboard = java.awt.Toolkit.getDefaultToolkit().systemClipboard
+        clipboard.setContents(java.awt.datatransfer.StringSelection(text), null)
+        true
+    }.getOrDefault(false)
+
+    /** Resolves a `file://` URI or plain path string into a local [File], or null for non-file schemes. */
+    internal fun resolveUriToFile(uriOrPath: String?): File? {
+        val raw = uriOrPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (raw.startsWith("file:", ignoreCase = true)) {
+            return runCatching { File(URI(raw)) }.getOrNull()
+        }
+        if (raw.contains("://")) return null
+        return File(raw)
+    }
+
     private fun openWithShell(target: String): Boolean {
         return try {
             val cmd = when {

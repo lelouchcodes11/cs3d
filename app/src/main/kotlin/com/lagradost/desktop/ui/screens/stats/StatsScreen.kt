@@ -127,6 +127,23 @@ private fun compute(): Totals {
     )
 }
 
+internal fun formatStatsSummary(
+    allMs: Long,
+    weekMs: Long,
+    streakDays: Int,
+    titlesCount: Int,
+    topGenre: String?,
+    topTitle: String?,
+): String = buildString {
+    append("CloudStream Watch Stats\n")
+    append("All time: ").append(duration(allMs))
+    append(" · Last 7 days: ").append(duration(weekMs)).append('\n')
+    append("Streak: ").append(streakDays).append(if (streakDays == 1) " day" else " days")
+    append(" · Titles: ").append(titlesCount)
+    if (!topGenre.isNullOrBlank()) append("\nTop genre: ").append(topGenre)
+    if (!topTitle.isNullOrBlank()) append("\nMost watched: ").append(topTitle)
+}
+
 @Composable
 fun StatsScreen() {
     val scope = rememberCoroutineScope()
@@ -154,14 +171,29 @@ fun StatsScreen() {
                 PageHeader(
                     "Stats", icon = Icons.Chart, tint = androidx.compose.ui.graphics.Color(0xFFFFA24C),
                     trailing = {
-                        if (data != null && data.loggedMs > 0) Button("Reset", {
-                            Overlays.message("Reset the stats?", "The diary of what you watched (this page) is cleared. Your library, history and tracker lists stay.", primary = "Reset", onPrimary = {
-                                scope.launch {
-                                    WatchLog.resetAsync()
-                                    version++
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (data != null && data.allMs > 0) Button("Copy summary", {
+                                val text = formatStatsSummary(
+                                    allMs = data.allMs,
+                                    weekMs = data.weekMs,
+                                    streakDays = data.streak,
+                                    titlesCount = data.titles,
+                                    topGenre = data.genres.firstOrNull()?.first,
+                                    topTitle = data.top.firstOrNull()?.first?.name,
+                                )
+                                if (com.lagradost.desktop.DesktopPlatform.copyToClipboard(text)) {
+                                    com.lagradost.desktop.ui.Toasts.show("Stats summary copied", false)
                                 }
-                            })
-                        }, kind = ButtonKind.Standard, icon = Icons.Delete, height = 34.dp)
+                            }, kind = ButtonKind.Standard, icon = Icons.Copy, height = 34.dp)
+                            if (data != null && data.loggedMs > 0) Button("Reset", {
+                                Overlays.message("Reset the stats?", "The diary of what you watched (this page) is cleared. Your library, history and tracker lists stay.", primary = "Reset", onPrimary = {
+                                    scope.launch {
+                                        WatchLog.resetAsync()
+                                        version++
+                                    }
+                                })
+                            }, kind = ButtonKind.Standard, icon = Icons.Delete, height = 34.dp)
+                        }
                     },
                 )
             }
