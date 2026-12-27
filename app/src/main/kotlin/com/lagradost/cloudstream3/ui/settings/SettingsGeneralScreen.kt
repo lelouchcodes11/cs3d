@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -33,6 +34,7 @@ import com.lagradost.cloudstream3.utils.BatteryOptimizationChecker.isAppRestrict
 import com.lagradost.cloudstream3.utils.BatteryOptimizationChecker.showRequestIgnoreBatteryOptDialog
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.SubtitleHelper.getNameNextToFlagEmoji
+import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
 import com.lagradost.cloudstream4.AppSettings
 import com.lagradost.cloudstream4.compose.ActionDialog
 import com.lagradost.cloudstream4.compose.PHONE
@@ -45,6 +47,8 @@ import com.mihon.presentation.settings.SearchableSettings
 import com.mihon.presentation.settings.collectAsState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 object SettingsGeneralScreen : SearchableSettings {
     @Composable
@@ -88,6 +92,12 @@ object SettingsGeneralScreen : SearchableSettings {
 
         var isBatteryShown by remember { mutableStateOf(false) }
         val context = LocalContext.current
+        // desktop: resolving the Windows default folder can start reg.exe. Keep it off the UI thread.
+        val folderLabel = downloadPathVisual.takeIf { it.isNotBlank() } ?: produceState<String?>("…", context) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { DownloadFileManagement.getDefaultDir(context)?.filePath() }.getOrNull()
+            }
+        }.value
 
         if (isBatteryShown) {
             ActionDialog(
@@ -166,8 +176,7 @@ object SettingsGeneralScreen : SearchableSettings {
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.TextPreference(
                         icon = painterResource(R.drawable.netflix_download),
-                        // desktop: the default folder is named too (the row was blank until a folder was chosen: nobody could see where downloads go)
-                        subtitle = downloadPathVisual?.takeIf { it.isNotBlank() } ?: remember { runCatching { com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement.getDefaultDir(context)?.filePath() }.getOrNull() },
+                        subtitle = folderLabel,
                         title = stringResource(R.string.download_path_pref),
                         onClick = {
                             // This is not a ListPreference because the old selection system is
