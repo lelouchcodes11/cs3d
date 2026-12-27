@@ -172,6 +172,13 @@ class EpisodeDateTest {
     }
 
     @Test
+    fun addDateCustomFormatPreservesExplicitZeroOffset() {
+        val ep = episode()
+        ep.addDate("17/05/2026 14:35+00:00", "dd/MM/yyyy HH:mmXXX")
+        assertEquals(Instant.parse("2026-05-17T14:35:00Z").toEpochMilliseconds(), ep.date)
+    }
+
+    @Test
     fun addDateCustomFormatDateTimeNoOffsetUsesSystemTimezone() {
         val ep = episode()
         ep.addDate("17/05/2026 14:35", "dd/MM/yyyy HH:mm")
