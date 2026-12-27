@@ -57,6 +57,14 @@ object PatchEngine {
         return dir
     }
 
+    private val REPLACEABLE_APP_FILES = listOf(
+        "CloudStream.cfg",
+        ".jpackage.xml",
+        "splash.png",
+        "splash@150pct.png",
+        "splash@200pct.png",
+    )
+
     /**
      * Creates a delta patch from [baseInstallDir] to [targetInstallDir] written to [outPatchZip].
      * Throws [IllegalStateException] if runtime/native libraries or third-party dependencies differ
@@ -69,6 +77,11 @@ object PatchEngine {
         fromVersion: String,
         toVersion: String,
     ): BuildSummary {
+        val baseAppDir = File(baseInstallDir, "app")
+        val targetAppDir = File(targetInstallDir, "app")
+        require(baseAppDir.isDirectory) { "Base app directory is missing: ${baseAppDir.absolutePath}" }
+        require(targetAppDir.isDirectory) { "Target app directory is missing: ${targetAppDir.absolutePath}" }
+
         val baseFp = PatchApplier.runtimeFingerprint(baseInstallDir)
         val targetFp = PatchApplier.runtimeFingerprint(targetInstallDir)
         if (baseFp != targetFp) {
@@ -78,8 +91,6 @@ object PatchEngine {
             )
         }
 
-        val baseAppDir = File(baseInstallDir, "app")
-        val targetAppDir = File(targetInstallDir, "app")
         val baseJars = indexFirstPartyJars(baseAppDir)
         val targetJars = indexFirstPartyJars(targetAppDir)
 
@@ -92,93 +103,120 @@ object PatchEngine {
         var totalUpdatedEntries = 0
         var totalRemovedEntries = 0
         val replacedFiles = mutableListOf<String>()
+        val removedFiles = mutableListOf<String>()
 
         outPatchZip.parentFile?.mkdirs()
-        ZipOutputStream(BufferedOutputStream(FileOutputStream(outPatchZip), 64 * 1024)).use { zos ->
-            zos.setLevel(Deflater.BEST_COMPRESSION)
-            var jarIdx = 0
+        try {
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(outPatchZip), 64 * 1024)).use { zos ->
+                zos.setLevel(Deflater.BEST_COMPRESSION)
+                var jarIdx = 0
 
-            for (prefix in PatchApplier.FIRST_PARTY_PREFIXES) {
-                val baseJar = baseJars[prefix]
-                val targetJar = targetJars[prefix] ?: continue
-                // Single-pass entry hashing for target (and base): yields both entry map and tree SHA-256
-                val targetHashes = PatchApplier.hashJarEntries(targetJar)
-                val targetTreeHash = PatchApplier.treeSha256Of(targetHashes)
-
-                if (baseJar != null) {
-                    val baseHashes = PatchApplier.hashJarEntries(baseJar)
-                    val baseTreeHash = PatchApplier.treeSha256Of(baseHashes)
-                    if (baseTreeHash == targetTreeHash && baseJar.name == targetJar.name) {
-                        continue // jar completely unchanged
+                for (prefix in PatchApplier.FIRST_PARTY_PREFIXES) {
+                    val baseJar = baseJars[prefix]
+                    val targetJar = targetJars[prefix]
+                    if (targetJar == null) {
+                        if (baseJar != null) removedFiles.add(baseJar.name)
+                        continue
                     }
-                    val updated = targetHashes.entries
-                        .filter { (name, hash) -> baseHashes[name] != hash }
-                        .map { it.key }
-                    val removed = baseHashes.keys.filter { it !in targetHashes }
-                    props.setProperty("jar.$jarIdx.prefix", prefix)
-                    props.setProperty("jar.$jarIdx.mode", "delta")
-                    props.setProperty("jar.$jarIdx.baseFile", baseJar.name)
-                    props.setProperty("jar.$jarIdx.targetFile", targetJar.name)
-                    props.setProperty("jar.$jarIdx.baseTreeSha256", baseTreeHash)
-                    props.setProperty("jar.$jarIdx.targetTreeSha256", targetTreeHash)
-                    jarIdx++
+                    // Single-pass entry hashing for target (and base): yields both entry map and tree SHA-256
+                    val targetHashes = PatchApplier.hashJarEntries(targetJar)
+                    val targetTreeHash = PatchApplier.treeSha256Of(targetHashes)
 
-                    if (removed.isNotEmpty()) {
-                        totalRemovedEntries += removed.size
-                        zos.putNextEntry(ZipEntry("delta/$prefix.removed.txt"))
-                        zos.write(removed.joinToString("\n").toByteArray(StandardCharsets.UTF_8))
-                        zos.closeEntry()
-                    }
-                    if (updated.isNotEmpty()) {
-                        totalUpdatedEntries += updated.size
-                        ZipFile(targetJar).use { tz ->
-                            val buf = ByteArray(64 * 1024)
-                            for (entryName in updated) {
-                                val srcEntry = tz.getEntry(entryName) ?: continue
-                                zos.putNextEntry(ZipEntry("delta/$prefix/$entryName"))
-                                tz.getInputStream(srcEntry).use { input ->
-                                    while (true) {
-                                        val n = input.read(buf)
-                                        if (n < 0) break
-                                        zos.write(buf, 0, n)
+                    if (baseJar != null) {
+                        val baseHashes = PatchApplier.hashJarEntries(baseJar)
+                        val baseTreeHash = PatchApplier.treeSha256Of(baseHashes)
+                        if (baseTreeHash == targetTreeHash && baseJar.name == targetJar.name) {
+                            continue // jar completely unchanged
+                        }
+                        val updated = targetHashes.entries
+                            .filter { (name, hash) -> baseHashes[name] != hash }
+                            .map { it.key }
+                        val removed = baseHashes.keys.filter { it !in targetHashes }
+                        props.setProperty("jar.$jarIdx.prefix", prefix)
+                        props.setProperty("jar.$jarIdx.mode", "delta")
+                        props.setProperty("jar.$jarIdx.baseFile", baseJar.name)
+                        props.setProperty("jar.$jarIdx.targetFile", targetJar.name)
+                        props.setProperty("jar.$jarIdx.baseTreeSha256", baseTreeHash)
+                        props.setProperty("jar.$jarIdx.targetTreeSha256", targetTreeHash)
+                        jarIdx++
+
+                        if (removed.isNotEmpty()) {
+                            totalRemovedEntries += removed.size
+                            zos.putNextEntry(ZipEntry("delta/$prefix.removed.txt"))
+                            zos.write(removed.joinToString("\n").toByteArray(StandardCharsets.UTF_8))
+                            zos.closeEntry()
+                        }
+                        if (updated.isNotEmpty()) {
+                            totalUpdatedEntries += updated.size
+                            ZipFile(targetJar).use { tz ->
+                                // Last-entry-wins index matching PatchApplier.hashJarEntries
+                                val targetEntries = LinkedHashMap<String, ZipEntry>()
+                                val en = tz.entries()
+                                while (en.hasMoreElements()) {
+                                    val e = en.nextElement()
+                                    if (!e.isDirectory) {
+                                        targetEntries[e.name.replace('\\', '/')] = e
                                     }
                                 }
-                                zos.closeEntry()
+                                val buf = ByteArray(64 * 1024)
+                                for (entryName in updated) {
+                                    val srcEntry = targetEntries[entryName]
+                                        ?: throw IOException("Missing expected entry '$entryName' in ${targetJar.name}")
+                                    zos.putNextEntry(ZipEntry("delta/$prefix/$entryName"))
+                                    tz.getInputStream(srcEntry).use { input ->
+                                        while (true) {
+                                            val n = input.read(buf)
+                                            if (n < 0) break
+                                            zos.write(buf, 0, n)
+                                        }
+                                    }
+                                    zos.closeEntry()
+                                }
                             }
                         }
+                    } else {
+                        props.setProperty("jar.$jarIdx.prefix", prefix)
+                        props.setProperty("jar.$jarIdx.mode", "replace")
+                        props.setProperty("jar.$jarIdx.targetFile", targetJar.name)
+                        props.setProperty("jar.$jarIdx.targetTreeSha256", targetTreeHash)
+                        jarIdx++
+                        zos.putNextEntry(ZipEntry("jars/${targetJar.name}"))
+                        targetJar.inputStream().use { it.copyTo(zos) }
+                        zos.closeEntry()
                     }
-                } else {
-                    props.setProperty("jar.$jarIdx.prefix", prefix)
-                    props.setProperty("jar.$jarIdx.mode", "replace")
-                    props.setProperty("jar.$jarIdx.targetFile", targetJar.name)
-                    props.setProperty("jar.$jarIdx.targetTreeSha256", targetTreeHash)
-                    jarIdx++
-                    zos.putNextEntry(ZipEntry("jars/${targetJar.name}"))
-                    targetJar.inputStream().use { it.copyTo(zos) }
-                    zos.closeEntry()
                 }
-            }
-            props.setProperty("jar.count", jarIdx.toString())
+                props.setProperty("jar.count", jarIdx.toString())
 
-            for (fileName in listOf("CloudStream.cfg", "splash.png")) {
-                val baseFile = File(baseAppDir, fileName)
-                val targetFile = File(targetAppDir, fileName)
-                if (targetFile.isFile && (!baseFile.isFile || sha256(baseFile) != sha256(targetFile))) {
-                    replacedFiles.add(fileName)
-                    zos.putNextEntry(ZipEntry("files/$fileName"))
-                    targetFile.inputStream().use { it.copyTo(zos) }
-                    zos.closeEntry()
+                for (fileName in REPLACEABLE_APP_FILES) {
+                    val baseFile = File(baseAppDir, fileName)
+                    val targetFile = File(targetAppDir, fileName)
+                    if (targetFile.isFile) {
+                        if (!baseFile.isFile || sha256(baseFile) != sha256(targetFile)) {
+                            replacedFiles.add(fileName)
+                            zos.putNextEntry(ZipEntry("files/$fileName"))
+                            targetFile.inputStream().use { it.copyTo(zos) }
+                            zos.closeEntry()
+                        }
+                    } else if (baseFile.isFile) {
+                        removedFiles.add(fileName)
+                    }
                 }
-            }
-            if (replacedFiles.isNotEmpty()) {
-                props.setProperty("file.replace", replacedFiles.joinToString(","))
-            }
+                if (replacedFiles.isNotEmpty()) {
+                    props.setProperty("file.replace", replacedFiles.joinToString(","))
+                }
+                if (removedFiles.isNotEmpty()) {
+                    props.setProperty("file.remove", removedFiles.joinToString(","))
+                }
 
-            val sw = StringWriter()
-            props.store(sw, "CloudStream Desktop Incremental Patch")
-            zos.putNextEntry(ZipEntry(PatchApplier.MANIFEST_ENTRY))
-            zos.write(sw.toString().toByteArray(StandardCharsets.UTF_8))
-            zos.closeEntry()
+                val sw = StringWriter()
+                props.store(sw, "CloudStream Desktop Incremental Patch")
+                zos.putNextEntry(ZipEntry(PatchApplier.MANIFEST_ENTRY))
+                zos.write(sw.toString().toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        } catch (t: Throwable) {
+            outPatchZip.delete()
+            throw t
         }
 
         // Self-verify the freshly generated patch against the base image
@@ -239,9 +277,14 @@ object PatchEngine {
 
     private fun indexFirstPartyJars(appDir: File): Map<String, File> {
         val out = LinkedHashMap<String, File>()
-        appDir.listFiles()?.filter { it.isFile }?.forEach { file ->
+        appDir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }?.forEach { file ->
             val prefix = PatchApplier.firstPartyPrefixOf(file.name)
-            if (prefix != null) out[prefix] = file
+            if (prefix != null) {
+                val prev = out.put(prefix, file)
+                if (prev != null) {
+                    error("Multiple first-party jars for prefix '$prefix' in ${appDir.absolutePath}: ${prev.name}, ${file.name}")
+                }
+            }
         }
         return out
     }

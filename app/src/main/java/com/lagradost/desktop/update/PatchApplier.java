@@ -7,13 +7,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -29,6 +30,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -47,6 +49,11 @@ public final class PatchApplier {
         Arrays.asList("app", "android", "library-jvm", "shared-jvm")
     );
 
+    /** Package-private test hooks for deterministic offline rollback tests (must not use inner classes). */
+    static volatile Predicate<File> testFailMoveTarget = null;
+    static volatile int moveRetryCount = 8;
+    static volatile long moveRetryBaseDelayMs = 150L;
+
     private PatchApplier() {}
 
     public static void main(String[] args) {
@@ -63,7 +70,7 @@ public final class PatchApplier {
         } catch (Throwable t) {
             log(logFile, "PATCH FAILED: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             if (logFile != null) {
-                try (PrintWriter pw = new PrintWriter(new FileWriter(logFile, true))) {
+                try (PrintWriter pw = new PrintWriter(new OutputStreamWriter(new FileOutputStream(logFile, true), StandardCharsets.UTF_8))) {
                     t.printStackTrace(pw);
                 } catch (IOException ignored) {}
             }
@@ -167,16 +174,24 @@ public final class PatchApplier {
             for (File f : top) {
                 if (!f.isFile()) continue;
                 String name = f.getName();
-                if (name.equalsIgnoreCase("cloudstream.jsa")
-                    || name.equalsIgnoreCase("CloudStream.cfg")
-                    || name.equalsIgnoreCase("splash.png")
-                    || isFirstPartyJarName(name)) {
+                if (isIgnoredAppFile(name)) {
                     continue;
                 }
                 md.update(("lib:" + name + "\0" + f.length() + "\n").getBytes(StandardCharsets.UTF_8));
             }
         }
         return toHex(md.digest());
+    }
+
+    private static boolean isIgnoredAppFile(String name) {
+        return name.equalsIgnoreCase("cloudstream.jsa")
+            || name.equalsIgnoreCase("CloudStream.cfg")
+            || name.equalsIgnoreCase(".jpackage.xml")
+            || name.equalsIgnoreCase("splash.png")
+            || name.equalsIgnoreCase("splash@150pct.png")
+            || name.equalsIgnoreCase("splash@200pct.png")
+            || name.startsWith(".patch-")
+            || isFirstPartyJarName(name);
     }
 
     /**
@@ -188,6 +203,8 @@ public final class PatchApplier {
         if (installDir == null || !installDir.isDirectory()) return "install directory is missing";
         File appDir = new File(installDir, "app");
         if (!appDir.isDirectory()) return "app directory is missing";
+        File backupDir = new File(appDir, ".patch-backup");
+        if (backupDir.exists()) return "previous patch backup still present (full update required)";
 
         try (ZipFile zip = new ZipFile(patchZip)) {
             Properties props = readManifest(zip);
@@ -204,6 +221,8 @@ public final class PatchApplier {
             int jarCount = Integer.parseInt(props.getProperty("jar.count", "0").trim());
             if (jarCount < 0 || jarCount > 64) return "invalid jar count " + jarCount;
 
+            Set<String> seenPrefixes = new HashSet<>();
+            Set<Path> seenTargets = new HashSet<>();
             for (int i = 0; i < jarCount; i++) {
                 String prefix = props.getProperty("jar." + i + ".prefix", "").trim();
                 String mode = props.getProperty("jar." + i + ".mode", "").trim();
@@ -212,8 +231,21 @@ public final class PatchApplier {
                 String baseHash = props.getProperty("jar." + i + ".baseTreeSha256", "").trim().toLowerCase(Locale.ROOT);
                 String targetHash = props.getProperty("jar." + i + ".targetTreeSha256", "").trim().toLowerCase(Locale.ROOT);
 
-                if (prefix.isEmpty() || !isSafeFileName(targetFile) || targetHash.isEmpty()) {
+                if (!isSafeFileName(prefix)
+                    || !isSafeFileName(targetFile)
+                    || !targetFile.toLowerCase(Locale.ROOT).endsWith(".jar")
+                    || targetHash.isEmpty()) {
                     return "invalid jar spec #" + i;
+                }
+                if (!seenPrefixes.add(prefix.toLowerCase(Locale.ROOT))) {
+                    return "duplicate jar prefix: " + prefix;
+                }
+                File targetJar = resolveInsideAppDir(appDir, targetFile);
+                if (targetJar.isDirectory()) {
+                    return "target path is a directory: " + targetFile;
+                }
+                if (!seenTargets.add(targetJar.toPath())) {
+                    return "duplicate target path: " + targetFile;
                 }
                 if ("delta".equals(mode)) {
                     if (baseHash.isEmpty()) return "delta jar #" + i + " missing baseTreeSha256";
@@ -226,7 +258,8 @@ public final class PatchApplier {
                         return "installed " + prefix + " jar does not match patch base";
                     }
                 } else if ("replace".equals(mode)) {
-                    if (zip.getEntry("jars/" + targetFile) == null) {
+                    ZipEntry rep = zip.getEntry("jars/" + targetFile);
+                    if (rep == null || rep.isDirectory()) {
                         return "missing replacement jar " + targetFile + " in patch";
                     }
                 } else {
@@ -234,12 +267,35 @@ public final class PatchApplier {
                 }
             }
 
+            Enumeration<? extends ZipEntry> allEntries = zip.entries();
+            while (allEntries.hasMoreElements()) {
+                ZipEntry e = allEntries.nextElement();
+                if (e.isDirectory()) continue;
+                String name = normalizeZipPath(e.getName());
+                if (name.startsWith("delta/")) {
+                    String rest = name.substring("delta/".length());
+                    int slash = rest.indexOf('/');
+                    if (slash > 0) {
+                        String rel = rest.substring(slash + 1);
+                        if (!isSafeRelPath(rel)) {
+                            return "unsafe delta entry path: " + name;
+                        }
+                    }
+                }
+            }
+
             for (String rel : splitCsv(props.getProperty("file.replace", ""))) {
-                if (!isSafeRelPath(rel)) return "unsafe replace path: " + rel;
-                if (zip.getEntry("files/" + rel) == null) return "missing file entry: " + rel;
+                if (!isSafeRelPath(rel) || isReservedPatchPath(rel)) return "unsafe replace path: " + rel;
+                ZipEntry fe = zip.getEntry("files/" + rel);
+                if (fe == null || fe.isDirectory()) return "missing file entry: " + rel;
+                File target = resolveInsideAppDir(appDir, rel);
+                if (target.isDirectory()) return "target path is a directory: " + rel;
+                if (!seenTargets.add(target.toPath())) return "duplicate target path: " + rel;
             }
             for (String rel : splitCsv(props.getProperty("file.remove", ""))) {
-                if (!isSafeRelPath(rel)) return "unsafe remove path: " + rel;
+                if (!isSafeRelPath(rel) || isReservedPatchPath(rel)) return "unsafe remove path: " + rel;
+                File rem = resolveInsideAppDir(appDir, rel);
+                if (rem.isDirectory()) return "remove path is a directory: " + rel;
             }
             return null;
         } catch (Throwable t) {
@@ -262,7 +318,6 @@ public final class PatchApplier {
         File stageDir = new File(appDir, ".patch-stage");
         File backupDir = new File(appDir, ".patch-backup");
         deleteRecursive(stageDir);
-        deleteRecursive(backupDir);
         if (!stageDir.mkdirs()) throw new IOException("Could not create staging dir " + stageDir);
 
         Map<File, File> stagedToTarget = new LinkedHashMap<>();
@@ -311,7 +366,7 @@ public final class PatchApplier {
                     rebuiltHash = rebuildDeltaJar(existingJar, zip, prefix, updates, removed, stagedJar);
                 } else {
                     ZipEntry jarEntry = zip.getEntry("jars/" + targetFileName);
-                    if (jarEntry == null) throw new IOException("Missing replacement jar " + targetFileName);
+                    if (jarEntry == null || jarEntry.isDirectory()) throw new IOException("Missing replacement jar " + targetFileName);
                     log(logFile, "Extracting replacement jar " + targetFileName);
                     extractEntry(zip, jarEntry, stagedJar);
                     rebuiltHash = jarTreeSha256(stagedJar);
@@ -321,7 +376,7 @@ public final class PatchApplier {
                     throw new IOException("Verification failed for " + targetFileName
                         + " (expected " + targetHash + ", got " + rebuiltHash + ")");
                 }
-                File targetJar = new File(appDir, targetFileName);
+                File targetJar = resolveInsideAppDir(appDir, targetFileName);
                 stagedToTarget.put(stagedJar, targetJar);
                 if (existingJar != null && !existingJar.getName().equals(targetFileName)) {
                     oldFilesToRemove.add(existingJar);
@@ -331,34 +386,47 @@ public final class PatchApplier {
             File filesStage = new File(stageDir, "files");
             for (String rel : splitCsv(props.getProperty("file.replace", ""))) {
                 ZipEntry entry = zip.getEntry("files/" + rel);
-                if (entry == null) throw new IOException("Missing file entry " + rel);
+                if (entry == null || entry.isDirectory()) throw new IOException("Missing file entry " + rel);
                 File staged = new File(filesStage, rel);
                 extractEntry(zip, entry, staged);
-                stagedToTarget.put(staged, new File(appDir, rel));
+                stagedToTarget.put(staged, resolveInsideAppDir(appDir, rel));
             }
             for (String rel : splitCsv(props.getProperty("file.remove", ""))) {
-                File f = new File(appDir, rel);
+                File f = resolveInsideAppDir(appDir, rel);
                 if (f.isFile()) oldFilesToRemove.add(f);
             }
-        } catch (IOException e) {
+        } catch (Throwable t) {
             deleteRecursive(stageDir);
-            throw e;
+            if (t instanceof IOException) throw (IOException) t;
+            throw new IOException("Patch staging failed: " + t.getMessage(), t);
         }
 
         // Commit phase with backup + rollback
-        if (!backupDir.mkdirs()) throw new IOException("Could not create backup dir " + backupDir);
+        if (!backupDir.mkdirs()) {
+            deleteRecursive(stageDir);
+            throw new IOException("Could not create backup dir " + backupDir);
+        }
         Map<File, File> backedUpOriginalToBackup = new LinkedHashMap<>();
         List<File> newlyPlaced = new ArrayList<>();
         try {
-            // 1. Back up files that will be overwritten or removed
-            Set<File> toBackup = new HashSet<>(oldFilesToRemove);
+            // 1. Back up files that will be overwritten or removed (deduplicated by normalized Path)
+            Map<Path, File> toBackup = new LinkedHashMap<>();
+            for (File orig : oldFilesToRemove) {
+                if (orig.isFile()) {
+                    Path p = orig.toPath().toAbsolutePath().normalize();
+                    toBackup.putIfAbsent(p, p.toFile());
+                }
+            }
             for (File target : stagedToTarget.values()) {
-                if (target.isFile()) toBackup.add(target);
+                if (target.isFile()) {
+                    Path p = target.toPath().toAbsolutePath().normalize();
+                    toBackup.putIfAbsent(p, p.toFile());
+                }
             }
             int bIdx = 0;
-            for (File orig : toBackup) {
+            for (File orig : toBackup.values()) {
                 File bak = new File(backupDir, (bIdx++) + "_" + orig.getName());
-                moveOrCopy(orig, bak);
+                moveStrict(orig, bak);
                 backedUpOriginalToBackup.put(orig, bak);
             }
 
@@ -366,31 +434,51 @@ public final class PatchApplier {
             for (Map.Entry<File, File> kv : stagedToTarget.entrySet()) {
                 File staged = kv.getKey();
                 File target = kv.getValue();
+                if (target.isDirectory()) {
+                    throw new IOException("Target path is a directory: " + target);
+                }
                 File parent = target.getParentFile();
-                if (parent != null && !parent.isDirectory()) parent.mkdirs();
-                moveOrCopy(staged, target);
+                if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                    throw new IOException("Could not create directory " + parent);
+                }
                 newlyPlaced.add(target);
+                moveStrict(staged, target);
             }
 
             // 3. Remove stale CDS archive so JVM regenerates it cleanly on next exit
             File jsa = new File(appDir, "cloudstream.jsa");
-            if (jsa.isFile()) jsa.delete();
+            if (jsa.isFile() && !jsa.delete()) {
+                log(logFile, "Warning: could not delete stale " + jsa.getName());
+            }
 
             log(logFile, "Patch applied successfully (" + stagedToTarget.size() + " files updated)");
         } catch (Throwable t) {
             log(logFile, "Commit failed, rolling back: " + t.getMessage());
+            boolean rollbackComplete = true;
             for (File placed : newlyPlaced) {
-                placed.delete();
+                if (placed.isFile() && !deleteWithRetry(placed)) {
+                    rollbackComplete = false;
+                    log(logFile, "Rollback warning: could not remove newly placed file " + placed.getAbsolutePath());
+                }
             }
             for (Map.Entry<File, File> kv : backedUpOriginalToBackup.entrySet()) {
+                File orig = kv.getKey();
+                File bak = kv.getValue();
+                if (!bak.isFile()) continue;
                 try {
-                    File orig = kv.getKey();
-                    File bak = kv.getValue();
-                    if (bak.isFile()) moveOrCopy(bak, orig);
-                } catch (IOException ignored) {}
+                    restoreFile(bak, orig);
+                } catch (IOException re) {
+                    rollbackComplete = false;
+                    log(logFile, "Rollback ERROR: could not restore " + orig.getAbsolutePath()
+                        + " from " + bak.getAbsolutePath() + ": " + re.getMessage());
+                }
             }
             deleteRecursive(stageDir);
-            deleteRecursive(backupDir);
+            if (rollbackComplete) {
+                deleteRecursive(backupDir);
+            } else {
+                log(logFile, "Preserving backup directory for recovery: " + backupDir.getAbsolutePath());
+            }
             if (t instanceof IOException) throw (IOException) t;
             throw new IOException("Patch commit failed: " + t.getMessage(), t);
         }
@@ -425,18 +513,24 @@ public final class PatchApplier {
         ) {
             zos.setLevel(Deflater.DEFAULT_COMPRESSION);
 
-            // Copy unchanged entries from base jar while hashing in a single pass
+            // Deduplicate base jar entries using last-entry-wins so duplicate zip entries match hashJarEntries
+            Map<String, ZipEntry> baseEntries = new LinkedHashMap<>();
             Enumeration<? extends ZipEntry> en = base.entries();
             while (en.hasMoreElements()) {
                 ZipEntry e = en.nextElement();
                 if (e.isDirectory()) continue;
-                String name = normalizeZipPath(e.getName());
+                baseEntries.put(normalizeZipPath(e.getName()), e);
+            }
+
+            // Copy unchanged entries from base jar while hashing in a single pass
+            for (Map.Entry<String, ZipEntry> kv : baseEntries.entrySet()) {
+                String name = kv.getKey();
                 if (removed.contains(name) || updatedMap.containsKey(name)) continue;
                 ZipEntry outEntry = new ZipEntry(name);
                 zos.putNextEntry(outEntry);
                 entryMd.reset();
                 long len;
-                try (InputStream is = base.getInputStream(e)) {
+                try (InputStream is = base.getInputStream(kv.getValue())) {
                     len = copyAndHashStream(is, zos, entryMd, buf);
                 }
                 zos.closeEntry();
@@ -525,15 +619,99 @@ public final class PatchApplier {
         }
     }
 
-    private static void moveOrCopy(File src, File dst) throws IOException {
-        try {
-            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            Files.copy(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            if (!src.delete()) {
-                src.deleteOnExit();
+    /**
+     * Moves [src] to [dst] strictly: retries transient locks, and if copy+delete fallback is
+     * attempted, refuses to succeed when [src] cannot actually be deleted (cleaning up [dst]).
+     */
+    private static void moveStrict(File src, File dst) throws IOException {
+        Predicate<File> hook = testFailMoveTarget;
+        if (hook != null && hook.test(dst)) {
+            throw new IOException("Simulated move failure for " + dst.getName());
+        }
+        int attempts = Math.max(1, moveRetryCount);
+        IOException lastErr = null;
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            try {
+                Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                return;
+            } catch (IOException e) {
+                lastErr = e;
+                if (attempt < attempts - 1) {
+                    sleepQuietly(moveRetryBaseDelayMs * (attempt + 1));
+                }
             }
         }
+        // Cross-volume fallback: only valid if source can genuinely be unlinked
+        try {
+            Files.copy(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException copyErr) {
+            if (lastErr != null) copyErr.addSuppressed(lastErr);
+            throw copyErr;
+        }
+        if (!deleteWithRetry(src)) {
+            dst.delete();
+            throw new IOException("Could not remove locked file " + src.getName(), lastErr);
+        }
+    }
+
+    /** Restores [bak] back to [orig] during rollback; succeeds as soon as [orig] has been restored. */
+    private static void restoreFile(File bak, File orig) throws IOException {
+        File parent = orig.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("Could not create parent dir " + parent);
+        }
+        Predicate<File> hook = testFailMoveTarget;
+        if (hook != null && hook.test(orig)) {
+            throw new IOException("Simulated restore failure for " + orig.getName());
+        }
+        int attempts = Math.max(1, moveRetryCount);
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            try {
+                Files.move(bak.toPath(), orig.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                return;
+            } catch (IOException e) {
+                if (attempt < attempts - 1) {
+                    sleepQuietly(moveRetryBaseDelayMs * (attempt + 1));
+                }
+            }
+        }
+        Files.copy(bak.toPath(), orig.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        bak.delete();
+    }
+
+    private static boolean deleteWithRetry(File file) {
+        int attempts = Math.max(1, moveRetryCount);
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            if (!file.exists() || file.delete()) return true;
+            if (attempt < attempts - 1) {
+                sleepQuietly(moveRetryBaseDelayMs * (attempt + 1));
+            }
+        }
+        return !file.exists();
+    }
+
+    private static void sleepQuietly(long ms) {
+        if (ms <= 0) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static File resolveInsideAppDir(File appDir, String rel) throws IOException {
+        Path base = appDir.toPath().toAbsolutePath().normalize();
+        Path resolved = base.resolve(rel).normalize();
+        if (!resolved.startsWith(base) || resolved.equals(base)) {
+            throw new IOException("Path escapes app directory: " + rel);
+        }
+        return resolved.toFile();
+    }
+
+    private static boolean isReservedPatchPath(String rel) {
+        String norm = normalizeZipPath(rel).toLowerCase(Locale.ROOT);
+        return norm.equals(".patch-stage") || norm.startsWith(".patch-stage/")
+            || norm.equals(".patch-backup") || norm.startsWith(".patch-backup/");
     }
 
     private static void copyStream(InputStream is, java.io.OutputStream os, byte[] buf) throws IOException {
@@ -582,16 +760,18 @@ public final class PatchApplier {
     }
 
     private static boolean isSafeFileName(String name) {
-        return name != null && !name.isEmpty() && !name.contains("/") && !name.contains("\\")
-            && !name.contains("..") && !name.contains(":");
+        if (name == null || name.isEmpty() || name.equals(".") || name.equals("..")) return false;
+        return !name.contains("/") && !name.contains("\\")
+            && !name.contains("..") && !name.contains(":") && name.indexOf('\0') < 0;
     }
 
     private static boolean isSafeRelPath(String path) {
-        if (path == null || path.isEmpty() || path.startsWith("/") || path.startsWith("\\") || path.contains(":")) {
+        if (path == null || path.isEmpty() || path.startsWith("/") || path.startsWith("\\")
+            || path.endsWith("/") || path.endsWith("\\") || path.contains(":") || path.indexOf('\0') >= 0) {
             return false;
         }
-        for (String part : path.replace('\\', '/').split("/")) {
-            if (part.equals("..") || part.equals(".")) return false;
+        for (String part : path.replace('\\', '/').split("/", -1)) {
+            if (part.isEmpty() || part.equals("..") || part.equals(".")) return false;
         }
         return true;
     }
@@ -628,7 +808,7 @@ public final class PatchApplier {
 
     private static void log(File logFile, String message) {
         if (logFile == null) return;
-        try (PrintWriter pw = new PrintWriter(new FileWriter(logFile, true))) {
+        try (PrintWriter pw = new PrintWriter(new OutputStreamWriter(new FileOutputStream(logFile, true), StandardCharsets.UTF_8))) {
             pw.println(message);
         } catch (IOException ignored) {}
     }

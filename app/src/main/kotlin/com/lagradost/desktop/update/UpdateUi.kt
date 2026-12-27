@@ -109,7 +109,7 @@ object UpdateUi {
         val error = UpdateCheck.downloadError.takeIf { status is UpdateCheck.Status.Available }
         val progress = downloading?.takeIf { it.total > 0 }?.let { (it.done.toFloat() / it.total).coerceIn(0f, 1f) }
         val accent = c.accent
-        val size = UpdateCheck.sizeOf(release)
+        val size = downloading?.total?.takeIf { it > 0 } ?: UpdateCheck.sizeOf(release)
         val canInstall = UpdateCheck.canInstall(release)
         Row(
             Modifier

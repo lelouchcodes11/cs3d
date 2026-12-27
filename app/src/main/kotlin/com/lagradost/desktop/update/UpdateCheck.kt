@@ -75,6 +75,8 @@ object UpdateCheck {
     private const val KEY_CHANNEL = "desktop_update_channel"
     private const val KEY_CHECKED = "desktop_update_checked_at"
     private const val KEY_LAST_VERSION = "desktop_update_last_version"
+    private const val KEY_PATCH_FAILED_TAG = "desktop_update_patch_failed_tag"
+    private const val PENDING_PATCH_MARKER = "pending-patch.properties"
     private const val CHECK_EVERY_MS = 6L * 60 * 60 * 1000
     private val CHECK_RETRY_DELAYS_MS = listOf(1_500L)
     private val DOWNLOAD_RETRY_DELAYS_MS = listOf(1_500L, 3_000L, 5_000L, 8_000L)
@@ -390,6 +392,22 @@ object UpdateCheck {
     var downloadError: String? by mutableStateOf(null)
         private set
 
+    /** Release tag whose incremental patch failed preflight/download/apply, so full installer is used instead */
+    var patchRejectedTag: String? by mutableStateOf(
+        runCatching { prefs.getString(KEY_PATCH_FAILED_TAG, "")?.takeIf { it.isNotBlank() } }.getOrNull(),
+    )
+        private set
+
+    internal fun rejectPatchFor(tag: String) {
+        patchRejectedTag = tag
+        runCatching { prefs.edit().putString(KEY_PATCH_FAILED_TAG, tag).apply() }
+    }
+
+    internal fun clearRejectedPatch() {
+        patchRejectedTag = null
+        runCatching { prefs.edit().remove(KEY_PATCH_FAILED_TAG).apply() }
+    }
+
     fun skip(release: Release) {
         skipped = release.tag
         runCatching { prefs.edit().putString(KEY_SKIPPED, release.tag).apply() }
@@ -420,12 +438,16 @@ object UpdateCheck {
 
     /** True when a lightweight incremental patch is published for this release and the current install directory is writable */
     fun canPatch(release: Release): Boolean =
-        DesktopPlatform.isWindows && installKind != InstallKind.Other && installDirPatchable && release.patchFor(currentVersion) != null
+        DesktopPlatform.isWindows &&
+            installKind != InstallKind.Other &&
+            installDirPatchable &&
+            patchRejectedTag != release.tag &&
+            release.patchFor(currentVersion)?.let { trusted(it.url) } == true
 
     /** The preferred downloadable asset for [release]: lightweight patch when available, otherwise the full installer */
     internal fun preferredAsset(release: Release): Pair<Asset, Boolean>? {
         if (canPatch(release)) {
-            release.patchFor(currentVersion)?.let { return it to true }
+            release.patchFor(currentVersion)?.takeIf { trusted(it.url) }?.let { return it to true }
         }
         return release.installerFor(installKind)?.let { it to false }
     }
@@ -434,7 +456,7 @@ object UpdateCheck {
     fun formatSize(bytes: Long): String {
         val mb = bytes / 1_048_576.0
         return when {
-            bytes < 1_048_576L -> "%d KB".format((bytes / 1024.0).toInt().coerceAtLeast(1))
+            bytes < 1_048_576L -> String.format(java.util.Locale.US, "%d KB", (bytes / 1024.0).toInt().coerceAtLeast(1))
             mb < 10.0 -> String.format(java.util.Locale.US, "%.1f MB", mb)
             else -> String.format(java.util.Locale.US, "%.0f MB", mb)
         }
@@ -457,6 +479,11 @@ object UpdateCheck {
         if (before is Status.Downloading || before is Status.Ready || before is Status.Installing) return before
         status = Status.Checking
         val result: Status = withContext(Dispatchers.IO) {
+            // Pre-warm install/write checks off the Main thread before UI reads canPatch/sizeOf
+            if (DesktopPlatform.isWindows) {
+                installKind
+                installDirPatchable
+            }
             runCatching {
                 val (code, text) = fetchReleasesJson()
                 when {
@@ -525,15 +552,31 @@ object UpdateCheck {
         }
     }
 
-    /** The first start of a new version after an update: a short message, once */
+    /** The first start of a new version after an update: a short message, once; also detects failed post-restart patches */
     private fun announceUpdated() {
         runCatching {
+            val outcome = consumePendingPatchMarker(updateDir(), currentVersion)
+            if (outcome != null) {
+                if (outcome.applied) {
+                    clearRejectedPatch()
+                } else {
+                    rejectPatchFor(outcome.tag)
+                    Log.w(TAG, "post-restart patch for ${outcome.tag} did not apply (exitCode=${outcome.exitCode}); falling back to full installer")
+                    Toasts.show(
+                        "Quick patch for ${outcome.tag.trimStart('v', 'V')} could not be applied — full installer will be used instead",
+                        true,
+                    )
+                }
+            }
             val before = prefs.getString(KEY_LAST_VERSION, "").orEmpty()
             if (before != currentVersion) {
                 prefs.edit().putString(KEY_LAST_VERSION, currentVersion).apply()
                 val was = parseVersion(before)
                 val now = parseVersion(currentVersion)
-                if (before.isNotBlank() && was != null && now != null && now > was) Toasts.show("CloudStream was updated to $currentVersion", false)
+                if (before.isNotBlank() && was != null && now != null && now > was) {
+                    clearRejectedPatch()
+                    Toasts.show("CloudStream was updated to $currentVersion", false)
+                }
             }
         }
     }
@@ -615,6 +658,122 @@ object UpdateCheck {
         downloadJob?.cancel()
     }
 
+    /** Signals that a downloaded/remote asset itself is unusable (404/410, missing or mismatched checksum), enabling patch fallback. */
+    internal class AssetUnusableException(message: String) : IllegalStateException(message)
+
+    internal data class PreparedDownload(val file: File, val isPatch: Boolean)
+
+    internal data class PendingPatchOutcome(
+        val tag: String,
+        val applied: Boolean,
+        val exitCode: Int?,
+    )
+
+    internal fun writePendingPatchMarker(dir: File, tag: String, fromVersion: String, patchFileName: String): File {
+        dir.mkdirs()
+        val marker = File(dir, PENDING_PATCH_MARKER)
+        val props = java.util.Properties()
+        props.setProperty("tag", tag)
+        props.setProperty("fromVersion", fromVersion)
+        props.setProperty("patchFile", patchFileName)
+        marker.outputStream().use { props.store(it, "Pending CloudStream incremental patch") }
+        return marker
+    }
+
+    internal fun consumePendingPatchMarker(dir: File, runningVersion: String): PendingPatchOutcome? {
+        val marker = File(dir, PENDING_PATCH_MARKER)
+        if (!marker.isFile) return null
+        val props = java.util.Properties()
+        val loaded = runCatching { marker.inputStream().use { props.load(it) } }.isSuccess
+        marker.delete()
+        if (!loaded) return null
+        val tag = props.getProperty("tag", "").trim()
+        val fromVersion = props.getProperty("fromVersion", "").trim()
+        val patchFileName = props.getProperty("patchFile", "").trim()
+        val exitCode = props.getProperty("exitCode", "").trim().toIntOrNull()
+        if (tag.isEmpty()) return null
+
+        val was = parseVersion(fromVersion)
+        val now = parseVersion(runningVersion)
+        val applied = was != null && now != null && now > was
+        if (!applied && patchFileName.endsWith("-patch.zip", ignoreCase = true) &&
+            patchFileName.none { it == '/' || it == '\\' || it == ':' }) {
+            File(dir, patchFileName).delete()
+            File(dir, "$patchFileName.part").delete()
+        }
+        return PendingPatchOutcome(tag = tag, applied = applied, exitCode = exitCode)
+    }
+
+    /**
+     * Downloads the preferred update asset and, if a patch is unusable (404/410, missing/bad checksum,
+     * or failed preflight), rejects the patch for this release and falls back to [fallbackInstaller].
+     * Transient network errors propagate so the user can resume the small patch without forcing a full download.
+     */
+    internal suspend fun downloadWithPatchFallback(
+        release: Release,
+        primaryAsset: Asset,
+        primaryIsPatch: Boolean,
+        fallbackInstaller: Asset?,
+        installDir: File?,
+        dir: File,
+        client: OkHttpClient = downloadClient(),
+        requireChecksum: Boolean = apiOverride == null,
+        retryDelaysMs: List<Long> = DOWNLOAD_RETRY_DELAYS_MS,
+        onPatchRejected: (tag: String, reason: String) -> Unit = { tag, _ -> rejectPatchFor(tag) },
+        onPhaseStart: (asset: Asset, isPatch: Boolean) -> Unit = { _, _ -> },
+        onProgress: (done: Long, total: Long, isPatch: Boolean) -> Unit = { _, _, _ -> },
+    ): PreparedDownload {
+        onPhaseStart(primaryAsset, primaryIsPatch)
+        if (!primaryIsPatch) {
+            val file = downloadAsset(
+                asset = primaryAsset,
+                dir = dir,
+                client = client,
+                requireChecksum = requireChecksum,
+                retryDelaysMs = retryDelaysMs,
+                onProgress = { done, total -> onProgress(done, total, false) },
+            )
+            return PreparedDownload(file, isPatch = false)
+        }
+
+        var downloadedPatch: File? = null
+        val patchFailureReason = try {
+            val file = downloadAsset(
+                asset = primaryAsset,
+                dir = dir,
+                client = client,
+                requireChecksum = requireChecksum,
+                retryDelaysMs = retryDelaysMs,
+                onProgress = { done, total -> onProgress(done, total, true) },
+            )
+            downloadedPatch = file
+            if (installDir != null) PatchEngine.preflight(file, installDir) else "install folder unavailable"
+        } catch (e: AssetUnusableException) {
+            e.message ?: "patch asset is unavailable"
+        }
+
+        if (patchFailureReason == null && downloadedPatch != null) {
+            return PreparedDownload(downloadedPatch, isPatch = true)
+        }
+
+        val reason = patchFailureReason ?: "patch preflight failed"
+        Log.w(TAG, "patch unusable ($reason), falling back to full installer")
+        downloadedPatch?.delete()
+        onPatchRejected(release.tag, reason)
+        val full = fallbackInstaller
+            ?: error("Incremental patch is not compatible with this copy ($reason)")
+        onPhaseStart(full, false)
+        val fullFile = downloadAsset(
+            asset = full,
+            dir = dir,
+            client = client,
+            requireChecksum = requireChecksum,
+            retryDelaysMs = retryDelaysMs,
+            onProgress = { done, total -> onProgress(done, total, false) },
+        )
+        return PreparedDownload(fullFile, isPatch = false)
+    }
+
     /** "Update now": downloads the lightweight patch (or full installer), checks it, then asks for the restart */
     fun startUpdate(release: Release) {
         val chosen = preferredAsset(release)
@@ -629,25 +788,26 @@ object UpdateCheck {
         downloadJob = scope.launch {
             try {
                 val (asset, isPatch) = chosen
-                status = Status.Downloading(release, 0, asset.size, isPatch = isPatch)
-                val file = download(release, asset, isPatch)
-                if (isPatch) {
-                    val dir = launcherDir
-                    val preflightErr = if (dir != null) PatchEngine.preflight(file, dir) else "install folder unavailable"
-                    if (preflightErr == null) {
-                        status = Status.Ready(release, file, isPatch = true)
-                    } else {
-                        Log.w(TAG, "patch preflight failed ($preflightErr), falling back to full installer")
-                        file.delete()
-                        val full = release.installerFor(installKind)?.takeIf { trusted(it.url) }
-                            ?: error("Incremental patch is not compatible with this copy ($preflightErr)")
-                        status = Status.Downloading(release, 0, full.size, isPatch = false)
-                        val fullFile = download(release, full, isPatch = false)
-                        status = Status.Ready(release, fullFile, isPatch = false)
-                    }
-                } else {
-                    status = Status.Ready(release, file, isPatch = false)
-                }
+                var resumedFromPart = false
+                val prepared = downloadWithPatchFallback(
+                    release = release,
+                    primaryAsset = asset,
+                    primaryIsPatch = isPatch,
+                    fallbackInstaller = release.installerFor(installKind)?.takeIf { trusted(it.url) },
+                    installDir = launcherDir,
+                    dir = updateDir(),
+                    onPhaseStart = { nextAsset, nextIsPatch ->
+                        resumedFromPart = false
+                        status = Status.Downloading(release, 0, nextAsset.size, isPatch = nextIsPatch)
+                    },
+                    onProgress = { done, total, phaseIsPatch ->
+                        if (!resumedFromPart && done > 0L && status.let { it is Status.Downloading && it.done == 0L } && done > 256 * 1024L) {
+                            resumedFromPart = true
+                        }
+                        status = Status.Downloading(release, done, total, isPatch = phaseIsPatch, resumed = resumedFromPart)
+                    },
+                )
+                status = Status.Ready(release, prepared.file, isPatch = prepared.isPatch)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 status = Status.Available(release)
                 throw e
@@ -657,23 +817,6 @@ object UpdateCheck {
                 status = Status.Available(release)
             }
         }
-    }
-
-    /** To the temp folder, resumed via HTTP Range on drops/timeouts, and checked against size and SHA-256 */
-    private suspend fun download(release: Release, asset: Asset, isPatch: Boolean = false): File {
-        var resumedFromPart = false
-        return downloadAsset(
-            asset = asset,
-            dir = updateDir(),
-            client = downloadClient(),
-            requireChecksum = apiOverride == null,
-            onProgress = { done, total ->
-                if (!resumedFromPart && done > 0L && status.let { it is Status.Downloading && it.done == 0L } && done > 256 * 1024L) {
-                    resumedFromPart = true
-                }
-                status = Status.Downloading(release, done, total, isPatch = isPatch, resumed = resumedFromPart)
-            },
-        )
     }
 
     internal suspend fun downloadAsset(
@@ -687,8 +830,11 @@ object UpdateCheck {
         dir.mkdirs()
         val file = File(dir, asset.name.replace(Regex("""[\\/:*?"<>|]"""), "_"))
         val part = File(dir, file.name + ".part")
-        // keep only this release's finished file and in-progress .part so retries can resume without re-downloading
-        dir.listFiles()?.filter { it.isFile && it.name != file.name && it.name != part.name }?.forEach { it.delete() }
+        // keep only this release's finished file, in-progress .part, logs, and pending patch marker
+        dir.listFiles()?.filter {
+            it.isFile && it.name != file.name && it.name != part.name &&
+                it.name != PENDING_PATCH_MARKER && !it.name.endsWith(".log", ignoreCase = true)
+        }?.forEach { it.delete() }
         if (verified(file, asset)) {
             onProgress(file.length(), file.length())
             return@withContext file
@@ -737,6 +883,9 @@ object UpdateCheck {
                             lastError = err
                             shouldRetry = attempt < maxAttempts - 1
                             if (!shouldRetry) throw err
+                        }
+                        response.code == 404 || response.code == 410 -> {
+                            throw AssetUnusableException("the server answered ${response.code}")
                         }
                         response.code !in 200..299 -> {
                             error("the server answered ${response.code}")
@@ -817,8 +966,8 @@ object UpdateCheck {
             error(detail ?: "the download is incomplete — click Try again to resume")
         }
         // an installer is run with the user's rights: without a checksum from the release it is not installed (only a test build with its own update address may)
-        if (asset.sha256 == null && requireChecksum) { part.delete(); error("the release states no checksum for this file, so it was not installed") }
-        if (asset.sha256 != null && sha256Hex(part) != asset.sha256) { part.delete(); error("the download does not match the checksum of the release") }
+        if (asset.sha256 == null && requireChecksum) { part.delete(); throw AssetUnusableException("the release states no checksum for this file, so it was not installed") }
+        if (asset.sha256 != null && sha256Hex(part) != asset.sha256) { part.delete(); throw AssetUnusableException("the download does not match the checksum of the release") }
         file.delete()
         if (!part.renameTo(file)) { part.copyTo(file, overwrite = true); part.delete() }
         file
@@ -827,6 +976,41 @@ object UpdateCheck {
     // ---------------------------------------------------------------------------------------------
     // Installing
     // ---------------------------------------------------------------------------------------------
+
+    internal fun buildPatchCommandBlock(
+        javaw: File,
+        patcherDir: File,
+        patchZip: File,
+        targetDir: File,
+        patchLog: File,
+        pendingMarker: File,
+    ): String {
+        fun cmdPath(f: String) = f.replace("%", "%%")
+        return buildString {
+            append("\"${cmdPath(javaw.absolutePath)}\" -cp \"${cmdPath(patcherDir.absolutePath)}\" com.lagradost.desktop.update.PatchApplier \"${cmdPath(patchZip.absolutePath)}\" \"${cmdPath(targetDir.absolutePath)}\" \"${cmdPath(patchLog.absolutePath)}\"\r\n")
+            append("set \"CS_EXIT=%ERRORLEVEL%\"\r\n")
+            append("echo %DATE% %TIME% patch finished, exit code %CS_EXIT% >> \"%CS_LOG%\"\r\n")
+            append("if \"%CS_EXIT%\"==\"0\" goto patch_ok\r\n")
+            append(">> \"${cmdPath(pendingMarker.absolutePath)}\" echo exitCode=%CS_EXIT%\r\n")
+            append("goto restart\r\n")
+            append(":patch_ok\r\n")
+            append("del /f /q \"${cmdPath(pendingMarker.absolutePath)}\" 2>NUL\r\n")
+            append("del /f /q \"${cmdPath(patchZip.absolutePath)}\" 2>NUL\r\n")
+            append("goto restart\r\n")
+        }
+    }
+
+    private fun fallbackFromPatchLaunch(release: Release, patchFile: File, kind: InstallKind) {
+        rejectPatchFor(release.tag)
+        patchFile.delete()
+        status = Status.Available(release)
+        val full = release.installerFor(kind)?.takeIf { trusted(it.url) }
+        if (full != null) {
+            startUpdate(release)
+        } else {
+            DesktopPlatform.openExternalBrowser(release.pageUrl)
+        }
+    }
 
     /**
      * The app has to be gone before the installer replaces its files, so a small script runs apart from it (no window): it waits for this
@@ -837,8 +1021,17 @@ object UpdateCheck {
         val kind = installKind
         val launcher = launcherDir?.let { File(it, "CloudStream.exe") }
         val launcherPath = System.getProperty("jpackage.app-path")?.takeIf { File(it).isFile }
-        if (kind == InstallKind.Other || launcherPath == null || !file.isFile) {
+        if (kind == InstallKind.Other || launcherPath == null) {
             DesktopPlatform.openExternalBrowser(release.pageUrl)
+            return
+        }
+        if (!file.isFile) {
+            if (isPatch) {
+                fallbackFromPatchLaunch(release, file, kind)
+            } else {
+                status = Status.Available(release)
+                DesktopPlatform.openExternalBrowser(release.pageUrl)
+            }
             return
         }
         // one more copy of the settings, history and extension list right before anything is replaced (and the one outside the data folder)
@@ -855,23 +1048,29 @@ object UpdateCheck {
         script.append("if errorlevel 1 goto go\r\nset /a CS_N+=1\r\nif %CS_N% GEQ 60 goto go\r\nping -n 2 127.0.0.1 >NUL\r\ngoto wait\r\n:go\r\n")
         // a moment for the files of the old process to be released
         script.append("ping -n 2 127.0.0.1 >NUL\r\n")
+        var pendingMarker: File? = null
         if (isPatch) {
-            val target = launcher?.parentFile ?: run { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
+            val target = launcher?.parentFile ?: run { fallbackFromPatchLaunch(release, file, kind); return }
             val javaw = File(target, "runtime/bin/javaw.exe")
-            if (!javaw.isFile) { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
+            if (!javaw.isFile) { fallbackFromPatchLaunch(release, file, kind); return }
             val patcherDir = runCatching { PatchEngine.extractStandaloneApplier(File(dir, "patcher").apply { deleteRecursively(); mkdirs() }) }.getOrNull()
-                ?: run { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
-            val patchLog = File(dir, "patch.log")
-            script.append(
-                "\"${cmdPath(javaw.absolutePath)}\" -cp \"${cmdPath(patcherDir.absolutePath)}\" com.lagradost.desktop.update.PatchApplier \"${cmdPath(file.absolutePath)}\" \"${cmdPath(target.absolutePath)}\" \"${cmdPath(patchLog.absolutePath)}\"\r\n",
-            )
+                ?: run { fallbackFromPatchLaunch(release, file, kind); return }
+            val patchLog = File(dir, "patch.log").apply { delete() }
+            pendingMarker = writePendingPatchMarker(dir, release.tag, currentVersion, file.name)
+            script.append(buildPatchCommandBlock(javaw, patcherDir, file, target, patchLog, pendingMarker))
         } else when (kind) {
-            InstallKind.Setup -> script.append(
-                "start \"\" /wait \"${cmdPath(file.absolutePath)}\" /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /NOCANCEL /LOG=\"${cmdPath(File(dir, "setup.log").absolutePath)}\"\r\n",
-            )
-            InstallKind.Msi -> script.append(
-                "start \"\" /wait msiexec /i \"${cmdPath(file.absolutePath)}\" /passive /norestart /l*v \"${cmdPath(File(dir, "msi.log").absolutePath)}\"\r\n",
-            )
+            InstallKind.Setup -> {
+                script.append(
+                    "start \"\" /wait \"${cmdPath(file.absolutePath)}\" /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /NOCANCEL /LOG=\"${cmdPath(File(dir, "setup.log").absolutePath)}\"\r\n",
+                )
+                script.append("echo %DATE% %TIME% installer finished, exit code %ERRORLEVEL% >> \"%CS_LOG%\"\r\n")
+            }
+            InstallKind.Msi -> {
+                script.append(
+                    "start \"\" /wait msiexec /i \"${cmdPath(file.absolutePath)}\" /passive /norestart /l*v \"${cmdPath(File(dir, "msi.log").absolutePath)}\"\r\n",
+                )
+                script.append("echo %DATE% %TIME% installer finished, exit code %ERRORLEVEL% >> \"%CS_LOG%\"\r\n")
+            }
             InstallKind.Portable -> {
                 val target = launcher?.parentFile ?: run { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
                 // the program's own folders are replaced, nothing else; the data folder is never touched
@@ -888,16 +1087,17 @@ object UpdateCheck {
                 script.append("rmdir /s /q \"${cmdPath(File(target, "app").absolutePath)}\"\r\nrmdir /s /q \"${cmdPath(File(target, "runtime").absolutePath)}\"\r\n")
                 script.append("robocopy \"%CS_SRC%\" \"${cmdPath(target.absolutePath)}\" /E /XD data /R:3 /W:1 /NFL /NDL /NJH /NJS >> \"%CS_LOG%\"\r\n")
                 script.append("rmdir /s /q \"${cmdPath(extract.absolutePath)}\" 2>NUL\r\n")
+                script.append("echo %DATE% %TIME% installer finished, exit code %ERRORLEVEL% >> \"%CS_LOG%\"\r\n")
             }
             InstallKind.Other -> return
         }
-        script.append("echo %DATE% %TIME% installer finished, exit code %ERRORLEVEL% >> \"%CS_LOG%\"\r\n")
         script.append(":restart\r\nstart \"\" \"${cmdPath(launcherPath)}\"\r\n")
         val scriptFile = File(dir, "cloudstream-update.cmd")
         scriptFile.writeText(script.toString())
 
         status = Status.Installing
         if (!startHidden(scriptFile, dir)) {
+            pendingMarker?.delete()
             status = Status.Ready(release, file, isPatch = isPatch)
             Toasts.show("The update could not be started. Open the release page to install it by hand.", true)
             DesktopPlatform.openExternalBrowser(release.pageUrl)
