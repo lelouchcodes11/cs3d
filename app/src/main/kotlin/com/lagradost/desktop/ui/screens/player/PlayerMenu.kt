@@ -643,16 +643,48 @@ private fun SubtitlesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     var pickState by remember { mutableStateOf(s.currentSubtitle()) }
     LaunchedEffect(Unit) { s.subtitleMenuOpened() }
     var groupOpen by remember { mutableStateOf(pickState?.originalName) }
+    var showOtherLanguages by remember { mutableStateOf(false) }
     val groups = remember(s.listsVersion) {
         s.subtitles().groupBy { it.originalName }.entries.map { (name, list) ->
             val sorted = list.sortedBy { it.nameSuffix.toIntOrNull() ?: 0 }
             name to com.lagradost.desktop.ui.fluent.withUniqueKeys(sorted) { sub -> "o:$name:${sub.getId()}" }
         }
     }
+    val uiLang = java.util.Locale.getDefault().language.ifBlank { "en" }
+    val preferredTags = remember(uiLang) {
+        listOfNotNull(
+            com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getAutoSelectLanguageTagIETF(),
+            uiLang,
+            "en",
+        ).distinct()
+    }
+    val partitioned = remember(groups, pickState?.originalName, preferredTags) {
+        com.lagradost.desktop.player.SubtitleGrouping.partition(
+            groups = groups,
+            selectedGroupName = pickState?.originalName,
+            preferredLangTags = preferredTags,
+        )
+    }
     // what the check of each online file found ("Fits this video", "Maybe another cut" ...), next to where it comes from
     val fit = remember(s.listsVersion) { s.subtitleFitNotes() }
     fun detailOf(sub: SubtitleData) = listOfNotNull(originLabel(sub), fit[sub.getId()]).joinToString(" · ")
     fun pick(sub: SubtitleData?) { pickState = sub; s.selectSubtitle(sub) }
+    fun LazyListScope.emitGroups(items: List<Pair<String, List<Pair<String, SubtitleData>>>>) {
+        for ((name, list) in items) {
+            val inGroup = pickState?.originalName == name
+            item(key = "g:$name") {
+                CheckRow(name.trim(), inGroup, detail = if (list.size > 1) "${list.size} files" + list.count { fit[it.second.getId()] == "Fits this video" }.let { ok -> if (ok == 0) "" else " · $ok fit${if (ok == 1) "s" else ""} this video" } else detailOf(list.first().second), trailing = if (list.size > 1) (if (groupOpen == name) Icons.ChevronUp else Icons.ChevronDown) else null) {
+                    groupOpen = if (groupOpen == name && inGroup) null else name
+                    if (!inGroup) pick(list.first().second)
+                }
+            }
+            if (list.size > 1 && groupOpen == name) {
+                itemsIndexed(list, key = { _, (k, _) -> k }) { i, (_, sub) ->
+                    CheckRow(sub.nameSuffix.trim().ifBlank { "File ${i + 1}" }, pickState == sub, detail = detailOf(sub), indent = 24.dp) { if (pickState != sub) pick(sub) }
+                }
+            }
+        }
+    }
     // the options come first: with a long list of files they were far below it and had to be scrolled to
     val state = rememberLazyListState()
     LazyColumn(Modifier.fillMaxWidth().scrollIndicator(state), state = state) {
@@ -668,18 +700,17 @@ private fun SubtitlesPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
         // the player's own choice counts too: a subtitle picked by itself (the online ones found when this page opened) or with S while the page
         // was open left the row's memory at Off, and a click on Off did nothing
         item { CheckRow("Off", pickState == null) { if (pickState != null || s.currentSubtitle() != null) { groupOpen = null; pick(null) } } }
-        for ((name, list) in groups) {
-            val inGroup = pickState?.originalName == name
-            item(key = "g:$name") {
-                CheckRow(name.trim(), inGroup, detail = if (list.size > 1) "${list.size} files" + list.count { fit[it.second.getId()] == "Fits this video" }.let { ok -> if (ok == 0) "" else " · $ok fit${if (ok == 1) "s" else ""} this video" } else detailOf(list.first().second), trailing = if (list.size > 1) (if (groupOpen == name) Icons.ChevronUp else Icons.ChevronDown) else null) {
-                    groupOpen = if (groupOpen == name && inGroup) null else name
-                    if (!inGroup) pick(list.first().second)
-                }
+        emitGroups(partitioned.primary)
+        if (partitioned.other.isNotEmpty()) {
+            item(key = "other-langs-toggle") {
+                CheckRow(
+                    "Other languages (${partitioned.other.size})",
+                    selected = false,
+                    trailing = if (showOtherLanguages) Icons.ChevronUp else Icons.ChevronDown,
+                ) { showOtherLanguages = !showOtherLanguages }
             }
-            if (list.size > 1 && groupOpen == name) {
-                itemsIndexed(list, key = { _, (k, _) -> k }) { i, (_, sub) ->
-                    CheckRow(sub.nameSuffix.trim().ifBlank { "File ${i + 1}" }, pickState == sub, detail = detailOf(sub), indent = 24.dp) { if (pickState != sub) pick(sub) }
-                }
+            if (showOtherLanguages) {
+                emitGroups(partitioned.other)
             }
         }
     }

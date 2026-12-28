@@ -151,7 +151,7 @@ fun SearchScreen(route: Route.Search) {
     val scope = rememberCoroutineScope()
     var types by remember { mutableStateOf(DataStoreHelper.searchPreferenceTags) }
     var apis by remember { mutableStateOf(DataStoreHelper.searchPreferenceProviders.toSet()) }
-    var merged by com.lagradost.desktop.core.rememberEntryState("search:merged") { mutableStateOf(false) }
+    var viewMode by com.lagradost.desktop.core.rememberEntryState("search:viewMode") { mutableStateOf(Appearance.searchViewMode) }
     val pageState = com.lagradost.desktop.core.rememberEntryState("search:pageState") { SearchPageState() }
     val query = route.query?.trim().orEmpty()
 
@@ -233,21 +233,75 @@ fun SearchScreen(route: Route.Search) {
         }
         val searched = (total - pending.size).coerceAtLeast(0)
         val compactHeader = maxWidth < 720.dp
+        val effectiveMode = if (route.only != null) SearchViewMode.ByExtension else viewMode
         val header: @Composable (androidx.compose.ui.unit.Dp) -> Unit = { inset ->
-            ResultsHeader(query, loading, searched, total, route.only, { Navigator.search(query) }, types, validTypes, merged, { types = it; DataStoreHelper.searchPreferenceTags = it; run() }, { merged = it }, { chooseProviders(apis) { apis = it; DataStoreHelper.searchPreferenceProviders = it.toList(); run() } }, inset = inset, compact = compactHeader)
+            ResultsHeader(
+                query, loading, searched, total, route.only,
+                { Navigator.search(query) }, types, validTypes, effectiveMode,
+                { types = it; DataStoreHelper.searchPreferenceTags = it; run() },
+                { mode -> viewMode = mode; Appearance.searchViewMode = mode; Appearance.save() },
+                { chooseProviders(apis) { apis = it; DataStoreHelper.searchPreferenceProviders = it.toList(); run() } },
+                inset = inset, compact = compactHeader,
+            )
         }
 
         // one grid of every extension: titles named as typed first, then those with every word in them, then the rest (each group keeps the
         // extensions' turn-about order); in answer order alone an unrelated first answer of the first extension led the grid
-        val mergedList = remember(merged, results, query, route.only, homeProvider, pinnedNames) {
-            if (merged) buildMergedSearchResults(results, query, ranks) else emptyList()
+        val mergedList = remember(effectiveMode, results, query, route.only, homeProvider, pinnedNames) {
+            if (effectiveMode != SearchViewMode.ByExtension) buildMergedSearchResults(results, query, ranks) else emptyList()
         }
-        if (merged && mergedList.isNotEmpty()) {
+        val groupedItems = remember(effectiveMode, mergedList) {
+            if (effectiveMode == SearchViewMode.Grouped) SearchDedupe.deduplicate(mergedList) else emptyList()
+        }
+        val groupedByKey = remember(groupedItems) {
+            groupedItems.associateBy { it.primary.url to it.primary.apiName }
+        }
+        if (effectiveMode == SearchViewMode.Grouped && groupedItems.isNotEmpty()) {
+            val groupedCards = remember(groupedItems) { groupedItems.map { it.primary } }
+            PosterGrid(
+                groupedCards,
+                uniqueByUrl = true,
+                showType = true,
+                subtitle = { card ->
+                    val group = groupedByKey[card.url to card.apiName]
+                    val sourcePart = when {
+                        group != null && group.sourceCount > 1 -> SearchDedupe.sourceCountLabel(group.sourceCount)
+                        else -> card.apiName.takeIf { it.isNotBlank() }
+                    }
+                    listOfNotNull(com.lagradost.desktop.ui.fluent.typeLabel(card.type), sourcePart)
+                        .joinToString("  ·  ").ifEmpty { null }
+                },
+                menu = { card ->
+                    val group = groupedByKey[card.url to card.apiName]
+                    if (group != null && group.sourceCount > 1) {
+                        listOf(
+                            com.lagradost.desktop.ui.fluent.MenuSub(
+                                "Open from source",
+                                Icons.Link,
+                                group.sources.map { src ->
+                                    com.lagradost.desktop.ui.fluent.MenuItem(
+                                        src.apiName.ifBlank { src.name },
+                                        Icons.Play,
+                                    ) { openCard(src) }
+                                },
+                            ),
+                        )
+                    } else {
+                        emptyList()
+                    }
+                },
+                header = {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Box(Modifier.layout { m, c -> val p = m.measure(c); val lift = 12.dp.roundToPx(); layout(p.width, (p.height - lift).coerceAtLeast(0)) { p.place(0, -lift) } }) { header(0.dp) }
+                    }
+                },
+            )
+        } else if (effectiveMode == SearchViewMode.AllResults && mergedList.isNotEmpty()) {
             // all extensions in one grid: each card says which extension it is from (the same title came five times, "ONE PIECE · Anime", with no way to tell them apart)
             PosterGrid(mergedList, uniqueByUrl = true, showType = true, subtitle = { card ->
                 listOfNotNull(com.lagradost.desktop.ui.fluent.typeLabel(card.type), card.apiName.takeIf { it.isNotBlank() }).joinToString("  ·  ").ifEmpty { null }
             }, header = {
-                // the grid starts 12 dp lower than the list (TopBarHeight + 20 against + 8): lifted by that, the header and its "By extension / All results"
+                // the grid starts 12 dp lower than the list (TopBarHeight + 20 against + 8): lifted by that, the header and its view mode
                 // switch stay where they were when the view is switched (the switch moved away from under the pointer)
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.layout { m, c -> val p = m.measure(c); val lift = 12.dp.roundToPx(); layout(p.width, (p.height - lift).coerceAtLeast(0)) { p.place(0, -lift) } }) { header(0.dp) }
@@ -335,9 +389,9 @@ private fun ResultsHeader(
     onSearchAll: () -> Unit,
     types: List<TvType>,
     validTypes: List<TvType>,
-    merged: Boolean,
+    viewMode: SearchViewMode,
     onTypes: (List<TvType>) -> Unit,
-    onMerged: (Boolean) -> Unit,
+    onViewMode: (SearchViewMode) -> Unit,
     onProviders: () -> Unit,
     // 0 inside the poster grid of "All results", which has the same margin of its own (the header stood 36 dp further in than the posters)
     inset: androidx.compose.ui.unit.Dp = gutter,
@@ -350,9 +404,14 @@ private fun ResultsHeader(
             loading -> "Searching…"
             else -> null
         }
+        val modes = SearchViewMode.entries
         val controls: @Composable () -> Unit = {
             if (only == null) {
-                com.lagradost.desktop.ui.fluent.PillTabs(listOf("By extension", "All results"), if (merged) 1 else 0, { onMerged(it == 1) })
+                com.lagradost.desktop.ui.fluent.PillTabs(
+                    modes.map { it.label },
+                    modes.indexOf(viewMode).coerceAtLeast(0),
+                    { onViewMode(modes[it]) },
+                )
                 Button("Extensions", onProviders, icon = Icons.Filter, height = 36.dp)
             } else {
                 Button("Search all extensions", onSearchAll, icon = Icons.Search, height = 36.dp)
