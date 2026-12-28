@@ -674,6 +674,10 @@ class PlayerSession(
     // ------------------------------------------------------------------ playback
 
     private fun getPos(): Long {
+        val localGen = vm.generator as? com.lagradost.desktop.ui.DropOpen.LocalFileGenerator
+        if (localGen != null) {
+            return if (localGen.startFromBeginning) 0L else com.lagradost.desktop.platform.LocalVideos.getResumeMs(localGen.sourceFile)
+        }
         // "Start from beginning" on the details page: this video starts at 0:00 once (its saved progress stays until it is played)
         if (StartOver.take(vm.state.generatorState?.id)) return 0L
         val durPos = getViewPos(vm.state.generatorState?.id) ?: return 0L
@@ -1162,6 +1166,22 @@ class PlayerSession(
      * stops, pauses or changes source.
      */
     private fun saveProgress(position: Long, duration: Long) {
+        val localGen = vm.generator as? com.lagradost.desktop.ui.DropOpen.LocalFileGenerator
+        if (localGen != null) {
+            val file = localGen.sourceFile ?: return
+            val saveLocal = { com.lagradost.desktop.platform.LocalVideos.saveProgress(file, position, duration) }
+            val now = System.currentTimeMillis()
+            val jumped = progressLastPosition >= 0 && kotlin.math.abs(position - progressLastPosition) > 2_000L
+            progressLastPosition = position
+            if (jumped || now - progressSavedAt >= 5_000L) {
+                progressSavedAt = now
+                pendingProgress = null
+                saveLocal()
+            } else {
+                pendingProgress = saveLocal
+            }
+            return
+        }
         // a trailer or a plain link has no title page to come back to: it does not go into History
         if (vm.generator is com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator && vm.state.generatorState?.id == null) return
         val id = vm.state.generatorState?.id

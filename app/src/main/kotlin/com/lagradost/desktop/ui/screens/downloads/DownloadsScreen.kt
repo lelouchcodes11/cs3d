@@ -128,6 +128,7 @@ fun DownloadsScreen() {
     val free by vm.availableBytes.observeAsState()
     val downloaded by vm.downloadBytes.observeAsState()
     var folder by com.lagradost.desktop.core.rememberEntryState("downloads:folder") { mutableStateOf<VisualDownloadCached.Header?>(null) }
+    var tabIndex by com.lagradost.desktop.core.rememberEntryState("downloads:tab") { mutableStateOf(0) }
     val warming = com.lagradost.desktop.ui.shell.LocalWarmup.current
     val pageActive = com.lagradost.desktop.ui.shell.LocalPageActive.current
 
@@ -231,25 +232,45 @@ fun DownloadsScreen() {
         Column(Modifier.padding(start = 36.dp, end = 36.dp, top = 20.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (folder != null) IconButton(Icons.Back, { folder = null; vm.clearChildren() }, tooltip = "All downloads", kind = ButtonKind.Standard, size = 40.dp)
-                com.lagradost.desktop.ui.fluent.PageHeader(folder?.data?.name ?: "Downloads", Modifier.weight(1f), icon = Icons.Download, tint = androidx.compose.ui.graphics.Color(0xFF3FBF7F), subtitle = if (folder != null) null else if ((downloaded ?: 0L) <= 0L && (free ?: 0L) > 0L) "${size(free ?: 0L)} free" else null) {
-                    // every download at once: pause the ones that run, or carry on with the paused ones (event-driven via downloadStatusEvent)
-                    val running = states.filterValues { it == VideoDownloadManager.DownloadType.IsDownloading || it == VideoDownloadManager.DownloadType.IsPending }.keys
-                    val paused = states.filterValues { it == VideoDownloadManager.DownloadType.IsPaused }.keys
-                    if (running.isNotEmpty()) IconButton(Icons.Pause, { running.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Pause) }; statusVersion.value++ }, tooltip = "Pause all downloads", kind = ButtonKind.Standard, size = 36.dp)
-                    else if (paused.isNotEmpty()) IconButton(Icons.Play, { paused.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Resume) }; statusVersion.value++ }, tooltip = "Resume all downloads", kind = ButtonKind.Standard, size = 36.dp)
-                    IconButton(Icons.Folder, { openDownloadsFolder(ctx) }, tooltip = "Open downloads folder", kind = ButtonKind.Standard, size = 36.dp)
-                    IconButton(Icons.Refresh, { statusVersion.value++; vm.updateHeaderList(ctx) }, tooltip = "Refresh", kind = ButtonKind.Standard, size = 36.dp)
+                com.lagradost.desktop.ui.fluent.PageHeader(
+                    if (folder != null) folder!!.data.name else if (tabIndex == 1) "On this PC" else "Downloads",
+                    Modifier.weight(1f),
+                    icon = if (tabIndex == 1 && folder == null) Icons.Folder else Icons.Download,
+                    tint = androidx.compose.ui.graphics.Color(0xFF3FBF7F),
+                    subtitle = if (folder != null || tabIndex == 1) null else if ((downloaded ?: 0L) <= 0L && (free ?: 0L) > 0L) "${size(free ?: 0L)} free" else null,
+                ) {
+                    if (folder == null) {
+                        com.lagradost.desktop.ui.fluent.PillTabs(listOf("Downloads", "On this PC"), tabIndex, { tabIndex = it })
+                    }
+                    if (tabIndex == 0 || folder != null) {
+                        // every download at once: pause the ones that run, or carry on with the paused ones (event-driven via downloadStatusEvent)
+                        val running = states.filterValues { it == VideoDownloadManager.DownloadType.IsDownloading || it == VideoDownloadManager.DownloadType.IsPending }.keys
+                        val paused = states.filterValues { it == VideoDownloadManager.DownloadType.IsPaused }.keys
+                        if (running.isNotEmpty()) IconButton(Icons.Pause, { running.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Pause) }; statusVersion.value++ }, tooltip = "Pause all downloads", kind = ButtonKind.Standard, size = 36.dp)
+                        else if (paused.isNotEmpty()) IconButton(Icons.Play, { paused.forEach { VideoDownloadManager.downloadEvent.invoke(it to VideoDownloadManager.DownloadActionType.Resume) }; statusVersion.value++ }, tooltip = "Resume all downloads", kind = ButtonKind.Standard, size = 36.dp)
+                        IconButton(Icons.Folder, { openDownloadsFolder(ctx) }, tooltip = "Open downloads folder", kind = ButtonKind.Standard, size = 36.dp)
+                        IconButton(Icons.Refresh, { statusVersion.value++; vm.updateHeaderList(ctx) }, tooltip = "Refresh", kind = ButtonKind.Standard, size = 36.dp)
+                    } else {
+                        Button("Add folder…", { pickLocalVideoFolder() }, icon = Icons.Folder, height = 36.dp)
+                        IconButton(Icons.Video, { pickAndPlayLocalVideo() }, tooltip = "Open video file…", kind = ButtonKind.Standard, size = 36.dp)
+                    }
                 }
             }
-            val total = (used ?: 0L) + (free ?: 0L)
-            // the storage bar only once something is saved: an empty grey bar on an empty page was a box with nothing to say (the free space is in the subtitle then)
-            if (total > 0 && (downloaded ?: 0L) > 0L) {
-                Column(Modifier.fillMaxWidth().glass(com.lagradost.desktop.ui.fluent.FluentShapes.card).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // nothing downloaded: an empty track, not a dot that looks like progress
-                    ProgressBar(if ((downloaded ?: 0L) <= 0L) 0f else ((downloaded ?: 0L).toFloat() / total).coerceIn(0.01f, 1f), height = 8.dp)
-                    FText("${size(downloaded ?: 0L)} downloaded  ·  ${size(free ?: 0L)} free on this drive", style = Fluent.type.caption, color = c.textSecondary)
+            if (tabIndex == 0 || folder != null) {
+                val total = (used ?: 0L) + (free ?: 0L)
+                // the storage bar only once something is saved: an empty grey bar on an empty page was a box with nothing to say (the free space is in the subtitle then)
+                if (total > 0 && (downloaded ?: 0L) > 0L) {
+                    Column(Modifier.fillMaxWidth().glass(com.lagradost.desktop.ui.fluent.FluentShapes.card).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // nothing downloaded: an empty track, not a dot that looks like progress
+                        ProgressBar(if ((downloaded ?: 0L) <= 0L) 0f else ((downloaded ?: 0L).toFloat() / total).coerceIn(0.01f, 1f), height = 8.dp)
+                        FText("${size(downloaded ?: 0L)} downloaded  ·  ${size(free ?: 0L)} free on this drive", style = Fluent.type.caption, color = c.textSecondary)
+                    }
                 }
             }
+        }
+        if (folder == null && tabIndex == 1) {
+            LocalVideosTab()
+            return@Column
         }
         val res = if (folder == null) headers else children
         val headerListState = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -566,4 +587,180 @@ private fun askCancel(title: String, episodes: List<DownloadObjects.DownloadEpis
             },
         ) { FText("“$title”: what has been downloaded of it is deleted.", color = Fluent.colors.textSecondary) },
     )
+}
+
+private fun pickLocalVideoFolder() {
+    com.lagradost.desktop.runtime.AndroidRuntime.host.chooseFile(
+        com.lagradost.desktop.runtime.UiHost.FileChooser.DIRECTORY,
+        null,
+        null,
+    ) { chosen ->
+        if (chosen != null && chosen.isDirectory) {
+            com.lagradost.desktop.platform.LocalVideos.addFolder(chosen)
+        }
+    }
+}
+
+private fun pickAndPlayLocalVideo() {
+    com.lagradost.desktop.runtime.AndroidRuntime.host.chooseFile(
+        com.lagradost.desktop.runtime.UiHost.FileChooser.OPEN,
+        null,
+        arrayOf("video/*"),
+    ) { chosen ->
+        if (chosen != null && chosen.isFile) {
+            com.lagradost.desktop.ui.DropOpen.playLocalFile(chosen)
+        }
+    }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun LocalVideosTab() {
+    val c = Fluent.colors
+    val version = com.lagradost.desktop.platform.LocalVideos.version
+    val scanState by produceState<Pair<List<java.io.File>, List<com.lagradost.desktop.platform.LocalVideos.LocalVideoItem>>?>(null, version) {
+        value = withContext(Dispatchers.IO) {
+            val dirs = com.lagradost.desktop.platform.LocalVideos.folders()
+            dirs to com.lagradost.desktop.platform.LocalVideos.scanFolders(dirs)
+        }
+    }
+    val data = scanState
+    if (data == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ProgressRing() }
+        return
+    }
+    val (folders, videos) = data
+    if (folders.isEmpty()) {
+        val defaultVideos = remember { com.lagradost.desktop.platform.LocalVideos.defaultVideosDir() }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            com.lagradost.desktop.ui.fluent.EmptyState(
+                Icons.Video,
+                "Play videos from your PC",
+                "Add a folder to browse and play your local movies and episodes with full player features and saved progress. Stays on this PC only.",
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (defaultVideos != null) {
+                        Button("Add Videos folder", { com.lagradost.desktop.platform.LocalVideos.addFolder(defaultVideos) }, kind = ButtonKind.Accent, icon = Icons.Folder, height = 36.dp)
+                    }
+                    Button("Choose folder…", { pickLocalVideoFolder() }, kind = if (defaultVideos == null) ButtonKind.Accent else ButtonKind.Standard, icon = Icons.Folder, height = 36.dp)
+                    Button("Open video file…", { pickAndPlayLocalVideo() }, kind = ButtonKind.Subtle, icon = Icons.Play, height = 36.dp)
+                }
+            }
+        }
+        return
+    }
+
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    Column(Modifier.fillMaxSize()) {
+        androidx.compose.foundation.layout.FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = 36.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (dir in folders) {
+                val shape = FluentShapes.pill
+                Row(
+                    Modifier.height(32.dp).clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Folder, size = 13.dp, tint = c.textSecondary)
+                    FText(dir.name.ifBlank { dir.absolutePath }, style = Fluent.type.caption, color = c.text, maxLines = 1, translate = false)
+                    IconButton(Icons.Close, { com.lagradost.desktop.platform.LocalVideos.removeFolder(dir) }, tooltip = "Remove folder", size = 24.dp, iconSize = 9.dp)
+                }
+            }
+        }
+        if (videos.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                com.lagradost.desktop.ui.fluent.EmptyState(Icons.Video, "No videos found", "No supported video files were found in the selected folders.")
+            }
+        } else {
+            LazyColumn(
+                Modifier.fillMaxSize().smoothWheel(listState),
+                state = listState,
+                contentPadding = PaddingValues(start = 36.dp, end = 36.dp, top = 8.dp, bottom = 16.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(videos, key = { it.file.absolutePath }) { item ->
+                    LocalVideoRow(item)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalVideoRow(item: com.lagradost.desktop.platform.LocalVideos.LocalVideoItem) {
+    val c = Fluent.colors
+    val source = rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    val shape = FluentShapes.cardShape
+    val progress = item.progress
+    val menu = {
+        buildList {
+            add(MenuItem(if (progress?.canResume == true) "Resume" else "Play", Icons.Play) {
+                com.lagradost.desktop.ui.DropOpen.playLocalFile(item.file, startFromBeginning = false)
+            })
+            if (progress?.canResume == true) {
+                add(MenuItem("Play from start", Icons.Refresh) {
+                    com.lagradost.desktop.ui.DropOpen.playLocalFile(item.file, startFromBeginning = true)
+                })
+            }
+            add(MenuItem("Show in folder", Icons.Folder) {
+                com.lagradost.desktop.core.ioTask {
+                    if (!com.lagradost.desktop.DesktopPlatform.revealInFileManager(item.file)) {
+                        java.awt.EventQueue.invokeLater { com.lagradost.desktop.ui.Toasts.show("File not found on disk", true) }
+                    }
+                }
+            })
+            if (progress != null) {
+                add(MenuItem("Clear progress", Icons.Close) {
+                    com.lagradost.desktop.platform.LocalVideos.clearProgress(item.file)
+                })
+            }
+        }
+    }
+    val subLine = buildList {
+        add(item.folderName)
+        add(size(item.sizeBytes))
+        if (item.subtitleCount > 0) add(if (item.subtitleCount == 1) "1 subtitle" else "${item.subtitleCount} subtitles")
+        if (progress != null) {
+            when {
+                progress.isFinished -> add("Watched")
+                progress.canResume -> add("Resume at ${com.lagradost.desktop.platform.LocalVideos.formatTimestamp(progress.positionMs)}")
+            }
+        }
+    }.joinToString("  ·  ")
+
+    ContextMenuArea(menu) {
+        Row(
+            Modifier.fillMaxWidth().lightShadow(shape).clip(shape).background(if (hovered) c.cardHover else c.card, shape).hairBorder(c.stroke, shape)
+                .fluentClickable(source, true, shape, Role.Button) {
+                    com.lagradost.desktop.ui.DropOpen.playLocalFile(item.file, startFromBeginning = false)
+                }.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                Modifier.size(48.dp, 40.dp).clip(DownloadPosterShape).background(c.control),
+                contentAlignment = Alignment.Center,
+            ) {
+                FText(item.extensionUpper, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, translate = false)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FText(item.displayTitle, style = Fluent.type.bodyStrong, maxLines = 1, translate = false)
+                FText(subLine, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
+                if (progress != null && progress.canResume) {
+                    ProgressBar(progress.fraction, Modifier.width(240.dp), height = 4.dp, color = c.accent)
+                }
+            }
+            IconButton(
+                Icons.Play,
+                { com.lagradost.desktop.ui.DropOpen.playLocalFile(item.file, startFromBeginning = false) },
+                tooltip = if (progress?.canResume == true) "Resume" else "Play",
+                size = 34.dp,
+                iconSize = 14.dp,
+            )
+        }
+    }
 }

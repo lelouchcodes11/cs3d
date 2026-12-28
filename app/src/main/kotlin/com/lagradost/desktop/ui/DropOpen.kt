@@ -174,6 +174,8 @@ object DropOpen {
     internal class LocalFileGenerator(
         private val item: ExtractorUri,
         private val subs: List<SubtitleData>,
+        val sourceFile: File? = null,
+        val startFromBeginning: Boolean = false,
     ) : VideoGenerator<ExtractorUri>(listOf(item)) {
         override val hasCache = false
         override val canSkipLoading = false
@@ -194,7 +196,11 @@ object DropOpen {
         }
     }
 
-    internal fun localFileGenerator(video: File, subtitles: List<File> = emptyList()): LocalFileGenerator {
+    internal fun localFileGenerator(
+        video: File,
+        subtitles: List<File> = emptyList(),
+        startFromBeginning: Boolean = false,
+    ): LocalFileGenerator {
         // file:///C:/... (Java's File.toURI gives file:/C:/..., which mpv takes for a relative path)
         val uri = ExtractorUri(
             uri = android.net.Uri.parse(video.toPath().toUri().toString()),
@@ -204,12 +210,20 @@ object DropOpen {
         val subs = subtitles.map {
             SubtitleData(it.name, "", it.toPath().toUri().toString(), SubtitleOrigin.DOWNLOADED_FILE, it.name.toSubtitleMimeType(), emptyMap(), null)
         }
-        return LocalFileGenerator(uri, subs)
+        return LocalFileGenerator(uri, subs, sourceFile = video, startFromBeginning = startFromBeginning)
+    }
+
+    /** Plays a local video file via [ExtractorUri] (auto-loading sidecar subtitles when none are explicitly passed). */
+    fun playLocalFile(video: File, subtitles: List<File> = emptyList(), startFromBeginning: Boolean = false) {
+        scope.launch(Dispatchers.IO) {
+            val resolvedSubs = if (subtitles.isNotEmpty()) subtitles else com.lagradost.desktop.platform.LocalVideos.findSidecarSubtitles(video)
+            openGenerator(localFileGenerator(video, resolvedSubs, startFromBeginning = startFromBeginning))
+        }
     }
 
     /** Plays a dropped local video file via [ExtractorUri] (after the current player closes, if any). */
     private fun playFile(video: File, subtitles: List<File>) {
-        openGenerator(localFileGenerator(video, subtitles))
+        playLocalFile(video, subtitles, startFromBeginning = false)
     }
 
     /** Plays [url] in the player (after the video that plays now, if any, has closed) */
