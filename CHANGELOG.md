@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.1
+
+- **Fixed Discord Rich Presence connection and live status.** Switched to the registered CloudStream Discord Application ID and app icon so Discord accepts the local IPC handshake and displays active watching status on your Discord profile, preserved playback state when enabling Discord RPC mid-video, added automatic startup connection when enabled, and added a live **Discord connection** status card (showing the connected Discord account and a **Reconnect** button) in Settings → Player.
+
 ## 1.6.0
 
 - **Upgraded Player Sources browser & concurrent all-extension search.** Search every enabled extension at once with live progress and one-click cancel, rich release badges (resolution, HDR, release type, video/audio codecs, languages, file size, bitrate, seeders, transport), safe host-level TCP ping badges and Ping sorting, a Smart Quality Selector (`4K`–`SD`), top external-player switcher, and a redesigned popup with ~3× more scrollable source space and a compact collapsible live stream stats readout.
