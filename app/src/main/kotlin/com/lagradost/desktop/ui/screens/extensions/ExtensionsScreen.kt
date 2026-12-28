@@ -570,10 +570,15 @@ private fun PluginCard(
             }
             val language = p.language?.takeIf { it.isNotBlank() }
             val type = p.tvTypes?.firstOrNull()
-            if (language != null || type != null || p.status == PROVIDER_STATUS_DOWN) {
+            if (language != null || type != null || p.status == PROVIDER_STATUS_DOWN || card.duplicateCount >= 2) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
                     language?.let { Badge(fromTagToLanguageName(it) ?: it) }
                     if (p.status == PROVIDER_STATUS_DOWN) Badge("Down")
+                    if (card.duplicateCount >= 2) {
+                        Tooltip(com.lagradost.desktop.i18n.Tr.f("Installed from {0} repositories", card.duplicateCount)) {
+                            Badge("Duplicate")
+                        }
+                    }
                     type?.let { Badge(it) }
                 }
             }

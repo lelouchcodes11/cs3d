@@ -36,6 +36,26 @@ private val EXTENSION_SUFFIX_REGEX = Regex("""(\.-?\d+)?\.(cs3|jar)$""", RegexOp
 internal fun stripExtensionDisplayName(name: String): String =
     name.replace(EXTENSION_SUFFIX_REGEX, "")
 
+/** Normalizes a plugin name for duplicate-install detection across repositories. */
+internal fun normalizedExtensionIdentity(name: String): String =
+    stripExtensionDisplayName(name).trim().lowercase()
+
+/** Maps normalized extension names to how many distinct installed plugin files share that name (entries >= 2 are duplicates). */
+internal fun duplicateInstalledCounts(installedPlugins: List<PluginData>?): Map<String, Int> {
+    if (installedPlugins.isNullOrEmpty()) return emptyMap()
+    val filesByName = HashMap<String, HashSet<String>>()
+    for (data in installedPlugins) {
+        val key = normalizedExtensionIdentity(data.internalName)
+        if (key.isEmpty()) continue
+        filesByName.getOrPut(key) { HashSet(2) }.add(data.filePath.lowercase())
+    }
+    return buildMap {
+        for ((k, files) in filesByName) {
+            if (files.size >= 2) put(k, files.size)
+        }
+    }
+}
+
 /** Precomputed immutable presentation model for a single extension card, built on [Dispatchers.IO]. */
 internal data class PluginCardUiModel(
     val item: PluginViewData,
@@ -52,6 +72,7 @@ internal data class PluginCardUiModel(
     val sandboxPlacement: Isolation.Where?,
     val reasonInApp: String?,
     val sourceCount: Int,
+    val duplicateCount: Int = 0,
 )
 
 /** Precomputed immutable snapshot for [ExtensionsScreen], built off the Compose UI thread. */
@@ -142,6 +163,7 @@ internal suspend fun buildExtensionsSnapshot(
     val isolationEnabled = deps.isolationEnabled()
     val windows = deps.isWindows()
     val sourceCounts = deps.sourceCountsByPlugin()
+    val duplicateCounts = duplicateInstalledCounts(installedPlugins)
 
     val cards = ArrayList<PluginCardUiModel>(items.size)
     for (item in items) {
@@ -188,6 +210,9 @@ internal suspend fun buildExtensionsSnapshot(
                 sandboxPlacement = sandboxPlacement,
                 reasonInApp = reasonInApp,
                 sourceCount = if (item.isDownloaded) sourceCounts[p.url] ?: 0 else 0,
+                duplicateCount = if (item.isDownloaded) {
+                    duplicateCounts[normalizedExtensionIdentity(installedData?.internalName ?: p.internalName)] ?: 0
+                } else 0,
             ),
         )
     }

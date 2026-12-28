@@ -833,6 +833,17 @@ internal fun SubtitleTimingPage(s: PlayerSession, onDelayEditing: (Boolean) -> U
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                FText("Hide sound descriptions (SDH)", color = MenuColors.text, maxLines = 2)
+                FText("Hides brackets like [music] and (laughs)", style = Fluent.type.caption, color = MenuColors.tertiary, maxLines = 2)
+            }
+            com.lagradost.desktop.ui.fluent.ToggleSwitch(style.removeCaptions, { s.setSubtitleRemoveCaptions(it) })
+        }
         if (!Appearance.subtitleUniversal) {
             com.lagradost.desktop.ui.screens.settings.SubtitleAssOverrideNotice(
                 onSwitchToUniversal = { com.lagradost.desktop.ui.screens.settings.enableUniversalSubtitleMode() },
@@ -843,13 +854,15 @@ internal fun SubtitleTimingPage(s: PlayerSession, onDelayEditing: (Boolean) -> U
         val changed = s.subtitleDelayMs != 0L ||
             size != com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE ||
             alignment != null ||
-            elevation != com.lagradost.cloudstream3.ui.subtitles.DEF_SUBS_ELEVATION
+            elevation != com.lagradost.cloudstream3.ui.subtitles.DEF_SUBS_ELEVATION ||
+            style.removeCaptions
         if (changed) Box(Modifier.padding(top = 2.dp)) {
             StepButton("Reset", wide = true, fillWidth = true) {
                 s.setSubtitleDelay(0)
                 s.changeSubtitleSize(com.lagradost.cloudstream3.ui.subtitles.DEFAULT_SUBTITLE_SIZE)
                 s.changeSubtitleAlignment(null)
                 s.changeSubtitleElevation(com.lagradost.cloudstream3.ui.subtitles.DEF_SUBS_ELEVATION)
+                if (style.removeCaptions) s.setSubtitleRemoveCaptions(false)
             }
         }
     }

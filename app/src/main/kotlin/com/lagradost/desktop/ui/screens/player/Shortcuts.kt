@@ -49,7 +49,10 @@ object Shortcuts {
 
     /** Keys and gestures of the whole app (NativeKeys in NativeApp.kt, the mouse's back button in Main.kt, DropOpen) */
     val everywhere: List<Pair<String, String>> = listOf(
+        "Ctrl + P" to "Quick Command Palette",
         "Ctrl + K  ·  Ctrl + F  ·  Ctrl + E" to "Search (on Home: in the extension shown there)",
+        "Ctrl + 1 – 6  ·  Ctrl + ," to "Switch top-level tabs / open Settings",
+        "F5  ·  Ctrl + R" to "Reload Home",
         "Alt + ←  ·  mouse back button" to "Back",
         "Esc" to "Close the dialog or menu that is open, leave full screen",
         "F11" to "Full screen",

@@ -2131,6 +2131,11 @@ class PlayerSession(
         updateSubtitleStyle { it.copy(elevation = clamped) }
     }
 
+    /** Toggles SDH/hearing-impaired bracket stripping (`sub-filter-sdh`) live on mpv and saves it. */
+    fun setSubtitleRemoveCaptions(remove: Boolean) {
+        updateSubtitleStyle { it.copy(removeCaptions = remove) }
+    }
+
     /** Searches the subtitle providers for the title and loads the first result */
     fun addFirstOnlineSubtitle() {
         scope.launch(Dispatchers.IO) {
