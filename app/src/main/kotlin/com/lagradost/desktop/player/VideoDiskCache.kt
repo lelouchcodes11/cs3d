@@ -47,7 +47,7 @@ object VideoDiskCache {
         cacheRoot: File? = defaultCacheRoot(),
         headless: Boolean = false,
     ): CacheConfig {
-        if (light || headless) {
+        if (light) {
             return CacheConfig(
                 onDisk = false,
                 cacheDir = null,
@@ -57,8 +57,8 @@ object VideoDiskCache {
                 maxBackBytes = "12MiB",
             )
         }
-        val dir = if (enabled) cacheDir(cacheRoot) else null
-        if (enabled && dir != null) {
+        val dir = if (enabled && !headless) cacheDir(cacheRoot) else null
+        if (enabled && !headless && dir != null) {
             val clampedMb = normalizeSizeMb(sizeMb)
             val backMb = (clampedMb / 2).coerceIn(128, 1024)
             return CacheConfig(

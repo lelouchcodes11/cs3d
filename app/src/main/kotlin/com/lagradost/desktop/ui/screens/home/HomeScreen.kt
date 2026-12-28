@@ -995,8 +995,17 @@ private fun ResumeCard(card: SearchResponse, width: Dp, subtitle: String?, menu:
     val r = card as? DataStoreHelper.ResumeWatchingResult
     val source = com.lagradost.desktop.ui.fluent.rememberInteraction()
     val hovered by source.collectIsHoveredWhenStillAsState()
-    val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.card)
-    val liftState = androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(160), label = "resumeLift")
+    val shape = com.lagradost.desktop.ui.fluent.FluentShapes.cardShape
+    val zoomOn = com.lagradost.desktop.ui.fluent.Appearance.hoverZoomOn
+    var liftAnimated by remember { mutableStateOf(false) }
+    if (hovered && zoomOn) liftAnimated = true
+    val liftState = if (liftAnimated) {
+        androidx.compose.animation.core.animateFloatAsState(
+            if (hovered && zoomOn) 1.03f else 1f,
+            com.lagradost.desktop.ui.fluent.FluentMotion.tweenStd(160),
+            label = "resumeLift",
+        )
+    } else null
     val stored = com.lagradost.desktop.stats.ResumeExtras.thumbOf(r?.id)
     // nothing stored (a title watched before stills were kept): TMDB's wide picture of the title instead of the tall poster cropped to a strip
     val backdrop by androidx.compose.runtime.produceState<String?>(resumeBackdrops[card.name]?.ifEmpty { null }, card.name, stored) {
@@ -1019,7 +1028,7 @@ private fun ResumeCard(card: SearchResponse, width: Dp, subtitle: String?, menu:
     val fraction = card.watchedFraction()
     com.lagradost.desktop.ui.fluent.ContextMenuArea(menu) {
         Column(Modifier.width(width).fluentClickable(source, true, shape, androidx.compose.ui.semantics.Role.Button) { openCard(card) }) {
-            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }.clip(shape).background(c.card)) {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).graphicsLayer { val s = liftState?.value ?: 1f; scaleX = s; scaleY = s }.clip(shape).background(c.card)) {
                 var thumbLoaded by remember(thumb) { mutableStateOf(false) }
                 // colour at once: the poster, decoded tiny; unmount once the opaque wide picture has loaded
                 if (thumb != card.posterUrl && !(thumb != null && thumbLoaded)) {

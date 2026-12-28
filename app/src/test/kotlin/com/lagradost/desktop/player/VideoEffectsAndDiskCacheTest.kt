@@ -93,7 +93,8 @@ class VideoEffectsAndDiskCacheTest {
                 headless = true,
             )
             assertFalse(headlessCfg.onDisk)
-            assertEquals("48MiB", headlessCfg.maxBytes)
+            assertEquals("150MiB", headlessCfg.maxBytes)
+            assertEquals("32MiB", headlessCfg.maxBackBytes)
 
             val disabledCfg = VideoDiskCache.resolveConfig(
                 enabled = false,

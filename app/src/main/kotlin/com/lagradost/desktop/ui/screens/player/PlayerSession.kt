@@ -1067,10 +1067,20 @@ class PlayerSession(
      * that batch are just as old. The source that stopped was reloaded once, then each old link was tried in turn, and the end was "no other source is
      * left". Fresh links are asked for once instead (the position is kept: [reloadSources] saves it first).
      */
-    private fun reloadIfStale(): Boolean {
+    private fun reloadIfStale(hasBackupMirror: Boolean = nextLink() != null || vm.isLoadingLinks): Boolean {
         val now = System.currentTimeMillis()
-        // a torrent's address never expires (a stall there is the peers, which fresh links do not change)
-        if (!picture || released || playingTorrent || vm.linksRequestedAt == 0L || now - vm.linksRequestedAt < 20 * 60_000L || now - staleReloadAt < 10 * 60_000L) return false
+        val isLocal = vm.generator is com.lagradost.desktop.ui.DropOpen.LocalFileGenerator
+        if (!com.lagradost.desktop.player.StreamRecovery.shouldReloadExpiredLinks(
+                hasPicture = picture,
+                released = released,
+                playingTorrent = playingTorrent,
+                isLocalFile = isLocal,
+                linksRequestedAtMs = vm.linksRequestedAt,
+                lastStaleReloadAtMs = staleReloadAt,
+                nowMs = now,
+                hasBackupMirror = hasBackupMirror,
+            )
+        ) return false
         staleReloadAt = now
         android.util.Log.i("PlayerSession", "the source stopped and its links are ${(now - vm.linksRequestedAt) / 60_000} min old: asking for fresh links")
         Toasts.show("The video link has expired, getting a fresh one…", false)
@@ -1082,7 +1092,24 @@ class PlayerSession(
         // a source picked by hand that fails goes back to the video that plays first: 20 min into a film, a failed pick reloaded every source
         // (the playing video stopped) because the old links counted as expired
         if (backToFallback("That source could not be played.")) return
-        if (reloadIfStale()) return
+        val live = (currentMeta as? ResultEpisode)?.tvType?.isLiveStream() == true
+        val autoplay = runCatching { prefs.getBoolean(ctx.getString(R.string.autoplay_next_key), true) }.getOrDefault(true)
+        if (com.lagradost.desktop.player.StreamRecovery.shouldAdvanceNearEndError(
+                hasPicture = picture,
+                isLive = live,
+                autoplayNext = autoplay,
+                hasNextEpisode = hasNext,
+                positionMs = positionMs,
+                durationMs = durationMs,
+            )
+        ) {
+            android.util.Log.i("NativePlayer", "stream broke near episode end ($positionMs / $durationMs ms): advancing to next episode")
+            flushProgress()
+            nextEpisode()
+            return
+        }
+        val hasBackup = nextLink() != null || vm.isLoadingLinks
+        if (reloadIfStale(hasBackupMirror = hasBackup)) return
         selectedLink?.let(::markLinkErrored)
         android.util.Log.e("NativePlayer", "playerError ${selectedLink?.first?.name}: ${error.message}", error)
         val message = error.message ?: error.toString()
@@ -1095,7 +1122,6 @@ class PlayerSession(
         } else {
             vm.forceClearCache = true
             loadingText = null
-            val live = (currentMeta as? ResultEpisode)?.tvType?.isLiveStream() == true
             failure = "Playback failed: $message" + if (live) "\nLive events only have a stream while they are on; if this one has not started yet (or its link expired), try again closer to the start time." + com.lagradost.desktop.net.VpnHint.noteForLive() else ""
         }
     }
