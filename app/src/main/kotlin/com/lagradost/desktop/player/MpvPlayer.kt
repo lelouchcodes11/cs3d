@@ -1031,12 +1031,21 @@ open class MpvPlayer internal constructor(
             // like ExoPlayer: Android's default user agent unless the link names its own
             mpv.mpv_set_option_string(ctx, "user-agent", com.lagradost.cloudstream3.USER_AGENT)
             mpv.mpv_set_option_string(ctx, "cache", "yes")
-            val demuxerCache = resolveDemuxerCache()
-            // read ahead one minute (30s in low-end mode), not more (mpv's default cache-secs is unlimited, which preloaded ~10 minutes); keep little behind
-            mpv.mpv_set_option_string(ctx, "cache-secs", demuxerCache.cacheSecs)
-            mpv.mpv_set_option_string(ctx, "demuxer-readahead-secs", demuxerCache.readaheadSecs)
-            mpv.mpv_set_option_string(ctx, "demuxer-max-bytes", demuxerCache.maxBytes)
-            mpv.mpv_set_option_string(ctx, "demuxer-max-back-bytes", demuxerCache.maxBackBytes)
+            val diskCache = VideoDiskCache.resolveConfig(
+                enabled = com.lagradost.desktop.ui.fluent.Appearance.videoDiskCache,
+                sizeMb = com.lagradost.desktop.ui.fluent.Appearance.videoDiskCacheMb,
+                light = com.lagradost.desktop.ui.fluent.Appearance.light,
+                headless = headless,
+            )
+            if (diskCache.onDisk && diskCache.cacheDir != null) {
+                runCatching { diskCache.cacheDir.mkdirs() }
+                mpv.mpv_set_option_string(ctx, "cache-on-disk", "yes")
+                mpv.mpv_set_option_string(ctx, "demuxer-cache-dir", diskCache.cacheDir.absolutePath)
+            }
+            mpv.mpv_set_option_string(ctx, "cache-secs", diskCache.cacheSecs)
+            mpv.mpv_set_option_string(ctx, "demuxer-readahead-secs", diskCache.readaheadSecs)
+            mpv.mpv_set_option_string(ctx, "demuxer-max-bytes", diskCache.maxBytes)
+            mpv.mpv_set_option_string(ctx, "demuxer-max-back-bytes", diskCache.maxBackBytes)
 
             // the viewer's subtitle encoding, for the files mpv opens itself (local ones; downloaded ones are converted before mpv sees them)
             SubtitleEncoding.value().takeIf { it.isNotEmpty() }?.let { mpv.mpv_set_option_string(ctx, "sub-codepage", it) }
@@ -1492,6 +1501,24 @@ open class MpvPlayer internal constructor(
         setMpvPropertyAsync("contrast", com.lagradost.desktop.ui.fluent.Appearance.videoContrast.toString())
         setMpvPropertyAsync("saturation", com.lagradost.desktop.ui.fluent.Appearance.videoSaturation.toString())
         setMpvPropertyAsync("gamma", com.lagradost.desktop.ui.fluent.Appearance.videoGamma.toString())
+    }
+
+    /** Temporarily bypasses or restores picture color adjustments and upscaling shaders for live A/B comparison. */
+    fun setVideoEffectsCompareOriginal(compareOriginal: Boolean) {
+        if (compareOriginal) {
+            setMpvPropertyAsync("brightness", "0")
+            setMpvPropertyAsync("contrast", "0")
+            setMpvPropertyAsync("saturation", "0")
+            setMpvPropertyAsync("gamma", "0")
+            if (native && com.lagradost.desktop.ui.fluent.Appearance.upscaler != com.lagradost.desktop.ui.fluent.Upscaler.Off) {
+                applyUpscaler(com.lagradost.desktop.ui.fluent.Upscaler.Off)
+            }
+        } else {
+            applyVideoAdjust()
+            if (native) {
+                applyUpscaler()
+            }
+        }
     }
 
     /** Configures mpv's hardware-accurate A–B repeat loop properties (`"no"` clears). */

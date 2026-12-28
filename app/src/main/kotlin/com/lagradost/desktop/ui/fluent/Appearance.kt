@@ -589,6 +589,10 @@ object Appearance {
     var videoGamma by mutableStateOf(0)
     val hasVideoAdjust: Boolean get() = videoBrightness != 0 || videoContrast != 0 || videoSaturation != 0 || videoGamma != 0
 
+    /** Buffer network streams to disk (mpv cache-on-disk) for instant backward seeks and smoother playback on slow hosts */
+    var videoDiskCache by mutableStateOf(true)
+    var videoDiskCacheMb by mutableIntStateOf(com.lagradost.desktop.player.VideoDiskCache.DEFAULT_SIZE_MB)
+
     private const val PREFIX = "desktop_look_"
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
@@ -670,6 +674,10 @@ object Appearance {
             videoContrast = p.getInt(PREFIX + "video_contrast", 0).coerceIn(-50, 50)
             videoSaturation = p.getInt(PREFIX + "video_saturation", 0).coerceIn(-50, 50)
             videoGamma = p.getInt(PREFIX + "video_gamma", 0).coerceIn(-50, 50)
+            videoDiskCache = p.getBoolean(PREFIX + "video_disk_cache", true)
+            videoDiskCacheMb = com.lagradost.desktop.player.VideoDiskCache.normalizeSizeMb(
+                p.getInt(PREFIX + "video_disk_cache_mb", com.lagradost.desktop.player.VideoDiskCache.DEFAULT_SIZE_MB),
+            )
             hideSpoilers = p.getBoolean(PREFIX + "hide_spoilers", true)
             hideSpoilerTitles = p.getBoolean(PREFIX + "hide_spoiler_titles", false)
             autoSkipStamps = p.getBoolean(PREFIX + "auto_skip_stamps", false)
@@ -747,6 +755,8 @@ object Appearance {
                 .putInt(PREFIX + "video_contrast", videoContrast)
                 .putInt(PREFIX + "video_saturation", videoSaturation)
                 .putInt(PREFIX + "video_gamma", videoGamma)
+                .putBoolean(PREFIX + "video_disk_cache", videoDiskCache)
+                .putInt(PREFIX + "video_disk_cache_mb", videoDiskCacheMb)
                 .putBoolean(PREFIX + "hide_spoilers", hideSpoilers)
                 .putBoolean(PREFIX + "hide_spoiler_titles", hideSpoilerTitles)
                 .apply()
@@ -759,7 +769,7 @@ object Appearance {
         touchSwipes = TouchSwipes.Auto
         navPosition = NavPosition.Floating; navStyle = NavStyle.Hover; cornerRadius = 12; density = Density.Standard
         posterSize = PosterSize.Large; backdrop = Backdrop.Black; buttonStyle = ButtonStyle.White; surfaceTint = SurfaceTint.Balanced; navAccentPill = false; glass = true; motion = Motion.Full; performance = PerformanceMode.Auto; uiScale = 1f
-        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false; showRawTitles = false; autoPlayTrailers = true; discordRpc = false; discordHideTitle = false; videoBrightness = 0; videoContrast = 0; videoSaturation = 0; videoGamma = 0
+        playerStyle = PlayerStyle.Modern; startupAnimation = true; hoverZoom = true; smoothMotion = true; nativePlayer = false; smoothSources = true; downloadQuality = com.lagradost.desktop.net.DownloadQuality.Fhd; hideTitleBar = true; upscaler = Upscaler.Off; autoSkipStamps = false; autoSkipDelay5s = false; showRemainingTime = false; dockAutoHide = false; dimmer = 0f; tmdbEnabled = true; seekPreviews = true; controlsHideSeconds = 2; controlsGuard = true; tmdbRegion = ""; theme = Themes.DEFAULT_ID; palette = Themes.DEFAULT_ID; themeGlow = false; skinLayout = true; hideSpoilers = true; hideSpoilerTitles = false; showRawTitles = false; autoPlayTrailers = true; discordRpc = false; discordHideTitle = false; videoBrightness = 0; videoContrast = 0; videoSaturation = 0; videoGamma = 0; videoDiskCache = true; videoDiskCacheMb = com.lagradost.desktop.player.VideoDiskCache.DEFAULT_SIZE_MB
         FluentSettings.chooseAccent(null)
         FluentSettings.chooseButtonColor(null)
         save()

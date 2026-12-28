@@ -174,7 +174,48 @@ internal fun playerAdvancedGroups(bundle: SettingsUpstreamBundle? = null): List<
             pref(dynamicRangePreference(), "compressor loudness night volume")
         },
         group("Controls") { controlItems() },
-        group("Cache") { pref(up.title(stringResource(R.string.video_buffer_clear_settings)), "clear storage space delete temporary") },
+        group("Cache") {
+            val lowEnd = Appearance.light
+            card(
+                "Video disk cache",
+                if (lowEnd) {
+                    "Paused in Low-end PC mode. Buffers streams on disk for instant rewinding and fewer stalls on slow servers."
+                } else {
+                    "Buffers active streams on disk for instant rewinding and smoother playback on slow servers. Cleaned automatically."
+                },
+                "video cache disk buffer readahead seek slow server stall storage",
+                glyph = com.lagradost.desktop.ui.fluent.Icons.Speed,
+            ) {
+                com.lagradost.desktop.ui.fluent.ToggleSwitch(
+                    Appearance.videoDiskCache && !lowEnd,
+                    {
+                        Appearance.videoDiskCache = it
+                        Appearance.save()
+                    },
+                    enabled = !lowEnd,
+                )
+            }
+            if (Appearance.videoDiskCache && !lowEnd) {
+                card(
+                    "Video cache limit",
+                    "Maximum disk space kept per stream while playing.",
+                    "video cache size limit disk gigabytes megabytes",
+                    glyph = com.lagradost.desktop.ui.fluent.Icons.Folder,
+                ) {
+                    com.lagradost.desktop.ui.fluent.ComboBox(
+                        com.lagradost.desktop.player.VideoDiskCache.ALLOWED_SIZES_MB,
+                        Appearance.videoDiskCacheMb,
+                        { com.lagradost.desktop.player.VideoDiskCache.formatSizeOption(it) },
+                        {
+                            Appearance.videoDiskCacheMb = it
+                            Appearance.save()
+                        },
+                        minWidth = 140.dp,
+                    )
+                }
+            }
+            pref(up.title(stringResource(R.string.video_buffer_clear_settings)), "clear storage space delete temporary")
+        },
     )
 }
 

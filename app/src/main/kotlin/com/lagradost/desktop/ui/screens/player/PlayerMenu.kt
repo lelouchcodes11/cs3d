@@ -88,14 +88,15 @@ import com.lagradost.desktop.ui.fluent.rememberInteraction
 enum class MenuPage(val title: String) {
     Root(""), Sources("Source"), Chapters("Chapters"), Quality("Quality"), Audio("Audio"), Tracks("Video & Audio"), Subtitles("Subtitles"), SecondSubtitle("Second subtitle"), SubtitleTiming("Timing, size, and position"),
     Speed("Playback speed"), Picture("Picture size"), Decoder("Audio output"), Compressor("Sound"),
-    Upscaling("Upscaling"), Skip("Skip intro & credits"), ScreenText("Translate on-screen text"), Dimmer("Dimmer"), VideoAdjust("Picture color"), Sleep("Sleep timer"),
+    Upscaling("Upscaling"), Skip("Skip intro & credits"), ScreenText("Translate on-screen text"), Dimmer("Dimmer"), VideoEffects("Video effects"), VideoAdjust("Picture color"), Sleep("Sleep timer"),
     AudioDelay("Audio delay"), VideoDecoder("Hardware decoding"), TranslateSubtitle("Translate subtitles"), More("More settings"),
 }
 
 /** The page the header's back arrow goes to: the rarely used settings live under More, the subtitle extras under Subtitles */
 private fun MenuPage.parent(): MenuPage = when (this) {
-    MenuPage.Dimmer, MenuPage.VideoAdjust, MenuPage.AudioDelay, MenuPage.Skip, MenuPage.ScreenText, MenuPage.Compressor,
-    MenuPage.VideoDecoder, MenuPage.Decoder, MenuPage.Upscaling -> MenuPage.More
+    MenuPage.Dimmer, MenuPage.VideoEffects, MenuPage.VideoAdjust, MenuPage.AudioDelay, MenuPage.Skip, MenuPage.ScreenText, MenuPage.Compressor,
+    MenuPage.VideoDecoder, MenuPage.Decoder -> MenuPage.More
+    MenuPage.Upscaling -> MenuPage.VideoEffects
     MenuPage.SubtitleTiming, MenuPage.SecondSubtitle, MenuPage.TranslateSubtitle -> MenuPage.Subtitles
     else -> MenuPage.Root
 }
@@ -192,6 +193,7 @@ internal fun PlayerMenu(
                     MenuPage.Speed -> ChoicePage(speeds.map { speedLabel(it) }, speeds.indexOf(s.speed)) { s.changeSpeed(speeds[it]) }
                     MenuPage.Picture -> ChoicePage(Resize.entries.map { it.label }, Resize.entries.indexOf(s.resize)) { s.changeResize(Resize.entries[it]) }
                     MenuPage.Dimmer -> ChoicePage(dimLevels.map { dimLabel(it) }, dimLevels.indexOfFirst { kotlin.math.abs(it - Appearance.dimmer) < 0.01f }) { Appearance.dimmer = dimLevels[it]; Appearance.save() }
+                    MenuPage.VideoEffects -> VideoEffectsPage(onPage)
                     MenuPage.VideoAdjust -> VideoAdjustPage()
                     MenuPage.Sleep -> ChoicePage(sleepMinutes.map { if (it == 0) "Off" else "$it min" }, if (SleepTimer.endsAt == 0L) 0 else -1) { SleepTimer.set(sleepMinutes[it]) }
                     MenuPage.Decoder -> DecoderPage()
@@ -240,8 +242,9 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
     Column {
     // the settings scroll when the window is low; the two lines under them stay where they are, so they are never lost below the fold
     Column(Modifier.weight(1f, fill = false).verticalScrollIfNeeded()) {
+        val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native)
+        NavRow(Icons.Anime, "Video effects", com.lagradost.desktop.player.VideoEffects.summary(upscalerStatus)) { onPage(MenuPage.VideoEffects) }
         NavRow(Icons.Theme, "Dimmer", dimLabel(Appearance.dimmer)) { onPage(MenuPage.Dimmer) }
-        NavRow(Icons.Personalize, "Picture color", if (Appearance.hasVideoAdjust) "Custom" else "Default") { onPage(MenuPage.VideoAdjust) }
         NavRow(Icons.Video, "Hardware decoding", if (com.lagradost.desktop.platform.Graphics.hwdecAllowed) Appearance.videoDecoder.label.substringBefore(" (") else "Off (safe graphics)") { onPage(MenuPage.VideoDecoder) }
         NavRow(Icons.Volume, "Audio output", Appearance.audioDecoder.label.substringBefore(" (")) { onPage(MenuPage.Decoder) }
         NavRow(Icons.Clock, "Audio delay", if (s.audioDelayMs != 0L) "${if (s.audioDelayMs > 0) "+" else ""}${s.audioDelayMs} ms" else "Off") { onPage(MenuPage.AudioDelay) }
@@ -251,8 +254,6 @@ private fun MorePage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
             ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyDynamicRange() }
         }
         NavRow(Icons.Volume, "Sound", listOfNotNull(Appearance.equalizer.takeIf { it.name != "Off" }?.label, Appearance.dynamicRange.takeIf { it.name != "Off" }?.label).joinToString(" · ").ifEmpty { "Off" }) { onPage(MenuPage.Compressor) }
-        val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native)
-        NavRow(Icons.Anime, "Upscaling", upscalerStatus.playerMenuSummary()) { onPage(MenuPage.Upscaling) }
         NavRow(Icons.Skip, "Skip intro & credits", if (Appearance.autoSkipStamps) (if (Appearance.autoSkipDelay5s) "Auto (5s)" else "Auto") else "Manual") { onPage(MenuPage.Skip) }
         NavRow(Icons.Language, "Translate on-screen text", ScreenText.version.let { ScreenText.fromName().substringBefore(" (") + " → " + ScreenText.toName().substringBefore(" (") }) { onPage(MenuPage.ScreenText) }
     }
@@ -1030,6 +1031,76 @@ private fun ChaptersPage(s: PlayerSession, onPage: (MenuPage?) -> Unit) {
             ) {
                 s.jumpToChapter(idx)
                 onPage(null)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoEffectsPage(onPage: (MenuPage?) -> Unit) {
+    var compareOriginal by remember { mutableStateOf(false) }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            if (compareOriginal) {
+                com.lagradost.desktop.player.MpvPlayer.active?.setVideoEffectsCompareOriginal(false)
+            }
+        }
+    }
+    val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(
+        activeSessionNative = com.lagradost.desktop.player.MpvPlayer.active?.native,
+    )
+    val activePreset = com.lagradost.desktop.player.VideoEffects.matchingPreset()
+    val hasEffects = Appearance.hasVideoAdjust ||
+        (upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.Active &&
+            upscalerStatus.effectiveMode != Upscaler.Off)
+    fun applyLive() {
+        if (compareOriginal) {
+            compareOriginal = false
+            com.lagradost.desktop.player.MpvPlayer.active?.setVideoEffectsCompareOriginal(false)
+        } else {
+            com.lagradost.desktop.player.MpvPlayer.active?.applyVideoAdjust()
+        }
+    }
+    fun persist() {
+        Appearance.save()
+        applyLive()
+    }
+    Column(Modifier.verticalScrollIfNeeded()) {
+        NavRow(Icons.Anime, "Upscaling", upscalerStatus.playerMenuSummary()) { onPage(MenuPage.Upscaling) }
+        if (hasEffects) {
+            ToggleRow(Icons.Personalize, "Compare original", compareOriginal) {
+                compareOriginal = it
+                com.lagradost.desktop.player.MpvPlayer.active?.setVideoEffectsCompareOriginal(it)
+            }
+        }
+        Divider()
+        SectionLabel("Look presets")
+        androidx.compose.foundation.layout.FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            com.lagradost.desktop.player.VideoLookPreset.entries.forEach { preset ->
+                MenuChip(preset.label, preset == activePreset) {
+                    if (compareOriginal) {
+                        compareOriginal = false
+                        com.lagradost.desktop.player.MpvPlayer.active?.setVideoEffectsCompareOriginal(false)
+                    }
+                    com.lagradost.desktop.player.VideoEffects.applyPreset(preset)
+                }
+            }
+        }
+        SectionLabel("Picture dials")
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            VideoAdjustSlider("Brightness", Appearance.videoBrightness, { Appearance.videoBrightness = it; applyLive() }, ::persist)
+            VideoAdjustSlider("Contrast", Appearance.videoContrast, { Appearance.videoContrast = it; applyLive() }, ::persist)
+            VideoAdjustSlider("Saturation", Appearance.videoSaturation, { Appearance.videoSaturation = it; applyLive() }, ::persist)
+            VideoAdjustSlider("Gamma", Appearance.videoGamma, { Appearance.videoGamma = it; applyLive() }, ::persist)
+            if (Appearance.hasVideoAdjust) {
+                StepButton("Reset", wide = true, fillWidth = true) {
+                    compareOriginal = false
+                    com.lagradost.desktop.player.VideoEffects.applyPreset(com.lagradost.desktop.player.VideoLookPreset.Default)
+                }
             }
         }
     }

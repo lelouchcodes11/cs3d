@@ -195,6 +195,12 @@ fun main(args: Array<String>) {
     // Attach MainActivity synchronously so DesktopBootstrap.activity is non-null before NativeWindow() composes,
     // and run engine startup (outbound clients, TrustStore await, themes/locale, cache, downloads, OAuth) on a background thread.
     DesktopBootstrap.startEngineAsync()
+    com.lagradost.desktop.platform.StartupScheduler.submit(
+        com.lagradost.desktop.platform.StartupTaskExecutor.Priority.NON_CRITICAL,
+        "video-cache-prune",
+    ) {
+        runCatching { com.lagradost.desktop.player.VideoDiskCache.pruneStale() }
+    }
     com.lagradost.desktop.core.NativeUi.active = true
     com.lagradost.desktop.platform.StartupProfile.mark("engine start launched")
     System.getProperty("cloudstream.devport")?.toIntOrNull()?.let { DevServer.start(it) }
