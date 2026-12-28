@@ -172,9 +172,7 @@ internal fun SourcesBrowser(
     LaunchedEffect(showSearch, findOpen) { onSearchOpen(showSearch || findOpen) }
     DisposableEffect(Unit) { onDispose { if (boxFocused) s.typing = false } }
 
-    val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = (filtered.indexOfFirst { it.item.current } - 1).coerceAtLeast(0),
-    )
+    val listState = rememberLazyListState()
 
     // The player surface is always dark even when the app uses Light mode: provide the matching dark Fluent palette
     // and RTL layout direction so Arabic/RTL sources lists read naturally and Light-mode controls stay legible.
@@ -184,34 +182,39 @@ internal fun SourcesBrowser(
         LocalFluentColors provides darkColors,
         androidx.compose.ui.platform.LocalLayoutDirection provides rtlDir,
     ) {
+    val showExtFilter = availableExts.size > 1
+    val showResFilter = availableResolutions.size > 1
+    val showRelFilter = availableReleases.isNotEmpty()
+    val searchProgressLabel = if (s.otherSearchTotal > 0) {
+        "Searching (${s.otherSearchDone}/${s.otherSearchTotal})…"
+    } else {
+        "Searching…"
+    }
     Column(modifier.fillMaxWidth()) {
-        // 1. Live active stream technical breakdown (in-player only)
-        liveStats?.let { stats ->
-            LiveMediaStatsCard(stats, Modifier.padding(horizontal = 12.dp, vertical = 3.dp))
-        }
-
-        // 2. Top Player Switcher bar (Built-in / mpv / VLC / PotPlayer)
-        PlayerTargetBar(
-            selected = launchTarget,
-            onSelect = { launchTarget = it },
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp),
-        )
-
-        // 3. Search all extensions simultaneously + filter search input
-        if (canFind) {
-            val searchProgressLabel = if (s.otherSearchTotal > 0) {
-                "Searching extensions (${s.otherSearchDone}/${s.otherSearchTotal})…"
-            } else {
-                "Searching all extensions…"
-            }
-            if (!findOpen) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+        // Single compact pinned top bar: inline source filter + All extensions action
+        if (showSearch || canFind) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (showSearch) {
+                    TextBox(
+                        query,
+                        { query = it },
+                        Modifier.weight(1f),
+                        placeholder = "Filter ${usable.size} sources",
+                        leadingIcon = Icons.Search,
+                        onFocusChange = { boxFocused = it; s.typing = it },
+                        height = 30.dp,
+                        pill = true,
+                    )
+                } else {
+                    Box(Modifier.weight(1f))
+                }
+                if (canFind && !findOpen) {
                     SourcePillChip(
-                        text = if (s.searchingOthers) searchProgressLabel else "Search all extensions",
+                        text = if (s.searchingOthers) searchProgressLabel else "All extensions",
                         selected = s.searchingOthers,
                         icon = if (s.searchingOthers) null else Icons.Search,
                     ) {
@@ -225,133 +228,131 @@ internal fun SourcesBrowser(
                         SourcePillChip("Stop", false) { s.cancelOtherSources() }
                     }
                 }
-            } else {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            }
+        }
+        if (canFind && findOpen) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextBox(
+                        titleQuery,
+                        { titleQuery = it },
+                        Modifier.weight(1f),
+                        placeholder = "Title to search across all extensions",
+                        onFocusChange = { boxFocused = it; s.typing = it },
+                        height = 30.dp,
+                        pill = true,
+                        onSubmit = { s.searchOtherSources(titleQuery) },
+                    )
+                    if (s.searchingOthers) {
+                        ProgressRing(size = 16.dp, color = Color.White)
+                        SourcePillChip("Stop", false) { s.cancelOtherSources() }
+                    } else {
+                        SourcePillChip("Search", false) { s.searchOtherSources(titleQuery) }
+                    }
+                    IconButton(Icons.Close, { findOpen = false }, tooltip = "Close", size = 26.dp, iconSize = 11.dp, tint = Color(0x99FFFFFF))
+                }
+                if (s.searchingOthers) {
+                    FText(
+                        if (s.otherSearchTotal > 0) "Searching extensions (${s.otherSearchDone}/${s.otherSearchTotal})…" else "Searching all extensions…",
+                        style = Fluent.type.caption,
+                        color = Color(0x99FFFFFF),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        // Scrollable area: active stream stats, player target, filters & sort scroll naturally with the source cards
+        // so the full height of the popup is usable for browsing long source lists.
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).scrollIndicator(listState).smoothWheel(listState).padding(top = 2.dp, bottom = 6.dp),
+            state = listState,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            // 1. Compact collapsible live active-stream stats banner (in-player only)
+            liveStats?.let { stats ->
+                item(key = "hdr_live_stats") {
+                    LiveMediaStatsCard(stats, Modifier.padding(horizontal = 10.dp, vertical = 1.dp))
+                }
+            }
+
+            // 2. Player target switcher + quick filters + sort controls (scroll away when browsing)
+            item(key = "hdr_controls") {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PlayerTargetBar(
+                        selected = launchTarget,
+                        onSelect = { launchTarget = it },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 1.dp),
+                    )
+                    if (showExtFilter || showResFilter || showRelFilter) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 1.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val anyActive = selectedExt != null || selectedRes != null || selectedRel != null
+                            SourcePillChip("All", !anyActive) {
+                                selectedExt = null
+                                selectedRes = null
+                                selectedRel = null
+                            }
+                            if (showExtFilter) {
+                                availableExts.forEach { ext ->
+                                    SourcePillChip(ext, selectedExt.equals(ext, true)) {
+                                        selectedExt = if (selectedExt.equals(ext, true)) null else ext
+                                    }
+                                }
+                            }
+                            if (showResFilter) {
+                                availableResolutions.forEach { tier ->
+                                    SourcePillChip(tier.label, selectedRes == tier) {
+                                        selectedRes = if (selectedRes == tier) null else tier
+                                    }
+                                }
+                            }
+                            selectedRes?.let { tier ->
+                                SourcePillChip("Play best ${tier.label}", false, icon = Icons.Play) {
+                                    if (s.switchToBestQuality(tier)) onCloseAfterPick()
+                                }
+                            }
+                            if (showRelFilter) {
+                                availableReleases.forEach { rel ->
+                                    SourcePillChip(rel.label, selectedRel == rel) {
+                                        selectedRel = if (selectedRel == rel) null else rel
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier.fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 1.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextBox(
-                            titleQuery,
-                            { titleQuery = it },
-                            Modifier.weight(1f),
-                            placeholder = "Title to search across all extensions",
-                            onFocusChange = { boxFocused = it; s.typing = it },
-                            height = 30.dp,
-                            pill = true,
-                            onSubmit = { s.searchOtherSources(titleQuery) },
-                        )
-                        if (s.searchingOthers) {
-                            ProgressRing(size = 16.dp, color = Color.White)
-                            SourcePillChip("Stop", false) { s.cancelOtherSources() }
-                        } else {
-                            SourcePillChip("Search", false) { s.searchOtherSources(titleQuery) }
+                        LastSource.Sort.entries.forEach { m ->
+                            if (m == LastSource.Sort.Ping && !hasPings && !s.pingingSources) return@forEach
+                            if (m == LastSource.Sort.Size && !hasSizes) return@forEach
+                            if (m == LastSource.Sort.Seeders && !hasSeeders) return@forEach
+                            SourcePillChip(m.label, sort == m) { sort = m; LastSource.sort = m }
                         }
-                    }
-                    if (s.searchingOthers) {
-                        FText(
-                            searchProgressLabel,
-                            style = Fluent.type.caption,
-                            color = Color(0x99FFFFFF),
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-        }
-
-        if (showSearch) {
-            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp)) {
-                TextBox(
-                    query,
-                    { query = it },
-                    Modifier.fillMaxWidth(),
-                    placeholder = "Filter ${usable.size} sources",
-                    leadingIcon = Icons.Search,
-                    onFocusChange = { boxFocused = it; s.typing = it },
-                    height = 30.dp,
-                    pill = true,
-                )
-            }
-        }
-
-        // 4. Quick Filter Chips (Extension / Resolution / Release Type) — shown only when useful
-        val showExtFilter = availableExts.size > 1
-        val showResFilter = availableResolutions.size > 1
-        val showRelFilter = availableReleases.isNotEmpty()
-        if (showExtFilter || showResFilter || showRelFilter) {
-            Row(
-                Modifier.fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 3.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val anyActive = selectedExt != null || selectedRes != null || selectedRel != null
-                SourcePillChip("All", !anyActive) {
-                    selectedExt = null
-                    selectedRes = null
-                    selectedRel = null
-                }
-                if (showExtFilter) {
-                    availableExts.forEach { ext ->
-                        SourcePillChip(ext, selectedExt.equals(ext, true)) {
-                            selectedExt = if (selectedExt.equals(ext, true)) null else ext
-                        }
-                    }
-                }
-                if (showResFilter) {
-                    availableResolutions.forEach { tier ->
-                        SourcePillChip(tier.label, selectedRes == tier) {
-                            selectedRes = if (selectedRes == tier) null else tier
-                        }
-                    }
-                }
-                selectedRes?.let { tier ->
-                    SourcePillChip("Play best ${tier.label}", false, icon = Icons.Play) {
-                        if (s.switchToBestQuality(tier)) onCloseAfterPick()
-                    }
-                }
-                if (showRelFilter) {
-                    availableReleases.forEach { rel ->
-                        SourcePillChip(rel.label, selectedRel == rel) {
-                            selectedRel = if (selectedRel == rel) null else rel
+                        SourcePillChip("Last used first", lastFirst) { lastFirst = !lastFirst; LastSource.enabled = lastFirst }
+                        SourcePillChip(
+                            text = if (s.pingingSources) "Pinging…" else "Test ping",
+                            selected = s.pingingSources,
+                        ) {
+                            s.refreshSourcePings(forceRefresh = true)
                         }
                     }
                 }
             }
-        }
-
-        // 5. Sort bar + Last used first + Refresh ping
-        Row(
-            Modifier.fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LastSource.Sort.entries.forEach { m ->
-                if (m == LastSource.Sort.Ping && !hasPings && !s.pingingSources) return@forEach
-                if (m == LastSource.Sort.Size && !hasSizes) return@forEach
-                if (m == LastSource.Sort.Seeders && !hasSeeders) return@forEach
-                SourcePillChip(m.label, sort == m) { sort = m; LastSource.sort = m }
-            }
-            SourcePillChip("Last used first", lastFirst) { lastFirst = !lastFirst; LastSource.enabled = lastFirst }
-            SourcePillChip(
-                text = if (s.pingingSources) "Pinging…" else "Test ping",
-                selected = s.pingingSources,
-            ) {
-                s.refreshSourcePings(forceRefresh = true)
-            }
-        }
-
-        // 6. Structured stream cards
-        LazyColumn(
-            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).scrollIndicator(listState).smoothWheel(listState).padding(top = 4.dp, bottom = 6.dp),
-            state = listState,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
             if (s.searchedOthers && !s.searchingOthers && all.none { it.otherProvider != null }) {
                 item(key = "hdr_no_others") { SourceListNote("No matching sources in other extensions") }
             }
@@ -398,71 +399,76 @@ internal fun SourcesBrowser(
 
 @Composable
 private fun LiveMediaStatsCard(stats: LiveMediaStats, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(12.dp)
+    var expanded by remember { mutableStateOf(false) }
+    val interaction = rememberInteraction()
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(10.dp)
     val accent = Fluent.colors.accent
-    val videoLine = listOfNotNull(stats.resolution, stats.videoCodec, stats.fps, stats.bitrate).joinToString("  ·  ")
-    val audioLine = listOfNotNull(stats.audioCodec, stats.channels, stats.sampleRate).joinToString("  ·  ")
+    val videoLine = listOfNotNull(stats.resolution, stats.videoCodec, stats.fps, stats.bitrate).joinToString(" · ")
+    val audioLine = listOfNotNull(stats.audioCodec, stats.channels, stats.sampleRate).joinToString(" · ")
+    val compactSummary = listOfNotNull(stats.resolution, stats.videoCodec, stats.bitrate, stats.audioCodec).joinToString(" · ")
     Column(
         modifier.fillMaxWidth()
             .clip(shape)
-            .background(Color(0x14FFFFFF), shape)
+            .background(if (hovered) Color(0x1CFFFFFF) else Color(0x14FFFFFF), shape)
             .border(1.dp, Color(0x1CFFFFFF), shape)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .fluentClickable(interaction, true, shape, Role.Button) { expanded = !expanded }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(Modifier.size(7.dp).clip(CircleShape).background(accent))
             FText(
-                "Active stream",
-                style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold),
-                color = Color.White,
+                if (expanded) (stats.source ?: "Active stream") else compactSummary.ifBlank { stats.source ?: "Active stream" },
+                Modifier.weight(1f),
+                style = Fluent.type.caption.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                color = Color(0xE6FFFFFF),
                 maxLines = 1,
-                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                translate = false,
             )
-            stats.source?.let {
-                FText(
-                    it,
-                    Modifier.weight(1f),
-                    style = Fluent.type.caption,
-                    color = Color(0x99FFFFFF),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    translate = false,
-                )
-            } ?: Box(Modifier.weight(1f))
             stats.pingMs?.let { ms ->
                 SourceMetadata.pingBadge(StreamPing.Result.Ok(ms))?.let { SpecBadgePill(it) }
             }
             stats.hwdec?.let { hw ->
                 SpecBadgePill(SpecBadge(hw.uppercase(), SpecBadgeKind.Codec))
             }
+            Icon(
+                if (expanded) Icons.ChevronUp else Icons.ChevronDown,
+                size = 10.dp,
+                tint = Color(0x80FFFFFF),
+            )
         }
-        if (videoLine.isNotBlank()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                FText("Video", style = Fluent.type.caption, color = Color(0x80FFFFFF), maxLines = 1, softWrap = false)
-                FText(
-                    videoLine,
-                    style = Fluent.type.caption.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
-                    color = Color(0xE6FFFFFF),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        if (expanded) {
+            if (videoLine.isNotBlank()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FText("Video", style = Fluent.type.caption, color = Color(0x80FFFFFF), maxLines = 1, softWrap = false)
+                    FText(
+                        videoLine,
+                        style = Fluent.type.caption.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                        color = Color(0xE6FFFFFF),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        translate = false,
+                    )
+                }
             }
-        }
-        if (audioLine.isNotBlank()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                FText("Audio", style = Fluent.type.caption, color = Color(0x80FFFFFF), maxLines = 1, softWrap = false)
-                FText(
-                    audioLine,
-                    style = Fluent.type.caption.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
-                    color = Color(0xCCFFFFFF),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            if (audioLine.isNotBlank()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FText("Audio", style = Fluent.type.caption, color = Color(0x80FFFFFF), maxLines = 1, softWrap = false)
+                    FText(
+                        audioLine,
+                        style = Fluent.type.caption.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                        color = Color(0xCCFFFFFF),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        translate = false,
+                    )
+                }
             }
         }
     }
@@ -539,8 +545,8 @@ private fun StreamSourceCard(
             .border(1.dp, borderColor, cardShape)
             .onSecondaryClick { expanded = !expanded }
             .fluentClickable(interaction, true, cardShape, Role.Button) { onPlay(effectiveTarget) }
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             Modifier.fillMaxWidth(),

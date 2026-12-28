@@ -1081,9 +1081,16 @@ private fun PlayerContent(s: PlayerSession) {
             val belowTop = anchor?.let { with(density) { it.bottom.toDp() } + 10.dp } ?: 80.dp
             val menuWidth = (if (page == MenuPage.Sources) 480.dp else 360.dp).coerceAtMost((maxWidth - 32.dp).coerceAtLeast(300.dp))
             val menuStart = anchorX?.let { (it - menuWidth / 2).coerceIn(16.dp, (maxWidth - menuWidth - 16.dp).coerceAtLeast(16.dp)) }
+            val sourcesExtraRoom = page == MenuPage.Sources
+            val bottomOffset = if (modernChrome) 108.dp else 80.dp
+            val maxMenuHeight = when {
+                below -> maxHeight - belowTop - 24.dp
+                sourcesExtraRoom -> maxHeight - bottomOffset - 28.dp
+                else -> maxHeight - 200.dp
+            }.coerceAtLeast(200.dp)
             PlayerMenu(
                 s, page, { menuPage = it },
-                maxHeight = (if (below) maxHeight - belowTop - 24.dp else maxHeight - 200.dp).coerceAtLeast(200.dp),
+                maxHeight = maxMenuHeight,
                 when {
                     menuStart != null && below -> Modifier.align(Alignment.TopStart).padding(start = menuStart, top = belowTop)
                     menuStart != null -> Modifier.align(Alignment.BottomStart).padding(start = menuStart, bottom = 108.dp)
