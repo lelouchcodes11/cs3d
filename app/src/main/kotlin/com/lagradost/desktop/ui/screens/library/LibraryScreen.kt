@@ -1,5 +1,7 @@
 package com.lagradost.desktop.ui.screens.library
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -10,8 +12,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,7 +31,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import com.lagradost.desktop.ui.fluent.FluentShapes
+import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.glass
+import com.lagradost.desktop.ui.fluent.hairBorder
 import androidx.compose.ui.unit.dp
 import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.APIHolder
@@ -153,6 +162,8 @@ fun LibraryScreen() {
     val c = Fluent.colors
     val ctx = DesktopBootstrap.activity
     val vm = appVm<LibraryViewModel>()
+    val homeVm = appVm<com.lagradost.cloudstream3.ui.home.HomeViewModel>()
+    val resumeItems by homeVm.resumeWatching.observeAsState()
     val pages by vm.pages.observeAsState()
     val pageIndex by vm.currentPage.observeAsState()
     val apiName by vm.currentApiName.observeAsState()
@@ -276,6 +287,12 @@ fun LibraryScreen() {
                                 }
                             })
                             LibraryPlanner(tags, activeTag) { tag = it }
+                            val upNext = remember(resumeItems, query) {
+                                if (query.isNotBlank()) emptyList() else resumeItems.orEmpty().take(6)
+                            }
+                            if (upNext.isNotEmpty()) {
+                                LibraryUpNextStrip(upNext)
+                            }
                             if (total > 0) Box(Modifier.height(18.dp))
                             if (total > 0) BoxWithConstraints(Modifier.fillMaxWidth()) {
                                 val controls: @Composable () -> Unit = {
@@ -349,5 +366,61 @@ fun LibraryScreen() {
                 },
             )
         }
+    }
+}
+
+private val UpNextThumbShape = RoundedCornerShape(6.dp)
+
+@Composable
+private fun LibraryUpNextStrip(items: List<SearchResponse>) {
+    val c = Fluent.colors
+    Column(Modifier.fillMaxWidth().padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FText("Up next", style = Fluent.type.bodyStrong, color = c.textSecondary)
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            for (card in items) {
+                LibraryUpNextCard(card)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryUpNextCard(card: SearchResponse) {
+    val c = Fluent.colors
+    val source = com.lagradost.desktop.ui.fluent.rememberInteraction()
+    val hovered by source.collectIsHoveredAsState()
+    val shape = FluentShapes.cardShape
+    val r = card as? com.lagradost.cloudstream3.utils.DataStoreHelper.ResumeWatchingResult
+    val frac = r?.watchPos?.let { if (it.duration > 0L) (it.position.toFloat() / it.duration.toFloat()).coerceIn(0f, 1f) else null }
+    val sub = remember(card) { com.lagradost.desktop.ui.screens.home.resumeSubtitle(card) }
+    Row(
+        Modifier
+            .width(248.dp)
+            .clip(shape)
+            .background(if (hovered) c.cardHover else c.card, shape)
+            .hairBorder(c.stroke, shape)
+            .fluentClickable(source, true, shape, Role.Button) {
+                com.lagradost.desktop.ui.screens.home.openCard(card)
+            }
+            .padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(36.dp, 52.dp).clip(UpNextThumbShape).background(c.control)) {
+            com.lagradost.desktop.ui.components.RemoteImage(card.posterUrl, card.posterHeaders, card.name, Modifier.fillMaxSize(), ContentScale.Crop)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            FText(card.name, style = Fluent.type.bodyStrong, maxLines = 1, translate = false)
+            if (!sub.isNullOrBlank()) {
+                FText(sub, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
+            }
+            if (frac != null && frac > 0f) {
+                com.lagradost.desktop.ui.fluent.ProgressBar(frac, Modifier.fillMaxWidth().padding(top = 2.dp), height = 3.dp, color = c.accent)
+            }
+        }
+        Icon(Icons.Play, size = 13.dp, tint = if (hovered) c.text else c.textTertiary)
     }
 }
