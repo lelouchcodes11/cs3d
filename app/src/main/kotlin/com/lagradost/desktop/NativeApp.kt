@@ -285,6 +285,7 @@ fun ApplicationScope.NativeWindow() {
                 }
                 // a maximized or fullscreen window shows it over the app while the pointer is at the top edge
                 WindowRevealedTitleBar()
+                com.lagradost.desktop.ui.shell.CommandPalette.Overlay()
                 com.lagradost.desktop.ui.DropHint()
                 com.lagradost.desktop.ui.fluent.DimmerLayer()
                 // Linux: the edges of the frameless window resize it
@@ -343,6 +344,17 @@ object NativeKeys {
         }
         val modalOpen = Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty()
         return when {
+            e.key == Key.Escape && com.lagradost.desktop.ui.shell.CommandPalette.open -> {
+                com.lagradost.desktop.ui.shell.CommandPalette.close()
+                true
+            }
+            !locked && !modalOpen && e.isCtrlPressed && !e.isAltPressed && e.key == Key.P &&
+                Navigator.current.route !is com.lagradost.desktop.core.Route.Player &&
+                Navigator.current.route !is com.lagradost.desktop.core.Route.Setup -> {
+                com.lagradost.desktop.ui.shell.CommandPalette.toggle()
+                true
+            }
+            com.lagradost.desktop.ui.shell.CommandPalette.open -> false
             // Esc closes the top dialog first, then search suggestions (handled by GlobalSearchField), then home search,
             // then player overlays/menus/panels BEFORE exiting fullscreen
             e.key == Key.Escape -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() ||

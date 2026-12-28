@@ -259,6 +259,7 @@ fun main(args: Array<String>) {
         com.lagradost.desktop.ui.screens.player.PlayerDev.hold
         com.lagradost.desktop.net.CheckWindow.showing
         com.lagradost.desktop.update.UpdateCheck.status
+        com.lagradost.desktop.ui.shell.CommandPalette.open
         // Pre-touch singletons holding Compose snapshot state that background startup threads (onCreate/updateLocale/plugins)
         // can also touch concurrently with the first composition snapshot.
         com.lagradost.desktop.i18n.Tr.preTouchState()
