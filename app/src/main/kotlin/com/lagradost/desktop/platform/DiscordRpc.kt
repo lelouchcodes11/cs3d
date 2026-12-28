@@ -1,6 +1,9 @@
 package com.lagradost.desktop.platform
 
 import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.ui.fluent.Appearance
 import kotlinx.coroutines.CoroutineScope
@@ -9,6 +12,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.awt.EventQueue
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
@@ -36,12 +45,32 @@ object DiscordRpc {
     private const val MIN_RECONNECT_MS = 10_000L
     private const val MAX_RECONNECT_MS = 60_000L
 
+    internal const val DEFAULT_CLIENT_ID = "1587040108740218892"
+    internal const val DEFAULT_ICON_URL = "https://cdn.discordapp.com/app-icons/1587040108740218892/f55f0015ecb3b218a19a4907dce9279c.png"
+
+    private val jsonParser = Json { ignoreUnknownKeys = true }
+
     // Overrideable via -Dcloudstream.discord.clientId=... for custom Discord applications.
-    private val clientId: String
+    internal val clientId: String
         get() = System.getProperty("cloudstream.discord.clientId")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?: "1331654239691477104"
+            ?: DEFAULT_CLIENT_ID
+
+    private val fallbackImageKey: String
+        get() = if (clientId == DEFAULT_CLIENT_ID) DEFAULT_ICON_URL else "cloudstream"
+
+    /** Live Discord IPC connection state observed by Settings UI. */
+    sealed class Status {
+        data object Disconnected : Status()
+        data object Connecting : Status()
+        data class Connected(val accountLabel: String?) : Status()
+        data object NotRunning : Status()
+        data class Failed(val reason: String) : Status()
+    }
+
+    var status: Status by mutableStateOf(Status.Disconnected)
+        private set
 
     /** Current playback snapshot reported by PlayerSession. */
     data class Presence(
@@ -63,11 +92,21 @@ object DiscordRpc {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val lock = Any()
     private var transport: Transport? = null
+    private var connectedAccount: String? = null
     private var lastSentKey: String? = null
     private var pendingJob: Job? = null
     private var lastPresence: Presence? = null
     private var nextConnectAttemptAt = 0L
     private var reconnectDelayMs = MIN_RECONNECT_MS
+
+    private fun publishStatus(next: Status) {
+        if (EventQueue.isDispatchThread()) {
+            status = next
+        } else {
+            runCatching { EventQueue.invokeLater { status = next } }
+                .onFailure { status = next }
+        }
+    }
 
     /** Encodes a Discord IPC frame: 4-byte LE opcode + 4-byte LE payload length + UTF-8 JSON bytes. */
     internal fun encodeFrame(opcode: Int, json: String): ByteArray {
@@ -87,6 +126,32 @@ object DiscordRpc {
         val len = buf.int
         if (len < 0 || bytes.size < 8 + len) return null
         return op to String(bytes, 8, len, Charsets.UTF_8)
+    }
+
+    /** Extracts a human-readable Discord account label (e.g. `Lelouch (@lelouch_l1)`) from a `READY` dispatch frame. */
+    internal fun parseReadyAccount(json: String): String? = runCatching {
+        val root = jsonParser.parseToJsonElement(json).jsonObject
+        val user = root["data"]?.jsonObject?.get("user")?.jsonObject ?: return null
+        val username = user["username"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val globalName = user["global_name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        when {
+            globalName != null && username != null && !globalName.equals(username, ignoreCase = true) -> "$globalName (@$username)"
+            username != null -> "@$username"
+            globalName != null -> globalName
+            else -> null
+        }
+    }.getOrNull()
+
+    /** Extracts a Discord IPC error reason from an `OP_CLOSE` payload or `"evt":"ERROR"` frame, or `null` if not an error. */
+    internal fun parseErrorMessage(opcode: Int, json: String): String? = runCatching {
+        val root: JsonObject = jsonParser.parseToJsonElement(json).jsonObject
+        val evt = root["evt"]?.jsonPrimitive?.contentOrNull
+        if (opcode != OP_CLOSE && !evt.equals("ERROR", ignoreCase = true)) return null
+        val direct = root["message"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val nested = root["data"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        direct ?: nested ?: "Discord rejected request (op=$opcode)"
+    }.getOrElse {
+        if (opcode == OP_CLOSE) "Discord closed connection" else null
     }
 
     /** Builds the `SET_ACTIVITY` JSON payload for [presence], or clears the activity when [presence] is null / suppressed. */
@@ -131,11 +196,7 @@ object DiscordRpc {
             }
             val safePoster = if (!hideTitle) sanitizeHttpsImage(presence.posterUrl) else null
             sb.append(",\"assets\":{")
-            if (safePoster != null) {
-                sb.append("\"large_image\":").append(jsonString(safePoster))
-            } else {
-                sb.append("\"large_image\":\"cloudstream\"")
-            }
+            sb.append("\"large_image\":").append(jsonString(safePoster ?: fallbackImageKey))
             sb.append(",\"large_text\":").append(jsonString(if (hideTitle) "CloudStream" else details))
             sb.append('}')
             sb.append('}')
@@ -190,11 +251,48 @@ object DiscordRpc {
         } else 0L
         val key = if (effective == null) "clear" else "$hideTitle|${effective.title}|${effective.episodeLabel}|${effective.playing}|${effective.live}|$timeBucket"
         synchronized(lock) {
-            if (key == lastSentKey) return
+            if (key == lastSentKey && transport != null) return
             pendingJob?.cancel()
             pendingJob = scope.launch {
                 if (!immediate) delay(600L)
                 sendInternal(effective, hideTitle, key)
+            }
+        }
+    }
+
+    /** Connects in the background on startup or when opening Settings if the feature is enabled. */
+    fun connectIfEnabled() {
+        if (!Appearance.discordRpc) return
+        synchronized(lock) {
+            if (transport != null) return
+        }
+        scope.launch {
+            ensureConnected(force = false)
+        }
+    }
+
+    /** Forces an immediate reconnect attempt (used by the Reconnect button in Settings). */
+    fun reconnect() {
+        if (!Appearance.discordRpc) {
+            disconnect()
+            return
+        }
+        val snapshot = synchronized(lock) {
+            pendingJob?.cancel()
+            pendingJob = null
+            lastSentKey = null
+            nextConnectAttemptAt = 0L
+            reconnectDelayMs = MIN_RECONNECT_MS
+            lastPresence
+        }
+        scope.launch {
+            closeTransport(updateStatus = false)
+            val t = ensureConnected(force = true) ?: return@launch
+            if (snapshot != null) {
+                val hideTitle = Appearance.discordHideTitle
+                val effective = if (shouldSuppress(snapshot)) null else snapshot
+                val key = if (effective == null) "clear" else "$hideTitle|${effective.title}|${effective.episodeLabel}|${effective.playing}|${effective.live}|0"
+                sendWithTransport(t, effective, hideTitle, key)
             }
         }
     }
@@ -205,9 +303,17 @@ object DiscordRpc {
         val snapshot = synchronized(lock) { lastPresence }
         if (!enabled) {
             disconnect()
-        } else if (snapshot != null) {
-            synchronized(lock) { lastSentKey = null }
-            update(snapshot, immediate = true)
+        } else {
+            synchronized(lock) {
+                lastSentKey = null
+                nextConnectAttemptAt = 0L
+                reconnectDelayMs = MIN_RECONNECT_MS
+            }
+            if (snapshot != null) {
+                update(snapshot, immediate = true)
+            } else {
+                scope.launch { ensureConnected(force = true) }
+            }
         }
     }
 
@@ -230,7 +336,11 @@ object DiscordRpc {
             pendingJob?.cancel()
             pendingJob = null
             lastSentKey = null
+            connectedAccount = null
+            nextConnectAttemptAt = 0L
+            reconnectDelayMs = MIN_RECONNECT_MS
         }
+        publishStatus(Status.Disconnected)
         scope.launch {
             val t = synchronized(lock) { transport.also { transport = null } } ?: return@launch
             runCatching { t.writeFrame(OP_CLOSE, "{}") }
@@ -239,63 +349,115 @@ object DiscordRpc {
     }
 
     private fun sendInternal(presence: Presence?, hideTitle: Boolean, key: String) {
-        val t = ensureConnected() ?: return
+        val t = ensureConnected(force = false) ?: return
+        sendWithTransport(t, presence, hideTitle, key)
+    }
+
+    private fun sendWithTransport(t: Transport, presence: Presence?, hideTitle: Boolean, key: String) {
         try {
             val payload = buildActivityJson(presence, hideTitle)
             t.writeFrame(OP_FRAME, payload)
-            t.readFrame()
+            val reply = t.readFrame()
+            if (reply == null) {
+                Log.w(TAG, "Discord IPC closed unexpectedly after SET_ACTIVITY")
+                closeTransport(updateStatus = true, failureReason = null)
+                return
+            }
+            val err = parseErrorMessage(reply.first, reply.second)
+            if (err != null) {
+                Log.w(TAG, "Discord SET_ACTIVITY error: $err (${reply.second})")
+                if (reply.first == OP_CLOSE) {
+                    closeTransport(updateStatus = true, failureReason = err)
+                } else {
+                    publishStatus(Status.Failed(err))
+                }
+                return
+            }
             synchronized(lock) { lastSentKey = key }
+            val acct = synchronized(lock) { connectedAccount }
+            publishStatus(Status.Connected(acct))
         } catch (e: Throwable) {
-            Log.d(TAG, "Discord IPC write failed: ${e.message}")
-            closeTransport()
+            Log.w(TAG, "Discord IPC write failed: ${e.message}")
+            closeTransport(updateStatus = true, failureReason = null)
         }
     }
 
-    private fun ensureConnected(): Transport? {
+    private fun ensureConnected(force: Boolean): Transport? {
         synchronized(lock) {
             transport?.let { return it }
             val now = System.currentTimeMillis()
-            if (now < nextConnectAttemptAt) return null
+            if (!force && now < nextConnectAttemptAt) return null
         }
+        publishStatus(Status.Connecting)
         val opened = openPlatformTransport()
         if (opened == null) {
             synchronized(lock) {
                 nextConnectAttemptAt = System.currentTimeMillis() + reconnectDelayMs
                 reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(MAX_RECONNECT_MS)
             }
+            publishStatus(Status.NotRunning)
             return null
         }
         return try {
             opened.writeFrame(OP_HANDSHAKE, "{\"v\":1,\"client_id\":${jsonString(clientId)}}")
             val reply = opened.readFrame()
-            if (reply == null || reply.first == OP_CLOSE) {
+            if (reply == null) {
                 runCatching { opened.close() }
-                null
-            } else {
-                synchronized(lock) {
-                    transport = opened
-                    reconnectDelayMs = MIN_RECONNECT_MS
-                    nextConnectAttemptAt = 0L
-                }
-                Log.i(TAG, "Connected to Discord Rich Presence IPC")
-                opened
+                Log.w(TAG, "Discord IPC closed during handshake")
+                scheduleBackoff()
+                publishStatus(Status.Failed("Discord closed handshake"))
+                return null
             }
+            val err = parseErrorMessage(reply.first, reply.second)
+            if (err != null) {
+                runCatching { opened.close() }
+                Log.w(TAG, "Discord IPC handshake rejected: $err (${reply.second})")
+                scheduleBackoff()
+                publishStatus(Status.Failed(err))
+                return null
+            }
+            val account = parseReadyAccount(reply.second)
+            synchronized(lock) {
+                transport = opened
+                connectedAccount = account
+                reconnectDelayMs = MIN_RECONNECT_MS
+                nextConnectAttemptAt = 0L
+            }
+            publishStatus(Status.Connected(account))
+            Log.i(TAG, "Connected to Discord Rich Presence IPC" + (account?.let { " ($it)" } ?: ""))
+            opened
         } catch (e: Throwable) {
             runCatching { opened.close() }
-            synchronized(lock) {
-                nextConnectAttemptAt = System.currentTimeMillis() + reconnectDelayMs
-                reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(MAX_RECONNECT_MS)
-            }
+            Log.w(TAG, "Discord IPC handshake failed: ${e.message}")
+            scheduleBackoff()
+            publishStatus(Status.Failed(e.message ?: "Connection failed"))
             null
         }
     }
 
-    private fun closeTransport() {
+    private fun scheduleBackoff() {
+        synchronized(lock) {
+            nextConnectAttemptAt = System.currentTimeMillis() + reconnectDelayMs
+            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(MAX_RECONNECT_MS)
+        }
+    }
+
+    private fun closeTransport(updateStatus: Boolean, failureReason: String? = null) {
         val old = synchronized(lock) {
             lastSentKey = null
+            connectedAccount = null
             transport.also { transport = null }
         }
         runCatching { old?.close() }
+        if (updateStatus) {
+            publishStatus(
+                when {
+                    !Appearance.discordRpc -> Status.Disconnected
+                    failureReason != null -> Status.Failed(failureReason)
+                    else -> Status.NotRunning
+                },
+            )
+        }
     }
 
     private fun openPlatformTransport(): Transport? {

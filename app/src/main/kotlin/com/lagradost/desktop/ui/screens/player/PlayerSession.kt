@@ -2915,7 +2915,6 @@ class PlayerSession(
 
     private fun publishDiscordPresence(immediate: Boolean = false) {
         if (released || !playerActive || title.isBlank()) return
-        if (!com.lagradost.desktop.ui.fluent.Appearance.discordRpc) return
         val ep = currentMeta as? ResultEpisode
         val resp = vm.state.generatorState?.response
         val isNsfw = ep?.tvType == com.lagradost.cloudstream3.TvType.NSFW || resp?.type == com.lagradost.cloudstream3.TvType.NSFW

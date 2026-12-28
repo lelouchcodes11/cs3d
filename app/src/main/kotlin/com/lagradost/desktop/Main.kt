@@ -259,6 +259,7 @@ fun main(args: Array<String>) {
         com.lagradost.desktop.ui.screens.player.PlayerDev.hold
         com.lagradost.desktop.net.CheckWindow.showing
         com.lagradost.desktop.update.UpdateCheck.status
+        com.lagradost.desktop.platform.DiscordRpc.status
         com.lagradost.desktop.ui.shell.CommandPalette.open
         // Pre-touch singletons holding Compose snapshot state that background startup threads (onCreate/updateLocale/plugins)
         // can also touch concurrently with the first composition snapshot.
@@ -279,6 +280,7 @@ fun main(args: Array<String>) {
 
     // Ensure the Windows AUMID is registered before the first window opens.
     runCatching { appIdReady.get() }
+    com.lagradost.desktop.platform.DiscordRpc.connectIfEnabled()
 
     application(exitProcessOnExit = false) {
         // An exception in the UI (e.g. an extension view) is logged, the window keeps running.

@@ -86,7 +86,7 @@ class DiscordRpcTest {
         val activity = json.parseToJsonElement(raw).jsonObject["args"]!!.jsonObject["activity"]!!.jsonObject
         assertEquals("Watching a video", activity["details"]!!.jsonPrimitive.content)
         assertEquals("Playing", activity["state"]!!.jsonPrimitive.content)
-        assertEquals("cloudstream", activity["assets"]!!.jsonObject["large_image"]!!.jsonPrimitive.content)
+        assertEquals(DiscordRpc.DEFAULT_ICON_URL, activity["assets"]!!.jsonObject["large_image"]!!.jsonPrimitive.content)
         assertEquals("CloudStream", activity["assets"]!!.jsonObject["large_text"]!!.jsonPrimitive.content)
     }
 
@@ -122,7 +122,24 @@ class DiscordRpcTest {
         assertEquals("Movie \"Quotes\" \\ Test", activity["details"]!!.jsonPrimitive.content)
         assertEquals("Paused", activity["state"]!!.jsonPrimitive.content)
         assertNull(activity["timestamps"])
-        // Non-HTTPS poster URL is rejected and falls back to the built-in app icon key.
-        assertEquals("cloudstream", activity["assets"]!!.jsonObject["large_image"]!!.jsonPrimitive.content)
+        // Non-HTTPS poster URL is rejected and falls back to the built-in app icon URL.
+        assertEquals(DiscordRpc.DEFAULT_ICON_URL, activity["assets"]!!.jsonObject["large_image"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun parseReadyAccountAndErrorResponses() {
+        val ready = """{"cmd":"DISPATCH","evt":"READY","data":{"user":{"username":"lelouch_l1","global_name":"Lelouch"}}}"""
+        assertEquals("Lelouch (@lelouch_l1)", DiscordRpc.parseReadyAccount(ready))
+
+        val readySameName = """{"cmd":"DISPATCH","evt":"READY","data":{"user":{"username":"tester","global_name":"Tester"}}}"""
+        assertEquals("@tester", DiscordRpc.parseReadyAccount(readySameName))
+
+        val closeErr = """{"code":4000,"message":"Invalid Client ID"}"""
+        assertEquals("Invalid Client ID", DiscordRpc.parseErrorMessage(2, closeErr))
+
+        val frameErr = """{"cmd":"SET_ACTIVITY","evt":"ERROR","data":{"code":4000,"message":"Bad activity"}}"""
+        assertEquals("Bad activity", DiscordRpc.parseErrorMessage(1, frameErr))
+
+        assertNull(DiscordRpc.parseErrorMessage(1, ready))
     }
 }

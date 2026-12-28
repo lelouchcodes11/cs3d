@@ -124,6 +124,42 @@ internal fun playerGroups(bundle: SettingsUpstreamBundle? = null): List<SettingG
                 })
             }
             if (Appearance.discordRpc) {
+                items += SettingItem(
+                    "Discord connection",
+                    "Discord connection",
+                    "Shows on your Discord profile while watching a video.",
+                    "discord status account connected reconnect rpc",
+                ) {
+                    val rpcStatus = com.lagradost.desktop.platform.DiscordRpc.status
+                    androidx.compose.runtime.LaunchedEffect(Unit) {
+                        com.lagradost.desktop.platform.DiscordRpc.connectIfEnabled()
+                    }
+                    val (badgeLabel, badgeAccent, statusSummary) = when (rpcStatus) {
+                        is com.lagradost.desktop.platform.DiscordRpc.Status.Connected -> {
+                            val detail = rpcStatus.accountLabel?.let {
+                                com.lagradost.desktop.i18n.Tr.f("Connected as {0}. Shows on your Discord profile while watching a video.", it)
+                            } ?: com.lagradost.desktop.i18n.Tr.t("Shows on your Discord profile while watching a video.")
+                            Triple("Connected", true, detail)
+                        }
+                        com.lagradost.desktop.platform.DiscordRpc.Status.Connecting,
+                        com.lagradost.desktop.platform.DiscordRpc.Status.Disconnected,
+                        -> Triple("Connecting…", false, "Connecting to Discord…")
+                        com.lagradost.desktop.platform.DiscordRpc.Status.NotRunning ->
+                            Triple("Not detected", false, "Open Discord on this PC, then click Reconnect.")
+                        is com.lagradost.desktop.platform.DiscordRpc.Status.Failed ->
+                            Triple("Error", false, rpcStatus.reason)
+                    }
+                    SettingsCard(
+                        title = "Discord connection",
+                        subtitle = statusSummary,
+                        titleBadge = { com.lagradost.desktop.ui.fluent.Badge(badgeLabel, accent = badgeAccent) },
+                    ) {
+                        com.lagradost.desktop.ui.fluent.Button(
+                            text = "Reconnect",
+                            onClick = { com.lagradost.desktop.platform.DiscordRpc.reconnect() },
+                        )
+                    }
+                }
                 card(
                     "Hide title in Discord",
                     "Show \"Watching a video\" instead of the title name and poster.",
