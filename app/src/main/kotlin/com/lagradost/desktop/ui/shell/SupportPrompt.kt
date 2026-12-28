@@ -55,7 +55,6 @@ import com.lagradost.desktop.ui.fluent.hairBorder
 import com.lagradost.desktop.ui.fluent.hoverEdge
 import com.lagradost.desktop.ui.fluent.FluentScrollbar
 import com.lagradost.desktop.ui.fluent.IconButton
-import com.lagradost.desktop.ui.fluent.Tooltip
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 import com.lagradost.desktop.ui.fluent.tabletVerticalScroll
@@ -164,7 +163,7 @@ object SupportPrompt {
                 // Community & updates: grouped Fluent card for Telegram and Discord
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionLabel("Community & updates")
-                    val groupShape = RoundedCornerShape(FluentShapes.card)
+                    val groupShape = FluentShapes.cardShape
                     Column(
                         Modifier.fillMaxWidth().clip(groupShape).background(c.card).hairBorder(c.stroke, groupShape),
                     ) {
@@ -234,7 +233,6 @@ object SupportPrompt {
                         }
                     }
                 }
-                WebLink()
             }
             if (scroll.canScrollForward || scroll.canScrollBackward) FluentScrollbar(scroll)
         }
@@ -248,30 +246,6 @@ object SupportPrompt {
             color = Fluent.colors.textSecondary,
             maxLines = 1,
         )
-    }
-
-    @Composable
-    private fun WebLink() {
-        val c = Fluent.colors
-        val source = rememberInteraction()
-        val hovered by source.collectIsHoveredAsState()
-        val color = if (hovered) c.accentText else c.textSecondary
-        val shape = RoundedCornerShape(FluentShapes.control)
-        Tooltip(
-            "Your CloudStream extensions in the browser: browse and search every extension at once, and play right in the page. It runs through the CS3D engine on your computer.",
-        ) {
-            Row(
-                Modifier.fillMaxWidth().clip(shape).background(if (hovered) c.subtleHover else Color.Transparent)
-                    .pointerHoverIcon(PointerIcon.Hand)
-                    .fluentClickable(source, shape = shape) { DesktopPlatform.openExternalBrowser(AppInfo.WEB_APP_URL) }
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp),
-            ) {
-                Icon(Icons.Globe, size = 16.dp, tint = color)
-                FText("CS3D Web (experimental)", Modifier.weight(1f), color = color)
-                Icon(Icons.OpenInNewWindow, size = 13.dp, tint = color)
-            }
-        }
     }
 
     @Composable
@@ -334,7 +308,7 @@ object SupportPrompt {
         val c = Fluent.colors
         val source = rememberInteraction()
         val hovered by source.collectIsHoveredAsState()
-        val shape = RoundedCornerShape(FluentShapes.card)
+        val shape = FluentShapes.cardShape
         val fill by animateColorAsState(if (hovered) c.cardHover else c.card, FluentMotion.tweenStd(FluentMotion.FAST))
         val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(FluentMotion.FAST))
         Row(

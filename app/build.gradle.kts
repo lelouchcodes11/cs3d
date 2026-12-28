@@ -46,7 +46,7 @@ composeCompiler {
 val appVersion = "4.9.1"
 
 /** This desktop app's own release version: the installer, the About page and the update checker (a GitHub release tag `v<this>`) */
-val desktopVersion = "1.5.0"
+val desktopVersion = "1.6.0"
 /** Numeric MAJOR.MINOR.PATCH for jpackage/MSI metadata (Windows PE/MSI versions reject suffixes such as -beta.1) */
 val desktopNumericVersion = desktopVersion.substringBefore('-')
 
@@ -1654,25 +1654,428 @@ tasks.register<Zip>("portableZip") {
     destinationDirectory.set(rootProject.layout.projectDirectory.dir("dist/release"))
 }
 
-// Experimental Linux build (run on Linux): ./gradlew :app:linuxTar -> dist/release/CloudStream-<version>-linux-x64.tar.gz
-// The app folder of createDistributable (bin/CloudStream starts it) with the start-up picture; video needs the system's libmpv (package libmpv2).
-tasks.register<Tar>("linuxTar") {
+// Shared native-filesystem staging directory for Linux packages (avoids NTFS/DrvFs 0777 permission issues under WSL2)
+val linuxStageRoot = File(System.getProperty("java.io.tmpdir"), "cloudstream-linux-stage")
+
+fun runLinuxCmd(vararg cmd: String, dir: File? = null): String {
+    val pb = ProcessBuilder(*cmd).redirectErrorStream(true)
+    if (dir != null) pb.directory(dir)
+    val proc = pb.start()
+    val out = proc.inputStream.bufferedReader().readText()
+    if (proc.waitFor() != 0) throw GradleException("Command failed (${cmd.joinToString(" ")}):\n$out")
+    return out
+}
+
+fun compressLinuxRuntime(root: File) {
+    runCatching {
+        val runtime = File(root, "lib/runtime")
+        val releaseFile = File(runtime, "release")
+        if (!releaseFile.isFile) return
+        val modules = releaseFile.readLines().first { it.startsWith("MODULES=") }
+            .substringAfter('=').trim('"').split(' ').filter { it.isNotBlank() }
+        val jlink = File(System.getProperty("java.home"), "bin/jlink")
+        val out = File(root, "lib/runtime-compressed").also { it.deleteRecursively() }
+        val proc = ProcessBuilder(
+            jlink.absolutePath, "--add-modules", modules.joinToString(","), "--strip-debug", "--no-header-files", "--no-man-pages",
+            "--compress=zip-6", "--output", out.absolutePath,
+        ).redirectErrorStream(true).start()
+        val log = proc.inputStream.bufferedReader().readText()
+        if (proc.waitFor() != 0 || !File(out, "lib/server/libjvm.so").isFile) error("jlink failed: $log")
+        runtime.deleteRecursively()
+        if (!out.renameTo(runtime)) error("could not replace Linux runtime")
+        println("linux runtime: modules compressed (${File(runtime, "lib/modules").length() / 1_048_576} MB)")
+    }.onFailure { println("linux runtime: left uncompressed: $it") }
+}
+
+fun linuxDesktopEntry(execLine: String, iconName: String, extraLines: String = ""): String = buildString {
+    append("[Desktop Entry]\n")
+    append("Type=Application\n")
+    append("Name=CloudStream\n")
+    append("Comment=Watch movies, series, anime and live TV through extensions\n")
+    append("Exec=").append(execLine).append("\n")
+    append("Icon=").append(iconName).append("\n")
+    append("Terminal=false\n")
+    append("Categories=AudioVideo;Video;Player;\n")
+    append("MimeType=x-scheme-handler/cloudstreamrepo;x-scheme-handler/cloudstreamapp;x-scheme-handler/cloudstreamsearch;x-scheme-handler/csshare;\n")
+    append("StartupWMClass=CloudStream\n")
+    if (extraLines.isNotEmpty()) append(extraLines)
+}
+
+fun fixLinuxImagePermissions(root: File) {
+    runLinuxCmd("chmod", "-R", "u=rwX,go=rX", root.absolutePath)
+    File(root, "bin").listFiles()?.forEach { if (it.isFile) it.setExecutable(true, false) }
+    File(root, "lib/runtime/bin").listFiles()?.forEach { if (it.isFile) it.setExecutable(true, false) }
+    File(root, "lib/runtime/lib/jspawnhelper").takeIf { it.isFile }?.setExecutable(true, false)
+    File(root, "install-desktop-entry.sh").takeIf { it.isFile }?.setExecutable(true, false)
+}
+
+// Staged Linux app image (on native Linux tmpdir for clean POSIX permissions even under WSL2):
+// ./gradlew :app:linuxImage
+tasks.register("linuxImage") {
     group = "distribution"
-    description = "Experimental Linux app folder as a tar.gz in dist/release"
+    description = "Staged Linux app image with compressed JRE runtime"
     dependsOn("createDistributable")
     onlyIf { !System.getProperty("os.name").lowercase().contains("win") }
-    compression = Compression.GZIP
-    // Gradle 9 makes archives reproducible with every file 644: the launcher, the Java runtime and its helpers must stay executable
-    useFileSystemPermissions()
-    into("CloudStream") {
-        from(layout.buildDirectory.dir("compose/binaries/main/app/CloudStream"))
-        from("src/main/splash") { into("lib/app") }
-        from(rootProject.layout.projectDirectory.file("LICENSE"))
-        from(rootProject.layout.projectDirectory.file("tools/linux/README-LINUX.txt"))
-        from(rootProject.layout.projectDirectory.file("tools/linux/install-desktop-entry.sh")) { filePermissions { unix("755") } }
+    val distDir = layout.buildDirectory.dir("compose/binaries/main/app/CloudStream")
+    val splashDir = layout.projectDirectory.dir("src/main/splash")
+    val license = rootProject.layout.projectDirectory.file("LICENSE")
+    val readme = rootProject.layout.projectDirectory.file("tools/linux/README-LINUX.txt")
+    val desktopScript = rootProject.layout.projectDirectory.file("tools/linux/install-desktop-entry.sh")
+    doLast {
+        val stage = File(linuxStageRoot, "image").also { it.deleteRecursively(); it.mkdirs() }
+        val root = File(stage, "CloudStream")
+        runLinuxCmd("cp", "-a", distDir.get().asFile.absolutePath, root.absolutePath)
+        val appDir = File(root, "lib/app").apply { mkdirs() }
+        splashDir.asFile.listFiles()?.forEach { f ->
+            if (f.isFile) f.copyTo(File(appDir, f.name), overwrite = true)
+        }
+        license.asFile.copyTo(File(root, "LICENSE"), overwrite = true)
+        File(root, "README-LINUX.txt").writeText(readme.asFile.readText().replace("\r\n", "\n"))
+        File(root, "install-desktop-entry.sh").writeText(desktopScript.asFile.readText().replace("\r\n", "\n"))
+        compressLinuxRuntime(root)
+        fixLinuxImagePermissions(root)
+        println("linuxImage: ${root.absolutePath}")
     }
-    archiveFileName.set("CloudStream-$desktopVersion-linux-x64.tar.gz")
-    destinationDirectory.set(rootProject.layout.projectDirectory.dir("dist/release"))
+}
+
+// Experimental Linux portable tarball: ./gradlew :app:linuxTar -> dist/release/CloudStream-<version>-linux-x64.tar.gz
+tasks.register("linuxTar") {
+    group = "distribution"
+    description = "Linux portable app folder as a tar.gz in dist/release"
+    dependsOn("linuxImage")
+    onlyIf { !System.getProperty("os.name").lowercase().contains("win") }
+    val dest = rootProject.layout.projectDirectory.dir("dist/release")
+    val version = desktopVersion
+    doLast {
+        val outDir = dest.asFile.apply { mkdirs() }
+        val outFile = File(outDir, "CloudStream-$version-linux-x64.tar.gz")
+        val imageParent = File(linuxStageRoot, "image")
+        runLinuxCmd("tar", "--owner=0", "--group=0", "-czf", outFile.absolutePath, "-C", imageParent.absolutePath, "CloudStream")
+        println("linuxTar: ${outFile.absolutePath} (${outFile.length() / 1_048_576} MB)")
+    }
+}
+
+// Debian/Ubuntu package: ./gradlew :app:linuxDeb -> dist/release/CloudStream-<version>-linux-x64.deb
+tasks.register("linuxDeb") {
+    group = "distribution"
+    description = "Debian/Ubuntu .deb package in dist/release"
+    dependsOn("linuxImage")
+    onlyIf { !System.getProperty("os.name").lowercase().contains("win") }
+    val dest = rootProject.layout.projectDirectory.dir("dist/release")
+    val icon = layout.projectDirectory.file("src/main/icons/icon.png")
+    val license = rootProject.layout.projectDirectory.file("LICENSE")
+    val version = desktopVersion
+    doLast {
+        val image = File(linuxStageRoot, "image/CloudStream")
+        val stage = File(linuxStageRoot, "deb").also { it.deleteRecursively(); it.mkdirs() }
+        try {
+            val optTarget = File(stage, "opt/cloudstream").apply { parentFile.mkdirs() }
+            runLinuxCmd("cp", "-a", image.absolutePath, optTarget.absolutePath)
+            val usrBin = File(stage, "usr/bin").apply { mkdirs() }
+            runLinuxCmd("ln", "-s", "/opt/cloudstream/bin/CloudStream", File(usrBin, "cloudstream").absolutePath)
+            val appsDir = File(stage, "usr/share/applications").apply { mkdirs() }
+            File(appsDir, "cloudstream.desktop").writeText(
+                linuxDesktopEntry("/opt/cloudstream/bin/CloudStream %u", "cloudstream"),
+            )
+            for (iconDir in listOf("usr/share/icons/hicolor/256x256/apps", "usr/share/pixmaps")) {
+                val targetIcon = File(stage, "$iconDir/cloudstream.png").apply { parentFile.mkdirs() }
+                icon.asFile.copyTo(targetIcon, overwrite = true)
+            }
+            val docDir = File(stage, "usr/share/doc/cloudstream").apply { mkdirs() }
+            license.asFile.copyTo(File(docDir, "copyright"), overwrite = true)
+
+            val installedKb = runLinuxCmd("du", "-sk", File(stage, "opt").absolutePath).trim().substringBefore('\t').toLongOrNull() ?: 250_000L
+            val debVer = version.replace("-", "~")
+            val debianDir = File(stage, "DEBIAN").apply { mkdirs() }
+            File(debianDir, "control").writeText(
+                """
+                Package: cloudstream
+                Version: $debVer
+                Section: video
+                Priority: optional
+                Architecture: amd64
+                Installed-Size: $installedKb
+                Maintainer: CloudStream Desktop <https://github.com/lelouchcodes11/cs3d>
+                Homepage: https://github.com/lelouchcodes11/cs3d
+                Depends: libmpv2 | libmpv1, libc6, libx11-6, libxext6, libxrender1, libxtst6, libxi6, libfreetype6, fontconfig
+                Recommends: mpv, xdg-utils
+                Description: CloudStream for Linux (experimental)
+                 Movies, series, anime and live TV desktop app with an mpv player
+                 and support for CloudStream extensions, Stremio add-ons and IPTV.
+                """.trimIndent() + "\n",
+            )
+            val hookScript = """
+                #!/bin/sh
+                set -e
+                command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+                command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+                exit 0
+            """.trimIndent() + "\n"
+            for (name in listOf("postinst", "postrm")) {
+                File(debianDir, name).apply { writeText(hookScript); setExecutable(true, false) }
+            }
+            runLinuxCmd("chmod", "0755", debianDir.absolutePath)
+            val outDir = dest.asFile.apply { mkdirs() }
+            val outDeb = File(outDir, "CloudStream-$version-linux-x64.deb")
+            outDeb.delete()
+            val buildRes = runCatching {
+                runLinuxCmd("dpkg-deb", "--root-owner-group", "--build", stage.absolutePath, outDeb.absolutePath)
+            }
+            if (buildRes.isFailure) {
+                runLinuxCmd("fakeroot", "dpkg-deb", "--build", stage.absolutePath, outDeb.absolutePath)
+            }
+            println("linuxDeb: ${outDeb.absolutePath} (${outDeb.length() / 1_048_576} MB)")
+        } finally {
+            stage.deleteRecursively()
+        }
+    }
+}
+
+// Universal Linux AppImage: ./gradlew :app:linuxAppImage -> dist/release/CloudStream-<version>-linux-x64.AppImage
+tasks.register("linuxAppImage") {
+    group = "distribution"
+    description = "Universal Linux .AppImage in dist/release"
+    dependsOn("linuxImage")
+    onlyIf { !System.getProperty("os.name").lowercase().contains("win") }
+    val dest = rootProject.layout.projectDirectory.dir("dist/release")
+    val icon = layout.projectDirectory.file("src/main/icons/icon.png")
+    val toolsDir = layout.buildDirectory.dir("linux-tools")
+    val version = desktopVersion
+    doLast {
+        val image = File(linuxStageRoot, "image/CloudStream")
+        val runtimeFile = File(toolsDir.get().asFile.apply { mkdirs() }, "runtime-x86_64")
+        val validRuntime = runtimeFile.isFile && runtimeFile.length() > 65_536 &&
+            runtimeFile.inputStream().use { s ->
+                val b = ByteArray(4)
+                s.read(b) == 4 && b[0] == 0x7f.toByte() && b[1] == 'E'.code.toByte() && b[2] == 'L'.code.toByte() && b[3] == 'F'.code.toByte()
+            }
+        if (!validRuntime) {
+            val url = "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+            val tmp = File(runtimeFile.parentFile, "runtime-x86_64.tmp")
+            runLinuxCmd("curl", "-fSL", "--retry", "3", "-o", tmp.absolutePath, url)
+            val magic = tmp.inputStream().use { s -> ByteArray(4).also { s.read(it) } }
+            if (tmp.length() <= 65_536 || magic[0] != 0x7f.toByte() || magic[1] != 'E'.code.toByte()) {
+                tmp.delete()
+                throw GradleException("Downloaded AppImage runtime is invalid")
+            }
+            tmp.renameTo(runtimeFile)
+        }
+        val stage = File(linuxStageRoot, "appimage").also { it.deleteRecursively(); it.mkdirs() }
+        try {
+            val appDir = File(stage, "CloudStream.AppDir").apply { mkdirs() }
+            val optTarget = File(appDir, "usr/opt/cloudstream").apply { parentFile.mkdirs() }
+            runLinuxCmd("cp", "-a", image.absolutePath, optTarget.absolutePath)
+            val appRun = File(appDir, "AppRun")
+            val dl = "$"
+            appRun.writeText(
+                """
+                #!/bin/sh
+                set -e
+                HERE="${dl}(dirname "${dl}(readlink -f "${dl}0")")"
+                exec "${dl}HERE/usr/opt/cloudstream/bin/CloudStream" "${dl}@"
+                """.trimIndent() + "\n",
+            )
+            appRun.setExecutable(true, false)
+            val desktop = linuxDesktopEntry("AppRun %u", "cloudstream", "X-AppImage-Version=$version\n")
+            File(appDir, "cloudstream.desktop").writeText(desktop)
+            val shareApps = File(appDir, "usr/share/applications").apply { mkdirs() }
+            File(shareApps, "cloudstream.desktop").writeText(desktop)
+            icon.asFile.copyTo(File(appDir, "cloudstream.png"), overwrite = true)
+            icon.asFile.copyTo(File(appDir, ".DirIcon"), overwrite = true)
+            val shareIcon = File(appDir, "usr/share/icons/hicolor/256x256/apps/cloudstream.png").apply { parentFile.mkdirs() }
+            icon.asFile.copyTo(shareIcon, overwrite = true)
+
+            val squash = File(stage, "cloudstream.squashfs")
+            runLinuxCmd("mksquashfs", appDir.absolutePath, squash.absolutePath, "-root-owned", "-noappend", "-comp", "gzip", "-b", "1M")
+
+            val outDir = dest.asFile.apply { mkdirs() }
+            val outFile = File(outDir, "CloudStream-$version-linux-x64.AppImage")
+            BufferedOutputStream(outFile.outputStream()).use { out ->
+                runtimeFile.inputStream().use { it.copyTo(out) }
+                squash.inputStream().use { it.copyTo(out) }
+            }
+            outFile.setExecutable(true, false)
+            println("linuxAppImage: ${outFile.absolutePath} (${outFile.length() / 1_048_576} MB)")
+        } finally {
+            stage.deleteRecursively()
+        }
+    }
+}
+
+// Arch Linux / Manjaro / CachyOS package: ./gradlew :app:linuxArch -> dist/release/CloudStream-<version>-linux-x64.pkg.tar.xz
+tasks.register("linuxArch") {
+    group = "distribution"
+    description = "Arch Linux .pkg.tar.xz package in dist/release"
+    dependsOn("linuxImage")
+    onlyIf { !System.getProperty("os.name").lowercase().contains("win") }
+    val dest = rootProject.layout.projectDirectory.dir("dist/release")
+    val icon = layout.projectDirectory.file("src/main/icons/icon.png")
+    val license = rootProject.layout.projectDirectory.file("LICENSE")
+    val version = desktopVersion
+    doLast {
+        val image = File(linuxStageRoot, "image/CloudStream")
+        val stage = File(linuxStageRoot, "arch").also { it.deleteRecursively(); it.mkdirs() }
+        try {
+            val optTarget = File(stage, "opt/cloudstream").apply { parentFile.mkdirs() }
+            runLinuxCmd("cp", "-a", image.absolutePath, optTarget.absolutePath)
+            val usrBin = File(stage, "usr/bin").apply { mkdirs() }
+            runLinuxCmd("ln", "-s", "/opt/cloudstream/bin/CloudStream", File(usrBin, "cloudstream").absolutePath)
+            val appsDir = File(stage, "usr/share/applications").apply { mkdirs() }
+            File(appsDir, "cloudstream.desktop").writeText(
+                linuxDesktopEntry("/opt/cloudstream/bin/CloudStream %u", "cloudstream"),
+            )
+            val iconTarget = File(stage, "usr/share/icons/hicolor/256x256/apps/cloudstream.png").apply { parentFile.mkdirs() }
+            icon.asFile.copyTo(iconTarget, overwrite = true)
+            val licTarget = File(stage, "usr/share/licenses/cloudstream/LICENSE").apply { parentFile.mkdirs() }
+            license.asFile.copyTo(licTarget, overwrite = true)
+
+            val sizeBytes = runLinuxCmd("du", "-sb", File(stage, "opt").absolutePath).trim().substringBefore('\t').toLongOrNull() ?: 260_000_000L
+            val archVer = version.replace("-", "_")
+            val buildDate = System.currentTimeMillis() / 1000L
+            File(stage, ".PKGINFO").writeText(
+                """
+                # Generated by CloudStreamDesktop Gradle build
+                pkgname = cloudstream
+                pkgbase = cloudstream
+                pkgver = $archVer-1
+                pkgdesc = Movies, series, anime and live TV desktop app with an mpv player (experimental Linux build)
+                url = https://github.com/lelouchcodes11/cs3d
+                builddate = $buildDate
+                packager = CloudStream Desktop <https://github.com/lelouchcodes11/cs3d>
+                size = $sizeBytes
+                arch = x86_64
+                license = GPL-3.0-or-later
+                depend = mpv
+                depend = hicolor-icon-theme
+                depend = desktop-file-utils
+                optdepend = xdg-utils: open external links and folders
+                """.trimIndent() + "\n",
+            )
+            File(stage, ".INSTALL").writeText(
+                """
+                post_install() {
+                  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+                  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+                }
+                post_upgrade() {
+                  post_install
+                }
+                post_remove() {
+                  post_install
+                }
+                """.trimIndent() + "\n",
+            )
+            val outDir = dest.asFile.apply { mkdirs() }
+            val outPkg = File(outDir, "CloudStream-$version-linux-x64.pkg.tar.xz")
+            outPkg.delete()
+            runLinuxCmd("tar", "--owner=0", "--group=0", "-cJf", outPkg.absolutePath, "-C", stage.absolutePath, ".PKGINFO", ".INSTALL", "opt", "usr")
+            println("linuxArch: ${outPkg.absolutePath} (${outPkg.length() / 1_048_576} MB)")
+        } finally {
+            stage.deleteRecursively()
+        }
+    }
+}
+
+// Fedora/RHEL/openSUSE package: ./gradlew :app:linuxRpm -> dist/release/CloudStream-<version>-linux-x64.rpm
+tasks.register("linuxRpm") {
+    group = "distribution"
+    description = "Fedora/RHEL/openSUSE .rpm package in dist/release (requires rpmbuild)"
+    dependsOn("linuxImage")
+    onlyIf { !System.getProperty("os.name").lowercase().contains("win") }
+    val dest = rootProject.layout.projectDirectory.dir("dist/release")
+    val icon = layout.projectDirectory.file("src/main/icons/icon.png")
+    val license = rootProject.layout.projectDirectory.file("LICENSE")
+    val version = desktopVersion
+    val numericVersion = desktopNumericVersion
+    val requireRpm = (project.findProperty("requireRpm") as String?)?.equals("true", ignoreCase = true) == true
+    doLast {
+        val hasRpmbuild = runCatching { runLinuxCmd("sh", "-c", "command -v rpmbuild") }.isSuccess
+        if (!hasRpmbuild) {
+            val msg = "linuxRpm: skipped (rpmbuild not found on PATH; install the 'rpm' package or run in CI)"
+            if (requireRpm) throw GradleException(msg) else {
+                println(msg)
+                return@doLast
+            }
+        }
+        val image = File(linuxStageRoot, "image/CloudStream")
+        val topDir = File(linuxStageRoot, "rpmbuild").also { it.deleteRecursively(); it.mkdirs() }
+        try {
+            for (sub in listOf("BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS")) File(topDir, sub).mkdirs()
+            val rpmRelease = if (version.contains('-')) "0.1." + version.substringAfter('-').replace('-', '.') else "1"
+            val desktopFile = File(topDir, "SOURCES/cloudstream.desktop").apply {
+                writeText(linuxDesktopEntry("/opt/cloudstream/bin/CloudStream %u", "cloudstream"))
+            }
+            val spec = File(topDir, "SPECS/cloudstream.spec")
+            spec.writeText(
+                """
+                %global debug_package %{nil}
+                %define _build_id_links none
+                %define __brp_strip %{nil}
+                %define __brp_strip_comment_note %{nil}
+                %define __brp_strip_static_archive %{nil}
+                %define __os_install_post %{nil}
+
+                Name:           cloudstream
+                Version:        $numericVersion
+                Release:        $rpmRelease
+                Summary:        CloudStream for Linux (experimental)
+                License:        GPL-3.0-or-later
+                URL:            https://github.com/lelouchcodes11/cs3d
+                AutoReqProv:    no
+                Requires:       (mpv-libs or libmpv2 or libmpv1 or mpv)
+
+                %description
+                Movies, series, anime and live TV desktop app with an mpv player
+                and support for CloudStream extensions, Stremio add-ons and IPTV.
+
+                %install
+                mkdir -p %{buildroot}/opt/cloudstream
+                cp -a "${image.absolutePath}/." %{buildroot}/opt/cloudstream/
+                mkdir -p %{buildroot}/usr/bin
+                ln -s /opt/cloudstream/bin/CloudStream %{buildroot}/usr/bin/cloudstream
+                mkdir -p %{buildroot}/usr/share/applications
+                install -m 0644 "${desktopFile.absolutePath}" %{buildroot}/usr/share/applications/cloudstream.desktop
+                mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
+                install -m 0644 "${icon.asFile.absolutePath}" %{buildroot}/usr/share/icons/hicolor/256x256/apps/cloudstream.png
+                mkdir -p %{buildroot}/usr/share/licenses/cloudstream
+                install -m 0644 "${license.asFile.absolutePath}" %{buildroot}/usr/share/licenses/cloudstream/LICENSE
+
+                %post
+                command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+                command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+                exit 0
+
+                %postun
+                command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+                command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+                exit 0
+
+                %files
+                /opt/cloudstream
+                /usr/bin/cloudstream
+                /usr/share/applications/cloudstream.desktop
+                /usr/share/icons/hicolor/256x256/apps/cloudstream.png
+                %license /usr/share/licenses/cloudstream/LICENSE
+                """.trimIndent() + "\n",
+            )
+            runLinuxCmd("rpmbuild", "--define", "_topdir ${topDir.absolutePath}", "-bb", spec.absolutePath)
+            val builtRpm = File(topDir, "RPMS").walkTopDown().firstOrNull { it.isFile && it.extension == "rpm" }
+                ?: throw GradleException("rpmbuild finished but no .rpm file was found under ${topDir.absolutePath}/RPMS")
+            val outDir = dest.asFile.apply { mkdirs() }
+            val outRpm = File(outDir, "CloudStream-$version-linux-x64.rpm")
+            builtRpm.copyTo(outRpm, overwrite = true)
+            println("linuxRpm: ${outRpm.absolutePath} (${outRpm.length() / 1_048_576} MB)")
+        } finally {
+            topDir.deleteRecursively()
+        }
+    }
+}
+
+// All Linux release formats in one task: .tar.gz, .deb, .AppImage, .pkg.tar.xz, and .rpm
+tasks.register("linuxPackages") {
+    group = "distribution"
+    description = "Builds all Linux release formats (.tar.gz, .deb, .AppImage, .pkg.tar.xz, .rpm) in dist/release"
+    dependsOn("linuxTar", "linuxDeb", "linuxAppImage", "linuxArch", "linuxRpm")
 }
 
 // Staged installer app image: ./gradlew :app:installerImage -> app/build/installer/CloudStream

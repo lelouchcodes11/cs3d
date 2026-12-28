@@ -23,7 +23,7 @@ import kotlin.test.assertEquals
 class SupportPromptTest {
     @get:Rule val compose = createComposeRule()
 
-    private val links = listOf("Telegram channel", "Discord server", "Donate (India)", "Buy Me a Coffee", "CS3D Web (experimental)")
+    private val links = listOf("Telegram channel", "Discord server", "Donate (India)", "Buy Me a Coffee")
 
     @Test fun wideNoticeShowsAllActionsAndCanBeClosedFromHeader() {
         var closed = 0
@@ -33,6 +33,7 @@ class SupportPromptTest {
             }
         }
         for (link in links) compose.onNodeWithText(Tr.t(link)).assertHasClickAction().assertIsDisplayed()
+        compose.onNodeWithText("CS3D Web", substring = true).assertDoesNotExist()
         compose.onNodeWithContentDescription(Tr.t("Close")).performClick()
         compose.runOnIdle { assertEquals(1, closed) }
     }

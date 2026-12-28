@@ -137,14 +137,22 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Linux tar.gz bundle
-        run: ./gradlew :app:linuxTar ${{ inputs.require_secrets && '-PrequireSecrets=true' || '' }} --no-daemon
+      - name: Install Linux packaging tools
+        run: sudo apt-get update && sudo apt-get install -y rpm squashfs-tools fakeroot
+
+      - name: Build Linux packages (.tar.gz, .deb, .rpm, .AppImage, .pkg.tar.xz)
+        run: ./gradlew :app:linuxPackages -PrequireRpm=true ${{ inputs.require_secrets && '-PrequireSecrets=true' || '' }} --no-daemon
 
       - name: Print SHA-256 checksums
-        run: sha256sum dist/release/*.tar.gz
+        run: sha256sum dist/release/*.tar.gz dist/release/*.deb dist/release/*.rpm dist/release/*.AppImage dist/release/*.pkg.tar.xz
 
-      - name: Upload Linux release bundle
+      - name: Upload Linux release bundles
         uses: actions/upload-artifact@v4
         with:
           name: CloudStream-Linux-Release
-          path: dist/release/*.tar.gz
+          path: |
+            dist/release/*.tar.gz
+            dist/release/*.deb
+            dist/release/*.rpm
+            dist/release/*.AppImage
+            dist/release/*.pkg.tar.xz

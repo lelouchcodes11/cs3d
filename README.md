@@ -26,9 +26,6 @@ Runs your CloudStream extensions on the desktop, with a real <code>mpv</code> pl
 > [!IMPORTANT]
 > 📢 **Telegram new updates channel: new versions, news and fixes first: [t.me/cs3d_official](https://t.me/cs3d_official)**
 
-> [!TIP]
-> **New: CS3D Web (experimental), your extensions in the browser.** Browse, search every extension at once and play right in your browser, through the CS3D engine on your computer: **https://cs3d-web.vercel.app**
-
 > [!NOTE]
 > **A personal project.** I am not a developer. This app was made entirely for my own needs, using vibe coding (building with AI). It is shared as is: expect bugs, glitches and rough edges. Please report issues: I will fix them, but slowly. Pull requests are welcome.
 
@@ -55,7 +52,15 @@ Get the latest version from **[Releases](../../releases/latest)** (Windows 10 or
 - **MSI** (`….msi`): a standard Windows installer.
 - **Portable** (`…-portable.zip`): unzip anywhere; everything stays in its folder.
 
-**Linux (experimental):** `…-linux-x64.tar.gz`. Unpack it, install your system's libmpv (`sudo apt install libmpv2` on Debian/Ubuntu, `mpv-libs` on Fedora, `mpv` on Arch) and run `CloudStream/bin/CloudStream`. Extensions run without the Windows sandbox and there is no built-in browser page (Cloudflare checks) yet; see `README-LINUX.txt` inside.
+**Linux (experimental, x64):** choose the package for your distro (video requires your system's `libmpv`):
+
+- **Debian / Ubuntu / Mint / Pop!_OS** (`…-linux-x64.deb`): `sudo apt install ./CloudStream-…-linux-x64.deb`
+- **Fedora / RHEL / openSUSE** (`…-linux-x64.rpm`): `sudo dnf install ./CloudStream-…-linux-x64.rpm` (or `sudo zypper install`)
+- **Arch / Manjaro / CachyOS** (`…-linux-x64.pkg.tar.xz`): `sudo pacman -U ./CloudStream-…-linux-x64.pkg.tar.xz`
+- **Universal AppImage** (`…-linux-x64.AppImage`): `chmod +x` and run anywhere (install `libmpv2` / `mpv-libs` / `mpv` first)
+- **Portable archive** (`…-linux-x64.tar.gz`): unpack and run `CloudStream/bin/CloudStream` (run `install-desktop-entry.sh` for an app menu entry)
+
+On Linux, extensions run without the Windows sandbox and there is no built-in browser page (Cloudflare checks) yet; see `README-LINUX.txt` inside.
 
 Windows SmartScreen may warn on first run because the installer is not signed: click **More info → Run anyway**.
 
@@ -72,23 +77,24 @@ Windows SmartScreen may warn on first run because the installer is not signed: c
 
 ### Player
 
-- Built on **mpv**: hardware decoding, HLS/DASH, ClearKey live channels, picture-in-picture, media keys, or open any video in your own mpv.
-- **Subtitles:** search online (OpenSubtitles, SubDL), a second subtitle, style, encoding, and a delay you can type.
-- **Automatic subtitle sync (experimental):** matches a subtitle file to the voices in about two seconds, in the background, for one video or every video.
-- **Audio delay**, stable volume and dynamic range, optional **Anime4K / FSR upscaling**.
-- **Skip intro and credits**, seek previews, a sleep timer, a screen dimmer, and translation of text inside the picture.
-- **Live TV** with a seek bar that follows each channel.
+- Built on **mpv**: hardware decoding, HLS/DASH, ClearKey live channels, picture-in-picture, media keys, disk-backed stream cache, or open in external **mpv** with automatic watch-progress sync and auto-resume.
+- **Sources browser:** search all enabled extensions concurrently with resolution/HDR/codec/language badges, safe host-level TCP ping, Smart Quality Selector, and live active-stream stats.
+- **Video Effects & pro controls:** unified Video Effects panel with look presets (*Anime colors*, *Deep black*, *Cinema*, *Vivid*), real-time GPU color sliders (*Brightness*, *Contrast*, *Saturation*, *Gamma*), live **Compare original**, optional **Anime4K / FSR upscaling**, A–B repeat loop (`B`), frame stepping (`[`/`]`), and lossless PNG screenshots (`Shift+S`).
+- **Subtitles:** search online (OpenSubtitles, SubDL), folded language picker, one-click SDH/hearing-impaired tag filter, dual subtitles, style, encoding, manual delay, and automatic voice-based sync (experimental).
+- **Skip & chapters:** AniSkip plus embedded MKV/MP4 chapter skip detection, seek-bar chapter ticks and navigation (`PageUp`/`PageDown`), seek previews, a sleep timer, a screen dimmer, and translation of text inside the picture.
+- **Audio & Live TV:** audio delay, stable volume and dynamic range, and Live TV with a channel-aware seek bar.
 
 ### Browse and keep track
 
-- **Explore and title pages** with TMDB and AniList: trailers, cast, reviews, spoiler-free episodes, a release schedule with notifications.
-- **Sync** with AniList, MyAnimeList and Simkl; the Ultima extension's sync works too.
-- **Downloads**, a library with watch progress, and backup and restore of all your data.
+- **Explore, Grouped Search, and title pages** with TMDB and AniList: deduplicated multi-source search results, localized trailers, cast, reviews, spoiler-free episodes, episode shuffle, and a release schedule with notifications.
+- **Quick Command Palette (`Ctrl+P`)** and global desktop shortcuts (`Ctrl+1..6`, `Ctrl+,`, `F5`) for instant navigation and actions.
+- **Sync & presence:** two-way sync with AniList, MyAnimeList, Simkl, and Ultima, plus optional **Discord Rich Presence** with privacy controls.
+- **Downloads & local media:** top-bar live download pill, **Downloads → On this PC** local video browser with sidecar subtitles, Explorer reveal, Library *Up next* strip, Watch Stats summary copy, and full backup/restore.
 
 ### Your app
 
 - **Profiles** with an optional PIN lock, 14 themes, 10 languages and a low-end PC mode.
-- A **portable** copy that keeps everything in its own folder, and an installer that updates itself.
+- A **portable** copy that keeps everything in its own folder, and an installer that updates itself (with lightweight incremental delta patch support).
 
 ## Getting started
 
@@ -110,7 +116,7 @@ Needs **JDK 21** and **[Git LFS](https://git-lfs.com)** (run `git lfs install` b
 ```powershell
 .\gradlew.bat :app:runDev          # run the app
 .\gradlew.bat :app:portableDist    # build a portable copy in dist/
-./gradlew :app:linuxTar            # on Linux: the experimental Linux build in dist/release/
+./gradlew :app:linuxPackages       # on Linux: .tar.gz, .deb, .rpm, .AppImage, .pkg.tar.xz in dist/release/
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
