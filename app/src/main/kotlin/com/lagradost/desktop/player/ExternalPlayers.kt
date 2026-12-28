@@ -200,15 +200,32 @@ object ExternalPlayers {
         return command
     }
 
-    /** Starts mpv with [link] (see [mpvCommand]); [exe] is the mpv to use when it is not the chosen or found one */
-    fun openInMpv(link: ExtractorLink, title: String?, subtitles: List<SubtitleData> = emptyList(), startSeconds: Double? = null, exe: File? = mpvPath(), extraArgs: List<String> = emptyList()): Outcome {
+    /** Starts mpv with [link] (see [mpvCommand]); when [onProgress] is provided, attaches an IPC pipe to sync playback progress back. */
+    fun openInMpv(
+        link: ExtractorLink,
+        title: String?,
+        subtitles: List<SubtitleData> = emptyList(),
+        startSeconds: Double? = null,
+        exe: File? = mpvPath(),
+        extraArgs: List<String> = emptyList(),
+        onProgress: ((positionMs: Long, durationMs: Long) -> Unit)? = null,
+    ): Outcome {
         if (!isAllowedPlaybackLink(link)) return Outcome(false, "mpv can only open http and https links")
         val mpv = exe ?: return Outcome(false, "mpv is not installed")
         if (!mpvCanPlay(link)) return Outcome(false, "mpv can not play this kind of link (protected streams). Use the in-app player.")
-        val command = mpvCommand(mpv, link, title, subtitleFiles(subtitles, 4), startSeconds, extraArgs)
+        val ipcPath = if (onProgress != null && extraArgs.none { it.startsWith("--input-ipc-server=") }) {
+            ExternalMpvSync.newIpcPath()
+        } else {
+            null
+        }
+        val effectiveArgs = if (ipcPath != null) extraArgs + "--input-ipc-server=$ipcPath" else extraArgs
+        val command = mpvCommand(mpv, link, title, subtitleFiles(subtitles, 4), startSeconds, effectiveArgs)
         return try {
             Log.i(TAG, "mpv: ${command.drop(1).joinToString(" ").take(400)}")
-            ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+            val proc = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+            if (ipcPath != null && onProgress != null) {
+                ExternalMpvSync.trackProcess(proc, ipcPath, onProgress = onProgress)
+            }
             Outcome(true)
         } catch (t: Throwable) {
             Log.w(TAG, "mpv did not start: $t")
@@ -632,7 +649,17 @@ class DesktopMpvAction : com.lagradost.cloudstream3.actions.VideoClickAction() {
         index: Int?,
     ) {
         val link = result.links.getOrNull(index ?: 0) ?: return
-        val outcome = ExternalPlayers.openInMpv(link, video.name ?: video.headerName, result.subs)
+        val saved = com.lagradost.cloudstream3.utils.DataStoreHelper.getViewPos(video.id)
+        val startSec = saved?.takeIf { it.duration > 0L && it.position * 100L / it.duration <= 95L }?.position?.div(1000.0)
+        val outcome = ExternalPlayers.openInMpv(
+            link = link,
+            title = video.name ?: video.headerName,
+            subtitles = result.subs,
+            startSeconds = startSec,
+            onProgress = { posMs, durMs ->
+                com.lagradost.cloudstream3.utils.DataStoreHelper.setViewPosAndResume(video.id, posMs, durMs, video, null)
+            },
+        )
         if (!outcome.ok) {
             if (ExternalPlayers.mpvPath() == null) com.lagradost.desktop.ui.ExternalPlayerHints.mpvMissing()
             else throw com.lagradost.cloudstream3.ErrorLoadingException(outcome.message ?: "mpv did not start")

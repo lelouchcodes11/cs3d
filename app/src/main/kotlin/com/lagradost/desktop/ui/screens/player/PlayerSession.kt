@@ -2584,7 +2584,15 @@ class PlayerSession(
             val players = com.lagradost.desktop.player.ExternalPlayers
             val outcome = when (target) {
                 com.lagradost.desktop.player.ExternalPlayers.Target.Vlc -> players.openInVlc(link, name, subs, at)
-                com.lagradost.desktop.player.ExternalPlayers.Target.Mpv -> players.openInMpv(link, name, subs, at)
+                com.lagradost.desktop.player.ExternalPlayers.Target.Mpv -> {
+                    val epId = vm.state.generatorState?.id
+                    val meta = currentMeta
+                    val next = nextMeta
+                    val progressCallback: ((Long, Long) -> Unit)? = if (epId != null) {
+                        { posMs, durMs -> DataStoreHelper.setViewPosAndResume(epId, posMs, durMs, meta, next) }
+                    } else null
+                    players.openInMpv(link, name, subs, at, onProgress = progressCallback)
+                }
                 com.lagradost.desktop.player.ExternalPlayers.Target.Energy -> players.openInEnergy(link, name)
                 com.lagradost.desktop.player.ExternalPlayers.Target.Browser -> players.openInBrowser(link)
                 com.lagradost.desktop.player.ExternalPlayers.Target.PotPlayer -> players.openInPotPlayer(link)
